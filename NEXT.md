@@ -61,6 +61,17 @@ Conflicts in `NEXT.md`, `src/foundation/application.ts` and `src/database/seedin
 (app-runtime wraps seeding in `runWithoutTenant('seeders', …)`; keep that, and use it for the
 dry run in `seedersCalledBy` and for `seedPending` too).
 
+### Guardian review (2026-11-25, on 4dcab9a..df73488) and what was done
+- Fixed: a `DatabaseSeeder` that throws while its call list is read is a migrate warning; the
+  include fallback policy is ADMIN_ONLY like the generated API; no `total` when `view` drops rows
+  the scope let through; the breaking contract changes are listed in the changeset.
+- Not changed (on purpose): `transaction()` stays required (fail closed: no write without a
+  rollback-able re-check); `unknown_column` → 400 as the brief asks, even when it is a typo in a
+  `viewScope` (the cause is logged); includable models' policies are not boot-checked (a
+  record-reading `view` without `viewScope` there is a 500 at the first include, fail closed);
+  a `resources.gen.ts` without the checksum line (only apps generated from this branch's earlier
+  WIP) counts as hand-edited: delete it once and migrate rewrites it.
+
 ### Next
 - Full gate 3x on the head, push, then the coordinator re-runs it.
 - Re-run the demo acceptance once both branches are merged (FW-4/5/7/10 tests flip).

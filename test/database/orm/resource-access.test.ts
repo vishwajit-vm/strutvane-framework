@@ -657,3 +657,43 @@ describe('the generated class policies keep their promises, on SQLite', () => {
     )
   })
 })
+
+describe('when viewScope and view disagree, view wins and no total is reported, on SQLite', () => {
+  test('rows view refuses are dropped, and the total is left out', async () => {
+    const env = { DB_CONNECTION: 'sqlite', DB_DATABASE: 'database/database.sqlite' }
+    const root = appFolder()
+    await migrate(root, env)
+    class LooseScopeController extends ResourceController<typeof Note> {
+      protected readonly model = Note
+      // A mistake: the scope lets every row through, view only shared ones.
+      protected override readonly policy: Policy<Note> = {
+        viewAny: () => true,
+        view: (_user, note) => note.status === 'shared',
+        viewScope: () => true,
+      }
+    }
+    const app = application(
+      root,
+      env,
+      defineRoutes([Route.apiResource('notes', LooseScopeController)]),
+      [],
+    )
+    await app.boot()
+    await runWithConnection(
+      () => app.make(DatabaseConnectionToken),
+      async () => {
+        for (const status of ['shared', 'draft', 'draft'] as const)
+          await Note.forceCreate({ owner_id: 1, status, team: 'a', title: status })
+      },
+    )
+    const client = testClient(app)
+      .withoutCsrf()
+      .actingAs({ id: '1', type: 'user', roles: [], attrs: {} } as AuthUser)
+    const list = (await client.getJson('/api/notes?page[total]=true')).json as {
+      data: { status: string }[]
+      meta: { page: Record<string, unknown> }
+    }
+    expect(list.data.map((row) => row.status)).toEqual(['shared'])
+    expect(list.meta.page).not.toHaveProperty('total')
+  })
+})

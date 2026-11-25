@@ -139,7 +139,10 @@ export abstract class ResourceController<
     const data: RecordOf<TModel>[] = []
     for (const record of page.data as readonly RecordOf<TModel>[])
       if (await allows(policy, 'view', ctx.user, record)) data.push(record)
-    return ctx.json({ data, meta: page.meta })
+    // A row dropped here means viewScope and view disagree: a total would count rows the caller
+    // can't see, so it is left out rather than reported.
+    const meta = data.length === page.data.length ? page.meta : withoutTotals(page.meta)
+    return ctx.json({ data, meta })
   }
 
   /**
@@ -256,7 +259,9 @@ export abstract class ResourceController<
       for (const name of new Set(raw.split(',').map((part) => part.trim()))) {
         const related = this.model.includable(name)
         if (related === undefined) continue
-        const relatedPolicy = (await registry.discover(related)) ?? DENY_ALL
+        // The same fallback as the related resource's generated API (admins only), so an admin
+        // can include what they can list there.
+        const relatedPolicy = (await registry.discover(related)) ?? ADMIN_ONLY
         await authorize(relatedPolicy, 'viewAny', ctx.user)
         includes.set(name, {
           constraints: await this.scopeConstraints(relatedPolicy, ctx.user),
@@ -662,6 +667,15 @@ export function checkResourceAccess(
       )
     }
   }
+}
+
+/** Page metadata without any `total` (top level or under `page`). */
+function withoutTotals(meta: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
+  const { total: _total, ...rest } = meta
+  const page = rest['page']
+  if (typeof page !== 'object' || page === null || !('total' in page)) return rest
+  const { total: _pageTotal, ...pageRest } = page as Record<string, unknown>
+  return { ...rest, page: pageRest }
 }
 
 /** One generated controller class per model, so every route of a resource shares it. */

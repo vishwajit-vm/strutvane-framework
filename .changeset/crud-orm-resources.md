@@ -12,3 +12,9 @@ Authorization controls of `ResourceController`:
 - `?include=` shows only the related rows the related model's policy allows (its list scope and `view`), with its readable fields.
 
 New gate helpers: `listScope()`, `readableFieldsFor()`, `needsViewScope()`.
+
+**Breaking (pre-1.0, minor):**
+- `ResourceModel` has a new required `transaction(work)`: a hand-written model must run `work` in one transaction (the write and its re-check must roll back together). ORM models have it.
+- Boot stops with `view_scope_missing` for a policy whose `view(user, record)` has no `viewScope(user)`. Policies written by earlier `make:migration` / `make:model` have none: add `viewScope(user) { return user !== null }` (the same rule as their `view`), or regenerate them.
+- Boot stops with `unresolved_reference` for a writable foreign key the model can't resolve (`reference(column)`; ORM models: a `belongsTo` named like the column).
+- When `viewScope` lets through a row `view` refuses, the row is dropped and the page carries no `total`.

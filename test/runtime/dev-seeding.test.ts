@@ -217,6 +217,26 @@ describe('migrate seeds new tables in development, once (FW-7)', () => {
     })
   })
 
+  test('a DatabaseSeeder that throws on its own is a warning, not a failed migrate', async () => {
+    const root = appFolder()
+    write(
+      root,
+      'database/seeders/database.seeder.ts',
+      `import { defineSeeder } from '${SRC}/entries/database.ts'
+export default defineSeeder({
+  async run() {
+    throw new Error('looked for an admin that does not exist yet')
+  },
+})
+`,
+    )
+    const output = await command('migrate', root, 'local')
+    expect(output.lines.find((line) => line.startsWith('warn DatabaseSeeder failed'))).toContain(
+      'looked for an admin',
+    )
+    expect(await counts(root)).toEqual({ customers: 0, ledger: [] })
+  })
+
   test('outside development nothing is seeded; db:seed is remembered', async () => {
     const root = appFolder()
     const testing = await command('migrate', root, 'testing')

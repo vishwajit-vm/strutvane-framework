@@ -93,9 +93,10 @@ export async function runSeeders(root: Seeder, options: RunSeedersOptions): Prom
 class DryRunDone extends Error {}
 
 /**
- * The seeders `root` calls, in order, without running them: `root` runs with a `call()` that
- * only writes the list down, inside a transaction that is always rolled back, so anything else
- * `root` writes on its own never lands. This is how `migrate` learns the order the app keeps in
+ * The seeders `root` calls, in order, without running them: `root.run()` itself is executed,
+ * with a `call()` that only writes the list down, inside a transaction that is always rolled
+ * back, so its own database writes never land. Side effects outside the database (files, HTTP)
+ * would still happen: keep `DatabaseSeeder` to `call([...])`, as the generated one is. This is how `migrate` learns the order the app keeps in
  * `database.seeder.ts` (parents before children) without parsing it.
  *
  * @example
@@ -205,7 +206,15 @@ export async function seedPending(
   const ran: string[] = []
   const failed: { name: string; error: unknown }[] = []
   const empty: string[] = []
-  for (const seeder of await seedersCalledBy(root, options)) {
+  let listed: SeederLike[]
+  try {
+    listed = await seedersCalledBy(root, options)
+  } catch (error) {
+    // The root's own run() threw while its call list was read (for example a lookup of rows a
+    // child seeder creates): nothing ran, and migrate reports it instead of failing.
+    return { ran, failed: [{ name: nameOf(root), error }], empty }
+  }
+  for (const seeder of listed) {
     const name = nameOf(seeder)
     if (done.has(name)) continue
     if (isEmptySeeder(seeder)) {
