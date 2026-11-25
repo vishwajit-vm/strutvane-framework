@@ -101,19 +101,89 @@ export default defineSeeder({
 }
 
 /**
- * A model's policy (`app/policies/post.policy.ts`, found by name). Deny by default: only
- * signed-in users may list and view; create, update and delete stay refused until you add them.
+ * The starting rules a v2 class policy can have (`make:policy --template`). `tenant-admin` has
+ * no class-policy form yet: in migration-first apps the tenant scope lives in the ORM.
  */
-export function policyStub(table: string): string {
+export type ClassPolicyTemplate = 'default' | 'owner' | 'readonly'
+
+/**
+ * A model's policy (`app/policies/post.policy.ts`, found by name), as a class with Laravel's
+ * methods. Deny by default: a missing method refuses.
+ *
+ * - `default` / `readonly`: signed-in users may list and view; nothing else until you add it.
+ * - `owner`: admins may do everything; everyone else sees and changes only rows whose integer
+ *   `owner_id` is their own id.
+ *
+ * Every template pairs `view` with `viewScope`, the same rule as list conditions: the CRUD API
+ * ANDs `viewScope` into its list queries and refuses to boot when a `view` that reads the record
+ * has none, so the comment in the generated file is what the API really does.
+ *
+ * @example
+ * policyStub('invoices', 'owner') // export default class InvoicePolicy { … }
+ */
+export function policyStub(table: string, template: ClassPolicyTemplate = 'default'): string {
   const model = modelNameForTable(table)
   const file = singularize(table).replace(/_/g, '-')
   const variable = model.charAt(0).toLowerCase() + model.slice(1)
+  if (template === 'owner')
+    return `import { type AuthUser, hasAdminRole } from '@strutvane/framework'
+import type { ${model} } from '../models/${file}.ts'
+
+/**
+ * Who may do what with \`${table}\`: admins everything, everyone else only their own rows. A row is
+ * someone's when its integer \`owner_id\` column holds their user id. Set it in server code, never
+ * from the request: for example in your controller's prepareForStore, return
+ * { ...values, owner_id: Number(ctx.requireUser().id) }.
+ *
+ * What the CRUD API does with this policy (deny by default: a missing method refuses):
+ * - lists run viewScope() in the database, and check view() on every row as well, so a list
+ *   shows exactly the rows view() allows. Change the two together;
+ * - after a create or an update the row is read again in the same transaction and must still
+ *   pass view() (and update(), after an update). Handing a row to someone else is refused (403)
+ *   and rolled back.
+ */
+export default class ${model}Policy {
+  before(user: AuthUser | null): boolean | undefined {
+    return hasAdminRole(user) ? true : undefined
+  }
+
+  viewAny(user: AuthUser | null): boolean {
+    return user !== null
+  }
+
+  view(user: AuthUser | null, ${variable}: ${model}): boolean {
+    return user !== null && ${variable}.owner_id === Number(user.id)
+  }
+
+  viewScope(user: AuthUser | null): false | { column: string; equals: number }[] {
+    return user !== null && [{ column: 'owner_id', equals: Number(user.id) }]
+  }
+
+  create(user: AuthUser | null): boolean {
+    return user !== null
+  }
+
+  update(user: AuthUser | null, ${variable}: ${model}): boolean {
+    return this.view(user, ${variable})
+  }
+
+  delete(user: AuthUser | null, ${variable}: ${model}): boolean {
+    return this.view(user, ${variable})
+  }
+}
+`
   return `import type { AuthUser } from '@strutvane/framework'
 import type { ${model} } from '../models/${file}.ts'
 
 /**
  * Who may do what with \`${table}\`. Strutvane denies by default: a method that is missing (create,
  * update, delete) refuses. Add them as your rules become clear.
+ *
+ * view() decides for one row and viewScope() says the same as list conditions the database runs
+ * (true: every row, false: none, or [{ column, equals }]): the CRUD API lists only rows that pass
+ * both, so change them together. Only their own rows, for example (an integer owner_id column):
+ *   view: ${variable}.owner_id === Number(user.id)
+ *   viewScope: [{ column: 'owner_id', equals: Number(user.id) }]
  */
 export default class ${model}Policy {
   viewAny(user: AuthUser | null): boolean {
@@ -121,6 +191,10 @@ export default class ${model}Policy {
   }
 
   view(user: AuthUser | null, _${variable}: ${model}): boolean {
+    return user !== null
+  }
+
+  viewScope(user: AuthUser | null): boolean {
     return user !== null
   }
 }

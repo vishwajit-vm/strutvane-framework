@@ -222,3 +222,37 @@ describe('make:model, make:factory and make:seeder write v2 shapes (docs agent, 
     expect(read(root, 'database/seeders/database.seeder.ts')).toContain('InvoiceSeeder')
   })
 })
+
+describe('make:policy in migration-first apps (FW-5: class policies with a list scope)', () => {
+  test('default and owner templates write class policies whose view() has a viewScope()', async () => {
+    const root = v2Project({ 'app/models/invoice.ts': 'export class Invoice {}\n' })
+    const r = await cli(['make:policy', 'Invoice', '--json'], { cwd: root })
+    expect(r.code, r.stdout + r.stderr).toBe(0)
+    const policy = read(root, 'app/policies/invoice.policy.ts')
+    expect(policy).toContain('export default class InvoicePolicy')
+    expect(policy).toContain('viewScope(user: AuthUser | null): boolean')
+    expect(policy).not.toContain('definePolicy')
+
+    const owned = v2Project({ 'app/models/invoice.ts': 'export class Invoice {}\n' })
+    const o = await cli(['make:policy', 'Invoice', '--template', 'owner'], { cwd: owned })
+    expect(o.code, o.stdout + o.stderr).toBe(0)
+    const owner = read(owned, 'app/policies/invoice.policy.ts')
+    expect(owner).toContain("[{ column: 'owner_id', equals: Number(user.id) }]")
+    expect(owner).toContain('invoice.owner_id === Number(user.id)')
+    expect(owner).toContain('hasAdminRole(user)')
+    // The comment promises what the CRUD API does; resource-access.test.ts proves it.
+    expect(owner).toContain('lists run viewScope() in the database')
+  })
+
+  test('tenant-admin has no class form, and a missing model is reported', async () => {
+    const root = v2Project({ 'app/models/invoice.ts': 'export class Invoice {}\n' })
+    const tenant = await cli(['make:policy', 'Invoice', '--template', 'tenant-admin'], {
+      cwd: root,
+    })
+    expect(tenant.code).not.toBe(0)
+    expect(tenant.stdout + tenant.stderr).toContain('no class-policy form')
+    expect(existsSync(join(root, 'app/policies/invoice.policy.ts'))).toBe(false)
+    const missing = await cli(['make:policy', 'Ghost'], { cwd: root })
+    expect(missing.code).not.toBe(0)
+  })
+})

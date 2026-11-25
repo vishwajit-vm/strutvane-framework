@@ -23,11 +23,13 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import fc from 'fast-check'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
 import type { Policy } from '../../../src/auth/gate.ts'
 import { PolicyRegistryToken } from '../../../src/auth/policies.ts'
 import { type CommandContextLike, commands } from '../../../src/commands.ts'
+import { policyStub } from '../../../src/console/make/migration-first.ts'
 import { configureOrm, registerSchema, runWithConnection } from '../../../src/database/index.ts'
 import { Application } from '../../../src/foundation/application.ts'
 import { DatabaseConnectionToken } from '../../../src/foundation/database.ts'
@@ -238,12 +240,13 @@ function application(
     Route.apiResource('notes', NoteController),
     Route.apiResource('folders', FolderController),
   ]),
+  providers: readonly (typeof policies)[] = [policies],
 ): Application {
   const app = Application.configure({
     basePath: root,
     env: { APP_ENV: 'testing', APP_DEBUG: 'false', APP_KEY, ...env },
   })
-    .withProviders([policies])
+    .withProviders([...providers])
     .withRouting({ api: routes })
     // Hundreds of requests per test from one user: the api limiter is not what is tested here.
     .withMiddleware((middleware) => {
@@ -589,5 +592,68 @@ describe('boot checks for resource access, on SQLite', () => {
     }
     const app = application(root, env, defineRoutes([Route.apiResource('notes', LooseController)]))
     await expect(app.boot()).rejects.toMatchObject({ code: 'unresolved_reference' })
+  })
+})
+
+describe('the generated class policies keep their promises, on SQLite', () => {
+  const env = { DB_CONNECTION: 'sqlite', DB_DATABASE: 'database/database.sqlite' }
+  const FRAMEWORK = pathToFileURL(join(import.meta.dirname, '../../../src/index.ts')).href
+  const member = (id: number): AuthUser =>
+    ({ id: String(id), type: 'user', roles: ['member'], attrs: {} }) as AuthUser
+
+  /** Boot an app whose notes policy is exactly what `make:policy` writes (discovered from disk). */
+  async function withGeneratedPolicy(template: 'default' | 'owner'): Promise<Application> {
+    const root = appFolder()
+    // The stub imports the published package; point it at this checkout's source instead.
+    write(
+      root,
+      'app/policies/note.policy.ts',
+      policyStub('notes', template).replaceAll("'@strutvane/framework'", `'${FRAMEWORK}'`),
+    )
+    await migrate(root, env)
+    const app = application(
+      root,
+      env,
+      defineRoutes([Route.apiResource('notes', NoteController)]),
+      [],
+    )
+    await app.boot()
+    await runWithConnection(
+      () => app.make(DatabaseConnectionToken),
+      async () => {
+        for (const owner of [1, 1, 2, 3])
+          await Note.forceCreate({ owner_id: owner, team: 'a', title: `of ${owner}` })
+      },
+    )
+    return app
+  }
+
+  test('owner: lists and rows are the users own; handing a row to someone else is refused', async () => {
+    const app = await withGeneratedPolicy('owner')
+    const one = testClient(app).withoutCsrf().actingAs(member(1))
+    const list = (await one.getJson('/api/notes')).json as { data: { owner_id: number }[] }
+    expect(list.data.map((row) => row.owner_id)).toEqual([1, 1])
+    const mine = (list.data[0] as unknown as { id: number }).id
+    ;(await one.patchJson(`/api/notes/${mine}`, { owner_id: 2 })).assertProblem(403, 'forbidden')
+    const stored = await runWithConnection(
+      () => app.make(DatabaseConnectionToken),
+      () => Note.findOrFail(mine),
+    )
+    expect(stored.owner_id).toBe(1)
+    ;(await one.patchJson(`/api/notes/${mine}`, { title: 'renamed' })).assertStatus(200)
+    const admin = testClient(app)
+      .withoutCsrf()
+      .actingAs({ id: '9', type: 'user', roles: ['admin'], attrs: {} } as AuthUser)
+    expect(((await admin.getJson('/api/notes')).json as { data: unknown[] }).data).toHaveLength(4)
+  })
+
+  test('default: signed-in users list every row and can change none', async () => {
+    const app = await withGeneratedPolicy('default')
+    const two = testClient(app).withoutCsrf().actingAs(member(2))
+    expect(((await two.getJson('/api/notes')).json as { data: unknown[] }).data).toHaveLength(4)
+    ;(await two.postJson('/api/notes', { owner_id: 2, team: 'a', title: 'x' })).assertProblem(
+      403,
+      'forbidden',
+    )
   })
 })

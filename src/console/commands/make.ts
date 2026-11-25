@@ -592,6 +592,28 @@ export const makePolicyCommand: AnyCommand = defineCommand({
   examples: ['node strut make:policy Invoice --template owner'],
   async run(ctx) {
     const n = modelNames(ctx.args.model)
+    const projectRoot = ctx.requireProject().root
+    if (isMigrationFirstProject(projectRoot)) {
+      requireV2Model(projectRoot, n)
+      const template = ctx.flags.template
+      if (template !== 'default' && template !== 'owner' && template !== 'readonly')
+        throw usageError('invalid_flag_value', {
+          detail: `--template ${String(template)} has no class-policy form yet. Use default, owner or readonly; in migration-first apps the tenant scope is applied by the ORM itself.`,
+          command: ctx.command,
+        })
+      const data = await writeV2Files(
+        ctx,
+        [
+          {
+            path: `app/policies/${n.kebab}.policy.ts`,
+            content: policyStub(n.snakePlural, template),
+          },
+        ],
+        [],
+        { kept: [], manual: [] },
+      )
+      return { data }
+    }
     const file = requireModel(ctx, n)
     const { softDeletes } = existingFields(file, paths.model(n))
     const data = await applyGenerator(ctx, policyGenerator, {
