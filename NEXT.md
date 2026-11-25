@@ -5,20 +5,65 @@ items (hub demo `ACCEPTANCE.md`): FW-5, FW-4, FW-7 / SKEL-1, FW-10. Another bran
 `v2/app-runtime`, owns dev/build/start, the manifest (FW-6), logs, commands and storage.
 
 ## Status (2026-11-25, account A)
-- **Green baseline:** 4dcab9a (WIP of the earlier agent + two fixes): `npm run ci` exit 0,
-  3,238 passed / 17 skipped, coverage 95.96 / 90.11 / 97.13 / 97.03 (one run, Windows, Docker on).
-- **FW-5 done (code + tests):** ORM models serve `ResourceController`; the four authorization
-  controls (list scope, re-check after a write in the same transaction, foreign keys the caller
-  may view, field-level read rules) and include scoping.
-  - Tests: `test/database/orm/resource-access.test.ts` (fast-check property over random
-    policies, rows and actors: 25 runs on SQLite, 6 on each server engine; plus three boot
-    checks), `test/database/orm/resource-crud.test.ts` (the FW-5 repro on 4 engines).
-  - Each control was checked by removing it: the property fails each time (list scope in SQL
-    via `page[total]`, the post-write re-check, the foreign key check, readable fields).
-- **Half-done / next:** FW-4 (checksum so a hand-edited `resources.gen.ts` is never overwritten;
-  the `registered:` line with the app's real API prefix), FW-7 (tracked dev seeding), FW-10 (400
-  for `unknown_column` / `invalid_tenant_id`), the v2 `make:policy` and owner stub, then the
-  full gate 3x.
+Baseline: 4dcab9a (earlier agent's WIP + two fixes) gate green, 3,238 passed / 17 skipped.
+FW-5 commit 8421ebc gate green (Windows, Docker on): 3,245 passed / 17 skipped, coverage
+96.07 / 90.20 / 97.30 / 97.13. Pushed: 8421ebc. Later commits: see `git log`.
+
+### Done (each with a test that failed first)
+- **FW-5** ORM models serve `ResourceController`, plus the authorization controls:
+  - `index` ANDs the policy's `viewScope(user)` (the SQL form of `view`) and checks each row
+    with `view`; boot stops with `view_scope_missing` for a record-reading `view` without one; a
+    `view` hiding its record parameter fails closed (500) at the first list (probe record).
+  - `store`/`update` write and re-read the row through `view` (+ `update`) in one transaction
+    (`ResourceModel.transaction`); a row that left the caller's reach is a 403 and rolled back.
+  - client-sent foreign keys must name rows the caller may `view` under the related policy
+    (`ResourceModel.reference`, via the model's `belongsTo`); boot stops with
+    `unresolved_reference` for a writable foreign key without one; migrate warns earlier.
+  - field-level read rules `readableFields(user)` on lists, single records, includes, and on
+    filter/sort/search/fields; includes limited by the related policy's scope and `view`.
+  - Tests: `test/database/orm/resource-access.test.ts` (fast-check property: random policies,
+    rows, actors; 25 runs SQLite, 6 per server engine; boot checks; generated policies booted
+    from the `make:policy` text), `test/database/orm/resource-crud.test.ts` (4 engines).
+    Each control was removed once to check the property fails (list scope via
+    `page[total]`, re-check, foreign keys, readable fields): it did every time.
+  - `make:policy` works in migration-first apps (default/owner/readonly class policies, each
+    with `viewScope`); the owner template's comment says what the API enforces.
+- **FW-10** ORM errors as problems: unique (all 4 engines, `resource-crud.test.ts`), reference,
+  not found 404, tenant required 403, mass assignment 422, cast 422, `unknown_column` 400
+  `bad_request`, `invalid_tenant_id` 400 (new codes + catalog messages). `test/http/orm-errors.test.ts`.
+- **FW-4** `routes/resources.gen.ts` with a checksum line: a hand-edited file is never
+  overwritten (warning with the way back); CRLF checkouts still count as unchanged; the
+  `registered:` line uses `apiPrefix` from `bootstrap/app.ts` (read as text). The UI needs no
+  per-resource file: `@strutvane/ui` reads only `/.well-known/strutvane.json` (checked read-only
+  in ui `main`), which `v2/app-runtime` builds from the routes a `ResourceController` serves.
+  `test/runtime/resource-generation.test.ts`.
+- **FW-7 / SKEL-1** `migrate` in `APP_ENV=local` runs the seeders `DatabaseSeeder` calls that
+  never ran and are not empty, once each, each in its own transaction, recorded in the reserved
+  `seeders` table (also by `db:seed`); a failing seeder is rolled back alone and retried next
+  time. Generated seeders skip a table that already has rows. `test/runtime/dev-seeding.test.ts`.
+- Changesets (minor, pre `next`): crud-orm-resources, orm-errors-problems, make-policy-v2,
+  migrate-generates-crud, migrate-dev-seeding. README: "The generated CRUD API".
+
+### What the skeleton must change (SKEL-1, FW-7)
+- `user.seeder.ts` on `fix/demo` is already re-runnable; keep it. `migrate` now seeds once in
+  `local`, so the installer's `migrate --seed` can stay (`--seed` records what ran).
+- Generated policy files need `viewScope()` next to a record-reading `view()`; the skeleton's
+  `UserPolicy.view(actor, user)` has none, but `users` is internal (never an auto resource), so
+  it boots. Any hand-written resource policy in the skeleton must add `viewScope`.
+- `bootstrap/app.ts` keeps `apiPrefix: '/api/v1'`: the registered line and the manifest use it.
+- **Existing apps (the demo):** policies written by 0.2.0-next.1/next.2 `make:migration` have
+  `view(user, _record)` and no `viewScope`, so boot now stops with `view_scope_missing` (by
+  design, with the fix in the message). Add `viewScope(user) { return user !== null }` to each,
+  or regenerate them.
+
+### Merging with v2/app-runtime (checked with `git merge-tree`, not merged)
+Conflicts in `NEXT.md`, `src/foundation/application.ts` and `src/database/seeding/run.ts`
+(app-runtime wraps seeding in `runWithoutTenant('seeders', …)`; keep that, and use it for the
+dry run in `seedersCalledBy` and for `seedPending` too).
+
+### Next
+- Full gate 3x on the head, push, then the coordinator re-runs it.
+- Re-run the demo acceptance once both branches are merged (FW-4/5/7/10 tests flip).
 
 # v2/gaps: what add-ons and the docs agent hit in 0.2.0-next.1
 
