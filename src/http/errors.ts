@@ -22,6 +22,7 @@ import {
   CastError,
   MassAssignmentError,
   ModelNotFoundError,
+  OrmUsageError,
   TenantRequiredError,
 } from '../database/orm/errors.ts'
 import { FilterError } from '../query/bind.ts'
@@ -110,6 +111,11 @@ export function normalizeError(raw: unknown, where: 'query' | 'body' = 'query'):
  * | `MassAssignmentError` | 422, issue `unknown_field` |
  * | `CastError` | 422, issue `invalid` on the column |
  * | `TenantRequiredError` | 403 `tenant_required` |
+ * | `OrmUsageError` `unknown_column` | 400 `bad_request` (a name from the request that isn't a column) |
+ * | `OrmUsageError` `invalid_tenant_id` | 400 `invalid_tenant_id` (a tenant id that isn't a UUID) |
+ *
+ * The problem never carries the ORM's message: it can name real columns ("Did you mean …?"),
+ * which a client has no business learning. The message stays in the cause, for the server log.
  */
 function ormProblem(error: unknown): StrutvaneError | undefined {
   const options = { cause: error }
@@ -137,6 +143,10 @@ function ormProblem(error: unknown): StrutvaneError | undefined {
     return new ValidationError([{ path: [error.column], code: 'invalid' }], options)
   if (error instanceof TenantRequiredError)
     return new StrutvaneError('tenant_required', { status: 403, ...options })
+  if (error instanceof OrmUsageError && error.code === 'unknown_column')
+    return new StrutvaneError('bad_request', { status: 400, ...options })
+  if (error instanceof OrmUsageError && error.code === 'invalid_tenant_id')
+    return new StrutvaneError('invalid_tenant_id', { status: 400, ...options })
   return undefined
 }
 
