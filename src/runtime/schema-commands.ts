@@ -51,7 +51,12 @@ import { realRoot } from '../support/real-path.ts'
 import { firstAppEnv } from './app-env.ts'
 import { migrationLockTimeoutMs, migrationReplayTimeoutMs } from './migrations.ts'
 import { importDefault, loadDotEnv } from './project.ts'
-import { generateResourceRoutes, registeredLine } from './resource-generation.ts'
+import {
+  apiPrefixOf,
+  generateResourceRoutes,
+  RESOURCE_ROUTES_FILE,
+  registeredLine,
+} from './resource-generation.ts'
 import { isSeeder, type Seeder } from './seeders.ts'
 
 /** Laravel's migration file names; their presence makes a project migration-first. */
@@ -257,25 +262,16 @@ async function announceResources(
   const generation = generateResourceRoutes(root, replay.state, readAppModels(root))
   for (const warning of generation.warnings) ctx.out.warn(warning)
   for (const file of generation.written) ctx.out.info(`Updated ${file}`)
+  if (generation.handEdited === true)
+    ctx.out.warn(
+      `${RESOURCE_ROUTES_FILE} was changed by hand, so migrate left it as it is and registered no new resources. Move your changes to routes/api.ts (or a controller of your own), delete ${RESOURCE_ROUTES_FILE} and run node strut migrate again.`,
+    )
   if (generation.manualLink !== undefined)
     ctx.out.warn(
       `routes/api.ts was left as it is (it has no single \`export default defineRoutes([\`). Add the generated CRUD routes yourself:\n  ${generation.manualLink.join('\n  ')}`,
     )
-  if (generation.added.length === 0) return
-  const prefix = await apiPrefixOf(root)
+  const prefix = apiPrefixOf(root)
   for (const resource of generation.added) ctx.out.success(registeredLine(resource, prefix))
-}
-
-/** The API prefix from `config/api.ts` (`/api` when it has none or can't be read). */
-async function apiPrefixOf(root: string): Promise<string> {
-  const file = join(root, 'config', 'api.ts')
-  if (!existsSync(file)) return '/api'
-  try {
-    const config = (await importDefault(file)) as { prefix?: unknown } | undefined
-    return typeof config?.prefix === 'string' ? config.prefix : '/api'
-  } catch {
-    return '/api'
-  }
 }
 
 async function seedWith(

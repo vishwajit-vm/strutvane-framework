@@ -7,7 +7,7 @@
  *
  * | File | Owner | When |
  * |---|---|---|
- * | `routes/resources.gen.ts` | the framework | rewritten whenever its content would change (never hand-edit it) |
+ * | `routes/resources.gen.ts` | the framework | rewritten whenever its content would change; its first line is a checksum of the rest, and a file edited by hand (checksum no longer matching) is **never overwritten**: migrate leaves it and says how to get the generated one back |
  * | `routes/api.ts` | you | linked **once**, when `resources.gen.ts` is first created: one import and `...resources` in its `defineRoutes([…])`. If the file has another shape, nothing is changed and the two lines to add are printed. Removing them later is respected: they are never added again |
  *
  * Per model the generated file uses the app's own controller when
@@ -20,13 +20,15 @@
  * manifest the API publishes, which lists these resources (from `.strutvane/resources.json`).
  * The `registered: API … · UI … · menu "…"` line says where each new resource appears.
  *
- * Model files are read as text, never run: generation can't execute app code.
+ * Model files are read as text, never run: generation can't execute app code. The same goes
+ * for the API prefix in the `registered:` line, read from `bootstrap/app.ts` (`apiPrefix`).
  *
  * @module
  */
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { humanize, singularize } from '../core/inflection.ts'
+import { camelCase, humanize, singularize } from '../core/inflection.ts'
 import type { SchemaState, TableState } from '../schema/columns.ts'
 import type { AppModels } from '../schema/generate/model-options.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
@@ -36,6 +38,10 @@ import { kebabCase, singular } from '../support/str.ts'
 export const RESOURCE_ROUTES_FILE = 'routes/resources.gen.ts'
 const API_ROUTES_FILE = 'routes/api.ts'
 const RESOURCE_MARKER = '// resource:'
+/** The first line of the generated file: `// strut:generated sha256:<hex of the rest>`. */
+const CHECKSUM_PREFIX = '// strut:generated sha256:'
+/** The framework's default API prefix (`withRouting({ apiPrefix })` changes it). */
+const DEFAULT_API_PREFIX = '/api'
 
 /** One resource the generated file registers. */
 export interface GeneratedResource {
@@ -58,6 +64,8 @@ export interface ResourceGeneration {
   readonly written: readonly string[]
   /** `routes/api.ts` could not be linked automatically: the lines to add by hand. */
   readonly manualLink?: readonly string[]
+  /** `routes/resources.gen.ts` was edited by hand, so it was left as it is (nothing announced). */
+  readonly handEdited?: true
   /** Models that could not be used (no export, …), with the reason. */
   readonly warnings: readonly string[]
 }
@@ -93,6 +101,17 @@ export function generateResourceRoutes(
       )
       continue
     }
+    // A writable foreign key needs the model's belongsTo, or the API refuses to boot
+    // (`unresolved_reference`): say so now, with the line to add.
+    for (const column of table.columns) {
+      if (column.references === undefined || options.fillable?.includes(column.name) !== true)
+        continue
+      const relation = camelCase(column.name.replace(/_id$/, ''))
+      if (!new RegExp(`\\b${relation}\\s*\\(`).test(source))
+        warnings.push(
+          `${options.file}: ${options.model} lets clients write ${column.name}, a foreign key to "${column.references.table}", but has no ${relation}() relation. Add ${relation}() { return this.belongsTo(<Model of ${column.references.table}>, '${column.name}') }, or the API will not boot.`,
+        )
+    }
     const modelImport = importPath(options.file)
     const controller = ownController(root, options.model)
     const route = table.name.replace(/_/g, '-')
@@ -120,8 +139,13 @@ export function generateResourceRoutes(
       .filter((line) => line.startsWith(RESOURCE_MARKER))
       .map((line) => line.slice(RESOURCE_MARKER.length).trim()),
   )
-  const content = renderRoutesFile(resources, state)
+  const content = withChecksum(renderRoutesFile(resources, state))
   const written: string[] = []
+  const plain = resources.map(({ importLine: _import, binding: _binding, ...rest }) => rest)
+  if (existed && !generatedUnchanged(previous)) {
+    // The developer changed the generated file: theirs now. Nothing is written or announced.
+    return { resources: plain, added: [], written, handEdited: true, warnings }
+  }
   if (content !== previous) {
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, content)
@@ -134,7 +158,6 @@ export function generateResourceRoutes(
     if (linked === 'linked') written.push(API_ROUTES_FILE)
     else if (linked === 'manual') manualLink = MANUAL_LINES
   }
-  const plain = resources.map(({ importLine: _import, binding: _binding, ...rest }) => rest)
   return {
     resources: plain,
     added: plain.filter((resource) => !before.has(resource.table)),
@@ -153,6 +176,37 @@ export function generateResourceRoutes(
 export function registeredLine(resource: GeneratedResource, apiPrefix: string): string {
   const prefix = `/${apiPrefix.replace(/^\/+|\/+$/g, '')}`.replace(/^\/$/, '')
   return `registered: API ${prefix}/${resource.route} · UI /${resource.route} · menu "${resource.menu}"`
+}
+
+/**
+ * The API prefix the app serves `routes/api.ts` under: `apiPrefix` in `bootstrap/app.ts`'s
+ * `withRouting({ … })`, read as text (never run), else the framework's default `/api`.
+ *
+ * @example
+ * apiPrefixOf('/srv/shop') // '/api/v1' when bootstrap/app.ts says apiPrefix: '/api/v1'
+ */
+export function apiPrefixOf(root: string): string {
+  const file = join(root, 'bootstrap', 'app.ts')
+  if (!existsSync(file)) return DEFAULT_API_PREFIX
+  const found = /\bapiPrefix\s*:\s*(['"`])(\/[A-Za-z0-9/_-]*)\1/.exec(readFileSync(file, 'utf8'))
+  return found?.[2] ?? DEFAULT_API_PREFIX
+}
+
+/** Put the checksum line in front of the generated text. */
+function withChecksum(body: string): string {
+  return `${CHECKSUM_PREFIX}${sha256(body)}\n${body}`
+}
+
+/** `true` when the file is exactly what migrate wrote (its checksum still matches its text). */
+function generatedUnchanged(text: string): boolean {
+  const normalised = text.replaceAll('\r\n', '\n')
+  const newline = normalised.indexOf('\n')
+  if (newline === -1 || !normalised.startsWith(CHECKSUM_PREFIX)) return false
+  return normalised.slice(CHECKSUM_PREFIX.length, newline) === sha256(normalised.slice(newline + 1))
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text).digest('hex')
 }
 
 const MANUAL_LINES: readonly string[] = [

@@ -265,3 +265,75 @@ describe('migrate generates the CRUD API (FW-4)', () => {
     ;(await testClient(withPolicy).actingAs(MEMBER).getJson('/api/customers')).assertStatus(200)
   })
 })
+
+describe('migrate never overwrites what the developer owns, and names the real API prefix (FW-4)', () => {
+  test('a hand-edited resources.gen.ts is left alone, with a way back', async () => {
+    const root = appFolder()
+    await migrate(root)
+    const generated = read(root, 'routes/resources.gen.ts')
+    expect(generated.split('\n')[0]).toMatch(/^\/\/ strut:generated sha256:[0-9a-f]{64}$/)
+    const edited = `${generated}// my own route\n`
+    write(root, 'routes/resources.gen.ts', edited)
+    write(root, 'database/migrations/2026_01_03_000000_create_order_items_table.ts', ORDER_ITEMS)
+    write(root, 'app/models/order-item.ts', model('OrderItem', 'order_items'))
+    const output = await migrate(root)
+    expect(read(root, 'routes/resources.gen.ts')).toBe(edited)
+    expect(output.success.filter((line) => line.startsWith('registered:'))).toEqual([])
+    expect(output.warn.join('\n')).toContain('was changed by hand')
+    // Deleting it brings the generated file back, with every resource.
+    rmSync(join(root, 'routes', 'resources.gen.ts'))
+    const back = await migrate(root)
+    expect(read(root, 'routes/resources.gen.ts')).toContain("Route.apiResource('order-items'")
+    expect(back.success).toContain(
+      'registered: API /api/customers · UI /customers · menu "Customers"',
+    )
+  })
+
+  test('a CRLF checkout of an unchanged file still counts as unchanged', async () => {
+    const root = appFolder()
+    await migrate(root)
+    const generated = read(root, 'routes/resources.gen.ts')
+    write(root, 'routes/resources.gen.ts', generated.replaceAll('\n', '\r\n'))
+    write(root, 'database/migrations/2026_01_03_000000_create_order_items_table.ts', ORDER_ITEMS)
+    write(root, 'app/models/order-item.ts', model('OrderItem', 'order_items'))
+    const output = await migrate(root)
+    expect(output.success).toContain(
+      'registered: API /api/order-items · UI /order-items · menu "Order items"',
+    )
+  })
+
+  test('the registered line uses bootstrap/app.ts apiPrefix (/api/v1 in the skeleton)', async () => {
+    const root = appFolder()
+    write(
+      root,
+      'bootstrap/app.ts',
+      "export default Application.configure({}).withRouting({ web, api, apiPrefix: '/api/v1', health: '/up' }).create()\n",
+    )
+    const output = await migrate(root)
+    expect(output.success).toContain(
+      'registered: API /api/v1/customers · UI /customers · menu "Customers"',
+    )
+  })
+
+  test('a writable foreign key without its belongsTo is reported before the API refuses to boot', async () => {
+    const root = appFolder()
+    write(
+      root,
+      'database/migrations/2026_01_03_000000_create_orders_table.ts',
+      migration(`    schema.create('orders', (t) => {
+      t.id()
+      t.foreignId('customer_id').constrained()
+      t.string('number', 20)
+    })`),
+    )
+    write(
+      root,
+      'app/models/order.ts',
+      `import { Model } from '${SRC}/database/index.ts'\n\nexport class Order extends Model('orders', { fillable: ['customer_id', 'number'] }) {}\n`,
+    )
+    const output = await migrate(root)
+    expect(output.warn.join('\n')).toContain(
+      "has no customer() relation. Add customer() { return this.belongsTo(<Model of customers>, 'customer_id') }",
+    )
+  })
+})
