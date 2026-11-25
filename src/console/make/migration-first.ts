@@ -76,11 +76,17 @@ export function seederStub(table: string, count = 10): string {
   const model = modelNameForTable(table)
   const file = singularize(table).replace(/_/g, '-')
   return `import { defineSeeder } from '@strutvane/framework/database'
+import { ${model} } from '../../app/models/${file}.ts'
 import ${model}Factory from '../factories/${file}.factory.ts'
 
-/** Seeds the \`${table}\` table. */
+/**
+ * Seeds the \`${table}\` table. In development \`node strut migrate\` runs it once (the
+ * \`seeders\` table remembers it); \`node strut db:seed\` runs it again on purpose, and then a
+ * table that already has rows is left as it is, so a second run never trips a unique column.
+ */
 export default defineSeeder({
   async run() {
+    if (await ${model}.query().exists()) return
     await ${model}Factory.count(${count}).create()
   },
 })

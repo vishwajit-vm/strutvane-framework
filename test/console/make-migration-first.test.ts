@@ -39,6 +39,10 @@ describe('make:migration (migration-first)', () => {
     expect(read(root, 'database/seeders/post.seeder.ts')).toContain(
       'PostFactory.count(10).create()',
     )
+    // Safe to run again (SKEL-1): a table that already has rows is left as it is.
+    expect(read(root, 'database/seeders/post.seeder.ts')).toContain(
+      'if (await Post.query().exists()) return',
+    )
     const database = read(root, 'database/seeders/database.seeder.ts')
     expect(database).toContain("import PostSeeder from './post.seeder.ts'")
     expect(database).toContain('await call([PostSeeder])')
