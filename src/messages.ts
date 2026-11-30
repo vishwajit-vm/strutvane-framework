@@ -49,7 +49,7 @@ export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'errors.tenant_required.title': 'Workspace required',
   'errors.tenant_required.detail': 'Select a workspace (tenant) before doing this.',
   'errors.bad_request.title': 'Bad request',
-  'errors.bad_request.detail': 'The request names something this API does not accept.',
+  'errors.bad_request.detail': 'The request has a name or a value this API does not accept.',
   'errors.invalid_tenant_id.title': 'Invalid workspace',
   'errors.invalid_tenant_id.detail': 'The workspace (tenant) id is not valid.',
   'errors.record_in_use.title': 'Record in use',

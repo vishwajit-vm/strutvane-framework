@@ -94,6 +94,25 @@ const CASES: readonly {
     status: 400,
     code: 'bad_request',
   },
+  // Values a hand-written controller may pass straight from the query string to the ORM.
+  ...(
+    [
+      ['invalid_page', 'Page numbers start at 1; got 0.'],
+      ['invalid_page_size', 'A page size must be between 1 and 100; got 5000.'],
+      ['invalid_cursor', 'That cursor was not issued for this query.'],
+      ['invalid_direction', 'A sort direction is "asc" or "desc"; got "up".'],
+      ['invalid_operator', 'Unknown operator "~=".'],
+      ['invalid_filter', '"in" needs a list of values.'],
+      ['too_many_values', '"in" takes at most 100 values.'],
+      ['search_too_long', 'A search may be at most 200 characters.'],
+      ['sort_too_long', 'A sort may name at most 5 columns.'],
+    ] as const
+  ).map(([code, message]) => ({
+    name: `usage-${code}`,
+    error: () => new OrmUsageError(code, message),
+    status: 400,
+    code: 'bad_request',
+  })),
   {
     name: 'invalid-tenant',
     error: () => {
@@ -145,10 +164,13 @@ describe('ORM errors as problems', () => {
     }
     // Neither the driver's SQL text nor the ORM's hints (which name real columns) reach the client.
     expect(response.text).not.toMatch(/UNIQUE constraint|pasword|password|Did you mean|not-a-uuid/)
+    const thrown = item.error()
+    if (thrown instanceof Error) expect(response.text).not.toContain(thrown.message)
   })
 
   test('an ORM error that only a bug can cause stays a 500', async () => {
     ;(await testClient(app()).getJson('/api/lazy')).assertProblem(500, 'internal_error')
-    expect(normalizeError(new OrmUsageError('no_connection', 'x'))).toBeInstanceOf(OrmUsageError)
+    for (const code of ['no_connection', 'unknown_relation', 'raw_sql_not_template', 'not_a_model'])
+      expect(normalizeError(new OrmUsageError(code, 'x'))).toBeInstanceOf(OrmUsageError)
   })
 })

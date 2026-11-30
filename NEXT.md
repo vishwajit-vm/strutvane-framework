@@ -1,80 +1,162 @@
 # v2/data-crud: the generated CRUD API, `migrate` generation, dev seeding, ORM errors as problems
 
-Branch `v2/data-crud` (from `main` b0de9ca; `main` 79d5b78 = 0.2.0-next.2 merged in). Acceptance
-items (hub demo `ACCEPTANCE.md`): FW-5, FW-4, FW-7 / SKEL-1, FW-10. Another branch,
-`v2/app-runtime`, owns dev/build/start, the manifest (FW-6), logs, commands and storage.
+Branch `v2/data-crud` (from `main` b0de9ca; `main` 79d5b78 = 0.2.0-next.2 merged in), worktree
+`C:\personal_projects\strutvane-work\fw-crud`. Acceptance items (hub demo
+`C:\personal_projects\strutvane-demo\ACCEPTANCE.md`): FW-5, FW-4, FW-7 / SKEL-1, FW-10.
+Another branch, `v2/app-runtime` (worktree `fw-runtime`), owns dev/build/start, the manifest
+(FW-6), logs, commands, storage and the tenant guard: stay out of those areas here.
 
-## Status (2026-11-25, account A)
-Baseline: 4dcab9a (earlier agent's WIP + two fixes) gate green, 3,238 passed / 17 skipped.
-FW-5 commit 8421ebc gate green (Windows, Docker on): 3,245 passed / 17 skipped, coverage
-96.07 / 90.20 / 97.30 / 97.13. Pushed: 8421ebc. Later commits: see `git log`.
+## Where it stopped (2026-11-27, account A, agent session)
+- Head commit **7e88804** plus **uncommitted** changes (the lead's rule for 2026-11-27: the
+  office git identity was active on this machine, so nothing was committed or pushed; the next
+  session commits them with the personal identity, after `node scripts/identity-check.mjs` in
+  the hub prints `OK`). The last fetched `origin/v2/data-crud` is 8421ebc; whether c887bca..7e88804
+  reached GitHub is **not checked** (no fetch today): check with `git ls-remote` before pushing.
+- Uncommitted files (commit them together, e.g. `fix(seeding): name the seeder that stopped on an
+  ORM error; request-shaped ORM usage errors are 400s`, signed off):
+  - new `src/database/seeding/errors.ts` (`SeederError`, `seederFailure`);
+  - `src/database/seeding/run.ts`, `src/console/framework/errors.ts`, `src/http/errors.ts`,
+    `src/messages.ts`, `src/entries/database.ts`;
+  - `test/runtime/dev-seeding.test.ts`, `test/http/orm-errors.test.ts`;
+  - `.changeset/migrate-dev-seeding.md`, `.changeset/orm-errors-problems.md`, `README.md`, this file.
 
-### Done (each with a test that failed first)
-- **FW-5** ORM models serve `ResourceController`, plus the authorization controls:
-  - `index` ANDs the policy's `viewScope(user)` (the SQL form of `view`) and checks each row
-    with `view`; boot stops with `view_scope_missing` for a record-reading `view` without one; a
-    `view` hiding its record parameter fails closed (500) at the first list (probe record).
+## Results (numbers)
+All on Windows 11, Node 24.21.0, npm 11.19.0, Docker Desktop (Linux containers) running, so the
+PostgreSQL, MySQL and MariaDB suites ran (no "skipped:" titles). *(agent-reported until the
+coordinator re-runs them.)*
+- Baseline on 7e88804 before today's changes: `npm run ci` green, 3,272 passed / 17 skipped,
+  coverage 96.07 / 90.22 / 97.27 / 97.14, 10 min 14 s.
+- With today's changes: plain `npm ci` (exit 0), then `npm run ci` **3× in a row, all exit 0**:
+
+  | run | tests | coverage (stmts / branches / funcs / lines) | time |
+  |---|---|---|---|
+  | 1 | 3,286 passed / 17 skipped | 96.11 / 90.25 / 97.31 / 97.18 | 9 min 59 s |
+  | 2 | 3,286 passed / 17 skipped | 96.11 / 90.25 / 97.31 / 97.18 | 7 min 26 s |
+  | 3 | 3,286 passed / 17 skipped | 96.11 / 90.24 / 97.31 / 97.18 | 8 min 6 s |
+
+  No unhandled rejections; no timeouts; nothing weakened.
+- `check-code-rules` pass, `check-deps` pass, `check-package` "Package contents OK: 189 file(s)",
+  publint 0.3.25 `--strict` "All good", attw 0.18.5 `--profile esm-only` exit 0 (only ignored
+  resolutions), `npm audit --omit=dev --audit-level=high` exit 0 (4 moderate, unchanged).
+
+## Done (each with tests; the earlier items were each seen failing first)
+- **FW-5** ORM models serve `ResourceController` (`src/database/orm/resource.ts`,
+  `src/http/app/resource-controller.ts`, `src/auth/gate.ts`), with the authorization controls:
+  - `index` ANDs the policy's `viewScope(user)` (the SQL form of `view`) into the query and checks
+    each row with `view`; boot stops with `view_scope_missing` for a record-reading `view`
+    without one; a `view` hiding its record parameter fails closed (500) at the first list
+    (probe record). No `total` when `view` drops rows the scope let through.
   - `store`/`update` write and re-read the row through `view` (+ `update`) in one transaction
     (`ResourceModel.transaction`); a row that left the caller's reach is a 403 and rolled back.
   - client-sent foreign keys must name rows the caller may `view` under the related policy
-    (`ResourceModel.reference`, via the model's `belongsTo`); boot stops with
-    `unresolved_reference` for a writable foreign key without one; migrate warns earlier.
+    (`ResourceModel.reference`, via the model's `belongsTo`); missing and invisible answer
+    alike (422 `not_found`); boot stops with `unresolved_reference` for a writable foreign key
+    without a relation; `migrate` warns earlier.
   - field-level read rules `readableFields(user)` on lists, single records, includes, and on
-    filter/sort/search/fields; includes limited by the related policy's scope and `view`.
-  - Tests: `test/database/orm/resource-access.test.ts` (fast-check property: random policies,
-    rows, actors; 25 runs SQLite, 6 per server engine; boot checks; generated policies booted
-    from the `make:policy` text), `test/database/orm/resource-crud.test.ts` (4 engines).
-    Each control was removed once to check the property fails (list scope via
-    `page[total]`, re-check, foreign keys, readable fields): it did every time.
-  - `make:policy` works in migration-first apps (default/owner/readonly class policies, each
-    with `viewScope`); the owner template's comment says what the API enforces.
-- **FW-10** ORM errors as problems: unique (all 4 engines, `resource-crud.test.ts`), reference,
-  not found 404, tenant required 403, mass assignment 422, cast 422, `unknown_column` 400
-  `bad_request`, `invalid_tenant_id` 400 (new codes + catalog messages). `test/http/orm-errors.test.ts`.
-- **FW-4** `routes/resources.gen.ts` with a checksum line: a hand-edited file is never
-  overwritten (warning with the way back); CRLF checkouts still count as unchanged; the
-  `registered:` line uses `apiPrefix` from `bootstrap/app.ts` (read as text). The UI needs no
-  per-resource file: `@strutvane/ui` reads only `/.well-known/strutvane.json` (checked read-only
-  in ui `main`), which `v2/app-runtime` builds from the routes a `ResourceController` serves.
-  `test/runtime/resource-generation.test.ts`.
-- **FW-7 / SKEL-1** `migrate` in `APP_ENV=local` runs the seeders `DatabaseSeeder` calls that
+    filter/sort/search/fields; includes limited by the related policy's scope and `view`
+    (admins-only fallback, like the generated API).
+  - Tests: `test/database/orm/resource-access.test.ts` (fast-check property over random policies,
+    rows and actors: 25 runs on SQLite, 6 per server engine; boot checks; the generated policies
+    booted from the `make:policy` text), `test/database/orm/resource-crud.test.ts` (4 engines).
+    Each control was removed once to see the property fail: it did every time (2026-11-25).
+  - `make:policy` works in migration-first apps (default / owner / readonly class policies,
+    each with `viewScope`).
+- **FW-4** `migrate` writes the machine-owned `routes/resources.gen.ts` (checksum first line),
+  links it once into `routes/api.ts` (or prints the two lines when `api.ts` has another shape),
+  never overwrites a hand-edited file (warning with the way back; CRLF checkouts count as
+  unchanged), respects a removed link, an own controller and `static readonly api = false`, and
+  prints `registered: API /api/v1/<resource> · UI /<resource> · menu "<Label>"` for each new
+  resource with `apiPrefix` read from `bootstrap/app.ts`. Types: `.strutvane/types/models.d.ts`
+  (unchanged, already generated). **UI:** `@strutvane/ui` (checked on ui `main` f802ccb, read
+  only) reads only the manifest `/.well-known/strutvane.json`; it has no `ui:sync`, `ui.gen.ts`
+  or `resources/ui/*.ui.ts` reader, so no per-resource UI file is generated (the blueprint §2.4
+  step 5 files would be dead code today). The manifest is built by `v2/app-runtime` from the
+  routes a `ResourceController` serves. `test/runtime/resource-generation.test.ts` (including
+  "the generated routes serve requests: admins only until a policy exists").
+- **FW-7 / SKEL-1** in `APP_ENV=local`, `migrate` runs the seeders `DatabaseSeeder` calls that
   never ran and are not empty, once each, each in its own transaction, recorded in the reserved
   `seeders` table (also by `db:seed`); a failing seeder is rolled back alone and retried next
-  time. Generated seeders skip a table that already has rows. `test/runtime/dev-seeding.test.ts`.
-- Changesets (minor, pre `next`): crud-orm-resources, orm-errors-problems, make-policy-v2,
-  migrate-generates-crud, migrate-dev-seeding. README: "The generated CRUD API".
+  time; generated seeders skip a table that already has rows.
+  **New today:** a seeder that stops on an ORM error is a `SeederError` (code `seeder_failed`)
+  naming the seeder, with the ORM's message and a hint (for a unique violation: skip rows that
+  are already there, or `migrate:fresh --seed`); the CLI prints it as the app's problem (exit
+  code FAILURE, no "Unexpected error … report the bug"); other errors (a `TypeError` in the
+  seeder) pass through unchanged for their stack trace; `migrate`'s warning keeps the ORM's own
+  message. Proven on **SQLite, PostgreSQL, MySQL and MariaDB** (`test/runtime/dev-seeding.test.ts`
+  "seeding is safe to run again on …": migrate seeds once, a second migrate seeds nothing, a
+  second `db:seed` is a `SeederError` with `UniqueViolationError` on `['email']`, rendered without
+  "Unexpected error", and the row count and ledger are unchanged).
+- **FW-10** ORM errors as problems (`src/http/errors.ts`): unique → 422 `unique` issue on the
+  column (409 `conflict` when the engine doesn't name it), on all 4 engines through the CRUD API
+  **and** a plain `Customer.create()` route (`resource-crud.test.ts`); reference missing → 422
+  `not_found`, in use → 409 `record_in_use`; `ModelNotFoundError` 404, `TenantRequiredError` 403,
+  `MassAssignmentError` 422 `unknown_field`, `CastError` 422 `invalid`, `invalid_tenant_id` 400.
+  **New today:** every `OrmUsageError` a request value can cause through a hand-written controller
+  (`unknown_column`, `invalid_page`, `invalid_page_size`, `invalid_cursor`, `invalid_direction`,
+  `invalid_operator`, `invalid_filter`, `too_many_values`, `search_too_long`, `sort_too_long`) is
+  a 400 `bad_request` (catalog detail now "a name or a value"); usage errors only app code can
+  cause (`no_connection`, `unknown_relation`, `raw_sql_not_template`, …) stay 500 on purpose.
+  The ORM's message never reaches the client (asserted per case). `test/http/orm-errors.test.ts`.
+- Changesets (minor, pre `next`, `changeset version` NOT run): crud-orm-resources,
+  orm-errors-problems, make-policy-v2, migrate-generates-crud, migrate-dev-seeding. README:
+  "The generated CRUD API".
 
-### What the skeleton must change (SKEL-1, FW-7)
-- `user.seeder.ts` on `fix/demo` is already re-runnable; keep it. `migrate` now seeds once in
-  `local`, so the installer's `migrate --seed` can stay (`--seed` records what ran).
-- Generated policy files need `viewScope()` next to a record-reading `view()`; the skeleton's
-  `UserPolicy.view(actor, user)` has none, but `users` is internal (never an auto resource), so
-  it boots. Any hand-written resource policy in the skeleton must add `viewScope`.
+## Failures / decisions kept (on purpose)
+- `transaction()` stays required on a `ResourceModel` (fail closed: no write without a
+  rollback-able re-check).
+- `unknown_column` → 400 even when it is a typo in the app's own `viewScope` (the cause, with the
+  ORM message, is logged).
+- Includable models' policies are not boot-checked: a record-reading `view` without `viewScope`
+  there is a 500 at the first include (fail closed).
+- A `resources.gen.ts` without the checksum line (only apps generated from this branch's early
+  WIP) counts as hand-edited: delete it once and migrate rewrites it.
+- `db:seed` (without `--class`) still runs every seeder again, like Laravel; the ledger only
+  stops `migrate` from repeating them. A seeder that is not safe to re-run now fails with its
+  name and the fix instead of a generic error.
+- No end-to-end run against a packed tarball in a real skeleton app was done here; the in-process
+  app tests above cover migrate → routes → requests. The demo acceptance re-run waits for both
+  branches to be merged.
+
+## What the skeleton must change (SKEL-1, FW-7)
+- `template/database/seeders/user.seeder.ts` on skeleton `fix/demo` is already re-runnable
+  (looks each sample e-mail up first); keep it. `migrate` seeds once in `local`, so the
+  installer's `migrate --seed` can stay (`--seed` records what ran).
+- Every hand-written resource policy needs `viewScope()` next to a record-reading `view()`. The
+  skeleton's `UserPolicy.view(actor, user)` has none, but `users` is internal (never an auto
+  resource), so it boots.
 - `bootstrap/app.ts` keeps `apiPrefix: '/api/v1'`: the registered line and the manifest use it.
 - **Existing apps (the demo):** policies written by 0.2.0-next.1/next.2 `make:migration` have
-  `view(user, _record)` and no `viewScope`, so boot now stops with `view_scope_missing` (by
-  design, with the fix in the message). Add `viewScope(user) { return user !== null }` to each,
-  or regenerate them.
+  `view(user, _record)` and no `viewScope`, so boot stops with `view_scope_missing` (by design,
+  with the fix in the message). Add `viewScope(user) { return user !== null }` to each, or
+  regenerate them.
 
-### Merging with v2/app-runtime (checked with `git merge-tree`, not merged)
+## Merging with v2/app-runtime (checked earlier with `git merge-tree`, not merged)
 Conflicts in `NEXT.md`, `src/foundation/application.ts` and `src/database/seeding/run.ts`
 (app-runtime wraps seeding in `runWithoutTenant('seeders', …)`; keep that, and use it for the
-dry run in `seedersCalledBy` and for `seedPending` too).
+dry run in `seedersCalledBy` and for `seedPending` too). Today's `run.ts` change is inside
+`context.call` (the `seederFailure` wrap) and in `seedPending`'s catch, away from app-runtime's
+lines; `src/console/framework/errors.ts` and `src/http/errors.ts` are not touched there.
 
-### Guardian review (2026-11-25, on 4dcab9a..df73488) and what was done
-- Fixed: a `DatabaseSeeder` that throws while its call list is read is a migrate warning; the
-  include fallback policy is ADMIN_ONLY like the generated API; no `total` when `view` drops rows
-  the scope let through; the breaking contract changes are listed in the changeset.
-- Not changed (on purpose): `transaction()` stays required (fail closed: no write without a
-  rollback-able re-check); `unknown_column` → 400 as the brief asks, even when it is a typo in a
-  `viewScope` (the cause is logged); includable models' policies are not boot-checked (a
-  record-reading `view` without `viewScope` there is a 500 at the first include, fail closed);
-  a `resources.gen.ts` without the checksum line (only apps generated from this branch's earlier
-  WIP) counts as hand-edited: delete it once and migrate rewrites it.
+## Next
+1. Hub `node scripts/identity-check.mjs` → `OK`, then commit today's files (list above), signed
+   off, and push `v2/data-crud`.
+2. Coordinator re-runs the gate 3× (numbers above are agent-reported until then).
+3. Merge `v2/app-runtime` and this branch (framework first), resolve the three conflicts, gate 3×.
+4. Re-run the demo acceptance (FW-4/5/7/10 and SKEL-1 should flip); add `viewScope` to the demo's
+   generated policies first.
 
-### Next
-- Full gate 3x on the head, push, then the coordinator re-runs it.
-- Re-run the demo acceptance once both branches are merged (FW-4/5/7/10 tests flip).
+## How to verify
+```bash
+npm ci
+npm run ci        # 3x in a row; Docker (Linux containers) for the PostgreSQL/MySQL/MariaDB suites
+npx vitest run test/database/orm/resource-access.test.ts test/database/orm/resource-crud.test.ts \
+  test/runtime/resource-generation.test.ts test/runtime/dev-seeding.test.ts test/http/orm-errors.test.ts
+node .github/scripts/check-code-rules.mjs && node .github/scripts/check-deps.mjs
+npm pack --pack-destination ../pack && node .github/scripts/check-package.mjs
+npm exec --yes --package=publint@0.3.25 -- publint run ../pack/*.tgz --strict
+npm exec --yes --package=@arethetypeswrong/cli@0.18.5 -- attw ../pack/*.tgz --profile esm-only
+npm audit --omit=dev --audit-level=high
+```
 
 # v2/gaps: what add-ons and the docs agent hit in 0.2.0-next.1
 

@@ -15,13 +15,19 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, test } from 'vitest'
 import { type CommandContextLike, commands } from '../../src/commands.ts'
+import { toFailure } from '../../src/console/framework/errors.ts'
+import { EXIT } from '../../src/console/framework/exit-codes.ts'
+import { renderMessages } from '../../src/console/framework/run.ts'
 import { ValidationError } from '../../src/core/index.ts'
 import { databaseSettings, openDatabase } from '../../src/database/config.ts'
-import { configureOrm, registerSchema } from '../../src/database/index.ts'
+import { configureOrm, registerSchema, UniqueViolationError } from '../../src/database/index.ts'
+import { MassAssignmentError } from '../../src/database/orm/errors.ts'
+import { SeederError, seederFailure } from '../../src/database/seeding/errors.ts'
 import { isEmptySeeder } from '../../src/database/seeding/run.ts'
 import { sql } from '../../src/database/sql/fragment.ts'
 import { defineSeeder } from '../../src/entries/database.ts'
 import { SEEDERS_TABLE } from '../../src/migrations/runner.ts'
+import { serverDatabase, skipReason } from '../helpers/server-database.ts'
 
 const SRC = pathToFileURL(join(import.meta.dirname, '..', '..', 'src')).href
 const CUSTOMERS = `import { migration } from '@strutvane/framework/schema'
@@ -62,6 +68,12 @@ export default defineSeeder({
   },
 })
 `
+
+/** The default database of these tests: the app's own SQLite file. */
+const SQLITE: Readonly<Record<string, string>> = {
+  DB_CONNECTION: 'sqlite',
+  DB_DATABASE: 'database/database.sqlite',
+}
 
 const folders: string[] = []
 afterAll(() => {
@@ -106,6 +118,7 @@ async function command(
   root: string,
   appEnv: string,
   flags: CommandContextLike['flags'] = {},
+  database: Readonly<Record<string, string>> = SQLITE,
 ): Promise<Output> {
   const found = commands.find((candidate) => candidate.name === name)
   if (found === undefined) throw new Error(`no ${name} command`)
@@ -115,8 +128,7 @@ async function command(
     appEnv,
     services: {
       env: {
-        DB_CONNECTION: 'sqlite',
-        DB_DATABASE: 'database/database.sqlite',
+        ...database,
         APP_ENV: appEnv,
         DB_MIGRATION_REPLAY_TIMEOUT: '2min',
       },
@@ -137,10 +149,11 @@ async function command(
 }
 
 /** Rows of the customers table, and the names in the seeders ledger (sorted). */
-async function counts(root: string): Promise<{ customers: number; ledger: string[] }> {
-  const connection = await openDatabase(
-    databaseSettings({ DB_CONNECTION: 'sqlite', DB_DATABASE: 'database/database.sqlite' }, root),
-  )
+async function counts(
+  root: string,
+  database: Readonly<Record<string, string>> = SQLITE,
+): Promise<{ customers: number; ledger: string[] }> {
+  const connection = await openDatabase(databaseSettings(database, root))
   try {
     const customers = await connection.run(
       sql`SELECT COUNT(*) AS ${sql.id('n')} FROM ${sql.id('customers')}`,
@@ -300,5 +313,92 @@ describe('isEmptySeeder', () => {
     ).toBe(false)
     expect(isEmptySeeder(defineSeeder({ run: async () => undefined }))).toBe(false)
     expect(isEmptySeeder(defineSeeder({ run: async ({ env: _env }) => {} }))).toBe(true)
+  })
+})
+
+interface EngineCase {
+  readonly name: 'sqlite' | 'postgres' | 'mysql' | 'mariadb'
+  readonly skipped: string | undefined
+  database(): Promise<{ env: Readonly<Record<string, string>>; drop: () => Promise<void> }>
+}
+
+const server =
+  (engine: 'postgres' | 'mysql' | 'mariadb'): EngineCase['database'] =>
+  async () => {
+    const db = await serverDatabase(engine)
+    const connection = engine === 'postgres' ? 'pgsql' : engine
+    return { env: { DB_CONNECTION: connection, DB_URL: db.url }, drop: () => db.drop() }
+  }
+
+const ENGINES: readonly EngineCase[] = [
+  {
+    name: 'sqlite',
+    skipped: undefined,
+    database: async () => ({ env: SQLITE, drop: async () => undefined }),
+  },
+  { name: 'postgres', skipped: skipReason('postgres'), database: server('postgres') },
+  { name: 'mysql', skipped: skipReason('mysql'), database: server('mysql') },
+  { name: 'mariadb', skipped: skipReason('mariadb'), database: server('mariadb') },
+]
+
+describe.each(ENGINES)('seeding is safe to run again on $name (FW-7, SKEL-1)', (engine) => {
+  const title = (text: string): string =>
+    engine.skipped === undefined ? text : `${text} (skipped: ${engine.skipped})`
+
+  test.skipIf(engine.skipped !== undefined)(
+    title(
+      'migrate seeds once; a second db:seed names the seeder, keeps nothing, and says how to fix it',
+    ),
+    async () => {
+      const root = appFolder()
+      const { env, drop } = await engine.database()
+      try {
+        const first = await command('migrate', root, 'local', {}, env)
+        expect(first.lines).toContain("ok Seeded CustomerSeeder (new; it won't run again)")
+        const second = await command('migrate', root, 'local', {}, env)
+        expect(second.lines.filter((line) => line.includes('Seeded'))).toEqual([])
+        expect(await counts(root, env)).toEqual({ customers: 3, ledger: ['CustomerSeeder'] })
+
+        // db:seed runs every seeder again on purpose; this one writes fixed e-mails.
+        const error = await command('db:seed', root, 'local', {}, env).catch(
+          (caught: unknown) => caught,
+        )
+        expect(error).toBeInstanceOf(SeederError)
+        const failed = error as SeederError
+        expect(failed.seeder).toBe('CustomerSeeder')
+        expect(failed.cause).toBeInstanceOf(UniqueViolationError)
+        expect((failed.cause as UniqueViolationError).columns).toEqual(['email'])
+
+        // The CLI prints it as the app's problem with its fix, not as a framework bug.
+        const failure = toFailure(error)
+        expect(failure).toMatchObject({ code: 'seeder_failed', unexpected: false })
+        expect(failure.exitCode).toBe(EXIT.FAILURE)
+        const { message } = renderMessages(failure)
+        expect(message).not.toMatch(/Unexpected error|report the bug/)
+        expect(message).toContain(
+          'CustomerSeeder stopped: A row in "customers" already has that email.',
+        )
+        expect(message).toContain('Make CustomerSeeder skip rows that are already there')
+        // The run was one transaction: nothing it wrote was kept.
+        expect(await counts(root, env)).toEqual({ customers: 3, ledger: ['CustomerSeeder'] })
+      } finally {
+        await drop()
+      }
+    },
+  )
+})
+
+describe('seeder errors', () => {
+  test('only ORM errors are wrapped, once, under the seeder that stopped', () => {
+    const bug = new TypeError('x is undefined')
+    expect(seederFailure('PostSeeder', bug)).toBe(bug)
+    const wrapped = seederFailure(
+      'PostSeeder',
+      new MassAssignmentError('posts', 'is_admin', 'not-fillable'),
+    )
+    expect(wrapped).toBeInstanceOf(SeederError)
+    expect((wrapped as SeederError).hint).toMatch(/^Fix PostSeeder \(often its factory/)
+    // A nested seeder's error already names the right seeder; the caller doesn't rename it.
+    expect(seederFailure('DatabaseSeeder', wrapped)).toBe(wrapped)
   })
 })

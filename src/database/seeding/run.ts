@@ -13,6 +13,7 @@ import type { Seeder } from '../../runtime/seeders.ts'
 import type { Connection } from '../db/connection.ts'
 import { useConnection } from '../db/manager.ts'
 import { runWithTenant } from '../orm/tenancy.ts'
+import { SeederError, seederFailure } from './errors.ts'
 import { createFaker } from './faker.ts'
 import type { SeedContext, SeederLike } from './seeder.ts'
 
@@ -73,8 +74,14 @@ export async function runSeeders(root: Seeder, options: RunSeedersOptions): Prom
         if (done.has(seeder)) continue
         done.add(seeder)
         if (seeder !== root && options.skip?.(nameOf(seeder)) === true) continue
-        ran.push(nameOf(seeder))
-        await (seeder.run as (context: SeedContext) => Promise<void> | void)(context)
+        const name = nameOf(seeder)
+        ran.push(name)
+        try {
+          await (seeder.run as (context: SeedContext) => Promise<void> | void)(context)
+        } catch (error) {
+          // An ORM error names the table, not the seeder: name it, with the way out (SKEL-1).
+          throw seederFailure(name, error)
+        }
       }
     },
   }
@@ -230,7 +237,11 @@ export async function seedPending(
       for (const each of names) done.add(each)
       ran.push(...names)
     } catch (error) {
-      failed.push({ name, error })
+      // migrate's warning names the seeder already; keep the ORM's own message after it.
+      failed.push({
+        name,
+        error: error instanceof SeederError && error.seeder === name ? error.cause : error,
+      })
     }
   }
   return { ran, failed, empty }
