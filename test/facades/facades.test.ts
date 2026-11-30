@@ -307,7 +307,7 @@ describe('friendly errors', () => {
   })
 
   it('the 0.3 facades throw facade_not_available from every member', () => {
-    const facades = { Mail, Queue, Bus, Notification, Hash }
+    const facades = { Queue, Bus, Hash }
     for (const [name, facade] of Object.entries(facades)) {
       expect(Object.isFrozen(facade)).toBe(true)
       for (const [member, call] of Object.entries(facade)) {
@@ -319,11 +319,23 @@ describe('friendly errors', () => {
       }
     }
     expect(caught(() => Hash.make('secret')).hint).toContain('@strutvane/auth')
-    expect(caught(() => Mail.send()).hint).toContain('0.3')
+    expect(caught(() => Queue.push()).hint).toContain('0.3')
   })
 
   it('every facade is frozen', () => {
-    for (const facade of [Log, Cache, DB, Route, Storage, Http, Event, Crypt, Url])
+    for (const facade of [
+      Log,
+      Cache,
+      DB,
+      Route,
+      Storage,
+      Http,
+      Event,
+      Crypt,
+      Url,
+      Mail,
+      Notification,
+    ])
       expect(Object.isFrozen(facade)).toBe(true)
   })
 })

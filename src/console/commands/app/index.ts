@@ -1,7 +1,7 @@
 /**
  * The Laravel-style app commands of `node strut`: the `optimize` family, the application cache,
- * key rotation, env encryption, maintenance mode, `session:flush`, `security:check`, `storage:link`,
- * `route:list` and the `make:command`/`make:rule`/`make:observer` generators.
+ * key rotation, env encryption, maintenance mode, `mail:test`, `notifications:table`,
+ * `notifications:prune`, `session:flush`, `security:check`, `storage:link`, `route:list` and the `make:command`/`make:rule`/`make:observer` generators.
  *
  * They work on an app (`bootstrap/app.ts`), found at or above the working directory. Commands
  * that need the running app load it through {@link AppCommandDeps} (the real loader by default),
@@ -15,8 +15,10 @@ import { cacheStoreCommands } from './cache-store.ts'
 import { envCryptCommands } from './env-crypt.ts'
 import { eventListCommand } from './event-list.ts'
 import { keyRotateCommand } from './key-rotate.ts'
+import { mailTestCommand } from './mail-test.ts'
 import { maintenanceCommands } from './maintenance.ts'
 import { appMakeCommands } from './make.ts'
+import { notificationCommands } from './notifications.ts'
 import { routeListCommand } from './route-list.ts'
 import { securityCheckCommand } from './security-check.ts'
 import { sessionFlushCommand } from './session-flush.ts'
@@ -40,6 +42,8 @@ export function createAppCommands(deps: AppCommandDeps = DEFAULT_APP_DEPS): read
     keyRotateCommand(),
     ...envCryptCommands(),
     ...maintenanceCommands(deps),
+    mailTestCommand(deps),
+    ...notificationCommands(deps),
     sessionFlushCommand(deps),
     securityCheckCommand(deps),
     routeListCommand(deps),

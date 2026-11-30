@@ -224,6 +224,87 @@ export {
   type TrustedHosts,
   UNTRUSTED_HOST_CODE,
 } from './http/trusted-hosts.ts'
+// Mail (0.3): Mailable, the manager and its transports, config, the html tag
+export {
+  type AddressInput,
+  isValidAddress,
+  type MailAddress,
+  type Recipients,
+} from './mail/address.ts'
+export { Attachment, type AttachmentData, type AttachmentOptions } from './mail/attachment.ts'
+export { MAIL_ERRORS, MAIL_MESSAGES_EN } from './mail/catalog.ts'
+export {
+  type MailConfig,
+  type MailConfigContext,
+  type MailerConfig,
+  type MailTransportName,
+  mailConfigFromEnv,
+  type ResolvedMailConfig,
+  type ResolvedMailer,
+  resolveMailConfig,
+} from './mail/config.ts'
+export {
+  type Mailer,
+  type MailManager,
+  MailManagerToken,
+  type MailQueue,
+  MailQueueToken,
+  type MailTransport,
+  type OutgoingMail,
+  type PendingMail,
+  type QueuedMail,
+  type RawMailOptions,
+  type SentMessage,
+  type TransportResult,
+} from './mail/contract.ts'
+export {
+  BUILT_IN_MAIL_TRANSPORTS,
+  type MailDriverContext,
+  MailDriverRegistry,
+  MailDriverRegistryToken,
+  type MailTransportFactory,
+} from './mail/drivers.ts'
+export {
+  isMailError,
+  MailError,
+  type MailErrorParams,
+  type MailMessageProblem,
+  type MailTransportProblem,
+} from './mail/errors.ts'
+export { type MailableClass, MailFake, type RecordedMail } from './mail/fake.ts'
+export {
+  type ExtraRecipients,
+  Mailable,
+  type MailContent,
+  type MailEnvelope,
+  type MaybePromise,
+} from './mail/mailable.ts'
+export { MailManagerImpl, type MailManagerOptions } from './mail/manager.ts'
+export {
+  buildMessage,
+  DEFAULT_MAIL_LIMITS,
+  type MailLimits,
+  type MailMessage,
+  type MessageDraft,
+} from './mail/message.ts'
+export { type EncodedMessage, type EncodeOptions, encodeMessage } from './mail/mime.ts'
+export { describeSmtp, type SmtpSettings, smtpSettings } from './mail/smtp/settings.ts'
+export { SmtpTransport } from './mail/smtp/transport.ts'
+export {
+  escapeHtml,
+  type HtmlInterpolation,
+  html,
+  SafeHtml,
+  type TemplateData,
+  type TemplateValue,
+  trustedHtml,
+} from './mail/template.ts'
+export {
+  ArrayTransport,
+  type ArrayTransportOptions,
+  LogTransport,
+  type LogTransportOptions,
+} from './mail/transports.ts'
 export {
   checkMaintenance,
   maintenanceRedirect,
@@ -332,6 +413,119 @@ export {
 } from './model/schemas.ts'
 // Wiring
 export { registerModelSensitiveKeys, sensitiveFieldKeys } from './model/sensitive-keys.ts'
+// Notifications (0.3): Notification classes, notifiables, channels, the bell API
+export {
+  type BroadcastMessage,
+  type NotificationBroadcast,
+  type NotificationBroadcaster,
+  NotificationBroadcasterToken,
+} from './notifications/broadcast.ts'
+export { NOTIFICATION_ERRORS, NOTIFICATION_MESSAGES_EN } from './notifications/catalog.ts'
+export {
+  BroadcastChannel,
+  type BroadcastChannelOptions,
+} from './notifications/channels/broadcast.ts'
+export { DatabaseChannel, type DatabaseChannelOptions } from './notifications/channels/database.ts'
+export { MailChannel, type MailChannelOptions } from './notifications/channels/mail.ts'
+export {
+  BUILT_IN_NOTIFICATION_CHANNELS,
+  type ChannelDelivery,
+  type ChannelFactoryContext,
+  type ChannelResult,
+  type NotificationChannel,
+  type NotificationChannelFactory,
+  NotificationChannelRegistry,
+  NotificationChannelRegistryToken,
+} from './notifications/channels.ts'
+export {
+  type NotificationsConfig,
+  NotificationsConfigToken,
+  type ResolvedNotificationsConfig,
+  resolveNotificationsConfig,
+} from './notifications/config.ts'
+export {
+  checkNotificationData,
+  type DataLimits,
+  DEFAULT_DATA_LIMITS,
+  type NotificationData,
+  type NotificationValue,
+} from './notifications/data.ts'
+export {
+  type ChannelOutcome,
+  isNotificationError,
+  NotificationError,
+  type NotificationErrorParams,
+  type NotificationProblem,
+  type NotificationReport,
+} from './notifications/errors.ts'
+export { NotificationFake, type RecordedNotification } from './notifications/fake.ts'
+export {
+  countNotifications,
+  deleteNotification,
+  listNotifications,
+  markAllNotificationsRead,
+  type NotificationRoutesOptions,
+  notificationRoutes,
+} from './notifications/http.ts'
+export {
+  type MailLevel,
+  MailNotification,
+  type MailRenderOptions,
+} from './notifications/mail-message.ts'
+export {
+  type NotificationEvents,
+  type NotificationManager,
+  NotificationManagerImpl,
+  type NotificationManagerOptions,
+  NotificationManagerToken,
+  type NotificationResult,
+} from './notifications/manager.ts'
+export {
+  AnonymousNotifiable,
+  type AnonymousSender,
+  type Notifiable,
+  type NotifiableHooks,
+  type NotifiableInput,
+  type NotifiableKey,
+  type NotifiableReference,
+  notifiable,
+  notificationKeyOf,
+} from './notifications/notifiable.ts'
+export {
+  type AnyNotification,
+  type ConstructibleNotification,
+  channelMessage,
+  type DefinedNotification,
+  defineNotification,
+  Notification,
+  type NotificationClass,
+  type NotificationContext,
+  type NotificationDefinition,
+  type NotificationQueueOptions,
+  type NotificationRateLimit,
+  type NotificationStatics,
+} from './notifications/notification.ts'
+export { notify, notifyNow } from './notifications/notify.ts'
+export {
+  type NotifiableLoader,
+  type NotificationQueue,
+  NotificationQueueToken,
+  type QueuedNotification,
+} from './notifications/queue.ts'
+export {
+  DatabaseNotificationStore,
+  type DatabaseNotificationStoreOptions,
+  type NewNotification,
+  NotificationCursorError,
+  type NotificationPage,
+  type NotificationStore,
+  type ReadStatus,
+  type StoredNotification,
+} from './notifications/store.ts'
+export {
+  type NotificationsTableOptions,
+  notificationsTableMigration,
+} from './notifications/tables.ts'
 export { buildOpenApiDocument, type OpenApiDocument } from './openapi/document.ts'
 export { buildManifest } from './openapi/manifest.ts'
 export { type FrameworkProviderOptions, frameworkProvider } from './provider.ts'

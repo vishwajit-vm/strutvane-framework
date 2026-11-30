@@ -109,8 +109,13 @@ import {
   SessionCookieToken,
   sessionCookieName,
 } from '../http/session-cookie.ts'
+import { MailDriverRegistry, MailDriverRegistryToken } from '../mail/drivers.ts'
 import { checkMaintenance } from '../maintenance/maintenance.ts'
 import { applicationMessages, registerApplicationErrors } from '../messages.ts'
+import {
+  NotificationChannelRegistry,
+  NotificationChannelRegistryToken,
+} from '../notifications/channels.ts'
 import {
   defineRoutes,
   Route,
@@ -174,8 +179,10 @@ import {
 import { type EnvSource, loadEnvSource } from './env.ts'
 import { buildUnchecked } from './inject.ts'
 import { ListenerRegistry } from './listeners.ts'
+import { bindMail } from './mail.ts'
 import { spoofedMethod } from './method-spoofing.ts'
 import { NavigationRegistry } from './navigation.ts'
+import { bindNotifications } from './notifications.ts'
 import { PackageMessages } from './package-messages.ts'
 import { type AnyProvider, isProviderClass, type ServiceProvider } from './provider.ts'
 
@@ -445,6 +452,8 @@ export class Application implements CoreApplication<object> {
       this.#packageMessages.over(createMessages()),
     )
     this.#core.container.value(CacheDriverRegistryToken, new CacheDriverRegistry())
+    this.#core.container.value(MailDriverRegistryToken, new MailDriverRegistry())
+    this.#core.container.value(NotificationChannelRegistryToken, new NotificationChannelRegistry())
   }
 
   /**
@@ -811,6 +820,14 @@ export class Application implements CoreApplication<object> {
       env: () => databaseEnv(config, boot.env, environment),
     })
     const appUrl = config.string('app.url', 'http://localhost')
+    bindMail(container, {
+      config,
+      env: boot.env,
+      environment,
+      basePath: this.basePath,
+      appUrl,
+    })
+    bindNotifications(container, { config, environment, tenantColumn: this.#tenantColumn })
     const sessionCookie = container.has(SessionCookieToken)
       ? container.make(SessionCookieToken)
       : sessionCookieName({

@@ -17,7 +17,9 @@ import {
   type Messages,
 } from './core/index.ts'
 import { APP_ERRORS, APP_MESSAGES_EN } from './http/app/catalog.ts'
+import { MAIL_ERRORS, MAIL_MESSAGES_EN } from './mail/catalog.ts'
 import { MAINTENANCE_ERRORS, MAINTENANCE_MESSAGES_EN } from './maintenance/catalog.ts'
+import { NOTIFICATION_ERRORS, NOTIFICATION_MESSAGES_EN } from './notifications/catalog.ts'
 import { SECURITY_ERRORS, SECURITY_MESSAGES_EN } from './security/catalog.ts'
 
 /** English messages for the framework's issue and problem codes. */
@@ -102,7 +104,7 @@ export function registerFrameworkErrors(registry: ErrorRegistry): void {
 
 /**
  * The extra codes of an application (`bootstrap/app.ts`): the security kit, the HTTP kernel,
- * maintenance mode and the cache. Kept apart from {@link FRAMEWORK_ERRORS} so a v1
+ * maintenance mode, the cache, mail and notifications. Kept apart from {@link FRAMEWORK_ERRORS} so a v1
  * `createHttpApp` project registers only the codes it can return.
  *
  * @example
@@ -113,6 +115,8 @@ export const APPLICATION_ERRORS: readonly ErrorDefinition[] = Object.freeze([
   ...APP_ERRORS,
   ...MAINTENANCE_ERRORS,
   ...CACHE_ERRORS,
+  ...MAIL_ERRORS,
+  ...NOTIFICATION_ERRORS,
 ])
 
 /**
@@ -127,6 +131,8 @@ export const APPLICATION_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   ...APP_MESSAGES_EN,
   ...MAINTENANCE_MESSAGES_EN,
   ...CACHE_MESSAGES_EN,
+  ...MAIL_MESSAGES_EN,
+  ...NOTIFICATION_MESSAGES_EN,
 })
 
 /**

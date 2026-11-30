@@ -1,6 +1,6 @@
 /**
- * The facades whose subsystems arrive in Strutvane 0.3: `Mail`, `Queue`, `Bus`, `Notification`
- * and `Hash`. They exist now so the names are reserved and typed, and every member throws one
+ * The facades whose subsystems arrive in Strutvane 0.3: `Queue`, `Bus` and `Hash` (`Mail` and
+ * `Notification` have arrived: `./mail.ts`, `./notification.ts`). They exist now so the names are reserved and typed, and every member throws one
  * clear `BootError('facade_not_available')` instead of `undefined is not a function`.
  *
  * Each member returns `never`: code that calls one compiles, and the error says what to use
@@ -14,7 +14,7 @@ import { notAvailable } from './facade.ts'
  * A facade that arrives later: every member is typed and throws `facade_not_available`.
  *
  * @example
- * const mail: ComingSoon<'send'> = Mail
+ * const queue: ComingSoon<'push'> = Queue
  */
 export type ComingSoon<TMembers extends string> = Readonly<
   Record<TMembers, (...args: readonly unknown[]) => never>
@@ -41,18 +41,6 @@ function placeholder<TMembers extends string>(
 }
 
 /**
- * The `Mail` facade (arrives in 0.3). Every member throws `facade_not_available`.
- *
- * @example
- * Mail.to(user.email) // throws: Mail.to() is not available yet …
- */
-export const Mail: ComingSoon<'to' | 'send' | 'queue' | 'raw' | 'fake'> = placeholder(
-  'Mail',
-  ['to', 'send', 'queue', 'raw', 'fake'],
-  "Until 0.3, send mail with your provider's SDK (bound in a service provider) or an SMTP client.",
-)
-
-/**
  * The `Queue` facade (arrives in 0.3). Every member throws `facade_not_available`.
  *
  * @example
@@ -76,18 +64,6 @@ export const Bus: ComingSoon<'dispatch' | 'dispatchSync' | 'chain' | 'batch' | '
     ['dispatch', 'dispatchSync', 'chain', 'batch', 'fake'],
     "Until 0.3, call the job's handler directly, or after the response with defer(() => …).",
   )
-
-/**
- * The `Notification` facade (arrives in 0.3). Every member throws `facade_not_available`.
- *
- * @example
- * Notification.send(users, new InvoicePaid(invoice)) // throws: Notification.send() is not available yet …
- */
-export const Notification: ComingSoon<'send' | 'sendNow' | 'route' | 'fake'> = placeholder(
-  'Notification',
-  ['send', 'sendNow', 'route', 'fake'],
-  'Until 0.3, emit a domain event (Event.emit) and send the message from a listener.',
-)
 
 /**
  * The `Hash` facade (arrives in 0.3, from `@strutvane/auth`). Every member throws

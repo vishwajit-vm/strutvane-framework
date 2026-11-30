@@ -12,7 +12,7 @@
 </div>
 
 > [!NOTE]
-> **Status: `0.1.0-next.0`, implemented and tested, but not yet released to npm.** It follows the [package spec](https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md), ADR-0003/0004/0007/0008/0009/0011, [RFC-0002](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0002-file-storage-and-uploads.md) (storage core) and [RFC-0003](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0003-errors-and-messages.md) (errors). The API may still change before `0.1.0`. Queue, cache, mail and MySQL are not implemented yet (see [What's deferred](#whats-deferred)).
+> **Status: `0.1.0-next.0`, implemented and tested, but not yet released to npm.** It follows the [package spec](https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md), ADR-0003/0004/0007/0008/0009/0011, [RFC-0002](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0002-file-storage-and-uploads.md) (storage core) and [RFC-0003](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0003-errors-and-messages.md) (errors). The API may still change before `0.1.0`. Queue, parts of mail (queued sending, notifications) and MySQL in the v1 runtime are not implemented yet (see [What's deferred](#whats-deferred)).
 
 ## What it is
 
@@ -299,16 +299,96 @@ export default Application.configure({ basePath: dirname(import.meta.dirname) })
   }
   ```
 
-- **Facades** live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`; `Mail`, `Queue`, `Bus`, `Notification` and `Hash` say "coming in 0.3"). They resolve from the current app's container, so tests can swap them, and the `Route` facade never shadows the `Route` builder.
+- **Facades** live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`, `Mail`, `Notification`; `Queue`, `Bus` and `Hash` say "coming in 0.3"). They resolve from the current app's container, so tests can swap them, and the `Route` facade never shadows the `Route` builder.
 - **The database in requests.** Models work in controllers, route closures, middleware, listeners and commands with no setup, Laravel-style. When the app boots it hands the ORM `.strutvane/schema.json` and the tenancy switch (`config/tenancy.ts`), and binds `DatabaseConnectionToken`: the default connection from `config/database.ts` (`default`, `host`, `port`, `database`, `username`, `socket`, `sslmode`, `ssl_ca`) over `DB_*` in `.env`, with `DB_PASSWORD`/`DB_URL` read from the environment when it connects. It is **opened by the first query** (so `/up`, `route:list` and other work that never queries never needs the database, and a database that is down fails only the requests that use it) and closed by `app.shutdown()`. Every request and command resolves its own app's connection, even with two apps in one process. With tenancy on, the tenant an `http.onRequest` hook resolves (the auth package) scopes every model query of that request; a request without one can't read tenant tables (fail closed). With `APP_ENV=testing`, `database.test_database` replaces the database name. To use another connection (a test double, a replica), bind `DatabaseConnectionToken` in a provider's `register()` or on `app.container` before boot. On MySQL and MariaDB the app's connection compiles inserts without `RETURNING` (the row is read back by key), so one grammar fits every server version.
 - **Serving.** `node strut start` (and `dev`) boots `bootstrap/app.ts` before the port opens (`startApplication()`); a broken route or a weak key never starts serving. `--force-debug` starts anyway with `APP_DEBUG=true` in production (debug pages stay off), as the `debug_in_production` hint says. The Node adapter hands the app the socket peer and `waitUntil`, so deferred work runs after the response and a graceful stop waits for it.
-- **Commands.** `node strut list` (`help` is an alias) shows the app commands: `optimize`, `config:cache`, `route:cache`, `event:cache` (and their `:clear`), `event:list`, `route:list [--security]`, `cache:clear`, `cache:forget`, `key:rotate`, `env:encrypt`/`env:decrypt`, `down`/`up`, `session:flush`, `security:check [--audit]`, `storage:link [--force]`, `make:command`, `make:rule`, `make:observer`, plus the commands the app registers with `withCommands()`. A `BootError` is reported with its hint and exit code 3.
+- **Commands.** `node strut list` (`help` is an alias) shows the app commands: `optimize`, `config:cache`, `route:cache`, `event:cache` (and their `:clear`), `event:list`, `route:list [--security]`, `cache:clear`, `cache:forget`, `key:rotate`, `env:encrypt`/`env:decrypt`, `down`/`up`, `session:flush`, `security:check [--audit]`, `storage:link [--force]`, `mail:test <to> [--mailer]`, `notifications:table`, `notifications:prune`, `make:command`, `make:rule`, `make:observer`, plus the commands the app registers with `withCommands()`. A `BootError` is reported with its hint and exit code 3.
 
 ### Storage
 
 `config/filesystems.ts` is read at boot: its disks (`local` and `memory` built in; cloud drivers come from `@strutvane/files`, whose provider may bind its own `StorageManagerToken`) and its `default` disk. Without the file there is one private `local` disk at `storage/app`. A bad disk (unknown driver, a `default` that names no disk) stops the boot with `invalid_filesystems_config`. `Storage.put()` / `Storage.disk('public')` work in requests, commands and `app.run()`.
 
 Every disk with `visibility: 'public'` is **served by the app** under the path of its `url` (the skeleton's `public` disk: `APP_URL/storage`, so `GET /storage/avatars/7.png`); without a `url`, `public` is served at `/storage` and others at `/storage/<name>`. Only `GET`/`HEAD`, only files stored as public, keys validated like every storage key (no traversal, no hidden or metadata files, no directory listing), the stored content type with `nosniff` and a sandboxing CSP, active content (HTML, SVG, any `+xml`, scripts, however the type is spelled) as an `application/octet-stream` attachment, and an `ETag` with 304s. `node strut storage:link` links `public/storage` to the public disk for apps that serve `public/` with a web server or CDN (`links` in `config/filesystems.ts` overrides it); it never replaces a real folder and needs `--force` to re-point an existing link.
+
+### Mail
+
+Laravel's `Mail`, with no new dependency (the SMTP client uses Node's `net`/`tls`):
+
+```ts
+import { Mailable, type MailContent, type MailEnvelope } from '@strutvane/framework'
+import { Mail } from '@strutvane/framework/facades'
+
+export class WelcomeMail extends Mailable {
+  readonly #name: string
+  constructor(name: string) {
+    super()
+    this.#name = name
+  }
+  override envelope(): MailEnvelope {
+    return { subject: `Welcome, ${this.#name}` }
+  }
+  override content(): MailContent {
+    return { text: 'Hi {{ name }}', html: '<p>Hi {{ name }}</p>', with: { name: this.#name } }
+  }
+}
+
+await Mail.to({ email: 'ada@example.com', name: 'Ada' }).send(new WelcomeMail('Ada'))
+await Mail.mailer('smtp').raw('Disk almost full', { to: 'ops@example.com', subject: 'Alert' })
+```
+
+- **Config:** `config/mail.ts` (named mailers with `transport: 'smtp' | 'log' | 'array'`, `default`, `from`, `limits`), or, without the file, Laravel's keys: `MAIL_MAILER` (default `log`), `MAIL_URL`, `MAIL_SCHEME`, `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_ENCRYPTION` (`tls` = STARTTLS required, `ssl` = implicit TLS, `none`), `MAIL_TIMEOUT`, `MAIL_EHLO_DOMAIN`, `MAIL_TLS_CA`, `MAIL_ALLOW_PLAINTEXT`, `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME`, `MAIL_LOG_BODIES`. The config is checked at boot.
+- **Content:** `{{ name }}` / `{{ user.name }}` placeholders (HTML-escaped in `html`; no expressions, no prototype access, a missing value fails), or the `html` tag (`` html`<a href="${url}">${label}</a>` `` escapes what it interpolates). `Attachment.fromData()` / `Attachment.fromPath()`, with size limits.
+- **Security:** a CR or LF in any header (subject, names, filenames, custom headers) is refused, never stripped; addresses are strict bare `local@domain` (names come as `{ address, name }`); Bcc is never written to the headers. TLS is required for a remote SMTP host outside `local`/`testing` and whenever credentials are set (opt out explicitly with `MAIL_ALLOW_PLAINTEXT=true`), certificates are always verified (`MAIL_TLS_CA` for a private CA), credentials are never logged, every step has a timeout, and one refused recipient fails the whole send. The `log` mailer writes the subject, addresses and bodies only in `local`/`testing`.
+- **Errors:** `MailError` with `mail_invalid_message` (500) or `mail_transport_failed` (503), a `reason`, a developer `hint` and `retryable`; clients only see "Mail could not be sent".
+- **Tests:** `const mail = Mail.fake()` then `mail.assertSent(WelcomeMail, (sent) => sent.hasTo('ada@example.com'))`; messages are still built and validated.
+- **`node strut mail:test you@example.com [--mailer=smtp]`** sends a test mail and prints where it went (never the password).
+- **Queued mail:** `Mail.to(user).queue(mail)` hands the mailable to `MailQueueToken`, which the 0.3 queue module binds; until then it fails with `mail_queue_not_configured`. Add-on transports (SES, Postmark…) register with `app.make(MailDriverRegistryToken).extend('ses', factory)`.
+
+### Notifications
+
+Laravel's notifications: one notification, delivered over several channels (`mail`, `database` for the in-app bell, `broadcast`, and add-on channels), to models or to on-demand routes.
+
+```ts
+import { MailNotification, Notification, type NotificationData, notify } from '@strutvane/framework'
+
+export class InvoicePaid extends Notification<{ invoiceId: string; amount: string }> {
+  static override readonly type = 'invoice-paid' // stable: stored in the table, used by the queue
+  override via(): readonly string[] {
+    return ['mail', 'database']
+  }
+  override toMail(): MailNotification {
+    return new MailNotification()
+      .subject('Invoice paid')
+      .line(`We received ${this.data.amount}.`)
+      .action('View invoice', `https://app.example.com/invoices/${this.data.invoiceId}`)
+  }
+  override toDatabase(): NotificationData {
+    return { invoiceId: this.data.invoiceId, amount: this.data.amount }
+  }
+}
+
+await notify(user, new InvoicePaid({ invoiceId: 'inv_1', amount: '12.00' })) // user: a model
+await Notification.send([alice, bob], InvoicePaid.with(data)) // the facade (from /facades)
+await Notification.route('mail', 'ops@example.com').notify(alert) // on demand
+```
+
+`defineNotification({ type, via, toMail, toDatabase, … })` builds the same class from an object. `data` is plain JSON, checked when the notification is created (no `Date`, class instances, functions, `__proto__`; no secret-looking keys such as `password` or `token`; 16 KiB at most).
+
+- **Notifiables.** ORM models work as they are (their key is the table name and id, `{ type: 'users', id: '42' }`); other objects implement `notificationKey()` (a key is never guessed: two kinds of notifiable must never share an inbox), or use `notifiable({ type, id, routes })`. Routes come from `routeNotificationFor(channel)`, `routeNotificationForMail()`, or the object's `email`/`name`. `preferredLocale()` picks the language (else `.locale('hi')` on the notification, else the request's locale); mail texts come from the catalog (`notifications.mail.*`).
+- **Delivery.** Each notifiable gets one random id (UUID v4, also the `notifications` row id) shared by its channels. Channels are delivered independently: if one fails, the others still run and `send()` then throws `notification_delivery_failed` with every report (`error.reports`) and the causes. `shouldSend(notifiable, channel)` skips one channel. `static rateLimit = { max: 3, perSeconds: 3600 }` limits a type per notifiable (skipped as `rate_limited`, never thrown). `.afterCommit()` (or `static afterCommit`, or `after_commit` in `config/notifications.ts`) waits for the surrounding transaction and drops the send on rollback.
+- **Mail channel.** `toMail()` returns a `MailNotification` (subject, greeting, lines, one action button, salutation, `success()`/`error()`, mailer, from, reply-to, cc, bcc, attachments) or any `Mailable`; it goes through the mail manager, so every mail rule applies (no header injection, TLS). Values are HTML-escaped and the action URL must be `https:` (`http:` only in local/testing).
+- **Database channel and the bell.** `node strut notifications:table && node strut migrate` creates the `notifications` table (with `t.tenant()` and PostgreSQL row-level security when tenancy is on). `toDatabase()` is stored as JSON. Add the bell's API to `routes/api.ts`:
+
+  ```ts
+  export default defineRoutes([notificationRoutes()])
+  ```
+
+  `GET /api/notifications?status=unread&limit=20&cursor=…`, `GET /api/notifications/count`, `POST /api/notifications/{id}/read` (and `/unread`), `POST /api/notifications/read-all`, `DELETE /api/notifications/{id}`. Every route needs a signed-in user and only ever touches **that user's** notifications, in the request's tenant; another user's id, a missing one and a malformed one all answer the same 404. Lists are newest first with an opaque cursor; the unread count stops at 1,000 (`capped`). `node strut notifications:prune [--days=90] [--read]` deletes old ones.
+- **Broadcast channel.** `toBroadcast()` returns `{ data, event? }` for a realtime add-on bound to `NotificationBroadcasterToken` (private channel `notifications.<type>.<id>`); without one the channel fails with `notification_broadcaster_not_configured`.
+- **Add-on channels:** `app.make(NotificationChannelRegistryToken).extend('slack', (context) => channel)` in `register()`; the channel reads its message with `channelMessage(notification, 'slack', notifiable, ctx)` (the notification's `toSlack()`).
+- **Queued notifications:** `static queue = { queue: 'notifications' }` makes `notify()` enqueue one plain-JSON job per notifiable and channel through `NotificationQueueToken` (bound by the 0.3 queue module; until then `notification_queue_not_configured`). The worker calls `manager.deliverQueued(job)`, which rebuilds only registered types (`manager.register(InvoicePaid)`) and loads notifiables with `manager.resolveNotifiablesUsing('users', (id) => User.find(id))`. `notifyNow()` / `Notification.sendNow()` never queue.
+- **Tests:** `const fake = Notification.fake()` then `fake.assertSentTo(user, InvoicePaid, (n) => n.data.invoiceId === 'inv_1')`, `assertNotSentTo`, `assertSentOnDemand`, `assertSentTimes`, `assertCount`, `assertNothingSent`.
+- **Errors:** `NotificationError` with `notification_invalid` (500) or `notification_delivery_failed` (503), a `reason` and a developer `hint`; clients only see "Notification could not be sent".
 
 ### For package authors: extension points
 
@@ -333,7 +413,7 @@ Validation issues also carry `field`, the dotted path (`items.0.title`), next to
 
 | Item | Status |
 |---|---|
-| Queue, mail; database and Redis cache stores | Not implemented (coming in 0.3). The cache has `memory` and `file` stores today. |
+| Queue; database and Redis cache stores; queued mail and notifications, mail views, API mail drivers, a realtime broadcaster | Not implemented (coming in 0.3). The cache has `memory` and `file` stores today; mail sends now through `smtp`, `log` and `array`; notifications deliver through `mail`, `database` and (with an add-on) `broadcast`, and hand queued ones to `NotificationQueueToken`. |
 | MySQL in the v1 runtime | v1's `connectDatabase({ driver: 'mysql' })` throws `NotImplementedError`; migration-first apps use MySQL through the ORM (`DB_CONNECTION=mysql`). |
 | Azure Entra ID (passwordless) Postgres | `auth: { kind: 'azure-entra' }` is part of the config shape and throws `NotImplementedError` for now. |
 | Relation paths in filters (`customer.name`), sparse fieldsets, bulk, export, `PUT` | Rejected clearly (`relation_path_unsupported`, `unknown_parameter`) or not routed. |

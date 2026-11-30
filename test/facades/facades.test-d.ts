@@ -6,8 +6,9 @@ import { describe, expectTypeOf, it } from 'vitest'
 import type { CacheStore } from '../../src/cache/contract.ts'
 import type { Logger } from '../../src/contracts/logger.ts'
 import type { Database } from '../../src/database/types.ts'
-import { Cache, Crypt, DB, Hash, Log, Mail, Route, Url } from '../../src/facades/index.ts'
+import { Cache, Crypt, DB, Hash, Log, Mail, Queue, Route, Url } from '../../src/facades/index.ts'
 import type { MatchedRoute } from '../../src/http/app/context.ts'
+import type { SentMessage } from '../../src/mail/contract.ts'
 
 describe('facade types', () => {
   it('Cache keeps the type remember() computes, and get() is unknown', () => {
@@ -43,10 +44,18 @@ describe('facade types', () => {
     Url.route(7)
   })
 
-  it('the 0.3 facades compile and return never', () => {
-    expectTypeOf(Mail.send).returns.toEqualTypeOf<never>()
+  it('the 0.3 facades still to come compile and return never', () => {
+    expectTypeOf(Queue.push).returns.toEqualTypeOf<never>()
     expectTypeOf(Hash.make).returns.toEqualTypeOf<never>()
-    // @ts-expect-error not a member of the reserved Mail facade
-    Mail.later()
+    // @ts-expect-error not a member of the reserved Queue facade
+    Queue.dispatch()
+  })
+
+  it('Mail is the real facade now', () => {
+    expectTypeOf(Mail.raw).returns.toEqualTypeOf<Promise<SentMessage>>()
+    // @ts-expect-error send() needs a Mailable
+    Mail.send()
+    // @ts-expect-error a recipient is an address string or { address | email, name }
+    Mail.to(42)
   })
 })
