@@ -8,9 +8,10 @@
  * - FW-14 / INST-2: the installer and `config/ui.ts` tell people to run `node strut design:use`,
  *   which did not exist.
  */
-import { readFileSync } from 'node:fs'
+import { readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { appModels } from '../../src/console/commands/app/inspect.ts'
 import { cli, fakeSpawner } from '../console/helpers.ts'
 import { appFolder, cleanupFolders, sourceUrl, testEnv, writeFiles } from './helpers.ts'
 
@@ -141,6 +142,20 @@ describe('models on an application (FW-11)', () => {
     const text = await cli(['models', '--model', 'Order'], { cwd: root, env })
     expect(text.stdout).toContain('none: every action is denied')
     expect(text.stdout).not.toContain('Customer')
+  })
+
+  it('gives app-relative policy paths when the project is reached through a link', () => {
+    // macOS: the temp folder `/var/…` is really `/private/var/…`, so the policy's resolved path
+    // and the project root differ. A directory junction/symlink reproduces that on every OS.
+    const real = inspectableApp()
+    const link = `${appFolder()}-link`
+    symlinkSync(real, link, 'junction')
+    try {
+      const models = appModels(link)
+      expect(models.map((model) => model.policy)).toEqual(['app/policies/customer.policy.ts', null])
+    } finally {
+      rmSync(link, { force: true, recursive: false })
+    }
   })
 
   it('says how to generate resources.json when it is missing', async () => {

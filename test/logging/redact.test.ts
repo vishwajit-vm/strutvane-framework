@@ -38,7 +38,7 @@ const FAKE_STRIPE_KEY = fakeKey('sk_live_', '51HxAbCdEfGh12345678')
 const SECRETS: Record<PatternRule, string> = {
   jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJlLXZhbHVl',
   bearer: 'Bearer abcdefghijklmnop1234',
-  urlCredentials: 'postgres://app:hunter2secret@db:5432/main',
+  urlCredentials: 'postgres://app:hunter2secret@db:5432/main', // trufflehog:ignore
   privateKey: '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
   pan: '4111 1111 1111 1111',
   queryString: 'https://app.test/callback?code=q7Zr4Ns9Kp2&state=1',
@@ -124,7 +124,7 @@ describe('pattern-based redaction', () => {
   }
 
   test('URL credentials keep the user and host', () => {
-    expect(redactString('postgres://app:pw12@db/x')).toBe(`postgres://app:${REDACTED}@db/x`)
+    expect(redactString('postgres://app:pw12@db/x')).toBe(`postgres://app:${REDACTED}@db/x`) // trufflehog:ignore
   })
 
   test('a truncated private key is still redacted', () => {
@@ -433,7 +433,8 @@ describe('safety transformations', () => {
   })
 
   test('errors keep name, message, stack, code, cause chain and aggregate errors; secrets in messages are redacted', () => {
-    const root = Object.assign(new Error('db at postgres://u:pw123456@h/x failed'), {
+    const failure = 'db at postgres://u:pw123456@h/x failed' // trufflehog:ignore
+    const root = Object.assign(new Error(failure), {
       code: 'ECONNREFUSED',
       extra: 1,
     })

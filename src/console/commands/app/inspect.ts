@@ -13,8 +13,8 @@
  *
  * @module
  */
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { join, relative } from 'node:path'
 import { PolicyRegistryToken, policyFile } from '../../../auth/policies.ts'
 import type { Application } from '../../../foundation/application.ts'
 import { isBootError } from '../../../foundation/boot-error.ts'
@@ -51,15 +51,19 @@ export interface AppModelRow {
  */
 export function appModels(root: string): AppModelRow[] {
   const metadata = requireMetadata(root)
-  const relative = (path: string | undefined): string | null =>
-    path === undefined ? null : path.slice(root.length + 1).replace(/\\/g, '/')
+  // `policyFile` returns the resolved (real) path, so compare against the real root: on macOS the
+  // temp folder `/var/…` is really `/private/var/…`, and cutting `root.length` characters off the
+  // real path left a garbled prefix.
+  const realRoot = realpathSync(root)
+  const fromRoot = (path: string | undefined): string | null =>
+    path === undefined ? null : relative(realRoot, path).replace(/\\/g, '/')
   return metadata.resources.map((resource) => {
     const model = join('app', 'models', `${kebabCase(resource.model)}.ts`)
     return {
       name: resource.model,
       table: resource.table,
       file: existsSync(join(root, model)) ? model.replace(/\\/g, '/') : null,
-      policy: relative(policyFile(root, resource.model)),
+      policy: fromRoot(policyFile(root, resource.model)),
       fields: resource.fields
         .filter((field) => !field.hidden)
         .map((field) => ({

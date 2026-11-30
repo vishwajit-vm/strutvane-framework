@@ -356,7 +356,7 @@ function callTransport(t: Transport, batch: Batch): Promise<void> {
 /**
  * A transport's error, safe to write. Its text comes from a driver, a custom shipper or the
  * network, and often names the target with its credentials (`connect failed
- * postgres://app:secret@db`), so it is redacted and capped like any logged string. Pipeline
+ * postgres://app:secret@db`), so it is redacted and capped like any logged string. Pipeline // trufflehog:ignore
  * records skip the sanitiser, so this is the only place that can do it.
  */
 export function describeTransportError(error: unknown): Record<string, unknown> {
