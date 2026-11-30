@@ -3,6 +3,13 @@
  *
  * @packageDocumentation
  */
+export {
+  type DriverContractCase,
+  type DriverContractOptions,
+  type DriverFactory,
+  type DriverSetup,
+  queueDriverContract,
+} from '../queue/driver-contract.ts'
 // The v2 feature-test client for an Application (`testClient(app).actingAs(user).getJson(…)`).
 // Its classes are exported as AppTestClient/AppTestResponse: TestClient and TestResponse name the
 // v1 createTestApp() types below.

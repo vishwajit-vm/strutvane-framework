@@ -19,6 +19,7 @@ import { keyRotateCommand } from './key-rotate.ts'
 import { logCommands } from './logs.ts'
 import { maintenanceCommands } from './maintenance.ts'
 import { appMakeCommands } from './make.ts'
+import { queueCommands } from './queue.ts'
 import { routeListCommand } from './route-list.ts'
 import { securityCheckCommand } from './security-check.ts'
 import { sessionFlushCommand } from './session-flush.ts'
@@ -43,6 +44,7 @@ export function createAppCommands(deps: AppCommandDeps = DEFAULT_APP_DEPS): read
     ...envCryptCommands(),
     ...maintenanceCommands(deps),
     ...logCommands(deps),
+    ...queueCommands(deps),
     sessionFlushCommand(deps),
     securityCheckCommand(deps),
     routeListCommand(deps),

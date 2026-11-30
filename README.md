@@ -12,7 +12,7 @@
 </div>
 
 > [!NOTE]
-> **Status: `0.1.0-next.0`, implemented and tested, but not yet released to npm.** It follows the [package spec](https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md), ADR-0003/0004/0007/0008/0009/0011, [RFC-0002](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0002-file-storage-and-uploads.md) (storage core) and [RFC-0003](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0003-errors-and-messages.md) (errors). The API may still change before `0.1.0`. Queue, cache, mail and MySQL are not implemented yet (see [What's deferred](#whats-deferred)).
+> **Status: `0.1.0-next.0`, implemented and tested, but not yet released to npm.** It follows the [package spec](https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md), ADR-0003/0004/0007/0008/0009/0011, [RFC-0002](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0002-file-storage-and-uploads.md) (storage core) and [RFC-0003](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0003-errors-and-messages.md) (errors). The API may still change before `0.1.0`. Mail, some cache stores and v1 MySQL are not implemented yet (see [What's deferred](#whats-deferred)).
 
 ## What it is
 
@@ -301,10 +301,46 @@ export default Application.configure({ basePath: dirname(import.meta.dirname) })
   }
   ```
 
-- **Facades** live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`; `Mail`, `Queue`, `Bus`, `Notification` and `Hash` say "coming in 0.3"). They resolve from the current app's container, so tests can swap them, and the `Route` facade never shadows the `Route` builder.
+- **Facades** live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`, `Queue`, `Bus`; `Mail`, `Notification` and `Hash` say "coming in 0.3"). They resolve from the current app's container, so tests can swap them, and the `Route` facade never shadows the `Route` builder.
 - **The database in requests.** Models work in controllers, route closures, middleware, listeners and commands with no setup, Laravel-style. When the app boots it hands the ORM `.strutvane/schema.json` and the tenancy switch (`config/tenancy.ts`), and binds `DatabaseConnectionToken`: the default connection from `config/database.ts` (`default`, `host`, `port`, `database`, `username`, `socket`, `sslmode`, `ssl_ca`) over `DB_*` in `.env`, with `DB_PASSWORD`/`DB_URL` read from the environment when it connects. It is **opened by the first query** (so `/up`, `route:list` and other work that never queries never needs the database, and a database that is down fails only the requests that use it) and closed by `app.shutdown()`. Every request and command resolves its own app's connection, even with two apps in one process. With tenancy on, the tenant an `http.onRequest` hook resolves (the auth package) scopes every model query of that request; a request without one can't read tenant tables (fail closed). With `APP_ENV=testing`, `database.test_database` replaces the database name. To use another connection (a test double, a replica), bind `DatabaseConnectionToken` in a provider's `register()` or on `app.container` before boot. On MySQL and MariaDB the app's connection compiles inserts without `RETURNING` (the row is read back by key), so one grammar fits every server version.
 - **Serving.** `node strut start` (and `dev`) boots `bootstrap/app.ts` before the port opens (`startApplication()`); a broken route or a weak key never starts serving. `--force-debug` starts anyway with `APP_DEBUG=true` in production (debug pages stay off), as the `debug_in_production` hint says. The Node adapter hands the app the socket peer and `waitUntil`, so deferred work runs after the response and a graceful stop waits for it.
-- **Commands.** `node strut list` (`help` is an alias) shows the app commands: `optimize`, `config:cache`, `route:cache`, `event:cache` (and their `:clear`), `event:list`, `route:list [--security]`, `cache:clear`, `cache:forget`, `key:rotate`, `env:encrypt`/`env:decrypt`, `down`/`up`, `log:tail`, `log:list`, `log:clear`, `session:flush`, `security:check [--audit]`, `storage:link [--force]`, `make:command`, `make:rule`, `make:observer`, plus the commands the app registers with `withCommands()`. A `BootError` is reported with its hint and exit code 3.
+- **Commands.** `node strut list` (`help` is an alias) shows the app commands: `optimize`, `config:cache`, `route:cache`, `event:cache` (and their `:clear`), `event:list`, `route:list [--security]`, `cache:clear`, `cache:forget`, `key:rotate`, `env:encrypt`/`env:decrypt`, `down`/`up`, `log:tail`, `log:list`, `log:clear`, `session:flush`, `security:check [--audit]`, `storage:link [--force]`, the `queue:*` commands (below), `make:command`, `make:rule`, `make:observer`, plus the commands the app registers with `withCommands()`. A `BootError` is reported with its hint and exit code 3.
+
+### Queues (RFC-0006)
+
+Jobs live in `app/jobs/` and are found by name, never by file path; only plain JSON data travels, signed with a key derived from `APP_KEY`:
+
+```ts
+// app/jobs/send-welcome-email.ts
+import { defineJob } from '@strutvane/framework/queue'
+
+export const SendWelcomeEmail = defineJob({
+  name: 'send-welcome-email',
+  tries: 3,
+  backoff: [10, 60, 300],
+  timeout: 30,
+  unique: { key: (data) => data.userId, for: 600 },
+  async handle({ userId }: { userId: string }, ctx) {
+    // ctx.jobId (an idempotency key), ctx.attempt, ctx.signal (aborted on timeout), ctx.release(s), ctx.fail()
+  },
+})
+
+await SendWelcomeEmail.dispatch({ userId: user.id })
+await SendWelcomeEmail.with({ userId }).delay(60).onQueue('emails').afterCommit().dispatch()
+await Bus.chain([Resize.with({ id }), Publish.with({ id })]).onFailure(Notify.with({ id })).dispatch()
+```
+
+- **Drivers:** `database` (the default: `node strut queue:table && node strut migrate`), `sync` (runs at dispatch; the default under `APP_ENV=testing`), `memory`, and add-on drivers such as `@strutvane/redis` (`registerQueueDriver`). Choose with `QUEUE_CONNECTION` or `config/queue.ts` (`default`, `connections`, `failed`, `maxPayloadBytes`).
+- **Delivery is at-least-once.** A worker reserves a job for `retryAfter` seconds (90 by default) and acknowledges it when done. Every job `timeout` must be at most `retryAfter - 5`: the 5 s margin covers the work before the handler and the grace a timed-out handler gets. The worker renews the reservation just before the handler and before `failed()`, and when a reservation can't be renewed it leaves the job for its next delivery instead of running it. Two workers never reserve one job at the same time, and a crashed worker's job comes back by itself. A job that keeps crashing its worker is failed once its tries are used up.
+- **A job that finished never runs again.** The worker records each finished job id (succeeded or failed for good) in the `queue_completed` table before it acknowledges the job, and keeps the records for 7 days (`completed: { retentionDays }` in `config/queue.ts`). A later delivery of the same id (a crash between recording and acknowledging, or the same signed payload written back into the queue) is not run again: only its follow-ups (the next chain step, batch bookkeeping) are completed. A job that became available longer ago than the retention is moved to the failed jobs (`queue_job_expired`) instead of run; `queue:retry` can still run it.
+- **Payloads** must be plain data (no `Date`, class instances or functions), at most 64 KiB, with no secret-looking keys (`password`, `token`…): pass ids and load the rest in the handler. An edited, unsigned or unknown job is moved to the failed jobs without running.
+- **Tenancy:** the dispatching tenant is restored around the handler and its `failed()` hook, so tenant scopes and row-level security apply as in the request. Unique-job locks are per tenant.
+- **Timeouts:** JavaScript can't kill a promise, so on timeout `ctx.signal` is aborted and the handler gets a 5 s grace. One that stops is retried or failed as usual; one that doesn't is abandoned *still reserved* (no second attempt can start beside it), and `queue:work` exits with code 2 so its supervisor starts a clean process; the job comes back after `retryAfter`. The schema check before the handler and the `failed()` hook have the same deadline: a hook that never stops is given up on, the job is still recorded as failed, and the worker exits with code 2. The schema check and the hook run in the app scope and the job's tenant, like the handler. Pass `ctx.signal` to `fetch` and long loops. On the `sync` connection a timed-out attempt is final, and its `failed()` hook runs only once the handler has stopped.
+- **A worker survives a bad turn:** a database failover, an unreadable outbox or a failed-job store that can't be written is logged (`queue.worker.error`) and the worker backs off (up to a minute) and carries on. When a next chain step or batch update can't be written (`queue_chain_push_failed`, `queue_batch_update_failed`), the job that ran is not undone: after a database or driver error it comes back 10 s later to finish only those steps; after a permanent one (a job renamed in a later deploy) it is reported and acknowledged. A unique lock that can't be released runs out on its own. Errors kept in the failed jobs and the logs have secret-looking values redacted (`password=…`, URL credentials, `Bearer` tokens).
+- **Commands:** `queue:work [connection] [--queue=high,default] [--sleep] [--timeout] [--memory=512] [--max-jobs] [--max-time] [--stop-when-empty]` stops gracefully on SIGTERM/SIGINT (the running job finishes first) and when `queue:restart` writes a new marker; `queue:failed`, `queue:retry <id…|all>` (re-signed as a new job with an id derived from the failed one; a record that doesn't verify is reported and kept), `queue:forget <id>`, `queue:flush [--hours]`, `queue:clear`, `queue:prune-batches`, `queue:prune-outbox`.
+- **Batches:** `Bus.batch(rows.map((row) => ImportRow.with(row))).name('import').allowFailures().onSuccess(Done.with(x)).onFailure(Failed.with(x)).onFinish(Cleanup.with(x)).dispatch()` (Laravel's `then`/`catch`/`finally`: a builder with a `then` method would be a thenable) resolves to the batch id; `Bus.findBatch(id)` shows progress, and a job sees `await ctx.batch()` (`cancelled`…). Callbacks are jobs, never closures; each runs once even when a member is delivered twice, and they are pushed before the batch is marked finished, so a worker that stops in between doesn't lose them. Batch members follow `afterCommit` and `viaOutbox` like single dispatches; a rollback cancels the batch.
+- **The transactional outbox:** `Job.dispatch(data, { viaOutbox: true })` (or `Job.with(data).viaOutbox().dispatch()`) writes the job in your database transaction, so it exists exactly when your data committed; workers relay due rows to their queue when idle, and at least every 5 s while busy, routed by the signed job only (a row that doesn't verify goes to the failed jobs). A unique job's lock is given back when the transaction rolls back.
+- **Not yet:** class-based jobs (RFC-0006 §1.2) and `maxExceptions`.
 
 ### Storage
 
@@ -412,7 +448,7 @@ Validation issues also carry `field`, the dotted path (`items.0.title`), next to
 
 | Item | Status |
 |---|---|
-| Queue, mail; database and Redis cache stores | Not implemented (coming in 0.3). The cache has `memory` and `file` stores today. |
+| Mail; database and Redis cache stores | Not implemented (coming in 0.3). Queues are in (see Queues); the cache has `memory` and `file` stores today. |
 | MySQL in the v1 runtime | v1's `connectDatabase({ driver: 'mysql' })` throws `NotImplementedError`; migration-first apps use MySQL through the ORM (`DB_CONNECTION=mysql`). |
 | Azure Entra ID (passwordless) Postgres | `auth: { kind: 'azure-entra' }` is part of the config shape and throws `NotImplementedError` for now. |
 | Relation paths in filters (`customer.name`), sparse fieldsets, bulk, export, `PUT` | Rejected clearly (`relation_path_unsupported`, `unknown_parameter`) or not routed. |

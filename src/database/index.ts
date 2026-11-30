@@ -4,7 +4,12 @@
  *
  * @module
  */
-export { type AfterCommitCallback, Connection, type QueryEvent } from './db/connection.ts'
+export {
+  type AfterCommitCallback,
+  type AfterCommitOptions,
+  Connection,
+  type QueryEvent,
+} from './db/connection.ts'
 export type { Driver, DriverSession, QueryResult, Row } from './db/driver.ts'
 export {
   afterCommit,
