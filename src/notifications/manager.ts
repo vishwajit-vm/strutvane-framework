@@ -152,7 +152,12 @@ export interface NotificationManagerOptions {
   readonly channels: ReadonlyMap<string, NotificationChannelFactory>
   readonly mail: () => MailManager
   readonly store: NotificationStore
-  /** The app's connection, for `afterCommit` (`undefined`: no database). */
+  /**
+   * The app's connection, for `afterCommit` (`undefined`: no database). Its `afterCommit` must run
+   * each callback in the async context it was queued in (tenant, request context, locale), as
+   * `Connection.afterCommit` does; the manager refuses to send a deferred notification that comes
+   * back in another tenant context (`context_lost`).
+   */
   readonly transactions: () =>
     | {
         inTransaction(): boolean
@@ -306,7 +311,19 @@ export class NotificationManagerImpl implements NotificationManager {
     const afterCommit = notification.deliversAfterCommit ?? this.#options.config.afterCommit
     const transactions = afterCommit ? this.#options.transactions() : undefined
     if (transactions?.inTransaction() === true) {
+      // The deferred send must run as the tenant (and with the locale) of this call, not of
+      // whoever opened the transaction: the row, the events, a queued job's tenantId and the
+      // rate-limit bucket all read the tenant at dispatch. The connection runs the callback in
+      // the context it was queued in; if a `transactions` implementation does not, fail closed
+      // instead of delivering into another tenant.
+      const tenant = currentTenant()
       await transactions.afterCommit(async () => {
+        if (currentTenant() !== tenant)
+          throw invalidNotification(
+            'context_lost',
+            `${type} was deferred until the commit, but the commit callback ran in another tenant context, so it was not sent. The afterCommit() of the "transactions" option must run callbacks in the async context they were queued in (Connection.afterCommit does).`,
+            { type },
+          )
         await this.#dispatch(keyed, notification, mode, channels)
       })
       return { deferred: true, reports: [] }

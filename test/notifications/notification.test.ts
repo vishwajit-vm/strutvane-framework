@@ -21,6 +21,7 @@ import {
   isNotificationError,
   NotificationError,
 } from '../../src/notifications/errors.ts'
+import { checkNotificationLinks, isLinkKey } from '../../src/notifications/links.ts'
 import { checkActionUrl, MailNotification } from '../../src/notifications/mail-message.ts'
 import {
   AnonymousNotifiable,
@@ -529,6 +530,87 @@ describe('MailNotification', () => {
     expect(() =>
       new MailNotification().action('x', 'javascript:alert(1)').toMailable(options),
     ).toThrow(NotificationError)
+  })
+})
+
+describe('links in stored and broadcast data', () => {
+  const bad = (data: NotificationData, environment = 'production') =>
+    thrown<NotificationError>(() => checkNotificationLinks(data, 'toDatabase()', environment))
+
+  it('knows the link keys: names, _/- suffixes, camel case, plurals', () => {
+    for (const key of [
+      'url',
+      'URL',
+      'href',
+      'link',
+      'links',
+      'src',
+      'action',
+      'redirect',
+      'action_url',
+      'invoice-link',
+      'actionUrl',
+      'avatarSrc',
+      'downloadURL',
+      'imageUrls',
+    ])
+      expect(isLinkKey(key), key).toBe(true)
+    for (const key of ['title', 'body', 'curl', 'hurl', 'actions', 'linked', 'unlinked_at', 'name'])
+      expect(isLinkKey(key), key).toBe(false)
+  })
+
+  it('accepts https URLs, app paths and null; text elsewhere is never checked', () => {
+    expect(() =>
+      checkNotificationLinks(
+        {
+          url: 'https://app.example.com/invoices/1?x=1#y',
+          link: '/invoices/1',
+          action: { text: 'javascript:alert(1)', url: '/a' },
+          links: ['/a', 'https://b.example.com'],
+          title: 'javascript:alert(1)',
+          body: '<script>alert(1)</script>',
+          href: null,
+        },
+        'toDatabase()',
+        'production',
+      ),
+    ).not.toThrow()
+    expect(() =>
+      checkNotificationLinks({ url: 'http://localhost:3000/a' }, 'toDatabase()', 'local'),
+    ).not.toThrow()
+  })
+
+  it('refuses script, data and look-alike values under any link key, at any depth', () => {
+    for (const value of [
+      'javascript:alert(1)',
+      'JavaScript:alert(1)',
+      ' javascript:alert(1)',
+      'java\tscript:alert(1)',
+      'java\nscript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'vbscript:msgbox(1)',
+      'blob:https://app.example.com/1',
+      'file:///etc/passwd',
+      '//evil.example/a',
+      '/\\evil.example/a',
+      '/a b',
+      'http://evil.example',
+      'https://user:pass@app.example.com',
+      'invoices/1',
+      '',
+    ]) {
+      expect(bad({ url: value }).reason, JSON.stringify(value)).toBe('invalid_action_url')
+    }
+    expect(bad({ action: { url: 'javascript:alert(1)' } }).params).toMatchObject({
+      path: 'toDatabase().action.url',
+    })
+    expect(bad({ items: [{ actionUrl: 'javascript:x' }] }).params).toMatchObject({
+      path: 'toDatabase().items[0].actionUrl',
+    })
+    expect(bad({ links: ['/ok', 'javascript:x'] }).params).toMatchObject({
+      path: 'toDatabase().links[1]',
+    })
+    expect(bad({ action: 'javascript:alert(1)' }).reason).toBe('invalid_action_url')
   })
 })
 

@@ -4,13 +4,16 @@
  *
  * The data is checked before it is stored: plain JSON only, at most `database.max_bytes` of it,
  * and no secret-looking keys (`password`, `token`, `apiKey`…), because stored notifications end up
- * in backups and in the bell's JSON. The row id is the notification id, so a retried queued
+ * in backups and in the bell's JSON. Link keys (`url`, `link`, `action`, `actionUrl`…) must hold an
+ * `http(s)` URL or an app path, never `javascript:` or `data:`, because a bell renders them as
+ * hrefs (`checkNotificationLinks`); every other value is text to the UI. The row id is the notification id, so a retried queued
  * delivery writes nothing twice. On-demand notifiables have no inbox: skipped (`on_demand`).
  *
  * @module
  */
 import type { ChannelDelivery, ChannelResult, NotificationChannel } from '../channels.ts'
 import { checkNotificationData } from '../data.ts'
+import { checkNotificationLinks } from '../links.ts'
 import type { Notifiable } from '../notifiable.ts'
 import { type AnyNotification, channelMessage } from '../notification.ts'
 import type { NotificationStore } from '../store.ts'
@@ -48,10 +51,12 @@ export class DatabaseChannel implements NotificationChannel {
   ): Promise<ChannelResult> {
     if (delivery.notifiable === undefined) return { status: 'skipped', reason: 'on_demand' }
     const message = await channelMessage(notification, 'database', notifiable, delivery.context)
-    const { json } = checkNotificationData(message, 'toDatabase()', {
+    const { data, json } = checkNotificationData(message, 'toDatabase()', {
       maxBytes: this.#options.maxBytes,
       maxDepth: 8,
     })
+    // A bell turns these into hrefs: only http(s) URLs and app paths (see links.ts).
+    checkNotificationLinks(data, 'toDatabase()', delivery.context.environment)
     await this.#options.store().insert({
       id: delivery.id,
       type: delivery.type,

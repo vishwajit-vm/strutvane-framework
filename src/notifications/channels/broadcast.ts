@@ -4,7 +4,8 @@
  *
  * The framework ships the interface only. Without a broadcaster the channel fails closed with a
  * `BootError` saying what to install, instead of silently dropping the event. The payload is
- * checked like `toDatabase()` data (plain JSON, no secrets, size-limited): it travels to browsers.
+ * checked like `toDatabase()` data (plain JSON, no secrets, size-limited, link keys only `http(s)`
+ * URLs or app paths): it travels to browsers.
  *
  * @module
  */
@@ -13,6 +14,7 @@ import type { BroadcastMessage, NotificationBroadcaster } from '../broadcast.ts'
 import type { ChannelDelivery, ChannelResult, NotificationChannel } from '../channels.ts'
 import { checkNotificationData } from '../data.ts'
 import { invalidNotification } from '../errors.ts'
+import { checkNotificationLinks } from '../links.ts'
 import type { Notifiable } from '../notifiable.ts'
 import { type AnyNotification, channelMessage } from '../notification.ts'
 
@@ -63,6 +65,8 @@ export class BroadcastChannel implements NotificationChannel {
       maxBytes: this.#options.maxBytes,
       maxDepth: 8,
     })
+    // Browsers receive it and a bell turns links into hrefs (see links.ts).
+    checkNotificationLinks(checked.data, 'toBroadcast().data', delivery.context.environment)
     await broadcaster.broadcast({
       id: delivery.id,
       type: delivery.type,

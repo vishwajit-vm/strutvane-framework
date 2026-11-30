@@ -29,6 +29,7 @@ import {
   QueuedPing,
   rejection,
   TENANT_A,
+  TENANT_B,
   TestUser,
   testManager,
 } from './helpers.ts'
@@ -417,6 +418,94 @@ describe('afterCommit', () => {
   })
 })
 
+describe('afterCommit keeps the caller context (tenant, locale)', () => {
+  /** Ping with a rate limit and a locale probe, so every tenant-reading path is exercised. */
+  class TenantPing extends Ping {
+    static override readonly type: string = 'tenant-ping'
+    static override readonly rateLimit = { max: 5, perSeconds: 60 }
+    static locales: (string | undefined)[] = []
+    override toDatabase(_notifiable?: object, ctx?: NotificationContext): NotificationData {
+      TenantPing.locales.push(ctx?.locale)
+      return { n: this.data.n }
+    }
+  }
+  class QueuedTenantPing extends TenantPing {
+    static override readonly type = 'queued-tenant-ping'
+    static override readonly queue = { queue: 'notifications' }
+  }
+
+  const openers: readonly (readonly [string, (work: () => Promise<void>) => Promise<void>])[] = [
+    ['outside any tenant', (work) => work()],
+    ['as tenant A', (work) => runWithTenant(TENANT_A, work)],
+  ]
+
+  for (const [title, open] of openers)
+    it(`a transaction opened ${title}: notify() inside runWithTenant(B) is delivered as B`, async () => {
+      const connection = new Connection(sqliteDriver(':memory:'))
+      try {
+        TenantPing.locales = []
+        const events: { type: string; tenantId: string | undefined }[] = []
+        const queue = new MemoryQueue()
+        const { manager, store, rateLimits } = testManager({
+          transactions: () => connection,
+          queue,
+          events: async (type, _payload, tenantId) => {
+            events.push({ type, tenantId })
+          },
+        })
+        manager.resolveNotifiablesUsing('users', (id) => (id === '1' ? ada : undefined))
+        await open(() =>
+          connection.transaction(async () => {
+            await runWithTenant(TENANT_B, () =>
+              runWithContext({ locale: 'hi' }, async () => {
+                expect(
+                  (await manager.send(ada, new TenantPing({ n: 1 }).afterCommit())).deferred,
+                ).toBe(true)
+                await manager.send(ada, new QueuedTenantPing({ n: 2 }).afterCommit())
+              }),
+            )
+            expect(store.rows).toHaveLength(0)
+            expect(queue.jobs).toHaveLength(0)
+          }),
+        )
+        expect(store.rows.map((row) => row.tenant)).toEqual([TENANT_B])
+        expect(events).toEqual([{ type: 'notification.sent', tenantId: TENANT_B }])
+        expect(queue.jobs.map((job) => [job.tenantId, job.locale])).toEqual([[TENANT_B, 'hi']])
+        expect(TenantPing.locales).toEqual(['hi'])
+        // The rate limit counted in B's bucket, never in A's or the tenant-less one.
+        expect(await rateLimits.get(`notify:${TENANT_B}:tenant-ping:users:1`)).toBe(1)
+        expect(await rateLimits.get(`notify:${TENANT_A}:tenant-ping:users:1`)).toBeUndefined()
+        expect(await rateLimits.get('notify:-:tenant-ping:users:1')).toBeUndefined()
+      } finally {
+        await connection.close()
+      }
+    })
+
+  it('fails closed when a commit callback comes back in another tenant context', async () => {
+    // A `transactions` implementation that runs callbacks as another tenant (unlike Connection).
+    const pending: (() => Promise<void>)[] = []
+    const { manager, store } = testManager({
+      transactions: () =>
+        ({
+          inTransaction: () => true,
+          afterCommit: async (callback: () => Promise<void>) => {
+            pending.push(callback)
+          },
+        }) as unknown as Connection,
+    })
+    await runWithTenant(TENANT_B, () => manager.send(ada, new Ping({ n: 1 }).afterCommit()))
+    const [callback] = pending
+    if (callback === undefined) throw new AssertionError({ message: 'nothing was deferred' })
+    const error = await rejection<NotificationError>(runWithTenant(TENANT_A, callback))
+    expect(error.reason).toBe('context_lost')
+    expect(await rejection<NotificationError>(callback())).toMatchObject({ reason: 'context_lost' })
+    expect(store.rows).toHaveLength(0)
+    // In the right context it is delivered.
+    await runWithTenant(TENANT_B, callback)
+    expect(store.rows.map((row) => row.tenant)).toEqual([TENANT_B])
+  })
+})
+
 describe('queued notifications', () => {
   it('enqueue one plain-JSON job per notifiable and channel', async () => {
     const queue = new MemoryQueue()
@@ -591,6 +680,39 @@ describe('queued notifications', () => {
   })
 })
 
+describe('links in the database channel', () => {
+  const Linked = defineNotification({
+    type: 'linked',
+    via: () => ['database'],
+    toDatabase: (_notifiable, data: { readonly link: string }) => ({
+      title: '<script>alert(1)</script>',
+      actionUrl: data.link,
+    }),
+  })
+
+  it('stores http(s) URLs and app paths, and refuses script links before anything is stored', async () => {
+    const { manager, store } = testManager({ environment: 'production' })
+    await manager.send(ada, Linked.with({ link: '/invoices/1' }))
+    await manager.send(ada, Linked.with({ link: 'https://app.example.com/invoices/1' }))
+    for (const link of [
+      'javascript:alert(1)',
+      'data:text/html,x',
+      '//evil.example',
+      'http://x.example',
+    ]) {
+      const error = await rejection<NotificationError>(manager.send(ada, Linked.with({ link })))
+      expect(error.code).toBe('notification_delivery_failed')
+      expect((error.cause as NotificationError).reason).toBe('invalid_action_url')
+    }
+    expect(store.rows.map((row) => row.data['actionUrl'])).toEqual([
+      '/invoices/1',
+      'https://app.example.com/invoices/1',
+    ])
+    // Text is stored as text: escaping is the renderer's job (the bell answers JSON).
+    expect(store.rows[0]?.data['title']).toBe('<script>alert(1)</script>')
+  })
+})
+
 describe('broadcast', () => {
   it('publishes on the notifiable private channel through the bound broadcaster', async () => {
     const sent: NotificationBroadcast[] = []
@@ -637,6 +759,10 @@ describe('broadcast', () => {
     expect(await reasons({ data: {}, event: 'Bad Event' })).toBe('invalid_message')
     expect(await reasons([1])).toBe('invalid_message')
     expect(await reasons({ data: 'x' })).toBe('data_not_plain')
+    expect(await reasons({ data: { url: 'javascript:alert(1)' } })).toBe('invalid_action_url')
+    expect(await reasons({ data: { action: { url: '//evil.example' } } })).toBe(
+      'invalid_action_url',
+    )
     const Default = make({ data: { a: 1 } })
     expect((await manager.send(ada, Default.with({}))).reports[0]?.channels[0]?.status).toBe('sent')
     const unbound = testManager()

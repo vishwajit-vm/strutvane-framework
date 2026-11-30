@@ -15,13 +15,23 @@
  * | `DELETE /notifications/{id}` | 204 |
  *
  * **Deny by default.** Nothing is served unless the app adds these routes; every route needs a
- * signed-in user (`auth`: 401 for guests) and, inside the app's `api` group, gets CSRF protection
- * for cookie sessions and `throttle:api`. The owner is **only** the signed-in user: there is no
+ * signed-in user (`auth`: 401 for guests) and carries its own CSRF check for cookie sessions
+ * (`csrf`) and the `api` rate limit (`throttle:api`), so the routes stay protected wherever they
+ * are mounted, even outside the `api` group (a package's `app.addRoutes()` without a group).
+ * Inside the `api` group, which adds the same two, each still runs once per request: the router
+ * drops repeated middleware references, and the CSRF check leaves a `csrf:verified` marker that
+ * the kernel's early check and a second run both honour. The owner is **only** the signed-in user: there is no
  * parameter naming another one. Another user's or tenant's notification, a missing one and a
  * malformed id all answer the same 404, so the API is no existence oracle. With tenancy on, a
  * request without a tenant gets 403. Service actors (API keys) have no inbox: 403.
  *
  * Responses carry `Cache-Control: no-store`: they are personal.
+ *
+ * **The `data` a bell shows is text.** It is the app's own `toDatabase()` payload, returned as
+ * JSON (never HTML). A UI renders every value as text (React's default), never as HTML; the only
+ * values it may use as a link are the reserved link keys (`url`, `link`, `href`, `action_url`,
+ * `actionUrl`, and `url` inside an `action` object), which the database channel accepts only as
+ * `http(s)` URLs or app-relative paths (see `checkNotificationLinks`).
  *
  * @module
  */
@@ -65,7 +75,8 @@ export function notificationRoutes(options: NotificationRoutesOptions = {}): Rou
     {
       prefix: options.prefix ?? 'notifications',
       name: options.name ?? 'notifications.',
-      middleware: ['auth'],
+      // Its own protections, not only the surrounding group's (see the module docs).
+      middleware: ['auth', 'csrf', 'throttle:api'],
     },
     [
       Route.get('/', listNotifications).name('index'),

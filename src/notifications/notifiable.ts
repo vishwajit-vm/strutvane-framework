@@ -63,7 +63,13 @@ export type Notifiable = object
  * }
  */
 export interface NotifiableHooks {
-  /** Who this is (required for objects that are not ORM models). */
+  /**
+   * Who this is (required for objects that are not ORM models). The id must be **opaque**: a
+   * primary key or a random id, never an email address, phone number or other personal data. It
+   * is stored in the `notifications` table, written to logs (`users:42`) and carried in queue jobs
+   * and broadcast channel names (`notifications.users.42`), and an address there would leak it and
+   * would split an inbox whenever the person changes it.
+   */
   notificationKey?(): NotifiableKey
   /** The address of a channel (`mail`: an address, `{ address, name }`, or a list), or `undefined`. */
   routeNotificationFor?(channel: string, notification: AnyNotification): unknown

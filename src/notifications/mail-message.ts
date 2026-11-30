@@ -26,6 +26,7 @@ import type { Attachment } from '../mail/attachment.ts'
 import { Mailable, type MailContent, type MailEnvelope } from '../mail/mailable.ts'
 import { html, type SafeHtml } from '../mail/template.ts'
 import { invalidNotification } from './errors.ts'
+import { safeAbsoluteUrl } from './links.ts'
 
 /**
  * The tone of a mail: `error` changes the default greeting and the button colour.
@@ -267,17 +268,9 @@ class NotificationMailable extends Mailable {
  * checkActionUrl('https://app.example.com/invoices/1', 'production') // the URL, normalised
  */
 export function checkActionUrl(url: string, environment: string): string {
-  let parsed: URL
-  try {
-    parsed = new URL(url)
-  } catch {
-    throw actionUrlError()
-  }
-  const plainAllowed = environment === 'local' || environment === 'testing'
-  const scheme = parsed.protocol
-  if (scheme !== 'https:' && !(plainAllowed && scheme === 'http:')) throw actionUrlError()
-  if (parsed.username !== '' || parsed.password !== '') throw actionUrlError()
-  return parsed.href
+  const safe = safeAbsoluteUrl(url, environment)
+  if (safe === undefined) throw actionUrlError()
+  return safe
 }
 
 function actionUrlError() {

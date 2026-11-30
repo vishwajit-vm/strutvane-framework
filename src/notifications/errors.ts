@@ -35,6 +35,7 @@ export type NotificationProblem =
   | 'unknown_notification'
   | 'notifiable_unresolved'
   | 'invalid_queued_job'
+  | 'context_lost'
 
 /** Params a `NotificationError` may carry: primitives only, never personal data. */
 export type NotificationErrorParams = Readonly<Record<string, string | number | boolean>>

@@ -6,6 +6,7 @@ import { createTestClock, type TestClock } from '../../src/core/clock.ts'
 import { createContainer } from '../../src/core/container.ts'
 import { createMessages, defineMessages } from '../../src/core/messages/catalog.ts'
 import type { Connection } from '../../src/database/db/connection.ts'
+import { currentTenant } from '../../src/database/orm/tenancy.ts'
 import { MemoryCacheStore } from '../../src/http/app/memory-cache.ts'
 import { resolveMailConfig } from '../../src/mail/config.ts'
 import type { MailManager } from '../../src/mail/contract.ts'
@@ -125,7 +126,8 @@ export class MemoryNotificationStore implements NotificationStore {
       data: JSON.parse(record.json) as NotificationData,
       readAt: null,
       createdAt: this.#clock.now(),
-      tenant: undefined,
+      // The tenant the row is written as (the SQL store scopes by the same value).
+      tenant: currentTenant(),
     })
     return true
   }

@@ -3,6 +3,60 @@
 Same branch and worktree as the mail core below (`v2/mail`, uncommitted on purpose: the office git
 identity was active; the lead said to leave every change as uncommitted files).
 
+## Security review fixes (2026-11-30; uncommitted on top of 3448f2a, on purpose)
+
+The coordinator's review of `src/notifications/` found one medium, several low and info items.
+Fixed here (uncommitted, *agent-reported* until the coordinator re-runs):
+
+- **M1, deferred sends kept the wrong context.** Root cause in `Connection.afterCommit`
+  (`src/database/db/connection.ts`): callbacks ran in the async context of whoever opened the
+  transaction. Fixed for the whole class: the callback now runs in an `AsyncLocalStorage.snapshot()`
+  taken when it was queued (tenant, request context, locale), with this connection's finished
+  transaction store exited, so its statements run on their own after the commit (a `session()` pin
+  still applies). Defence in depth in `NotificationManagerImpl.#start`: if a `transactions`
+  implementation brings the callback back in another tenant, the send fails closed with
+  `notification_invalid` / reason `context_lost` (new `NotificationProblem`). Tests:
+  `test/database/orm/events.test.ts` (callback context per engine, incl. savepoints),
+  `test/notifications/manager.test.ts` (transaction opened outside any tenant and as tenant A,
+  `notify()` inside `runWithTenant(B)` + locale `hi`: row, `notification.sent` event, queued job
+  tenantId/locale and rate-limit bucket are all B; the `context_lost` fail-closed path),
+  `test/notifications/store.engines.test.ts` (real store, tenancy on, SQLite/PGlite/PostgreSQL;
+  plus the deferred insert as the non-owner RLS role on PGlite and PostgreSQL). Each new test was
+  checked to fail with the old behaviour.
+- **L1, bell routes relied on the surrounding group.** `notificationRoutes()` now lists
+  `['auth', 'csrf', 'throttle:api']` itself. Inside the `api` group nothing runs twice: the router
+  dedupes identical references (`route-middleware.ts` `dedupe`) and CSRF has the `csrf:verified`
+  marker. Test (`test/notifications/http.test.ts`): routes mounted by a provider with no group
+  refuse cross-site POST/DELETE with 419; a valid token passes in the `api` mount; each request
+  counts once against `api` (checked to fail without the fix).
+- **L4, link values in stored/broadcast data.** New `src/notifications/links.ts`:
+  `checkNotificationLinks` (link keys: `url`, `uri`, `href`, `link` and plurals, `src`, `action`,
+  `redirect`, and `_`/`-`/camel-case suffixes such as `actionUrl`) accepts only `https:` (`http:` in
+  local/testing) without credentials, or app paths starting with a single `/`; anything else is
+  `invalid_action_url`. Applied in the `database` and `broadcast` channels. `checkActionUrl` (mail)
+  now shares `safeAbsoluteUrl`. UI contract (text-only rendering; only link keys become hrefs)
+  documented in `http.ts`, `channels/database.ts` and the README. Tests: unit rules
+  (`notification.test.ts`), channel refusals (`manager.test.ts`), and the bell end to end:
+  `<script>` text comes back as JSON text (`application/json`, `nosniff`), `javascript:`/`data:`
+  links refused at send (`http.test.ts`).
+- **Info:** `NotifiableHooks.notificationKey` TSDoc says ids must be opaque (never emails).
+- Changeset `.changeset/notifications.md` extended (afterCommit context, bell protections, links).
+
+**Run (2026-11-30, Windows, Docker running; another agent's gate ran at the same time):**
+- `npx biome check .`: 744 files, no errors. `npx tsc --noEmit -p .` and
+  `-p test/database/orm`: clean.
+- `STRUTVANE_TEST_DOCKER=require STRUTVANE_TEST_MYSQL=off STRUTVANE_TEST_MARIADB=off npx vitest run
+  test/notifications test/commands/notifications.test.ts test/database/orm/events.test.ts
+  test/http/csrf.test.ts test/app/protections.test.ts`: 10 files, **213 passed, 46 skipped**
+  (skips = MySQL/MariaDB switched off on purpose), no type errors. SQLite, PGlite, PostgreSQL 18
+  and Mailpit ran.
+- Same settings, `test/database/orm/app-database.test.ts test/http/write-hooks.test.ts` (other
+  `afterCommit` users): 17 passed, 2 skipped.
+- NOT run: the full `npm run ci` (another heavy gate was running), MySQL/MariaDB for the new tests.
+
+**Still open from the review (not in this change):** L2, L3, L5, L6, L7 (low; details only in the
+private findings file).
+
 ## Notifications status (2026-11-29; nothing committed or pushed, on purpose)
 
 ### Done (uncommitted files)

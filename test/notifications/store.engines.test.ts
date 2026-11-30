@@ -31,7 +31,7 @@ import { notificationsTableMigration } from '../../src/notifications/tables.ts'
 import { discoverMigrations, loadMigrations, replayMigrations } from '../../src/schema/replay.ts'
 import { schemaSnapshot } from '../../src/schema/snapshot.ts'
 import { ENGINES, engineTitle, type OpenDatabase, query } from '../migrations/v2/engines.ts'
-import { NOW, TENANT_A, TENANT_B } from './helpers.ts'
+import { NOW, Ping, TENANT_A, TENANT_B, TestUser, testManager } from './helpers.ts'
 
 const ROOT = join(import.meta.dirname, '..', '..')
 const ada: NotifiableKey = { type: 'users', id: '1' }
@@ -338,6 +338,25 @@ for (const engine of ENGINES) {
         }
       })
 
+      test('a deferred (afterCommit) notification is written as the tenant notify() ran under', async () => {
+        // Not the tenant of whoever opened the transaction, and never "no tenant" after the commit.
+        const { manager } = testManager({ store, transactions: () => db.connection })
+        const user = new TestUser('1', 'ada@example.com')
+        const send = () =>
+          runWithTenant(TENANT_B, () => manager.send(user, new Ping({ n: 1 }).afterCommit()))
+        await asA(() =>
+          db.connection.transaction(async () => {
+            await store.countUnread(ada, 1) // the transaction now belongs to tenant A
+            expect((await send()).deferred).toBe(true)
+          }),
+        )
+        await db.connection.transaction(async () => {
+          expect((await send()).deferred).toBe(true)
+        })
+        expect(await asB(() => store.countUnread(ada, 10))).toEqual({ count: 2, capped: false })
+        expect(await asA(() => store.countUnread(ada, 10))).toEqual({ count: 0, capped: false })
+      })
+
       if (engine.name === 'postgres' || engine.name === 'pglite')
         test('PostgreSQL row-level security is the second layer (non-owner role)', async () => {
           const role = `sv_notify_${randomBytes(4).toString('hex')}`
@@ -377,6 +396,31 @@ for (const engine of ENGINES) {
               }
             })
             expect(await store.prune({ before: NOW + 1 })).toBe(2)
+            // A deferred notification as the app role: the transaction belongs to tenant A, the
+            // notification to B; after the commit RLS accepts the row only as tenant B.
+            const { manager } = testManager({ store, transactions: () => connection })
+            const user = new TestUser('1', 'ada@example.com')
+            await connection.session(async () => {
+              await query(connection, `SET ROLE "${role}"`)
+              try {
+                await asA(() =>
+                  connection.transaction(async () => {
+                    await store.countUnread(ada, 1)
+                    await runWithTenant(TENANT_B, () =>
+                      manager.send(user, new Ping({ n: 2 }).afterCommit()),
+                    )
+                  }),
+                )
+                const inB = await asB(() => store.list(ada, { status: 'all', limit: 10 }))
+                expect(inB.items.map((item) => item.data)).toEqual([{ n: 2 }])
+                expect(await asA(() => store.countUnread(ada, 10))).toEqual({
+                  count: 0,
+                  capped: false,
+                })
+              } finally {
+                await query(connection, 'RESET ROLE')
+              }
+            })
           } finally {
             await query(connection, `DROP OWNED BY "${role}"`)
             await query(connection, `DROP ROLE "${role}"`)

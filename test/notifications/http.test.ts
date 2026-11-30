@@ -23,13 +23,17 @@ import { configureOrm, registerSchema } from '../../src/database/index.ts'
 import { runWithTenant } from '../../src/database/orm/tenancy.ts'
 import { Notification as Notifications } from '../../src/facades/index.ts'
 import { Application } from '../../src/foundation/application.ts'
+import { CSRF_ERROR_CODE, csrfToken } from '../../src/http/csrf.ts'
+import { sessionCookieName } from '../../src/http/session-cookie.ts'
 import { encodeCursor } from '../../src/notifications/cursor.ts'
 import { notificationRoutes, ownerOf } from '../../src/notifications/http.ts'
 import { NotificationManagerToken } from '../../src/notifications/manager.ts'
 import { notifiable } from '../../src/notifications/notifiable.ts'
+import { defineNotification } from '../../src/notifications/notification.ts'
 import { notify, notifyNow } from '../../src/notifications/notify.ts'
 import { notificationsTableMigration } from '../../src/notifications/tables.ts'
 import { defineRoutes } from '../../src/routing/route.ts'
+import { SecurityToken } from '../../src/security/settings.ts'
 import { type TestClient, testClient } from '../../src/testing/app-client.ts'
 import { APP_KEY } from '../app/helpers.ts'
 import { serverDatabase, skipReason } from '../helpers/server-database.ts'
@@ -307,6 +311,126 @@ describe.each(ENGINES)('the bell API on $name', (engine) => {
       }
     },
   )
+})
+
+describe('the bell routes carry their own protections', () => {
+  const SESSION = 'bell-s3ss10n'
+  const cookie = sessionCookieName({ secure: false }).name
+  /** The bell mounted by a package provider with no middleware group at all. */
+  const mountedBare = {
+    name: 'test.bare-bell',
+    register: (app: Application) => {
+      app.addRoutes(defineRoutes([notificationRoutes({ name: 'bell.' })]), { prefix: '/bell' })
+    },
+  }
+  const Linked = defineNotification({
+    type: 'linked',
+    via: () => ['database'],
+    toDatabase: (_notifiable, data: { readonly link: string }) => ({
+      title: '<script>alert(1)</script><img src=x onerror=alert(1)>',
+      url: data.link,
+    }),
+  })
+
+  test('without a group: a cross-site unsafe request is refused, and the API counts once per request', async () => {
+    const root = appFolder()
+    const env = { DB_CONNECTION: 'sqlite', DB_DATABASE: 'database/database.sqlite' }
+    await migrate(root, env)
+    const app = Application.configure({
+      basePath: root,
+      env: { APP_ENV: 'testing', APP_DEBUG: 'true', APP_KEY, ...env },
+    })
+      .withProviders([identityFromHeaders, mountedBare])
+      .withRouting({ api: defineRoutes([notificationRoutes()]) })
+      .create()
+    await app.boot()
+    try {
+      const [id] = await app.run(() =>
+        runWithTenant(TENANT_A, async () =>
+          (await notify(user('1'), new Ping({ n: 1 }))).reports.map((report) => report.id),
+        ),
+      )
+      const signedIn = testClient(app)
+        .withCookie(cookie, SESSION)
+        .withHeaders({ 'x-user': '1', 'x-tenant': TENANT_A })
+      const crossSite = signedIn.withHeaders({ origin: 'https://evil.example' })
+      for (const base of ['/bell/notifications', '/api/notifications']) {
+        ;(await crossSite.postJson(`${base}/read-all`, {})).assertProblem(419, CSRF_ERROR_CODE)
+        ;(await crossSite.postJson(`${base}/${id ?? ''}/read`, {})).assertProblem(
+          419,
+          CSRF_ERROR_CODE,
+        )
+        ;(await crossSite.deleteJson(`${base}/${id ?? ''}`)).assertProblem(419, CSRF_ERROR_CODE)
+        // Reads are safe methods: no token needed.
+        ;(await signedIn.getJson(`${base}/count`)).assertStatus(200)
+      }
+      // Inside the api group csrf is listed twice (group + route); a valid token still passes.
+      const token = csrfToken(app.make(SecurityToken).csrf.key, SESSION)
+      ;(
+        await signedIn
+          .withHeaders({ 'x-xsrf-token': token })
+          .postJson(`/api/notifications/${id ?? ''}/read`, {})
+      ).assertStatus(200)
+      ;(
+        await signedIn
+          .withHeaders({ 'x-xsrf-token': token })
+          .postJson(`/bell/notifications/${id ?? ''}/unread`, {})
+      ).assertStatus(200)
+      ;(await crossSite.getJson('/api/notifications')).assertStatus(200)
+      // Throttled in both mounts, and each request counts once against `api` even where the
+      // group lists `throttle:api` a second time.
+      const used = async (path: string): Promise<number> => {
+        const response = await signedIn.getJson(path)
+        response.assertStatus(200)
+        return (
+          Number(response.headers.get('x-ratelimit-limit')) -
+          Number(response.headers.get('x-ratelimit-remaining'))
+        )
+      }
+      const first = await used('/api/notifications/count')
+      expect(await used('/api/notifications/count')).toBe(first + 1)
+      expect(await used('/bell/notifications/count')).toBe(first + 2)
+    } finally {
+      await app.shutdown()
+    }
+  })
+
+  test('script payloads: text comes back as JSON text, script links are refused at send', async () => {
+    const root = appFolder()
+    const env = { DB_CONNECTION: 'sqlite', DB_DATABASE: 'database/database.sqlite' }
+    await migrate(root, env)
+    const app = application(root, env)
+    await app.boot()
+    try {
+      await app.run(() =>
+        runWithTenant(TENANT_A, async () => {
+          await notify(user('1'), Linked.with({ link: '/invoices/1' }))
+          for (const link of ['javascript:alert(1)', 'data:text/html,<script>alert(1)</script>'])
+            await expect(notify(user('1'), Linked.with({ link }))).rejects.toMatchObject({
+              code: 'notification_delivery_failed',
+            })
+        }),
+      )
+      const response = await testClient(app)
+        .withoutCsrf()
+        .withHeaders({ 'x-user': '1', 'x-tenant': TENANT_A })
+        .getJson('/api/notifications')
+      response.assertStatus(200)
+      expect(response.headers.get('content-type')).toMatch(/^application\/json/)
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff')
+      expect(response.path('data')).toMatchObject([
+        {
+          data: {
+            title: '<script>alert(1)</script><img src=x onerror=alert(1)>',
+            url: '/invoices/1',
+          },
+        },
+      ])
+      expect(JSON.stringify(response.json)).not.toContain('javascript:')
+    } finally {
+      await app.shutdown()
+    }
+  })
 })
 
 describe('the bell owner', () => {

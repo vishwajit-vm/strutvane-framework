@@ -128,6 +128,14 @@ export class Connection {
    * `transaction()` rejects with the first failure (an `AggregateError` for several). The data
    * stays committed: a failing callback can't undo it, so make callbacks retry-safe.
    *
+   * **Where a callback runs:** in the async context it was *queued* in (its tenant, request
+   * context and locale: everything carried by AsyncLocalStorage), minus the finished transaction.
+   * Without this it would inherit the context of whoever called `transaction()`: work queued
+   * inside `runWithTenant(b, …)` within a transaction started as another tenant (or as none)
+   * would run as that other tenant after the commit. The snapshot is taken here, at queue time;
+   * only this connection's transaction is left, so the callback's statements run on their own
+   * (a `session()` pin around the transaction still applies, as before).
+   *
    * @example
    * await db.transaction(async () => {
    *   await order.save()
@@ -141,7 +149,10 @@ export class Connection {
       throw new Error(
         'This transaction has already finished, so afterCommit() has nothing to wait for. Call it inside transaction(…) before the callback returns.',
       )
-    state.afterCommit.push(callback)
+    // The queue-time context (see above); the ended transaction is left so statements don't
+    // join it ("already finished") but run after the commit like any other statement.
+    const resume = AsyncLocalStorage.snapshot()
+    state.afterCommit.push(() => resume(() => this.#transactions.exit(callback)))
   }
 
   /**
