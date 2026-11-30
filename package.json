@@ -1,6 +1,6 @@
 {
   "name": "@strutvane/framework",
-  "version": "0.2.0-next.2",
+  "version": "0.2.0-next.3",
   "description": "The Strutvane backend and database core: model DSL, migrations, data access with tenant isolation, an automatic CRUD API with OpenAPI, storage and uploads, and testing helpers, plus the kernel (core), shared contracts, the CLI (console) and the installer/generator SDK (devkit).",
   "keywords": [
     "strutvane",
@@ -74,6 +74,10 @@
     "./facades": {
       "types": "./dist/facades/index.d.mts",
       "default": "./dist/facades/index.mjs"
+    },
+    "./log": {
+      "types": "./dist/log.d.mts",
+      "default": "./dist/log.mjs"
     },
     "./package.json": "./package.json"
   },

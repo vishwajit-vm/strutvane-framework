@@ -10,6 +10,7 @@
  */
 import { ForbiddenError } from '../core/errors/errors.ts'
 import type { AuthUser } from '../foundation/registry.ts'
+import type { Constraint } from '../http/app/resource-model.ts'
 
 /**
  * What a policy method may return: allowed or not, now or later.
@@ -26,7 +27,7 @@ export type PolicyResult = boolean | Promise<boolean>
  * @example
  * const ability: Ability = 'update'
  */
-export type Ability = 'viewAny' | 'view' | 'create' | 'update' | 'delete'
+export type Ability = 'viewAny' | 'view' | 'create' | 'update' | 'delete' | 'restore'
 
 /**
  * A policy for one model. Every method is optional, and an absent one means "deny".
@@ -44,6 +45,160 @@ export interface Policy<TModel> {
   create?(user: AuthUser | null): PolicyResult
   update?(user: AuthUser | null, model: TModel): PolicyResult
   delete?(user: AuthUser | null, model: TModel): PolicyResult
+  /** Bring a soft-deleted record back (`POST /posts/{post}/restore`). */
+  restore?(user: AuthUser | null, model: TModel): PolicyResult
+  /**
+   * The rows `view` allows, as conditions a list query can run in the database: `true` (every
+   * row), `false` (none) or constraints (ANDed; `anyOf` ORs). `ResourceController.index` ANDs it
+   * into every page, so a list never shows a row `view` would refuse. Required (checked at boot)
+   * whenever `view` looks at the record (`view(user, post)`); it must say exactly what `view` says.
+   */
+  viewScope?(user: AuthUser | null): ViewScope | Promise<ViewScope>
+  /**
+   * The fields this user may read (field-level read rules); `undefined` means every field the
+   * model returns. Applied to lists, single records and included relations alike.
+   */
+  readableFields?(
+    user: AuthUser | null,
+  ): readonly string[] | undefined | Promise<readonly string[] | undefined>
+}
+
+/**
+ * What {@link Policy.viewScope} answers: every row, no row, or the conditions a row must meet.
+ *
+ * @example
+ * const mine: ViewScope = [{ column: 'owner_id', equals: 7 }]
+ */
+export type ViewScope = boolean | readonly Constraint[]
+
+/**
+ * The list scope a policy grants `user`: `'all'`, `'none'` or the constraints to AND into the
+ * query. `before()` decides first; then `viewScope()`; a `view` that ignores the record (`view(user)`)
+ * is asked once; no `view` at all means no rows. A `view` that reads the record without a
+ * `viewScope` can't be turned into a query, so this throws (and boot refuses such a resource):
+ * failing closed is the only answer that never lists a row `view` would refuse.
+ *
+ * Why a probe record: `view.length` can't see a rest parameter (`view(user, ...rest)`), so the
+ * record-less call gets an object that throws on any read. A `view` that touches it reads the
+ * record after all, and is refused the same way.
+ *
+ * @example
+ * await listScope(new PostPolicy(), user) // [{ anyOf: [...] }]
+ */
+export async function listScope<TModel>(
+  policy: Policy<TModel>,
+  user: AuthUser | null,
+): Promise<'all' | 'none' | readonly Constraint[]> {
+  const early = policy.before?.(user, 'view')
+  if (early !== undefined) return early === true ? 'all' : 'none'
+  if (typeof policy.viewScope === 'function') {
+    const scope: unknown = await policy.viewScope(user)
+    if (scope === true) return 'all'
+    if (scope === false) return 'none'
+    if (Array.isArray(scope) && scope.every(isConstraint)) return scope
+    throw new TypeError(
+      `${policy.constructor.name}.viewScope() must return true, false or a list of constraints ({ column, equals } or { anyOf: [...] }).`,
+    )
+  }
+  if (typeof policy.view !== 'function') return 'none'
+  if (viewReadsRecord(policy)) throw new TypeError(unscopedViewMessage(policy.constructor.name))
+  let allowed: boolean
+  try {
+    allowed = await allows(policy, 'view', user, recordProbe<TModel>())
+  } catch (error) {
+    if (error instanceof RecordRead)
+      throw new TypeError(unscopedViewMessage(policy.constructor.name), { cause: error })
+    throw error
+  }
+  return allowed ? 'all' : 'none'
+}
+
+/**
+ * The fields `user` may read under `policy` (field-level read rules): `undefined` means every
+ * field. `before()` returning `true` (an admin) reads everything; otherwise `readableFields()`
+ * decides, and a policy without it restricts nothing.
+ *
+ * @example
+ * await readableFieldsFor(new CustomerPolicy(), member) // ['id', 'name', 'status']
+ */
+export async function readableFieldsFor<TModel>(
+  policy: Policy<TModel>,
+  user: AuthUser | null,
+): Promise<readonly string[] | undefined> {
+  if (policy.before?.(user, 'view') === true) return undefined
+  if (typeof policy.readableFields !== 'function') return undefined
+  const fields: unknown = await policy.readableFields(user)
+  if (fields === undefined) return undefined
+  if (Array.isArray(fields) && fields.every((field) => typeof field === 'string')) return fields
+  throw new TypeError(
+    `${policy.constructor.name}.readableFields() must return a list of field names, or undefined for every field.`,
+  )
+}
+
+/**
+ * `true` when the policy's `view` takes the record (`view(user, post)`) but has no `viewScope`:
+ * a list can't be filtered by it, so a resource controller must not serve it.
+ *
+ * @example
+ * needsViewScope(new PostPolicy()) // false once PostPolicy defines viewScope()
+ */
+export function needsViewScope(policy: Policy<unknown>): boolean {
+  return (
+    typeof policy.view === 'function' &&
+    viewReadsRecord(policy) &&
+    typeof policy.viewScope !== 'function'
+  )
+}
+
+/**
+ * The message (and boot hint) for a `view` that reads the record without a `viewScope`.
+ *
+ * @example
+ * unscopedViewMessage('PostPolicy') // 'PostPolicy.view() looks at the record, …'
+ */
+export function unscopedViewMessage(name: string): string {
+  return `${name}.view() looks at the record, but the policy has no viewScope(), so a list can't be limited to the rows view() allows. Add viewScope(user) returning the same rule as constraints (for example [{ column: 'owner_id', equals: Number(user.id) }]), or true / false.`
+}
+
+function viewReadsRecord(policy: Policy<unknown>): boolean {
+  return typeof policy.view === 'function' && policy.view.length >= 2
+}
+
+/** Thrown by {@link recordProbe} when a record-less `view` reads the record anyway. */
+class RecordRead extends Error {
+  constructor(key: string | symbol) {
+    super(`view() read ${String(key)} from the record`)
+    this.name = 'RecordRead'
+  }
+}
+
+/** A stand-in record that refuses every read, so a record-less `view` can't depend on a row. */
+function recordProbe<TModel>(): TModel {
+  const refuse = (_target: object, key: string | symbol): never => {
+    throw new RecordRead(key)
+  }
+  return new Proxy(Object.create(null) as object, {
+    get: refuse,
+    has: refuse,
+    ownKeys: () => {
+      throw new RecordRead('ownKeys')
+    },
+    getOwnPropertyDescriptor: refuse,
+  }) as TModel
+}
+
+/** A well-formed constraint: `{ column, equals }` or `{ anyOf: [...] }` (nested the same way). */
+function isConstraint(value: unknown): value is Constraint {
+  if (typeof value !== 'object' || value === null) return false
+  if ('anyOf' in value) return Array.isArray(value.anyOf) && value.anyOf.every(isConstraint)
+  if (!('column' in value) || !('equals' in value) || typeof value.column !== 'string') return false
+  const equals = value.equals
+  return (
+    equals === null ||
+    typeof equals === 'string' ||
+    typeof equals === 'number' ||
+    typeof equals === 'boolean'
+  )
 }
 
 /** Abilities that act on one record (the others act on the collection). */

@@ -3,7 +3,7 @@
  *
  * | Command | Does |
  * |---|---|
- * | `migrate [--pretend] [--step] [--seed] [--force] [--isolated]` | apply pending migrations, regenerate `.strutvane/`, check drift, optionally seed |
+ * | `migrate [--pretend] [--step] [--seed] [--force] [--isolated]` | apply pending migrations, regenerate `.strutvane/` and `routes/resources.gen.ts`, check drift; in development run new seeders once (`--seed`: all of them again) |
  * | `migrate:status` | ran (with batch), pending and drifted migrations |
  * | `migrate:rollback [--step=N] [--batch=N] [--pretend] [--force]` | undo the last batch (or N migrations) |
  * | `migrate:reset [--force]` | undo every migration |
@@ -16,6 +16,10 @@
  * network and a timeout), never imported into the CLI's own process. In production
  * (`APP_ENV=production`) every command that writes needs `--force` (Laravel's behaviour, #78).
  *
+ * Every command except `sync` takes `--database=<name>`: the same migrations (or seeders) on an
+ * extra connection declared in `config/database.ts` (its `DB_<NAME>_*` keys; CONSISTENCY #132),
+ * which keeps its own `migrations` table. Without it, the default `DB_*` connection.
+ *
  * The v1 (`defineModel`) commands still run for v1 projects: {@link isMigrationFirst} decides.
  *
  * @module
@@ -24,13 +28,32 @@ import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { CommandContextLike, ContributedCommand } from '../commands.ts'
 import { ValidationError } from '../core/index.ts'
-import { databaseSettings, describeDatabase, openDatabase } from '../database/config.ts'
+import {
+  type DatabaseSettings,
+  databaseSettings,
+  describeDatabase,
+  migrationSettings,
+  openDatabase,
+} from '../database/config.ts'
 import type { Connection } from '../database/db/connection.ts'
+import {
+  DEFAULT_CONNECTION,
+  forgetConnection,
+  isConnectionName,
+  useConnection,
+} from '../database/db/manager.ts'
 import { configureOrm } from '../database/orm/config.ts'
+import { runWithoutTenant } from '../database/orm/tenant-scope.ts'
 import { registerSchema } from '../database/schema/registry.ts'
-import { runSeeders, seederNameForFile } from '../database/seeding/run.ts'
+import { ensureSeederLedger, recordSeeders, seedersThatRan } from '../database/seeding/ledger.ts'
+import { runSeeders, seederNameForFile, seedPending } from '../database/seeding/run.ts'
 import type { SeederLike } from '../database/seeding/seeder.ts'
 import { assertTenantId } from '../database/types.ts'
+import {
+  declaredConnections,
+  namedConnectionSettings,
+  readConnectionsFromConfig,
+} from '../foundation/database-connections.ts'
 import { introspect, schemaDrift } from '../migrations/introspect.ts'
 import {
   fresh,
@@ -51,6 +74,12 @@ import { realRoot } from '../support/real-path.ts'
 import { firstAppEnv } from './app-env.ts'
 import { migrationLockTimeoutMs, migrationReplayTimeoutMs } from './migrations.ts'
 import { importDefault, loadDotEnv } from './project.ts'
+import {
+  apiPrefixOf,
+  generateResourceRoutes,
+  RESOURCE_ROUTES_FILE,
+  registeredLine,
+} from './resource-generation.ts'
 import { isSeeder, type Seeder } from './seeders.ts'
 
 /** Laravel's migration file names; their presence makes a project migration-first. */
@@ -192,16 +221,68 @@ async function withMigrationConnection<T>(
   work: (connection: Connection) => Promise<T>,
 ): Promise<T> {
   const env = commandEnv(ctx)
-  const settings = databaseSettings(env, root)
-  ctx.out.info(`Database: ${describeDatabase(settings)}`)
+  const { name, settings } = await commandDatabase(ctx, root)
+  ctx.out.info(`Database: ${describeDatabase(settings)}${name === undefined ? '' : ` (${name})`}`)
   const connection = await openDatabase(settings, {
     forMigrations: { lockTimeoutMs: migrationLockTimeoutMs(env) },
   })
+  // `--seed`: a seeded model that declares this connection finds it by name too.
+  if (name !== undefined) useConnection(connection, name)
   try {
     return await work(connection)
   } finally {
+    if (name !== undefined) forgetConnection(name)
     await connection.close()
   }
+}
+
+/**
+ * The connection a command works on: `--database=<name>` (an extra connection declared in
+ * `config/database.ts`, read exactly as the app reads it), or the default `DB_*` one, with the
+ * owner credentials (`DB_MIGRATION_*`, `DB_<NAME>_MIGRATION_*`) over the runtime ones when they
+ * are set: every command here changes or reads the schema, and the runtime role owns nothing.
+ */
+async function commandDatabase(
+  ctx: CommandContextLike,
+  root: string,
+): Promise<{ readonly name?: string; readonly settings: DatabaseSettings }> {
+  const found = await runtimeDatabase(ctx, root)
+  return { ...found, settings: migrationSettings(found.settings) }
+}
+
+/** The runtime settings of the connection `--database` names (the default one without it). */
+async function runtimeDatabase(
+  ctx: CommandContextLike,
+  root: string,
+): Promise<{ readonly name?: string; readonly settings: DatabaseSettings }> {
+  const env = commandEnv(ctx)
+  const environment = firstAppEnv(ctx.appEnv, env['APP_ENV']) ?? 'production'
+  const name = str(ctx.flags['database'])
+  if (name === undefined || name === DEFAULT_CONNECTION)
+    return { settings: databaseSettings(env, root, { environment }) }
+  if (!isConnectionName(name))
+    throw new ValidationError([
+      {
+        path: ['--database'],
+        code: 'invalid_connection_name',
+        message:
+          '--database must name a connection from config/database.ts (lowercase letters, digits and _).',
+      },
+    ])
+  const declared = declaredConnections(await readConnectionsFromConfig(root, env))
+  const declaration = declared.get(name)
+  if (declaration === undefined)
+    throw new ValidationError([
+      {
+        path: ['--database'],
+        code: 'unknown_connection',
+        message:
+          declared.size === 0
+            ? `config/database.ts declares no connection called ${name}. Add it under connections (e.g. ${name}: { driver: 'pgsql' }) and set its DB_${name.toUpperCase()}_* keys in .env.`
+            : `config/database.ts declares no connection called ${name}. Declared: ${[...declared.keys()].join(', ')}.`,
+      },
+    ])
+  return { name, settings: namedConnectionSettings(name, declaration, env, root, environment) }
 }
 
 function reporter(ctx: CommandContextLike): (event: MigrationEvent) => void {
@@ -239,8 +320,33 @@ async function afterChange(
 ): Promise<void> {
   for (const file of syncArtifacts(root, replay, (message) => ctx.out.warn(message)))
     ctx.out.info(`Updated ${file}`)
+  await announceResources(ctx, root, replay)
   const drift = schemaDrift(replay.state, await introspect(connection), connection.grammar.dialect)
   for (const line of drift) ctx.out.warn(`Schema drift: ${line}`)
+}
+
+/**
+ * Blueprint §2.4 step 4: regenerate `routes/resources.gen.ts` and announce each new resource
+ * with the DX contract's `registered: API … · UI … · menu "…"` line (FW-4).
+ */
+async function announceResources(
+  ctx: CommandContextLike,
+  root: string,
+  replay: Replay,
+): Promise<void> {
+  const generation = generateResourceRoutes(root, replay.state, readAppModels(root))
+  for (const warning of generation.warnings) ctx.out.warn(warning)
+  for (const file of generation.written) ctx.out.info(`Updated ${file}`)
+  if (generation.handEdited === true)
+    ctx.out.warn(
+      `${RESOURCE_ROUTES_FILE} was changed by hand, so migrate left it as it is and registered no new resources. Move your changes to routes/api.ts (or a controller of your own), delete ${RESOURCE_ROUTES_FILE} and run node strut migrate again.`,
+    )
+  if (generation.manualLink !== undefined)
+    ctx.out.warn(
+      `routes/api.ts was left as it is (it has no single \`export default defineRoutes([\`). Add the generated CRUD routes yourself:\n  ${generation.manualLink.join('\n  ')}`,
+    )
+  const prefix = apiPrefixOf(root)
+  for (const resource of generation.added) ctx.out.success(registeredLine(resource, prefix))
 }
 
 async function seedWith(
@@ -255,6 +361,40 @@ async function seedWith(
   },
 ): Promise<string[]> {
   await prepareOrm(root, replay)
+  const { names, byName } = await loadSeeders(root)
+  const wanted = options.className ?? 'DatabaseSeeder'
+  const root_ = byName.get(wanted)
+  if (root_ === undefined)
+    throw new ValidationError([
+      {
+        path: options.className === undefined ? [] : ['--class'],
+        code: 'seeder_not_found',
+        message:
+          options.className === undefined
+            ? `${SEEDERS_DIR}/database.seeder.ts was not found. Create it, or run node strut db:seed --class=PostSeeder.`
+            : `No seeder named ${wanted} in ${SEEDERS_DIR}. Seeders there: ${[...byName.keys()].join(', ') || 'none'}.`,
+      },
+    ])
+  // Seeding on purpose is remembered too, so `migrate` won't run the same seeders again. A
+  // per-tenant run (--tenant) is not: the ledger is about the database, not one tenant.
+  if (options.tenantId === undefined) await ensureSeederLedger(connection)
+  const ran = await runSeeders(root_, {
+    connection,
+    env: options.appEnv,
+    names,
+    ...(options.tenantId !== undefined
+      ? { tenantId: options.tenantId }
+      : { record: (done: readonly string[]) => recordSeeders(connection, done, new Date()) }),
+  })
+  for (const name of ran) ctx.out.success(`Seeded ${name}`)
+  return ran
+}
+
+/** Every `database/seeders/*.seeder.ts`, by name and by identity (anonymous ones named by file). */
+async function loadSeeders(root: string): Promise<{
+  readonly names: Map<SeederLike, string>
+  readonly byName: Map<string, Seeder>
+}> {
   const dir = join(root, SEEDERS_DIR)
   const files = existsSync(dir)
     ? readdirSync(dir)
@@ -273,27 +413,41 @@ async function seedWith(
     names.set(seeder, name)
     byName.set(name, seeder)
   }
-  const wanted = options.className ?? 'DatabaseSeeder'
-  const root_ = byName.get(wanted)
-  if (root_ === undefined)
-    throw new ValidationError([
-      {
-        path: options.className === undefined ? [] : ['--class'],
-        code: 'seeder_not_found',
-        message:
-          options.className === undefined
-            ? `${SEEDERS_DIR}/database.seeder.ts was not found. Create it, or run node strut db:seed --class=PostSeeder.`
-            : `No seeder named ${wanted} in ${SEEDERS_DIR}. Seeders there: ${[...byName.keys()].join(', ') || 'none'}.`,
-      },
-    ])
-  const ran = await runSeeders(root_, {
-    connection,
-    env: options.appEnv,
-    names,
-    ...(options.tenantId !== undefined ? { tenantId: options.tenantId } : {}),
-  })
-  for (const name of ran) ctx.out.success(`Seeded ${name}`)
-  return ran
+  return { names, byName }
+}
+
+/**
+ * Blueprint §2.4 step 3, in development (`APP_ENV=local`): run the seeders `DatabaseSeeder`
+ * calls that haven't run in this database yet and aren't empty, once each, and remember them in
+ * the `seeders` table (acceptance FW-7: a new table had no rows after migrate). Each runs in its
+ * own transaction; one that fails is rolled back, reported with the command to retry, and tried
+ * again by the next migrate. The migrations themselves are already applied either way.
+ */
+async function seedNewInDevelopment(
+  ctx: CommandContextLike,
+  root: string,
+  connection: Connection,
+  replay: Replay,
+  appEnv: string | undefined,
+): Promise<string[]> {
+  if (appEnv !== 'local' || !existsSync(join(root, SEEDERS_DIR, 'database.seeder.ts'))) return []
+  await prepareOrm(root, replay)
+  const { names, byName } = await loadSeeders(root)
+  const database = byName.get('DatabaseSeeder')
+  if (database === undefined) return []
+  await ensureSeederLedger(connection)
+  const result = await seedPending(
+    database,
+    { connection, env: appEnv, names },
+    await seedersThatRan(connection),
+    (done) => recordSeeders(connection, done, new Date()),
+  )
+  for (const name of result.ran) ctx.out.success(`Seeded ${name} (new; it won't run again)`)
+  for (const { name, error } of result.failed)
+    ctx.out.warn(
+      `${name} failed and was rolled back: ${error instanceof Error ? error.message : String(error)} Fix it (often its factory), then run node strut migrate again or node strut db:seed --class ${name}.`,
+    )
+  return [...result.ran]
 }
 
 /** `migrate` for migration-first projects. */
@@ -325,7 +479,9 @@ export async function migrateV2(
     if (result.ran.length === 0) ctx.out.success('Nothing to migrate.')
     await afterChange(ctx, root, connection, replay)
     const seeded =
-      ctx.flags['seed'] === true ? await seedWith(ctx, root, connection, replay, { appEnv }) : []
+      ctx.flags['seed'] === true
+        ? await seedWith(ctx, root, connection, replay, { appEnv })
+        : await seedNewInDevelopment(ctx, root, connection, replay, appEnv)
     return { data: { ...result, seeded } }
   })
 }
@@ -413,8 +569,10 @@ export async function seedV2(
   requireForce(ctx, appEnv, 'db:seed')
   const className = str(ctx.flags['class'])
   const replay = await replayProject(root, replayTimeout(ctx))
-  const settings = databaseSettings(commandEnv(ctx), root)
+  const { name, settings } = await commandDatabase(ctx, root)
   const connection = await openDatabase(settings)
+  // A seeded model that declares this connection (`connection: 'reports'`) finds it by name too.
+  if (name !== undefined) useConnection(connection, name)
   try {
     const ran = await seedWith(ctx, root, connection, replay, {
       appEnv,
@@ -423,6 +581,7 @@ export async function seedV2(
     })
     return { data: { ran } }
   } finally {
+    if (name !== undefined) forgetConnection(name)
     await connection.close()
   }
 }
@@ -439,6 +598,11 @@ const isolatedFlag = {
   type: 'boolean',
   description: "Don't wait when another migrate holds the lock: report it and do nothing",
 } as const
+const databaseFlag = {
+  type: 'string',
+  description:
+    'Use this connection from config/database.ts (its DB_<NAME>_* keys) instead of the default DB_* one',
+} as const
 const replayTimeoutFlag = {
   type: 'string',
   description:
@@ -447,6 +611,7 @@ const replayTimeoutFlag = {
 
 /** The flags of `migrate:status` for migration-first projects. */
 export const STATUS_V2_FLAGS: NonNullable<ContributedCommand['flags']> = {
+  database: databaseFlag,
   'replay-timeout': replayTimeoutFlag,
 }
 
@@ -463,6 +628,7 @@ export const MIGRATE_V2_FLAGS: NonNullable<ContributedCommand['flags']> = {
   seed: seedFlag,
   force: forceFlag,
   isolated: isolatedFlag,
+  database: databaseFlag,
   'replay-timeout': replayTimeoutFlag,
 }
 
@@ -471,6 +637,7 @@ export const SEED_V2_FLAGS: NonNullable<ContributedCommand['flags']> = {
   class: { type: 'string', description: 'Run one seeder, e.g. PostSeeder' },
   tenant: { type: 'string', description: 'Seed inside this tenant (a UUID)' },
   force: forceFlag,
+  database: databaseFlag,
   'replay-timeout': replayTimeoutFlag,
 }
 
@@ -486,6 +653,7 @@ function maintenanceCommand(
     flags: {
       force: forceFlag,
       isolated: isolatedFlag,
+      database: databaseFlag,
       'replay-timeout': replayTimeoutFlag,
       ...flags,
     },
@@ -545,6 +713,9 @@ export function dispatchByProject(
   return {
     ...v1,
     flags: { ...v1.flags, ...flags },
-    run: (ctx) => (isMigrationFirst(ctx.requireProject().root) ? v2(ctx) : v1.run(ctx)),
+    run: (ctx) =>
+      isMigrationFirst(ctx.requireProject().root)
+        ? runWithoutTenant(`node strut ${v1.name}`, () => v2(ctx))
+        : v1.run(ctx),
   }
 }

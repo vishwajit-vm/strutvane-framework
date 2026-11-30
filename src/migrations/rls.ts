@@ -16,6 +16,8 @@
  * @module
  */
 
+import type { Connection } from '../database/db/connection.ts'
+import { type SqlPart, trustedSql } from '../database/sql/fragment.ts'
 import { ident } from '../database/sql.ts'
 import type { Database } from '../database/types.ts'
 
@@ -51,26 +53,30 @@ export function disableTenantRls(table: string): string[] {
 }
 
 /**
- * A deparsed expression reduced to its tokens: lower case, no whitespace, parentheses or `::text`
- * casts, so `pg_get_expr` output compares equal across Postgres versions' formatting.
+ * A deparsed expression reduced to its tokens: lower case, no whitespace, parentheses, identifier
+ * quotes or `::text` casts, so `pg_get_expr` output compares equal across Postgres versions'
+ * formatting.
  */
 function normaliseExpr(expr: string): string {
   return expr
     .toLowerCase()
     .replaceAll('::text', '')
-    .replace(/[\s()]/g, '')
+    .replace(/[\s()"]/g, '')
 }
 
-const TENANT_CHECK = normaliseExpr(`"tenant_id" = ${TENANT_EXPR}`.replaceAll('"', ''))
+/** The one policy expression {@link enableTenantRls} writes for `column`, normalised. */
+function tenantCheck(column: string): string {
+  return normaliseExpr(`${ident(column)} = ${TENANT_EXPR}`)
+}
 
 /**
  * Whether a restrictive policy's `USING` and `WITH CHECK` (joined by a newline) are both exactly
  * the tenant comparison. Matching the whole expression, not a substring, matters: a policy that
  * mentions the tenant setting but ORs anything else in (`… OR true`) isolates nothing.
  */
-function isTenantPolicy(expressions: string): boolean {
+function isTenantPolicy(expressions: string, expected: string): boolean {
   const [using = '', check = ''] = expressions.split('\n')
-  return normaliseExpr(using) === TENANT_CHECK && normaliseExpr(check) === TENANT_CHECK
+  return normaliseExpr(using) === expected && normaliseExpr(check) === expected
 }
 
 /** One problem found by {@link tenancyAudit}. */
@@ -89,16 +95,37 @@ export interface TenancyFinding {
 }
 
 /**
- * Audit the connected Postgres database (the basis of `node strut doctor`). Every way tenant isolation is
- * commonly lost is checked, because RLS is only as strong as its weakest path around it:
+ * What the audit needs: the engine's name and a query with bound `$n` parameters. A v1
+ * {@link Database} is one; {@link auditConnection} makes one from an ORM connection.
+ */
+export interface AuditDatabase {
+  readonly dialect: string
+  query: Database['query']
+}
+
+/** Options for {@link tenancyAudit}. */
+export interface TenancyAuditOptions {
+  /**
+   * The app's tenant column (`config/tenancy.ts` → `column`): `tenant_id` by default, `team_id`
+   * for team-based tenancy. Tables are tenant tables when they have this column.
+   */
+  readonly column?: string
+}
+
+/**
+ * Audit the connected Postgres database (the basis of `node strut security:check`). Every way
+ * tenant isolation is commonly lost is checked, because RLS is only as strong as its weakest
+ * path around it:
  *
- * - every table with a `tenant_id` column has RLS **enabled** and **forced**;
+ * - every table with the tenant column (`tenant_id`, or the configured one) has RLS **enabled**
+ *   and **forced**;
  * - it has a **restrictive** policy for all commands whose `USING` and `WITH CHECK` are both
- *   exactly `tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid`
+ *   exactly `<column> = NULLIF(current_setting('app.tenant_id', true), '')::uuid`
  *   (`tenant-policy-mismatch` otherwise: a restrictive policy on something else, or one that ORs
  *   anything into the comparison, isolates nothing);
- * - the current role does not **own** a tenant table (an owner can `ALTER TABLE … DISABLE ROW
- *   LEVEL SECURITY` or drop the policies) and is neither superuser nor `BYPASSRLS`;
+ * - the current role does not **own** a tenant table, nor is a member of its owner's role (an
+ *   owner can `ALTER TABLE … DISABLE ROW LEVEL SECURITY` or drop the policies), and is neither
+ *   superuser nor `BYPASSRLS`;
  * - no **view** over a tenant table runs with its owner's rights: views need
  *   `security_invoker = true`, and materialized views never apply RLS at all;
  * - no **`SECURITY DEFINER`** function sits in the schema: it runs as its owner, so a function
@@ -106,8 +133,13 @@ export interface TenancyFinding {
  *
  * Returns an empty list when everything is protected.
  */
-export async function tenancyAudit(db: Database): Promise<TenancyFinding[]> {
+export async function tenancyAudit(
+  db: AuditDatabase,
+  options: TenancyAuditOptions = {},
+): Promise<TenancyFinding[]> {
   if (db.dialect !== 'postgres') return []
+  const column = options.column ?? 'tenant_id'
+  const expected = tenantCheck(column)
   const rows = await db.query<{
     table_name: string
     enabled: boolean
@@ -124,12 +156,13 @@ export async function tenancyAudit(db: Database): Promise<TenancyFinding[]> {
                 FROM pg_catalog.pg_policy p
                WHERE p.polrelid = c.oid AND NOT p.polpermissive AND p.polcmd = '*'
             ) AS policies,
-            pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') AS owned
+            pg_catalog.pg_has_role(current_user, c.relowner, 'MEMBER') AS owned
        FROM pg_catalog.pg_class c
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-       JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped
+       JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = $1 AND NOT a.attisdropped
       WHERE c.relkind IN ('r', 'p') AND n.nspname = current_schema()
       ORDER BY 1`,
+    [column],
   )
   const [role] = await db.query<{ bypass: boolean }>(
     'SELECT (rolsuper OR rolbypassrls) AS bypass FROM pg_catalog.pg_roles WHERE rolname = current_user',
@@ -140,7 +173,7 @@ export async function tenancyAudit(db: Database): Promise<TenancyFinding[]> {
     if (!r.enabled) findings.push({ table: r.table_name, problem: 'rls-disabled' })
     if (!r.forced) findings.push({ table: r.table_name, problem: 'rls-not-forced' })
     if (!r.restrictive) findings.push({ table: r.table_name, problem: 'no-restrictive-policy' })
-    else if (!r.policies.some(isTenantPolicy))
+    else if (!r.policies.some((policy) => isTenantPolicy(policy, expected)))
       findings.push({ table: r.table_name, problem: 'tenant-policy-mismatch' })
     // A bypassing role is reported once below; ownership adds nothing to that finding.
     if (r.owned && !bypass) findings.push({ table: r.table_name, problem: 'role-owns-table' })
@@ -152,11 +185,12 @@ export async function tenancyAudit(db: Database): Promise<TenancyFinding[]> {
        JOIN pg_catalog.pg_rewrite r ON r.ev_class = v.oid
        JOIN pg_catalog.pg_depend d ON d.objid = r.oid AND d.classid = 'pg_catalog.pg_rewrite'::regclass
        JOIN pg_catalog.pg_class t ON t.oid = d.refobjid AND t.oid <> v.oid
-       JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped
+       JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attname = $1 AND NOT a.attisdropped
       WHERE v.relkind IN ('v', 'm') AND n.nspname = current_schema()
         AND (v.relkind = 'm'
              OR coalesce(array_to_string(v.reloptions, ','), '') !~* 'security_invoker=(true|on|1|yes)')
       ORDER BY 1`,
+    [column],
   )
   for (const v of views) findings.push({ table: v.view_name, problem: 'view-bypasses-rls' })
   const functions = await db.query<{ name: string }>(
@@ -168,4 +202,30 @@ export async function tenancyAudit(db: Database): Promise<TenancyFinding[]> {
   for (const f of functions) findings.push({ table: f.name, problem: 'security-definer-function' })
   if (bypass) findings.push({ table: '*', problem: 'role-bypasses-rls' })
   return findings
+}
+
+/**
+ * An ORM {@link Connection} as the {@link AuditDatabase} {@link tenancyAudit} reads, so
+ * `node strut security:check` can audit an application's connection. Every `$n` in the audit's
+ * own SQL becomes a bound value (the text is the framework's, never input).
+ *
+ * @example
+ * await tenancyAudit(auditConnection(connection), { column: 'team_id' })
+ */
+export function auditConnection(connection: Connection): AuditDatabase {
+  return {
+    dialect: connection.grammar.dialect,
+    async query<R>(text: string, params: readonly unknown[] = []): Promise<R[]> {
+      const parts: SqlPart[] = []
+      let last = 0
+      for (const match of text.matchAll(/\$(\d+)/g)) {
+        parts.push({ kind: 'text', text: text.slice(last, match.index) })
+        parts.push({ kind: 'value', value: params[Number(match[1]) - 1] })
+        last = match.index + match[0].length
+      }
+      parts.push({ kind: 'text', text: text.slice(last) })
+      const result = await connection.run(trustedSql(parts))
+      return result.rows as R[]
+    },
+  }
 }

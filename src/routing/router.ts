@@ -82,6 +82,8 @@ export interface CompiledRoute {
   readonly resourceAction?: string
   /** `true` for a `Route.fallback()`. */
   readonly fallback?: boolean
+  /** Route model binding includes soft-deleted rows (`.withTrashed()`). */
+  readonly withTrashed?: boolean
 }
 
 /**
@@ -100,6 +102,11 @@ export interface RoutingFiles {
     readonly entries: readonly RouteEntry[]
     readonly prefix: string
     readonly group: string | undefined
+    /**
+     * Middleware for routes in no group (the application passes `['csrf']`, so a package's
+     * groupless POST is still checked). Ignored when `group` is set: the group decides.
+     */
+    readonly ungrouped?: readonly string[]
   }[]
 }
 
@@ -171,7 +178,7 @@ export function compileRoutes(files: RoutingFiles): RouteTable {
       scope: {
         prefix: extra.prefix,
         namePrefix: '',
-        middleware: extra.group === undefined ? [] : [extra.group],
+        middleware: extra.group === undefined ? [...(extra.ungrouped ?? [])] : [extra.group],
         excluded: [],
       },
       excludes: [FRAMEWORK_PREFIX],
@@ -228,6 +235,7 @@ function flatten(
             ...scope.excluded,
             ...entry.excludedMiddleware.map((alias) => ({ alias, source: 'route' as const })),
           ],
+          ...(entry.bindsTrashed ? { withTrashed: true } : {}),
         }),
       )
     } else if (entry instanceof RouteGroup) {

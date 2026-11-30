@@ -48,6 +48,8 @@ export { MigrationError, type MigrationErrorCode } from './migration-error.ts'
 
 /** The bookkeeping table (Laravel's name, decision #36). */
 export const MIGRATIONS_TABLE = 'migrations'
+/** The table that remembers which seeders ran (`database/seeding/ledger.ts`). */
+export const SEEDERS_TABLE = 'seeders'
 
 /** How long a migrator waits for another one to finish, by default (ms). */
 export const DEFAULT_LOCK_TIMEOUT_MS = 10_000
@@ -462,13 +464,17 @@ function nullableNumber(value: unknown): number | null {
 /** The bookkeeping table can't also be an app table: its rows would be mixed with the app's. */
 function assertNoReservedTable(replay: Replay): void {
   for (const step of replay.migrations) {
-    if (findTable(step.after, MIGRATIONS_TABLE) !== undefined)
-      throw new MigrationError(
-        'reserved_table',
-        `${step.name} creates a table called "${MIGRATIONS_TABLE}", the name Strutvane uses to remember which migrations ran.`,
-        'Rename the table in that migration (for example "data_migrations").',
-        { migration: step.name },
-      )
+    for (const [table, purpose, example] of [
+      [MIGRATIONS_TABLE, 'which migrations ran', 'data_migrations'],
+      [SEEDERS_TABLE, 'which seeders ran', 'seed_batches'],
+    ] as const)
+      if (findTable(step.after, table) !== undefined)
+        throw new MigrationError(
+          'reserved_table',
+          `${step.name} creates a table called "${table}", the name Strutvane uses to remember ${purpose}.`,
+          `Rename the table in that migration (for example "${example}").`,
+          { migration: step.name },
+        )
   }
 }
 

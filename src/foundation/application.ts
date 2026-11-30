@@ -25,6 +25,7 @@
  * @module
  */
 
+import type { Policy } from '../auth/gate.ts'
 import { PolicyRegistry, PolicyRegistryToken } from '../auth/policies.ts'
 import { CacheManagerToken } from '../cache/contract.ts'
 import { CacheDriverRegistry, CacheDriverRegistryToken } from '../cache/drivers.ts'
@@ -37,6 +38,7 @@ import {
   type HttpResponseHookPayload,
 } from '../contracts/http-hooks.ts'
 import type { Logger } from '../contracts/logger.ts'
+import { MANIFEST_PATH } from '../contracts/manifest.ts'
 import {
   type AppState,
   type Application as CoreApplication,
@@ -61,10 +63,11 @@ import {
   MessagesToken,
 } from '../core/tokens.ts'
 import type { Connection } from '../database/db/connection.ts'
-import { runWithConnection } from '../database/db/manager.ts'
+import { runWithConnections } from '../database/db/manager.ts'
 import { OrmUsageError } from '../database/orm/errors.ts'
 import { type ModelEventDispatcher, runWithModelEvents } from '../database/orm/events.ts'
-import { runWithTenant } from '../database/orm/tenancy.ts'
+import { leaveTenantFreeScope, runWithTenant } from '../database/orm/tenancy.ts'
+import { runWithoutTenant } from '../database/orm/tenant-scope.ts'
 import { ExceptionHandler, ExceptionsConfig } from '../exceptions/handler.ts'
 import { ExceptionHandlerToken } from '../exceptions/report.ts'
 import { type HttpContext as Ctx, HttpContext, runWithHttpContext } from '../http/app/context.ts'
@@ -81,6 +84,12 @@ import {
   timeoutStage,
   trustedHostStage,
 } from '../http/app/kernel.ts'
+import {
+  apiVersionOf,
+  buildAppManifest,
+  type ManifestResource,
+  readAppMetadata,
+} from '../http/app/manifest.ts'
 import { MemoryCacheStore } from '../http/app/memory-cache.ts'
 import {
   buildMiddleware,
@@ -91,14 +100,19 @@ import {
 } from '../http/app/middleware.ts'
 import { CORE_ALIASES } from '../http/app/protections.ts'
 import type { RequestState } from '../http/app/request-state.ts'
-import { ResourceController } from '../http/app/resource-controller.ts'
-import { isInternalResource } from '../http/app/resource-model.ts'
+import { checkResourceAccess, ResourceController } from '../http/app/resource-controller.ts'
+import {
+  isInternalResource,
+  type ResourceModel,
+  type ResourceRecord,
+} from '../http/app/resource-model.ts'
 import {
   type ResolvedRouteMiddleware,
   resolveRouteMiddleware,
 } from '../http/app/route-middleware.ts'
 import { type RouteSecurityProfile, securityProfile } from '../http/app/security-profile.ts'
 import { RateLimitStoreToken, resolveLimiter } from '../http/app/throttle.ts'
+import { type WebUiAnswer, type WebUiOptions, webUiResponder } from '../http/app/web-ui.ts'
 import { matchesPathPattern } from '../http/csrf.ts'
 import { IdempotencyStoreToken, MemoryIdempotencyStore } from '../http/idempotency.ts'
 import { forwardedClient } from '../http/proxy.ts'
@@ -109,6 +123,12 @@ import {
   SessionCookieToken,
   sessionCookieName,
 } from '../http/session-cookie.ts'
+import { UI_FALLTHROUGH_HEADER } from '../http/ui-paths.ts'
+import { appLoggingConfig, asLoggingBootError, createAppLogManager } from '../logging/app.ts'
+import { type LoggingConfigResult, resolveLoggingConfig } from '../logging/config.ts'
+import { runWithLogContext } from '../logging/context.ts'
+import type { LogManager } from '../logging/manager.ts'
+import { LogManagerToken } from '../logging/token.ts'
 import { checkMaintenance } from '../maintenance/maintenance.ts'
 import { applicationMessages, registerApplicationErrors } from '../messages.ts'
 import {
@@ -127,8 +147,10 @@ import {
   fallbackFor,
   matchRoute,
 } from '../routing/router.ts'
+import type { ControllerClass } from '../routing/types.ts'
 import { UrlGenerator, UrlGeneratorToken } from '../routing/url.ts'
 import { type AppFilesystemsConfig, storageFromConfig } from '../runtime/storage-config.ts'
+import type { AppMetadata } from '../schema/generate/metadata.ts'
 import { checkBootGuards } from '../security/boot-guards.ts'
 import { Encrypter, EncrypterToken } from '../security/encrypter.ts'
 import { HttpClient, HttpClientToken } from '../security/http.ts'
@@ -166,11 +188,14 @@ import {
 import { runInApplication } from './current.ts'
 import {
   bindDatabase,
+  bindDatabaseManager,
   configureTenancy,
   DatabaseConnectionToken,
   databaseEnv,
   loadSchemaSnapshot,
 } from './database.ts'
+import { DatabaseManagerToken } from './database-connections.ts'
+import { defaultDatabaseSettings } from './database-safety.ts'
 import { type EnvSource, loadEnvSource } from './env.ts'
 import { buildUnchecked } from './inject.ts'
 import { ListenerRegistry } from './listeners.ts'
@@ -188,7 +213,11 @@ import { type AnyProvider, isProviderClass, type ServiceProvider } from './provi
  */
 export interface BindableModel {
   readonly name: string
-  resolveRouteBinding(value: string, field?: string): Promise<object | null>
+  resolveRouteBinding(
+    value: string,
+    field?: string,
+    options?: { readonly withTrashed?: boolean },
+  ): Promise<object | null>
 }
 
 /**
@@ -357,6 +386,8 @@ interface BootedState {
   readonly stages: readonly KernelStage[]
   readonly logger: Logger
   readonly apiPrefix: string
+  /** The web UI for unmatched `GET`/`HEAD` requests ({@link Application.serveUi}). */
+  readonly ui: ((request: Request) => Promise<WebUiAnswer>) | undefined
 }
 
 /** Per-request bookkeeping the kernel needs after the response is built. */
@@ -369,6 +400,8 @@ interface RequestRun {
 const KERNEL = 'strutvane.kernel'
 const KERNEL_CHECKS = 'strutvane.kernel.checks'
 const DEFAULT_HEALTH = '/up'
+/** How long shutdown waits for queued log records to be written (bounded: a hung disk never hangs the exit). */
+const LOG_SHUTDOWN_MS = 2_000
 
 /**
  * A Strutvane application. One per process normally; tests create as many as they like.
@@ -390,6 +423,8 @@ export class Application implements CoreApplication<object> {
     events: 'none',
   }
   readonly #blueprint: Blueprint
+  /** `#implicitBinding` answers, per controller class. */
+  readonly #implicitModels = new Map<unknown, BindableModel | undefined>()
   readonly #core: CoreApplication<object>
   readonly #middleware = new MiddlewareConfig()
   readonly #exceptions = new ExceptionsConfig()
@@ -404,6 +439,11 @@ export class Application implements CoreApplication<object> {
   #booting: Promise<void> | undefined
   #registering = false
   #forceDebug = false
+  #webUi: WebUiOptions | undefined
+  /** The resources the manifest describes, collected on the first manifest request. */
+  #manifestResources: Promise<ManifestResource[]> | undefined
+  /** `.strutvane/resources.json`, read on the first manifest request. */
+  #appMetadata: { readonly value: AppMetadata | undefined } | undefined
   /** The ORM's tenant column once boot read the tenancy switch; `undefined` = single-tenant. */
   #tenantColumn: string | undefined
   /** The merged environment (process env, `.env`, the `env` option), read once at boot. */
@@ -445,6 +485,54 @@ export class Application implements CoreApplication<object> {
       this.#packageMessages.over(createMessages()),
     )
     this.#core.container.value(CacheDriverRegistryToken, new CacheDriverRegistry())
+    // Logging (ADR-0022): the log manager replaces core's stdout fallback as the app's Logger. It
+    // is built on first use (the kernel resolves it at boot, after config/logging.ts is loaded),
+    // a provider or a test may still rebind LoggerToken, and it is closed (drained, bounded) when
+    // the container is disposed: the very last step of shutdown, after every provider stopped,
+    // so their shutdown messages are written too.
+    this.#core.container
+      .singleton(LogManagerToken, () => this.#createLogManager(), {
+        dispose: async (manager) => {
+          await manager.close(LOG_SHUTDOWN_MS)
+        },
+      })
+      .singleton(LoggerToken, (resolver) => resolver.make(LogManagerToken))
+  }
+
+  /**
+   * The resolved `config/logging.ts` (channels with every `.env` default applied) and the `.env`
+   * problems found, without booting the app. The log commands (`log:tail`, `log:list`,
+   * `log:clear`) use it, so they work even when the app can't boot.
+   *
+   * @example
+   * app.loggingConfig().config.channels.daily // { driver: 'daily', dir: '/srv/blog/storage/logs', … }
+   */
+  loggingConfig(): LoggingConfigResult {
+    const config = this.#config ?? this.loadFreshConfig()
+    const env = this.#env ?? loadEnvSource(this.basePath, this.#blueprint.env)
+    const logging = config.has('logging') ? config.get('logging') : undefined
+    const appEnv = config.string('app.env', env['APP_ENV'] ?? 'production')
+    try {
+      return resolveLoggingConfig(appLoggingConfig(logging), {
+        env: { ...env, APP_ENV: appEnv },
+        root: this.basePath,
+      })
+    } catch (error) {
+      throw asLoggingBootError(error)
+    }
+  }
+
+  /** The app's log manager, from `config/logging.ts` and the app's environment. */
+  #createLogManager(): LogManager {
+    const env = this.#env ?? loadEnvSource(this.basePath, this.#blueprint.env)
+    const config = this.#config
+    const appEnv = config?.string('app.env', env['APP_ENV'] ?? 'production')
+    return createAppLogManager({
+      config: config?.has('logging') === true ? config.get('logging') : undefined,
+      env,
+      root: this.basePath,
+      ...(appEnv === undefined ? {} : { appEnv }),
+    })
   }
 
   /**
@@ -566,14 +654,26 @@ export class Application implements CoreApplication<object> {
     return this.#booted('app.showsDebugDetails').showDetails
   }
 
-  /** Every console command the app and its packages added. */
+  /**
+   * Every console command the app and its packages added. Each runs inside
+   * `runWithoutTenant('node strut <name>')`: a console command is an operator's tool with no
+   * tenant, so its hand-written SQL may name tenant tables (builder queries still need a tenant,
+   * `runWithTenant`, or `.unsafeWithoutTenancy(reason)`).
+   */
   get commands(): readonly AnyCommand[] {
-    return [...this.#commands.values()]
+    return [...this.#commands.values()].map(
+      (command): AnyCommand => ({
+        ...command,
+        run: (ctx) => runWithoutTenant(`node strut ${command.name}`, () => command.run(ctx)),
+      }),
+    )
   }
 
   /**
    * Add routes from a package's provider (call it in `register()`). They get their own prefix and
-   * middleware group.
+   * middleware group. Without a group they still get the `csrf` middleware (unsafe methods with
+   * the session cookie need a same-origin request or the token); a route that must take
+   * cross-site posts (a webhook) opts out with `.withoutMiddleware('csrf')`.
    *
    * @example
    * app.addRoutes(billingRoutes, { prefix: '/api/billing', group: 'api' })
@@ -618,8 +718,8 @@ export class Application implements CoreApplication<object> {
    */
   #scope<TResult>(work: () => TResult): TResult {
     return runInApplication(this, () =>
-      runWithConnection(
-        () => this.#connection(),
+      runWithConnections(
+        { default: () => this.#connection(), named: (name) => this.#namedConnection(name) },
         () => runWithModelEvents(this.#modelEvents, work),
       ),
     )
@@ -631,6 +731,16 @@ export class Application implements CoreApplication<object> {
     throw new OrmUsageError(
       'no_connection',
       "The database connection is bound when the app boots, so models can't query before that (for example in a provider's register()). Query from boot(), a request or a command; `await app.boot()` first in scripts and tests.",
+    )
+  }
+
+  /** An extra connection from `config/database.ts` (CONSISTENCY #132), checked on first use. */
+  #namedConnection(name: string): Connection {
+    if (this.container.has(DatabaseManagerToken))
+      return this.make(DatabaseManagerToken).connection(name)
+    throw new OrmUsageError(
+      'no_connection',
+      `The "${name}" database connection is bound when the app boots, so models can't query it before that. Query from boot(), a request or a command; \`await app.boot()\` first in scripts and tests.`,
     )
   }
 
@@ -680,6 +790,27 @@ export class Application implements CoreApplication<object> {
         'Call it before the first request or command (node strut does it for --force-debug).',
       )
     this.#forceDebug = true
+    return this
+  }
+
+  /**
+   * Serve a web UI next to the API, on the same port: for `GET`/`HEAD` requests that no route and
+   * no request hook answered, outside the API base path and the framework's own paths. Files come
+   * from a built folder (`node strut start` passes `dist/web`), or the request falls through to the
+   * Node adapter's fallback (`node strut dev` passes Vite). Routes always win; an unknown API path
+   * stays a problem+json 404. Call it before the app boots.
+   *
+   * @example
+   * app.serveUi({ files: join(app.basePath, 'dist', 'web') })
+   */
+  serveUi(options: WebUiOptions): this {
+    if (this.#booting !== undefined)
+      throw new BootError(
+        'ui_after_boot',
+        'serveUi() was called after the app started booting.',
+        'Call it before the first request (node strut start and node strut dev do this for you).',
+      )
+    this.#webUi = options
     return this
   }
 
@@ -806,9 +937,22 @@ export class Application implements CoreApplication<object> {
     // The data layer: the schema and tenancy for the ORM now, the connection on the first query.
     loadSchemaSnapshot(this.basePath)
     this.#tenantColumn = await configureTenancy(this.basePath, config)
-    bindDatabase(container, {
+    // Every connection checks its settings on first use and its runtime role when it opens
+    // (CONSISTENCY #132): production refuses, elsewhere the log says what production would refuse.
+    const databaseSafety = {
+      environment,
+      tenantColumn: () => this.#tenantColumn,
+      warn: (message: string) => logger.warn(message),
+    }
+    const defaultDatabase = (): EnvSource => databaseEnv(config, boot.env, environment)
+    bindDatabase(container, { basePath: this.basePath, env: defaultDatabase, ...databaseSafety })
+    bindDatabaseManager(container, {
       basePath: this.basePath,
-      env: () => databaseEnv(config, boot.env, environment),
+      env: () => boot.env,
+      connections: () =>
+        config.has('database.connections') ? config.get('database.connections') : undefined,
+      defaultSettings: () => defaultDatabaseSettings(defaultDatabase(), this.basePath, environment),
+      ...databaseSafety,
     })
     const appUrl = config.string('app.url', 'http://localhost')
     const sessionCookie = container.has(SessionCookieToken)
@@ -880,6 +1024,7 @@ export class Application implements CoreApplication<object> {
       stages,
       logger,
       apiPrefix,
+      ui: this.#webUi === undefined ? undefined : webUiResponder(this.#webUi, apiPrefix),
     }
     warnUnmatchedCsrfExceptions(security, routes, logger)
     const routeUse = routeCacheUse(
@@ -948,7 +1093,7 @@ export class Application implements CoreApplication<object> {
       throw new BootError(
         'invalid_filesystems_config',
         'config/filesystems.ts must export an object such as { default, disks }.',
-        "Example: defineConfig((env) => ({ default: env.string('FILESYSTEM_DISK', 'local'), disks: { local: { driver: 'local', root: 'storage/app' } } }))",
+        "Example: defineConfig((env) => ({ default: env.string('FILESYSTEM_DISK', 'local'), disks: { local: { driver: 'local', root: 'storage/app/private' } } }))",
       )
     const settings = raw as AppFilesystemsConfig | undefined
     if (!container.has(StorageManagerToken)) {
@@ -994,16 +1139,30 @@ export class Application implements CoreApplication<object> {
 
   #compileRoutes(apiPrefix: string): ReturnType<typeof compileRoutes> {
     const { web, api, health } = this.#blueprint.routing
-    const extra: { entries: readonly RouteEntry[]; prefix: string; group: string | undefined }[] =
-      this.#extraRoutes.map((route) => ({
-        entries: routeEntries(route.source),
-        prefix: route.prefix,
-        group: route.group,
-      }))
-    extra.push({ entries: cspReportRoutes().entries, prefix: '', group: undefined })
+    // A route in no middleware group (a package's `addRoutes(routes)` without `group`, and the
+    // framework's own routes) still gets the CSRF check: a POST a package forgot to group must not
+    // be forgeable from another site. It opts out the usual way, `.withoutMiddleware('csrf')`,
+    // which `route:list --security` shows.
+    const ungrouped = ['csrf'] as const
+    const extra: {
+      entries: readonly RouteEntry[]
+      prefix: string
+      group: string | undefined
+      ungrouped: readonly string[]
+    }[] = this.#extraRoutes.map((route) => ({
+      entries: routeEntries(route.source),
+      prefix: route.prefix,
+      group: route.group,
+      ungrouped,
+    }))
+    extra.push({ entries: cspReportRoutes().entries, prefix: '', group: undefined, ungrouped })
     extra.push({
+      ungrouped,
       entries: defineRoutes([
         Route.get(health ?? DEFAULT_HEALTH, (ctx) => ctx.json({ status: 'ok' })),
+        // The UI's resource manifest (ADR-0014), at the origin's well-known path whatever the
+        // API base path is: the UI finds it before it knows anything else about the app.
+        Route.get(MANIFEST_PATH, (ctx) => this.#manifest(ctx)).name('strutvane.manifest'),
       ]).entries,
       prefix: '',
       group: undefined,
@@ -1094,21 +1253,25 @@ export class Application implements CoreApplication<object> {
       )
     const model = controller.resourceModel()
     const bindings = this.#blueprint.routing.bindings ?? {}
-    for (const parameter of route.parameters)
+    // The last parameter is the controller's own model (implicit binding); parents need a binding.
+    for (const parameter of route.parameters.slice(0, -1))
       if (bindings[parameter.name] === undefined)
         throw new BootError(
           'missing_binding',
           `${route.uri} needs the {${parameter.name}} parameter bound to a model.`,
           `Add it in bootstrap/app.ts: withRouting({ bindings: { ${parameter.name}: ${model.name} } }).`,
         )
-    if (controller.explicitPolicy() !== undefined) return
-    const policy = await this.make(PolicyRegistryToken).discover(model)
+    const policy =
+      controller.explicitPolicy() ??
+      (await this.make(PolicyRegistryToken).discover(model)) ??
+      controller.fallbackPolicy()
     if (policy === undefined)
       throw new BootError(
         'missing_policy',
         `${controllerClass.name} serves ${model.name} but no policy was found for it.`,
         `Create app/policies/${model.name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()}.policy.ts (node strut make:policy ${model.name}), or set \`protected readonly policy\` on the controller.`,
       )
+    checkResourceAccess(controllerClass.name, model, resource, policy)
   }
 
   /** Adapt a provider class or core provider object to the core lifecycle. */
@@ -1166,6 +1329,27 @@ export class Application implements CoreApplication<object> {
     const state = this.#requestState(request, info, booted)
     const ctx = new HttpContext({ request, state, sessionCookie: booted.sessionCookie })
     const run: RequestRun = { hookHeaders: undefined, route: undefined, terminables: [] }
+    // A fresh log scope per request: `Log.withContext()` adds to this request only (ADR-0022 §7).
+    // The request id is in the core context from the first stage on, so a record written before
+    // routing (a maintenance stage, a hook, the error report of an early failure) carries it; the
+    // router later adds the actor and the tenant.
+    const ids = { requestId: state.requestId, traceId: state.requestId }
+    // A request never inherits a console command's tenant-free scope (`node strut serve` starts
+    // the server inside one): a tenant-less request's raw SQL on tenant tables is refused.
+    return leaveTenantFreeScope(() =>
+      runWithLogContext({}, () =>
+        runWithContext(ids, () => this.#handleIn(ctx, request, info, run, booted)),
+      ),
+    )
+  }
+
+  #handleIn(
+    ctx: Ctx,
+    request: Request,
+    info: RequestInfo,
+    run: RequestRun,
+    booted: BootedState,
+  ): Promise<Response> {
     return this.#scope(() =>
       runWithHttpContext(ctx, async () => {
         let response: Response
@@ -1279,6 +1463,9 @@ export class Application implements CoreApplication<object> {
                 status: 405,
                 headers: { Allow: allowed.join(', ') },
               })
+            const ui = await booted.ui?.(ctx.request)
+            if (ui instanceof Response) return ui
+            if (ui === 'fallthrough') return this.#uiFallthrough(ctx, run, booted)
             throw new NotFoundError()
           }
           const routed = ctx.forRoute(
@@ -1292,6 +1479,94 @@ export class Application implements CoreApplication<object> {
           )
         }),
     )
+  }
+
+  /**
+   * `GET /.well-known/strutvane.json`: the resources this actor may use, built from the app's
+   * resource routes and `.strutvane/resources.json` (`http/app/manifest.ts`). Per actor, so never
+   * cached by a shared cache.
+   */
+  async #manifest(ctx: Ctx): Promise<Response> {
+    const booted = this.#booted('the manifest')
+    this.#manifestResources ??= this.#collectManifestResources(booted).catch((error: unknown) => {
+      this.#manifestResources = undefined
+      throw error
+    })
+    const resources = await this.#manifestResources
+    this.#appMetadata ??= { value: readAppMetadata(this.basePath) }
+    const clock = this.make(ClockToken)
+    const manifest = await buildAppManifest({
+      app: {
+        name: booted.config.string('app.name', 'Strutvane'),
+        apiVersion: apiVersionOf(booted.apiPrefix),
+      },
+      resources,
+      metadata: this.#appMetadata.value,
+      user: ctx.user,
+      now: () => new Date(clock.now()),
+    })
+    return ctx.json(manifest, 200, {
+      'cache-control': 'private, no-store',
+      vary: 'Cookie, Authorization',
+    })
+  }
+
+  /**
+   * Every resource a `ResourceController` serves under the API base path, with the actions that
+   * have a route and the policy in force (the controller's, else the registered or discovered
+   * one). Nested resources (`/posts/{post}/comments`) are left out: the manifest has no parent.
+   */
+  async #collectManifestResources(booted: BootedState): Promise<ManifestResource[]> {
+    const prefix = `${booted.apiPrefix.replace(/\/+$/, '')}/`
+    const found = new Map<
+      ControllerClass,
+      {
+        readonly controller: ResourceController<ResourceModel<ResourceRecord>>
+        readonly actions: Set<string>
+        path: string | undefined
+      }
+    >()
+    for (const route of booted.routes) {
+      const action = route.action
+      if (route.resourceAction === undefined || action.kind !== 'controller') continue
+      if (!route.uri.startsWith(prefix)) continue
+      let entry = found.get(action.controller)
+      if (entry === undefined) {
+        const controller: unknown = this.#scope(() =>
+          buildUnchecked(this.container, action.controller),
+        )
+        if (!(controller instanceof ResourceController)) continue
+        entry = { controller, actions: new Set(), path: undefined }
+        found.set(action.controller, entry)
+      }
+      entry.actions.add(route.resourceAction)
+      if (route.resourceAction === 'index' || route.resourceAction === 'store')
+        entry.path = route.uri.slice(prefix.length)
+    }
+    const registry = this.make(PolicyRegistryToken)
+    const resources: ManifestResource[] = []
+    for (const { controller, actions, path } of found.values()) {
+      if (path === undefined || path.includes('{') || path.includes('/')) continue
+      const metadata = controller.resourceMetadata()
+      if (isInternalResource(metadata)) continue
+      const policy =
+        (controller.explicitPolicy() as Policy<unknown> | undefined) ??
+        (await registry.discover(controller.resourceModel()))
+      resources.push({ path, actions, metadata, policy })
+    }
+    return resources
+  }
+
+  /**
+   * The app's own 404 problem, marked for the Node adapter to hand to its fallback (Vite in
+   * `node strut dev`) instead; it is sent as is when the fallback passes. The marker header is
+   * stripped by the adapter, and a client can't forge it (it is a response header).
+   */
+  async #uiFallthrough(ctx: Ctx, run: RequestRun, booted: BootedState): Promise<Response> {
+    const rendered = await booted.renderer.render(new NotFoundError(), this.#errorInfo(ctx, run))
+    const response = new Response(rendered.body, rendered)
+    response.headers.set(UI_FALLTHROUGH_HEADER, '1')
+    return response
   }
 
   /**
@@ -1333,13 +1608,40 @@ export class Application implements CoreApplication<object> {
 
   async #bindModels(route: CompiledRoute, ctx: Ctx): Promise<void> {
     const bindings = this.#blueprint.routing.bindings ?? {}
+    const implicit = this.#implicitBinding(route)
+    const options = route.withTrashed === true ? { withTrashed: true } : undefined
     for (const parameter of route.parameters) {
-      const model = Object.hasOwn(bindings, parameter.name) ? bindings[parameter.name] : undefined
+      const model =
+        (Object.hasOwn(bindings, parameter.name) ? bindings[parameter.name] : undefined) ??
+        (parameter === route.parameters.at(-1) ? implicit : undefined)
       if (model === undefined) continue
-      const found = await model.resolveRouteBinding(ctx.param(parameter.name), parameter.field)
+      const found = await model.resolveRouteBinding(
+        ctx.param(parameter.name),
+        parameter.field,
+        options,
+      )
       if (found === null || found === undefined) throw new NotFoundError(parameter.name)
       ctx.bindModel(parameter.name, found)
     }
+  }
+
+  /**
+   * Implicit route model binding (Laravel binds by the controller's type hint): a
+   * `ResourceController` route binds its last parameter to the controller's own model, so
+   * `Route.apiResource('customers', CustomerController)` needs no `bindings` entry. An explicit
+   * binding always wins. Resolved once per controller class.
+   */
+  #implicitBinding(route: CompiledRoute): BindableModel | undefined {
+    if (route.action.kind !== 'controller') return undefined
+    const controllerClass = route.action.controller
+    if (this.#implicitModels.has(controllerClass)) return this.#implicitModels.get(controllerClass)
+    let model: BindableModel | undefined
+    if (controllerClass.prototype instanceof ResourceController) {
+      const controller = this.#scope(() => buildUnchecked(this.container, controllerClass))
+      if (controller instanceof ResourceController) model = controller.resourceModel()
+    }
+    this.#implicitModels.set(controllerClass, model)
+    return model
   }
 
   async #invoke(route: CompiledRoute, ctx: Ctx): Promise<Response> {

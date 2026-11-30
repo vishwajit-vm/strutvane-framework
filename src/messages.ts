@@ -48,6 +48,10 @@ export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'validation.total_not_allowed': 'A total count is not available for this list.',
   'errors.tenant_required.title': 'Workspace required',
   'errors.tenant_required.detail': 'Select a workspace (tenant) before doing this.',
+  'errors.bad_request.title': 'Bad request',
+  'errors.bad_request.detail': 'The request has a name or a value this API does not accept.',
+  'errors.invalid_tenant_id.title': 'Invalid workspace',
+  'errors.invalid_tenant_id.detail': 'The workspace (tenant) id is not valid.',
   'errors.record_in_use.title': 'Record in use',
   'errors.record_in_use.detail': 'This {resource} is still referenced by other records.',
   'errors.malformed_request.title': 'Malformed request',
@@ -77,6 +81,9 @@ export const FRAMEWORK_ERRORS: readonly ErrorDefinition[] = Object.freeze(
     [
       ['tenant_required', 403, 'Workspace required'],
       ['record_in_use', 409, 'Record in use'],
+      // ORM usage errors a request can cause (a name that isn't a column, a malformed tenant id).
+      ['bad_request', 400, 'Bad request'],
+      ['invalid_tenant_id', 400, 'Invalid workspace'],
       ['malformed_request', 400, 'Malformed request'],
       ['unsupported_media_type', 415, 'Unsupported media type'],
       ['method_not_allowed', 405, 'Method not allowed'],

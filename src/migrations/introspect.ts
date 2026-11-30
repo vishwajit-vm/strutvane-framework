@@ -14,7 +14,7 @@ import { sql } from '../database/sql/fragment.ts'
 import type { ColumnDef, ReferentialAction, SchemaState } from '../schema/columns.ts'
 import { columnType } from '../schema/ddl/ddl.ts'
 import type { Dialect } from '../schema/ddl/dialect.ts'
-import { MIGRATIONS_TABLE } from './runner.ts'
+import { MIGRATIONS_TABLE, SEEDERS_TABLE } from './runner.ts'
 
 /**
  * A column as the database reports it.
@@ -212,7 +212,7 @@ function byTable(rows: readonly Row[], table: string): Row[] {
 
 async function introspectSqlite(connection: Connection): Promise<LiveTable[]> {
   const { rows: tables } = await connection.run(
-    sql`SELECT ${sql.id('name')} FROM ${sql.id('sqlite_master')} WHERE ${sql.id('type')} = ${'table'} AND ${sql.id('name')} NOT LIKE ${'sqlite_%'} AND ${sql.id('name')} <> ${MIGRATIONS_TABLE} ORDER BY ${sql.id('name')}`,
+    sql`SELECT ${sql.id('name')} FROM ${sql.id('sqlite_master')} WHERE ${sql.id('type')} = ${'table'} AND ${sql.id('name')} NOT LIKE ${'sqlite_%'} AND ${sql.id('name')} NOT IN (${MIGRATIONS_TABLE}, ${SEEDERS_TABLE}) ORDER BY ${sql.id('name')}`,
   )
   const result: LiveTable[] = []
   for (const { name } of tables) {
@@ -274,7 +274,7 @@ async function introspectPostgres(connection: Connection): Promise<LiveTable[]> 
     FROM pg_attribute a
     JOIN pg_class c ON c.oid = a.attrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = current_schema() AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped AND c.relname <> ${MIGRATIONS_TABLE}
+    WHERE n.nspname = current_schema() AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped AND c.relname NOT IN (${MIGRATIONS_TABLE}, ${SEEDERS_TABLE})
     ORDER BY c.relname, a.attnum`)
   const { rows: indexes } = await connection.run(sql`
     SELECT t.relname AS "table", i.relname AS "name", ix.indisunique AS "unique",
@@ -285,7 +285,7 @@ async function introspectPostgres(connection: Connection): Promise<LiveTable[]> 
     JOIN pg_namespace n ON n.oid = t.relnamespace
     CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord)
     JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
-    WHERE n.nspname = current_schema() AND NOT ix.indisprimary AND t.relname <> ${MIGRATIONS_TABLE}
+    WHERE n.nspname = current_schema() AND NOT ix.indisprimary AND t.relname NOT IN (${MIGRATIONS_TABLE}, ${SEEDERS_TABLE})
     GROUP BY t.relname, i.relname, ix.indisunique
     ORDER BY t.relname, i.relname`)
   const { rows: keys } = await connection.run(sql`
@@ -326,12 +326,12 @@ async function introspectMysql(connection: Connection): Promise<LiveTable[]> {
   const { rows: columns } = await connection.run(sql`
     SELECT TABLE_NAME AS ${sql.id('table')}, COLUMN_NAME AS ${sql.id('column')}, COLUMN_TYPE AS ${sql.id('type')}, IS_NULLABLE AS ${sql.id('nullable')}
     FROM information_schema.COLUMNS
-    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME <> ${MIGRATIONS_TABLE}
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN (${MIGRATIONS_TABLE}, ${SEEDERS_TABLE})
     ORDER BY TABLE_NAME, ORDINAL_POSITION`)
   const { rows: statistics } = await connection.run(sql`
     SELECT TABLE_NAME AS ${sql.id('table')}, INDEX_NAME AS ${sql.id('name')}, NON_UNIQUE AS ${sql.id('non_unique')}, COLUMN_NAME AS ${sql.id('column')}
     FROM information_schema.STATISTICS
-    WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME <> 'PRIMARY' AND TABLE_NAME <> ${MIGRATIONS_TABLE}
+    WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME <> 'PRIMARY' AND TABLE_NAME NOT IN (${MIGRATIONS_TABLE}, ${SEEDERS_TABLE})
     ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX`)
   const { rows: keyColumns } = await connection.run(sql`
     SELECT k.TABLE_NAME AS ${sql.id('table')}, k.CONSTRAINT_NAME AS ${sql.id('name')}, k.COLUMN_NAME AS ${sql.id('column')},

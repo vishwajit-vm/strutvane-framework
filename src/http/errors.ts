@@ -8,13 +8,23 @@
  */
 import { PROBLEM_CONTENT_TYPE, type Problem } from '../contracts/index.ts'
 import {
+  ConflictError,
   type ErrorRegistry,
   type IssueInput,
   type Messages,
+  NotFoundError,
   StrutvaneError,
   toProblem,
   ValidationError,
 } from '../core/index.ts'
+import { ReferenceViolationError, UniqueViolationError } from '../database/orm/constraint-errors.ts'
+import {
+  CastError,
+  MassAssignmentError,
+  ModelNotFoundError,
+  OrmUsageError,
+  TenantRequiredError,
+} from '../database/orm/errors.ts'
 import { FilterError } from '../query/bind.ts'
 import { CursorError, SortError } from '../query/sort.ts'
 
@@ -67,6 +77,8 @@ export function normalizeError(raw: unknown, where: 'query' | 'body' = 'query'):
       },
     )
   }
+  const orm = ormProblem(error)
+  if (orm !== undefined) return orm
   if (error instanceof SortError) {
     return new ValidationError(
       [
@@ -82,6 +94,81 @@ export function normalizeError(raw: unknown, where: 'query' | 'body' = 'query'):
     )
   }
   return error
+}
+
+/**
+ * The ORM's expected errors as problems (RFC-0003 row 4: "DB unique violations are caught and
+ * translated, never leaked as SQL errors"). Only errors a request can cause on purpose are mapped;
+ * every other ORM error stays a 500, because it is a bug in the app's code.
+ *
+ * | ORM error | Problem |
+ * |---|---|
+ * | `UniqueViolationError` on known columns | 422 `validation_failed`, issue `unique` per column |
+ * | `UniqueViolationError`, columns unknown | 409 `conflict` |
+ * | `ReferenceViolationError` `missing` | 422, issue `not_found` on the foreign key (409 `conflict` when unnamed) |
+ * | `ReferenceViolationError` `in_use` | 409 `record_in_use` |
+ * | `ModelNotFoundError` | 404 `not_found` (never 403: it doesn't confirm the row exists) |
+ * | `MassAssignmentError` | 422, issue `unknown_field` |
+ * | `CastError` | 422, issue `invalid` on the column |
+ * | `TenantRequiredError` | 403 `tenant_required` |
+ * | `OrmUsageError` on a request-shaped value (`unknown_column`, a bad page, page size, cursor, sort direction, operator or filter, too many `in` values, a search or sort that is too long) | 400 `bad_request` |
+ * | `OrmUsageError` `invalid_tenant_id` | 400 `invalid_tenant_id` (a tenant id that isn't a UUID) |
+ *
+ * The problem never carries the ORM's message: it can name real columns ("Did you mean …?"),
+ * which a client has no business learning. The message stays in the cause, for the server log.
+ */
+/**
+ * `OrmUsageError` codes a request can cause when a hand-written controller passes query values
+ * straight to the ORM (`Customer.query().paginate(page, size)`, `.orderBy(column, direction)`,
+ * `.filter(...)`): a value out of range, not a bug in the app. Every other usage code (no
+ * connection, a relation that doesn't exist, raw SQL without a template…) can only come from the
+ * app's own code and stays a 500. A typo in the app's own column name is a 400 too, which is why
+ * the cause (with the ORM's message) is kept for the server log.
+ */
+const REQUEST_SHAPED_USAGE: ReadonlySet<string> = new Set([
+  'unknown_column',
+  'invalid_page',
+  'invalid_page_size',
+  'invalid_cursor',
+  'invalid_direction',
+  'invalid_operator',
+  'invalid_filter',
+  'too_many_values',
+  'search_too_long',
+  'sort_too_long',
+])
+
+function ormProblem(error: unknown): StrutvaneError | undefined {
+  const options = { cause: error }
+  if (error instanceof UniqueViolationError)
+    return error.columns.length === 0
+      ? new ConflictError('conflict', undefined, options)
+      : new ValidationError(
+          error.columns.map((column) => ({ path: [column], code: 'unique' })),
+          options,
+        )
+  if (error instanceof ReferenceViolationError) {
+    if (error.kind === 'in_use')
+      return new ConflictError('record_in_use', { resource: error.table }, options)
+    return error.columns.length === 0
+      ? new ConflictError('conflict', undefined, options)
+      : new ValidationError(
+          error.columns.map((column) => ({ path: [column], code: 'not_found' })),
+          options,
+        )
+  }
+  if (error instanceof ModelNotFoundError) return new NotFoundError(undefined, options)
+  if (error instanceof MassAssignmentError)
+    return new ValidationError([{ path: [error.field], code: 'unknown_field' }], options)
+  if (error instanceof CastError)
+    return new ValidationError([{ path: [error.column], code: 'invalid' }], options)
+  if (error instanceof TenantRequiredError)
+    return new StrutvaneError('tenant_required', { status: 403, ...options })
+  if (error instanceof OrmUsageError && REQUEST_SHAPED_USAGE.has(error.code))
+    return new StrutvaneError('bad_request', { status: 400, ...options })
+  if (error instanceof OrmUsageError && error.code === 'invalid_tenant_id')
+    return new StrutvaneError('invalid_tenant_id', { status: 400, ...options })
+  return undefined
 }
 
 /** Options for {@link problemResponse}. */

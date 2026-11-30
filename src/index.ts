@@ -114,6 +114,13 @@ export {
   defineConfig,
 } from './foundation/config.ts'
 export { DatabaseConnectionToken } from './foundation/database.ts'
+export {
+  connectionEnvPrefix,
+  type DatabaseConnectionDeclaration,
+  DatabaseManager,
+  type DatabaseManagerOptions,
+  DatabaseManagerToken,
+} from './foundation/database-connections.ts'
 export { APP_ENVIRONMENTS, Env } from './foundation/env.ts'
 export { app, config, now, redirect } from './foundation/helpers.ts'
 export { loadApplication } from './foundation/load.ts'
@@ -151,7 +158,11 @@ export {
   withSigned,
   withThrottle,
 } from './http/app/protections.ts'
-export { Controller, ResourceController } from './http/app/resource-controller.ts'
+export {
+  Controller,
+  ResourceController,
+  resourceController,
+} from './http/app/resource-controller.ts'
 export type { ResourceModel } from './http/app/resource-model.ts'
 // The rate limiter's counter store: bind a shared store (Redis) here for limits across servers.
 export { RateLimitStoreToken } from './http/app/throttle.ts'
@@ -283,8 +294,11 @@ export {
   type RenameResolver,
 } from './migrations/planner.ts'
 export {
+  type AuditDatabase,
+  auditConnection,
   disableTenantRls,
   enableTenantRls,
+  type TenancyAuditOptions,
   type TenancyFinding,
   tenancyAudit,
 } from './migrations/rls.ts'

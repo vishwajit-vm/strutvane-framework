@@ -14,7 +14,15 @@
  * | csrf-exceptions | (warning) an exception pattern that matches every path |
  * | cors | (warning) CORS open to any origin |
  * | dev-tools | `/_…` developer routes without auth (a failure in production, a warning elsewhere) |
+ * | `database:<name>` | a connection's `DB_*` / `DB_<NAME>_*` values are invalid (an unconfigured extra connection is skipped) |
+ * | `database-tls:<name>` | plaintext to another machine in production (a warning elsewhere, and for `require`) |
+ * | `database-migration-tls:<name>` | the same for `DB_MIGRATION_URL` (`DB_<NAME>_MIGRATION_URL`), when set |
+ * | `database-role:<name>` | PostgreSQL: the runtime role is a superuser, has `BYPASSRLS` or owns a tenant table (production; a warning elsewhere) |
+ * | `tenancy:<name>` | PostgreSQL with tenancy on: a tenant table without forced row-level security or the tenant policy, with the app's tenant column |
  * | npm-audit | `--audit` only: high or critical advisories |
+ *
+ * The role and tenancy checks connect to each PostgreSQL connection (`--offline` skips them); a
+ * server that can't be reached is a warning, never a pass.
  *
  * `npm audit` needs the network, so it is opt-in. It runs npm's own `npm-cli.js` with the current
  * Node binary (an absolute path found next to Node, or `npm_execpath` when it names
@@ -29,6 +37,8 @@ import { existsSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import type { Application } from '../../../foundation/application.ts'
 import type { ConfigRepository } from '../../../foundation/config.ts'
+import { DatabaseManagerToken } from '../../../foundation/database-connections.ts'
+import { databaseFindings } from '../../../foundation/database-safety.ts'
 import { loadEnvSource } from '../../../foundation/env.ts'
 import { keyProblem } from '../../../security/keyring.ts'
 import { cspWeakness } from '../../../security/secure-headers.ts'
@@ -129,6 +139,12 @@ function setting(config: ConfigRepository, path: string, fallback: string | unde
   return config.has(path) ? String(config.get(path)) : (fallback ?? '')
 }
 
+/** Options for {@link securityFindings}. */
+export interface SecurityFindingsOptions {
+  /** Connect to PostgreSQL connections for the role and tenancy checks. Default `true`. */
+  readonly connect?: boolean
+}
+
 /**
  * Run every check against a loaded (not yet booted) app. Boots it on the way (with
  * `--force-debug` when debug-in-production is the only reason it would refuse: that is already a
@@ -137,7 +153,10 @@ function setting(config: ConfigRepository, path: string, fallback: string | unde
  * @example
  * const findings = await securityFindings(app)
  */
-export async function securityFindings(app: Application): Promise<SecurityFinding[]> {
+export async function securityFindings(
+  app: Application,
+  options: SecurityFindingsOptions = {},
+): Promise<SecurityFinding[]> {
   let config: ConfigRepository
   try {
     config = app.loadFreshConfig()
@@ -217,6 +236,25 @@ export async function securityFindings(app: Application): Promise<SecurityFindin
     },
     ...bootedFindings(app, production),
   )
+  if (app.container.has(DatabaseManagerToken)) {
+    const manager = app.make(DatabaseManagerToken)
+    let names: string[]
+    try {
+      names = ['default', ...manager.declarations().keys()]
+    } catch (error) {
+      findings.push({ check: 'database', status: 'fail', detail: messageOf(error) })
+      return findings
+    }
+    findings.push(
+      ...(await databaseFindings({
+        names,
+        settings: (name) => manager.settings(name),
+        tenantColumn: manager.tenantColumn(),
+        production,
+        connect: options.connect !== false,
+      })),
+    )
+  }
   return findings
 }
 
@@ -288,14 +326,25 @@ export function securityCheckCommand(deps: AppCommandDeps): AnyCommand {
     details:
       'Exit code 3 when any check fails, so CI can block a deploy. --audit also runs npm audit (needs the network).',
     requiresProject: false,
-    flags: { audit: { type: 'boolean', description: 'Also run npm audit (needs the network)' } },
-    examples: ['node strut security:check', 'node strut security:check --audit --json'],
+    flags: {
+      audit: { type: 'boolean', description: 'Also run npm audit (needs the network)' },
+      offline: {
+        type: 'boolean',
+        description:
+          "Don't connect to the databases (the PostgreSQL role and tenancy checks are skipped)",
+      },
+    },
+    examples: [
+      'node strut security:check',
+      'node strut security:check --audit --json',
+      'node strut security:check --offline',
+    ],
     async run(ctx) {
       const root = appRoot(ctx)
       const app = await deps.load(root)
       let findings: SecurityFinding[]
       try {
-        findings = await securityFindings(app)
+        findings = await securityFindings(app, { connect: ctx.flags.offline !== true })
       } finally {
         if (app.state === 'booted') await app.shutdown()
       }
