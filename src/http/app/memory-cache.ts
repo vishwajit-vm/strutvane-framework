@@ -24,7 +24,7 @@ import type {
   PrunableCacheStore,
   TenantScopableCacheStore,
 } from '../../cache/contract.ts'
-import { assertTenantId } from '../../cache/keys.ts'
+import { assertStoreKey, assertTenantId } from '../../cache/keys.ts'
 import { decodeCacheValue } from '../../cache/serializer.ts'
 import type { Clock } from '../../core/clock.ts'
 
@@ -205,8 +205,12 @@ export class MemoryCacheStore
     return held.owner
   }
 
-  /** The key in the shared map: the scope, length-prefixed, then the key. */
+  /**
+   * The key in the shared map: the scope, length-prefixed, then the key. Keys are checked like in
+   * the stores that hash them (well-formed UTF-16), so every store accepts the same keys.
+   */
   #internal(key: string): string {
+    assertStoreKey(key)
     return `${this.#prefix}${key}`
   }
 

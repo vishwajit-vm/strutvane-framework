@@ -4,6 +4,11 @@
  * - **Keys** are non-empty strings of at most {@link MAX_KEY_BYTES} UTF-8 bytes without NUL.
  *   Stores never turn a key into a path or SQL (they hash it), so these limits are about catching
  *   bugs (a whole payload used as a key) and matching `@strutvane/redis`, whose limit is the same.
+ * - **Keys are well-formed UTF-16** (no lone surrogate halves). Stores hash keys as UTF-8, and
+ *   UTF-8 encoding turns every lone surrogate into U+FFFD, so `'a\uD800'` and `'a\uDC00'` would
+ *   hash the same and one key could read or overwrite another's entry. They are refused instead
+ *   (the ORM does the same for text it binds). {@link assertStoreKey} applies this rule inside the
+ *   stores too, for code that uses a store directly.
  * - **`__sv:` is reserved** for the framework's own entries (tag versions, `flexible` timestamps).
  *   A user key can't start with it, so no key can forge a tag namespace.
  * - **Tenant ids** are 1 to 128 letters, digits, `_` or `-` (UUIDs, ULIDs, slugs and numbers fit).
@@ -33,6 +38,7 @@ export function assertKey(key: unknown): asserts key is string {
   if (typeof key !== 'string' || key === '')
     throw invalidKey('A cache key must be a non-empty string.')
   if (key.includes('\u0000')) throw invalidKey('A cache key cannot contain a NUL character.')
+  if (!key.isWellFormed()) throw invalidKey(ILL_FORMED)
   if (Buffer.byteLength(key, 'utf8') > MAX_KEY_BYTES)
     throw invalidKey(`A cache key can be at most ${MAX_KEY_BYTES} bytes.`)
   if (key.startsWith(RESERVED_PREFIX))
@@ -40,6 +46,23 @@ export function assertKey(key: unknown): asserts key is string {
       `Cache keys starting with "${RESERVED_PREFIX}" are reserved for the framework.`,
     )
 }
+
+/**
+ * Check a key (or lock name) a store is about to hash or keep: a string of well-formed UTF-16.
+ * Stores call it on every key, reserved `__sv:` keys included, so two different strings can never
+ * become one entry, whoever calls the store. Throws `cache_key_invalid`.
+ *
+ * @example
+ * assertStoreKey('__sv:tag:posts') // fine: stores accept the framework's own keys
+ * assertStoreKey('a\uD800')        // throws: a lone surrogate
+ */
+export function assertStoreKey(key: unknown): asserts key is string {
+  if (typeof key !== 'string') throw invalidKey('A cache key must be a string.')
+  if (!key.isWellFormed()) throw invalidKey(ILL_FORMED)
+}
+
+const ILL_FORMED =
+  'A cache key cannot contain a lone UTF-16 surrogate (half of an emoji or other astral character): it would be stored as the same bytes as a different key.'
 
 function invalidKey(message: string): CacheError {
   return new CacheError(

@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { CacheStore } from '../../src/cache/contract.ts'
 import { CacheError, LockTimeoutError } from '../../src/cache/errors.ts'
 import { CacheLock } from '../../src/cache/lock.ts'
+import { RateLimiter } from '../../src/cache/rate-limiter.ts'
 import { CacheRepository } from '../../src/cache/repository.ts'
 import { createTestClock, type TestClock } from '../../src/core/clock.ts'
 import { runWithContext } from '../../src/core/context.ts'
@@ -145,6 +146,49 @@ describe('keys and values', () => {
     // A multi-byte key is measured in bytes.
     expect(await codeOf(() => cache.put('é'.repeat(513), 1))).toBe('cache_key_invalid')
     await cache.put('k'.repeat(1024), 1)
+  })
+
+  it('refuses lone UTF-16 surrogates in keys, tags and lock names, through every entry point', async () => {
+    // UTF-8 encodes every lone surrogate as U+FFFD, so the stores that hash keys would see one key.
+    const ill = ['a\uD800', 'a\uDC00', '\uDBFF', 'x\uDFFFy', '\uDE00\uD83D']
+    const plain = new CacheRepository({ store: plainStore(), clock: createTestClock(NOW) })
+    const { cache } = setup()
+    for (const repository of [cache, plain, cache.global(), cache.forTenant(TENANT_A)]) {
+      const viaKey: ReadonlyArray<(key: string) => unknown> = [
+        (key) => repository.get(key),
+        (key) => repository.many(['ok', key]),
+        (key) => repository.has(key),
+        (key) => repository.missing(key),
+        (key) => repository.put(key, 1),
+        (key) => repository.putMany({ [key]: 1 }),
+        (key) => repository.add(key, 1),
+        (key) => repository.forever(key, 1),
+        (key) => repository.increment(key),
+        (key) => repository.decrement(key),
+        (key) => repository.pull(key),
+        (key) => repository.forget(key),
+        (key) => repository.ttl(key),
+        (key) => repository.remember(key, 60, () => 1),
+        (key) => repository.rememberForever(key, () => 1),
+        (key) => repository.flexible(key, [1, 2], () => 1),
+        (key) => repository.lock(key, 5),
+        (key) => repository.restoreLock(key, 'owner'),
+        (key) => repository.tags('posts').get(key),
+        (key) => repository.tags(key),
+        (key) => repository.tags(['posts', key]).flush(),
+      ]
+      for (const key of ill)
+        for (const [index, call] of viaKey.entries())
+          expect(await codeOf(() => call(key)), `${index} ${JSON.stringify(key)}`).toMatch(
+            /^cache_(key|tag)_invalid$/,
+          )
+    }
+    // Well-formed astral characters are fine and stay distinct from U+FFFD.
+    await cache.put('a😀', 'emoji')
+    await cache.tags('😀').put('k', 'tagged')
+    expect(await cache.get('a�')).toBeUndefined()
+    expect(await cache.tags('�').get('k')).toBeUndefined()
+    expect(await cache.tags('😀').get('k')).toBe('tagged')
   })
 
   it('stores JSON only and refuses what JSON would silently change', async () => {
@@ -431,6 +475,52 @@ describe('scopes: tenant by default, global on request', () => {
     expect(
       await runWithTenant(TENANT_A, () => cache.forTenant(TENANT_A.toUpperCase()).get('dashboard')),
     ).toBe('A')
+  })
+
+  it('forTenant(): inside any request only the active tenant, unless trusted code opts in', async () => {
+    const { cache } = setup()
+    await cache.forTenant(TENANT_A).put('dashboard', 'A') // outside requests: any tenant (jobs)
+    const request = <T>(tenant: string | undefined, work: () => T): T =>
+      runWithContext(
+        {
+          requestId: 'r1',
+          ...(tenant === undefined ? {} : { tenant: { id: tenant, strategy: 'shared' as const } }),
+        },
+        () => (tenant === undefined ? work() : runWithTenant(tenant, work)),
+      )
+    // A central request (no tenant) can't name a tenant an id could have come from user input.
+    expect(await request(undefined, () => codeOf(() => cache.forTenant(TENANT_A)))).toBe(
+      'cache_tenant_conflict',
+    )
+    // A tenant's request can't name another tenant, read or write, through any entry point.
+    for (const attempt of [
+      () => cache.forTenant(TENANT_A).get('dashboard'),
+      () => cache.forTenant(TENANT_A).put('dashboard', 'forged'),
+      () => cache.forTenant(TENANT_A).flush(),
+      () => cache.global().forTenant(TENANT_A),
+      () => new RateLimiter(cache).forTenant(TENANT_A),
+    ])
+      expect(await request(TENANT_B, () => codeOf(attempt))).toBe('cache_tenant_conflict')
+    // The active tenant is fine, in any letter case of a UUID.
+    expect(
+      await request(TENANT_A, () => cache.forTenant(TENANT_A.toUpperCase()).get('dashboard')),
+    ).toBe('A')
+    // Trusted cross-tenant code says so explicitly.
+    expect(
+      await request(undefined, () =>
+        cache.forTenant(TENANT_A, { crossTenant: true }).get('dashboard'),
+      ),
+    ).toBe('A')
+    expect(
+      await request(TENANT_B, () =>
+        new RateLimiter(cache).forTenant(TENANT_A, { crossTenant: true }).attempts('x'),
+      ),
+    ).toBe(0)
+    // The opt-in never relaxes the id check.
+    expect(
+      await request(undefined, () => codeOf(() => cache.forTenant('../x', { crossTenant: true }))),
+    ).toBe('cache_tenant_invalid')
+    expect(await cache.forTenant(TENANT_A).get('dashboard')).toBe('A')
   })
 
   it('refuses to guess when the ORM and request tenants disagree', async () => {

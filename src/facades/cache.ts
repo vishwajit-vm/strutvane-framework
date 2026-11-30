@@ -8,7 +8,12 @@
  * @module
  */
 import type { CacheLock } from '../cache/lock.ts'
-import type { CacheRepository, CacheTtl, TaggedCache } from '../cache/repository.ts'
+import type {
+  CacheForTenantOptions,
+  CacheRepository,
+  CacheTtl,
+  TaggedCache,
+} from '../cache/repository.ts'
 import { type CacheService, CacheToken } from '../cache/service.ts'
 import { type FacadeBinding, resolveFacade } from './facade.ts'
 
@@ -77,8 +82,11 @@ export interface CacheFacade {
   restoreLock(name: string, owner: string): CacheLock
   /** The default store, addressing app-wide entries even inside a tenant context. */
   global(): CacheRepository
-  /** The default store, addressing one tenant's entries. */
-  forTenant(tenantId: string): CacheRepository
+  /**
+   * The default store, addressing one tenant's entries. Inside a request only the active tenant
+   * (or `{ crossTenant: true }` in trusted code); any tenant in jobs and commands.
+   */
+  forTenant(tenantId: string, options?: CacheForTenantOptions): CacheRepository
   /** Wait for background work (`flexible` refreshes) of the default store. */
   settle(): Promise<void>
   /** A store's repository by name (the default store when omitted). */
@@ -139,7 +147,8 @@ export const Cache: CacheFacade = Object.freeze({
   restoreLock: (name: string, owner: string): CacheLock =>
     current('restoreLock').restoreLock(name, owner),
   global: (): CacheRepository => current('global').global(),
-  forTenant: (tenantId: string): CacheRepository => current('forTenant').forTenant(tenantId),
+  forTenant: (tenantId: string, options?: CacheForTenantOptions): CacheRepository =>
+    current('forTenant').forTenant(tenantId, options),
   settle: (): Promise<void> => current('settle').settle(),
   store: (name?: string): CacheRepository => resolveFacade(binding, 'store').store(name),
 })

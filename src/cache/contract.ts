@@ -32,7 +32,11 @@ export interface CacheStore {
   increment(key: string, by?: number, ttlSeconds?: number): Promise<number>
   /** Seconds until `key` expires, `undefined` when missing or without expiry. */
   ttl(key: string): Promise<number | undefined>
-  /** Remove one key; `true` when something was removed. */
+  /**
+   * Remove one key; `true` when a live entry was removed. Must be one atomic delete that reports
+   * its own result: when several callers forget the same key at once, exactly one gets `true`.
+   * `Cache.pull()` relies on it to hand a one-time value to one caller only.
+   */
   forget(key: string): Promise<boolean>
   /** Remove everything in this store. */
   flush(): Promise<void>

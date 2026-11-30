@@ -25,7 +25,11 @@ const TENANT = '0190a6c2-7f3e-7b51-9f0e-1c2d3e4f5a6b'
 
 const fileCache = {
   ...testConfig,
-  cache: defineConfig(() => ({ default: 'file', stores: { file: { driver: 'file' } } })),
+  // No write-time pruning: the prune-stale test counts the expired entries it left behind.
+  cache: defineConfig(() => ({
+    default: 'file',
+    stores: { file: { driver: 'file', prune_odds: 0 } },
+  })),
 }
 
 async function seeded(base: string) {
@@ -114,6 +118,7 @@ describe('cache:prune-stale', () => {
     const earlier = new FileCacheStore({
       directory: join(base, FILE_CACHE_FOLDER),
       clock: createTestClock(NOW - 3_600_000),
+      pruning: { odds: 0 },
     })
     await earlier.put('old', 1, 60)
     await cache.put('live', 1, 3600)
@@ -157,7 +162,15 @@ describe('the database driver in config/cache.ts', () => {
         basePath: appFolder(),
         clock,
         config: {
-          stores: { database: { driver: 'database', table: 'my_cache', lock_table: 'my_locks' } },
+          stores: {
+            database: {
+              driver: 'database',
+              table: 'my_cache',
+              lock_table: 'my_locks',
+              prune_odds: 50,
+              prune_limit: 500,
+            },
+          },
         },
         connection: () => connection,
       })
@@ -177,6 +190,11 @@ describe('the database driver in config/cache.ts', () => {
       { stores: { file: { driver: 'file', max_value_bytes: 0 } } },
       { stores: { file: { driver: 'file', max_value_bytes: 1.5 } } },
       { stores: { file: { driver: 'file', max_value_bytes: 65 * 1024 * 1024 } } },
+      { stores: { file: { driver: 'file', prune_odds: -1 } } },
+      { stores: { file: { driver: 'file', prune_odds: 0.5 } } },
+      { stores: { file: { driver: 'file', prune_odds: '100' } } },
+      { stores: { database: { driver: 'database', prune_limit: 0 } } },
+      { stores: { database: { driver: 'database', prune_limit: 10_001 } } },
     ])
       expect(() => manager(config), JSON.stringify(config)).toThrow(
         expect.objectContaining({ code: 'invalid_cache_config' }),

@@ -24,6 +24,8 @@
  *   (`DatabaseCacheStore`).
  *
  * Every store may set `max_value_bytes` (default 1 MiB): the largest value `Cache` stores there.
+ * File and database stores may set `prune_odds` (default 100: about one write in 100 also deletes
+ * up to `prune_limit`, default 100, expired entries; `0` turns it off).
  *
  * `memory` and `file` always exist (a config can repoint them). Packages add drivers
  * (`@strutvane/redis`'s `redis`) through the {@link CacheDriverRegistry} (`cache/drivers.ts`), and
@@ -44,6 +46,7 @@ import type { CacheManager, CacheStore } from './contract.ts'
 import { DatabaseCacheStore, DEFAULT_CACHE_TABLES } from './database-store.ts'
 import type { CacheDriverFactory } from './drivers.ts'
 import { FILE_CACHE_FOLDER, FileCacheStore } from './file-store.ts'
+import type { CachePruneLottery } from './prune-lottery.ts'
 
 export { MemoryCacheStore } from '../http/app/memory-cache.ts'
 export { FILE_CACHE_FOLDER, FileCacheStore } from './file-store.ts'
@@ -83,6 +86,13 @@ export interface CacheStoreConfig {
   readonly lock_table?: string
   /** The largest encoded value `Cache` stores here, in bytes. Default 1 MiB. */
   readonly max_value_bytes?: number
+  /**
+   * File and database stores: about one write in `prune_odds` also deletes expired entries
+   * (default 100; `0` turns it off, then schedule `cache:prune-stale` often).
+   */
+  readonly prune_odds?: number
+  /** File and database stores: the most expired entries one write-time prune deletes. Default 100. */
+  readonly prune_limit?: number
   /** Settings for a package driver (passed to its factory as they are). */
   readonly [option: string]: unknown
 }
@@ -178,6 +188,7 @@ export function createCacheManager(options: CacheManagerOptions): CacheManager {
             typeof store.path === 'string' ? store.path : FILE_CACHE_FOLDER,
           ),
           clock: options.clock,
+          pruning: pruningOf(store),
         })
       if (store.driver === 'database') return databaseStore(name, store, options)
       // readConfig only lets registered drivers through, so `custom` exists here.
@@ -223,7 +234,16 @@ function databaseStore(
     clock: options.clock,
     table: typeof store.table === 'string' ? store.table : DEFAULT_CACHE_TABLES.entries,
     lockTable: typeof store.lock_table === 'string' ? store.lock_table : DEFAULT_CACHE_TABLES.locks,
+    pruning: pruningOf(store),
   })
+}
+
+/** The write-time prune lottery of a file or database store (`readConfig` checked the numbers). */
+function pruningOf(store: CacheStoreConfig): CachePruneLottery {
+  return {
+    ...(typeof store.prune_odds === 'number' ? { odds: store.prune_odds } : {}),
+    ...(typeof store.prune_limit === 'number' ? { limit: store.prune_limit } : {}),
+  }
 }
 
 function folder(basePath: string, path: string): string {
@@ -261,6 +281,22 @@ function readConfig(value: unknown, drivers: ReadonlyMap<string, CacheDriverFact
             `cache.stores.${store}.${key} must be a table name (letters, digits and _, starting with a letter or _).`,
           )
       }
+    for (const [key, min, max] of [
+      ['prune_odds', 0, 1_000_000],
+      ['prune_limit', 1, 10_000],
+    ] as const) {
+      const setting = options[key]
+      if (
+        setting !== undefined &&
+        (typeof setting !== 'number' ||
+          !Number.isSafeInteger(setting) ||
+          setting < min ||
+          setting > max)
+      )
+        throw invalidConfig(
+          `cache.stores.${store}.${key} must be a whole number from ${min} to ${max}${key === 'prune_odds' ? ' (100 = one write in 100 prunes expired entries, 0 = never)' : ''}.`,
+        )
+    }
     const limit = valueLimit(store, entry)
     if (driver === 'database' && limit !== undefined && limit > DATABASE_VALUE_CEILING)
       throw invalidConfig(

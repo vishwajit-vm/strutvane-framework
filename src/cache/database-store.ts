@@ -29,6 +29,20 @@
  * `transaction(…)` on the same connection they commit or roll back with it. Take locks before
  * opening a transaction (a lock row inserted inside one isn't visible to others until commit).
  *
+ * **Expired rows are pruned while writing** (`prune-lottery.ts`): about one `put`, `add` or
+ * `increment` in 100 also deletes up to 100 expired rows (entries, then locks) of the whole table,
+ * so keys chosen by callers (rate limits) can't grow it without bound between two
+ * `cache:prune-stale` runs. Never inside a transaction: the prune would hold row locks for the rest
+ * of the caller's transaction, and a failed statement would abort a PostgreSQL transaction.
+ *
+ * **No row-level security.** One table holds every tenant's entries, kept apart by the `scope`
+ * column and tenant-salted key digests, both applied by this class. The table has no `tenant_id`
+ * column and no RLS policy (it is created `global`), so the database itself does not stop a query
+ * that ignores the scope: code holding the connection (raw SQL included) can read every tenant's
+ * cached values. Cache per-tenant data here only if any of the app's own code may see it, and keep
+ * highly sensitive per-tenant values out of this store until a database-enforced option ships (a
+ * decision is pending; see the README).
+ *
  * @module
  */
 import { createHash } from 'node:crypto'
@@ -44,7 +58,13 @@ import type {
   PrunableCacheStore,
   TenantScopableCacheStore,
 } from './contract.ts'
-import { assertTenantId } from './keys.ts'
+import { assertStoreKey, assertTenantId } from './keys.ts'
+import {
+  type CachePruneLottery,
+  type ResolvedPruneLottery,
+  resolvePruneLottery,
+  wonPruneLottery,
+} from './prune-lottery.ts'
 import { decodeCacheValue } from './serializer.ts'
 
 /**
@@ -77,6 +97,8 @@ export interface DatabaseCacheStoreOptions {
   readonly table?: string
   /** The locks table. Default `cache_locks`. */
   readonly lockTable?: string
+  /** Write-time pruning of expired rows. Default: one write in 100 deletes up to 100. */
+  readonly pruning?: CachePruneLottery
 }
 
 /**
@@ -94,6 +116,9 @@ export class DatabaseCacheStore
   readonly #clock: Clock
   readonly #table: string
   readonly #lockTable: string
+  readonly #pruning: ResolvedPruneLottery
+  /** What this store was built from (a tenant view is built from the same). */
+  readonly #options: DatabaseCacheStoreOptions
   /** `''` for the global scope; the tenant id for a tenant view. */
   #tenant = ''
   /** The `scope` column: `''` globally, the SHA-256 of the tenant id for a tenant. */
@@ -105,6 +130,8 @@ export class DatabaseCacheStore
     this.#clock = options.clock
     this.#table = options.table ?? DEFAULT_CACHE_TABLES.entries
     this.#lockTable = options.lockTable ?? DEFAULT_CACHE_TABLES.locks
+    this.#pruning = resolvePruneLottery(options.pruning)
+    this.#options = options
     // Refuse a bad table name at construction, not on the first query.
     sql.id(this.#table)
     sql.id(this.#lockTable)
@@ -118,12 +145,7 @@ export class DatabaseCacheStore
    */
   forTenant(tenantId: string): DatabaseCacheStore {
     assertTenantId(tenantId)
-    const view = new DatabaseCacheStore({
-      connection: this.#connection,
-      clock: this.#clock,
-      table: this.#table,
-      lockTable: this.#lockTable,
-    })
+    const view = new DatabaseCacheStore({ ...this.#options, connection: this.#connection })
     view.#tenant = tenantId
     view.#scope = sha256(`tenant\n${tenantId}`)
     return view
@@ -155,12 +177,14 @@ export class DatabaseCacheStore
         ? sql`INSERT INTO ${t} (${k}, ${scope}, ${v}, ${exp}) VALUES ${row} ON DUPLICATE KEY UPDATE ${v} = VALUES(${v}), ${exp} = VALUES(${exp})`
         : sql`INSERT INTO ${t} (${k}, ${scope}, ${v}, ${exp}) VALUES ${row} ON CONFLICT (${k}) DO UPDATE SET ${v} = excluded.${v}, ${exp} = excluded.${exp}`,
     )
+    await this.#maybePrune()
   }
 
   async add(key: string, value: unknown, ttlSeconds?: number): Promise<boolean> {
     const text = encode(value)
     const expiration = this.#expiry(ttlSeconds)
     const digest = this.#digest(key)
+    await this.#maybePrune()
     if (await this.#insert(this.#table, ['value', text], digest, expiration)) return true
     // Taken: only an expired row may be replaced, and only by one writer.
     const now = this.#clock.now()
@@ -175,6 +199,7 @@ export class DatabaseCacheStore
     const digest = this.#digest(key)
     const db = this.#connection()
     const t = sql.id(this.#table)
+    await this.#maybePrune()
     for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
       const current = await this.#rawRow(digest)
       const now = this.#clock.now()
@@ -256,7 +281,9 @@ export class DatabaseCacheStore
   async acquireLock(name: string, owner: string, ttlSeconds: number): Promise<boolean> {
     const digest = this.#digest(name)
     const now = this.#clock.now()
-    const expiration = now + ttlSeconds * 1000
+    // A whole number of milliseconds (the column is BIGINT; PostgreSQL refuses a fraction), rounded
+    // up so a lock never lives shorter than asked.
+    const expiration = Math.ceil(now + ttlSeconds * 1000)
     if (await this.#insert(this.#lockTable, ['owner_token', owner], digest, expiration)) return true
     const result = await this.#run(
       this.#connection(),
@@ -371,13 +398,54 @@ export class DatabaseCacheStore
     }
   }
 
+  /**
+   * When this write wins the lottery, delete up to `limit` expired rows of the whole table (entries
+   * first, then locks). Best effort: the caller's write is what matters, so a failed prune is left
+   * to the next win or to `cache:prune-stale`, which reports its errors. Skipped inside a
+   * transaction (it would hold row locks until the caller commits, and a failed statement would
+   * abort a PostgreSQL transaction).
+   */
+  async #maybePrune(): Promise<void> {
+    if (!wonPruneLottery(this.#pruning)) return
+    const db = this.#connection()
+    if (db.inTransaction()) return
+    try {
+      const removed = await this.#pruneSome(db, this.#table, this.#pruning.limit)
+      if (removed < this.#pruning.limit)
+        await this.#pruneSome(db, this.#lockTable, this.#pruning.limit - removed)
+    } catch {
+      // Best effort (see above): never fail a write that already succeeded.
+    }
+  }
+
+  /**
+   * Delete at most `limit` expired rows of `table` (served by the `expiration` index). MySQL and
+   * MariaDB have `DELETE … LIMIT`; PostgreSQL and SQLite delete through a limited sub-select. The
+   * outer `expiration <= now` is checked again on the row being deleted, so a row rewritten in the
+   * meantime (a fresh `put`) is never removed.
+   */
+  async #pruneSome(db: Connection, table: string, limit: number): Promise<number> {
+    const t = sql.id(table)
+    const exp = sql.id('expiration')
+    const expired = sql`${exp} IS NOT NULL AND ${exp} <= ${this.#clock.now()}`
+    const result = await this.#run(
+      db,
+      isMysqlFamily(db.grammar.dialect)
+        ? sql`DELETE FROM ${t} WHERE ${expired} LIMIT ${limit}`
+        : sql`DELETE FROM ${t} WHERE ${expired} AND ${sql.id('key')} IN (SELECT ${sql.id('key')} FROM ${t} WHERE ${expired} LIMIT ${limit})`,
+    )
+    return result.rowsAffected
+  }
+
   /** The primary key: one digest per (scope, key), never the key itself. */
   #digest(key: string): string {
+    assertStoreKey(key)
     return sha256(this.#tenant === '' ? `global\n${key}` : `tenant\n${this.#tenant}\n${key}`)
   }
 
   #expiry(ttlSeconds: number | undefined): number | null {
-    return ttlSeconds === undefined ? null : Math.round(this.#clock.now() + ttlSeconds * 1000)
+    // A whole number of milliseconds (BIGINT), rounded up: an entry never lives shorter than asked.
+    return ttlSeconds === undefined ? null : Math.ceil(this.#clock.now() + ttlSeconds * 1000)
   }
 }
 

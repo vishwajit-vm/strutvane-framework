@@ -22,6 +22,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { Logger } from '../contracts/logger.ts'
 import type { Clock } from '../core/clock.ts'
+import { currentContext } from '../core/context.ts'
 import { type CacheStore, isLockStore, isTenantScopableStore } from './contract.ts'
 import { CacheError } from './errors.ts'
 import { assertKey, assertTenantId, RESERVED_PREFIX } from './keys.ts'
@@ -69,6 +70,21 @@ export interface CacheRepositoryOptions {
   readonly logger?: Pick<Logger, 'warn'>
   /** Which entries to address. Default `auto`. */
   readonly scope?: CacheScope
+}
+
+/**
+ * Options for {@link CacheRepository.forTenant}.
+ *
+ * @example
+ * const options: CacheForTenantOptions = { crossTenant: true }
+ */
+export interface CacheForTenantOptions {
+  /**
+   * Allow naming a tenant other than the active one inside a request or tenant context. Only for
+   * trusted code that has already authorized the target tenant (a platform admin screen); never
+   * set it because a tenant id came from the request.
+   */
+  readonly crossTenant?: boolean
 }
 
 /** A store resolved for one call: the store (or tenant view) and the key prefix to apply. */
@@ -255,17 +271,23 @@ export abstract class KeyValueCache {
   }
 
   /**
-   * The value, then remove it.
+   * The value, then remove it. Safe for one-time values (an invite, a password-reset nonce): when
+   * several callers pull one key at once, only the caller whose `forget` actually deleted the entry
+   * gets the value; the others see a miss (their `fallback`). That works because every store's
+   * `forget` is one atomic delete that reports whether it removed something (the
+   * {@link CacheStore.forget} contract), so exactly one concurrent delete can return `true`.
    *
    * @example
    * const token = await Cache.pull('one-time:abc')
    */
   async pull(key: string, fallback?: unknown): Promise<unknown> {
-    const value = await this.get(key)
-    if (value === undefined)
-      return typeof fallback === 'function' ? await (fallback as () => unknown)() : fallback
-    await this.forget(key)
-    return value
+    const scoped = this.scoped()
+    const stored = await this.#key(scoped, key)
+    const value = await this.#read(scoped, stored)
+    // Read first (the delete can't return the value), then claim it: only the winner of the delete
+    // may hand it out. A loser read the same value but someone else already consumed it.
+    if (value !== undefined && (await scoped.store.forget(stored))) return value
+    return typeof fallback === 'function' ? await (fallback as () => unknown)() : fallback
   }
 
   /**
@@ -478,8 +500,18 @@ export class CacheRepository extends KeyValueCache {
   }
 
   /**
-   * The raw store underneath: no tenant scope, no key or value checks. Its `flush()` empties the
-   * whole store, every tenant included; use it only for maintenance (`cache:prune-stale`).
+   * **Trusted code only.** The raw store underneath, with every protection of the repository
+   * switched off: no tenant scope (inside a tenant's request it still addresses the global entries
+   * and, through `forTenant()`, any tenant), no key, value or size checks, and a `flush()` that
+   * empties the whole store, every tenant included.
+   *
+   * It exists for framework maintenance (`cache:prune-stale`) and for a package that wraps the
+   * store. Never reach it from request handling, and never pass it a key or tenant id that came from
+   * user input: use the repository (`Cache`, `Cache.forTenant(id)`), which checks both.
+   *
+   * @example
+   * const store = Cache.store('file').unscopedStore
+   * if (isPrunableStore(store)) await store.pruneStale()
    */
   get unscopedStore(): CacheStore {
     return this.#store
@@ -498,23 +530,40 @@ export class CacheRepository extends KeyValueCache {
 
   /**
    * The same store, addressing one tenant's entries (jobs and commands that run outside a request).
-   * Inside a tenant context only that same tenant can be named: reaching another tenant's cache
-   * from a tenant's request is refused (`cache_tenant_conflict`), so a tenant id taken from user
-   * input can't read across tenants.
+   *
+   * Inside a request (any request context, with or without a tenant) or a tenant context
+   * (`runWithTenant`), only the active tenant can be named: any other id is refused with
+   * `cache_tenant_conflict`. So a tenant id that reached a handler from user input (a route
+   * parameter, a header, a body field) can't read, write or flush another tenant's cache, on a
+   * tenant's request or on a central one. Trusted code that really works across tenants inside a
+   * request (a platform admin screen whose authorization already checked the target tenant)
+   * passes `{ crossTenant: true }`, which makes that decision visible in review.
+   *
+   * Outside any request or tenant context (queued jobs, console commands, the scheduler) any
+   * tenant can be named.
    *
    * @example
-   * await Cache.forTenant(tenant.id).forget('dashboard')
+   * await Cache.forTenant(tenant.id).forget('dashboard') // in a job or a command
+   * await Cache.forTenant(target.id, { crossTenant: true }).forget('dashboard') // platform admin
    */
-  forTenant(tenantId: string): CacheRepository {
+  forTenant(tenantId: string, options: CacheForTenantOptions = {}): CacheRepository {
     assertTenantId(tenantId)
     const id = normalizeTenantId(tenantId)
-    const active = activeTenant()
-    if (active !== undefined && normalizeTenantId(active) !== id)
-      throw new CacheError(
-        'cache_tenant_conflict',
-        "A tenant's request can't address another tenant's cache.",
-        'Do cross-tenant cache work outside tenant requests (a queued job or a console command), where Cache.forTenant(id) names any tenant.',
+    if (options.crossTenant !== true) {
+      const active = activeTenant()
+      const inRequest = currentContext() !== undefined
+      if (
+        (active !== undefined && normalizeTenantId(active) !== id) ||
+        (active === undefined && inRequest)
       )
+        throw new CacheError(
+          'cache_tenant_conflict',
+          active === undefined
+            ? "Code that handles a request can't name a tenant's cache: the id could come from user input."
+            : "A tenant's request can't address another tenant's cache.",
+          'Use Cache (it follows the request tenant), do cross-tenant work in a queued job or a console command, or, in trusted code that has authorized the target tenant, pass Cache.forTenant(id, { crossTenant: true }).',
+        )
+    }
     return this.#with({ tenant: id })
   }
 
@@ -732,11 +781,17 @@ function normalizeTags(names: string | readonly string[]): readonly string[] {
       'Pass the tags the items belong to, for example Cache.tags(["posts"]).',
     )
   for (const name of list)
-    if (typeof name !== 'string' || name === '' || Buffer.byteLength(name, 'utf8') > 256)
+    if (
+      typeof name !== 'string' ||
+      name === '' ||
+      // A lone surrogate hashes like U+FFFD: two different tags would share one version.
+      !name.isWellFormed() ||
+      Buffer.byteLength(name, 'utf8') > 256
+    )
       throw new CacheError(
         'cache_tag_invalid',
         `${JSON.stringify(typeof name === 'string' ? name.slice(0, 40) : name) ?? 'undefined'} is not a valid tag.`,
-        'Tags are non-empty strings of at most 256 bytes, such as "posts" or "users:7".',
+        'Tags are non-empty strings of well-formed text (no lone UTF-16 surrogates) of at most 256 bytes, such as "posts" or "users:7".',
       )
   return Object.freeze([...new Set(list)].sort())
 }

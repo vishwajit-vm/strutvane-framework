@@ -62,8 +62,10 @@ export {
 } from './cache/file-store.ts'
 export { isValidTenantId as isValidCacheTenantId, MAX_KEY_BYTES } from './cache/keys.ts'
 export { CacheLock, newLockOwner } from './cache/lock.ts'
+export { type CachePruneLottery, DEFAULT_PRUNE_LOTTERY } from './cache/prune-lottery.ts'
 export { RateLimiter } from './cache/rate-limiter.ts'
 export {
+  type CacheForTenantOptions,
   CacheRepository,
   type CacheRepositoryOptions,
   type CacheScope,

@@ -17,7 +17,7 @@
  *
  * @module
  */
-import type { CacheRepository } from './repository.ts'
+import type { CacheForTenantOptions, CacheRepository } from './repository.ts'
 
 /**
  * Counters with a window, in a cache.
@@ -35,14 +35,16 @@ export class RateLimiter {
   }
 
   /**
-   * The same limiter with counters of one tenant (a per-tenant quota).
+   * The same limiter with counters of one tenant (a per-tenant quota). The same rule as
+   * `Cache.forTenant`: inside a request only the active tenant, unless trusted code passes
+   * `{ crossTenant: true }`.
    *
    * @example
    * await limiter.forTenant(tenant.id).hit('exports', 3600)
    */
-  forTenant(tenantId: string): RateLimiter {
+  forTenant(tenantId: string, options?: CacheForTenantOptions): RateLimiter {
     const limiter = new RateLimiter(this.#store)
-    limiter.#store = this.#store.forTenant(tenantId)
+    limiter.#store = this.#store.forTenant(tenantId, options)
     return limiter
   }
 

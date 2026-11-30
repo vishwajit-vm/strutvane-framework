@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { isLockStore, isPrunableStore, isTenantScopableStore } from '../../src/cache/contract.ts'
+import { CacheRepository } from '../../src/cache/repository.ts'
 import { createTestClock, type TestClock } from '../../src/core/clock.ts'
 import { kindTitle, type OpenStore, STORE_KINDS, TENANT_A, TENANT_B } from './support.ts'
 
@@ -125,6 +126,81 @@ for (const kind of STORE_KINDS) {
       expect(await store.forget('a')).toBe(false)
       expect(await store.forget('gone')).toBe(false)
       expect(await store.get('a')).toBeUndefined()
+    })
+
+    it('forgets atomically: exactly one of many concurrent forgets reports the delete', async () => {
+      const { store } = opened
+      const other = opened.again?.() ?? store
+      await store.put('once', 'token')
+      const results = await Promise.all(
+        Array.from({ length: 24 }, (_, index) => (index % 2 === 0 ? store : other).forget('once')),
+      )
+      expect(results.filter(Boolean)).toHaveLength(1)
+    })
+
+    it('pull(): exactly one of 50 parallel callers gets a one-time value', async () => {
+      const { store } = opened
+      const other = opened.again?.() ?? store
+      // Two repositories (two processes, for the shared stores) over the same data.
+      const caches = [store, other].map(
+        (each) => new CacheRepository({ store: each, clock, scope: 'global' }),
+      )
+      for (let round = 0; round < 3; round++) {
+        await store.put('invite:abc', { round })
+        const results = await Promise.all(
+          Array.from({ length: 50 }, (_, index) => caches[index % 2]?.pull('invite:abc', 'missed')),
+        )
+        expect(results.filter((value) => value !== 'missed')).toEqual([{ round }])
+        expect(await store.get('invite:abc')).toBeUndefined()
+      }
+    })
+
+    it('refuses keys and lock names with lone UTF-16 surrogates in every method', async () => {
+      // UTF-8 turns any lone surrogate into U+FFFD, so these three would hash to one entry.
+      const { store } = opened
+      const calls: ReadonlyArray<(key: string) => Promise<unknown>> = [
+        (key) => store.get(key),
+        (key) => store.has(key),
+        (key) => store.put(key, 1),
+        (key) => store.add(key, 1),
+        (key) => store.increment(key),
+        (key) => store.ttl(key),
+        (key) => store.forget(key),
+        (key) => store.forTenant(TENANT_A).put(key, 1),
+        (key) => store.acquireLock(key, 'owner', 10),
+        (key) => store.releaseLock(key, 'owner'),
+        (key) => store.forceReleaseLock(key),
+        (key) => store.lockOwner(key),
+      ]
+      for (const key of ['a\uD800', 'a\uDC00', 'a\uDBFF\uDBFF', '\uDFFFz'])
+        for (const call of calls)
+          await expect(call(key)).rejects.toMatchObject({ code: 'cache_key_invalid' })
+      // A well-formed astral character is fine, and differs from its replacement character.
+      await store.put('a😀', 'emoji')
+      await store.put('a�', 'replacement')
+      expect(await store.get('a😀')).toBe('emoji')
+    })
+
+    it('stores lock expiry in whole milliseconds, rounded up (fractional ttls)', async () => {
+      const { store } = opened
+      const other = opened.again?.() ?? store
+      // 10.5 ms: a BIGINT column can't hold the fraction; rounding up never shortens the lock.
+      expect(await store.acquireLock('fraction', 'owner-1', 0.0105)).toBe(true)
+      clock.advance(10)
+      expect(await other.acquireLock('fraction', 'owner-2', 0.0105)).toBe(false)
+      expect(await other.lockOwner('fraction')).toBe('owner-1')
+      clock.advance(1)
+      expect(await other.acquireLock('fraction', 'owner-2', 1.25)).toBe(true)
+      clock.advance(1_249)
+      expect(await store.lockOwner('fraction')).toBe('owner-2')
+      clock.advance(1)
+      expect(await store.lockOwner('fraction')).toBeUndefined()
+      // Entries too: 1.0005 s lives at least that long.
+      await store.put('entry', 1, 1.0005)
+      clock.advance(1_000)
+      expect(await store.get('entry')).toBe(1)
+      clock.advance(1)
+      expect(await store.get('entry')).toBeUndefined()
     })
 
     it('accepts any string as a key (paths, SQL, unicode, very long)', async () => {

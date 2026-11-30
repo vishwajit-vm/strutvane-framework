@@ -17,6 +17,14 @@
  *   a lock someone holds).
  * - **Corrupt or hand-edited files are a miss,** never a crash: entries are parsed with depth
  *   limits, refuse `__proto__`, and must name the key they claim to hold.
+ * - **Expired files don't pile up.** Reading an expired entry deletes its file (under the key's
+ *   lock, checked again there, so a value written meanwhile survives). And because keys can be
+ *   chosen by callers (rate-limit keys carry the client address), writes run a lottery
+ *   (`prune-lottery.ts`): about one `put`, `add` or `increment` in 100 also samples up to 400
+ *   random entry files of the folder it writes to and deletes up to 100 expired ones. With a
+ *   steady stream of new keys that keeps expired files to about as many as live ones, instead of
+ *   growing until `cache:prune-stale` runs (which still removes everything expired, locks
+ *   included; schedule it daily).
  * - Expiry uses the app's clock, so tests move time instead of sleeping.
  *
  * @module
@@ -34,7 +42,13 @@ import type {
   TenantScopableCacheStore,
 } from './contract.ts'
 import { type FileLockOptions, withFileLock } from './file-lock.ts'
-import { assertTenantId } from './keys.ts'
+import { assertStoreKey, assertTenantId } from './keys.ts'
+import {
+  type CachePruneLottery,
+  type ResolvedPruneLottery,
+  resolvePruneLottery,
+  wonPruneLottery,
+} from './prune-lottery.ts'
 import { MAX_VALUE_DEPTH } from './serializer.ts'
 
 /**
@@ -77,7 +91,12 @@ export interface FileCacheStoreOptions {
   readonly clock: Clock
   /** Lock timings for cross-process writes. */
   readonly lock?: FileLockOptions
+  /** Write-time pruning of expired files. Default: one write in 100 deletes up to 100. */
+  readonly pruning?: CachePruneLottery
 }
+
+/** How many entry files one lottery prune looks at, per expired file it may delete. */
+const SAMPLE_PER_DELETE = 4
 
 /**
  * The file cache store.
@@ -95,6 +114,8 @@ export class FileCacheStore
   readonly #directory: string
   readonly #clock: Clock
   readonly #lock: FileLockOptions
+  readonly #pruning: ResolvedPruneLottery
+  readonly #pruningOptions: CachePruneLottery | undefined
   #tenant = false
 
   constructor(options: FileCacheStoreOptions) {
@@ -102,6 +123,8 @@ export class FileCacheStore
     this.#directory = options.directory
     this.#clock = options.clock
     this.#lock = options.lock ?? {}
+    this.#pruning = resolvePruneLottery(options.pruning)
+    this.#pruningOptions = options.pruning
   }
 
   /** The folder this store (or tenant view) keeps its entries in. */
@@ -122,6 +145,7 @@ export class FileCacheStore
       directory: join(this.#root, `t-${sha256(tenantId).slice(0, 32)}`),
       clock: this.#clock,
       lock: this.#lock,
+      ...(this.#pruningOptions === undefined ? {} : { pruning: this.#pruningOptions }),
     })
     view.#root = this.#root
     view.#tenant = true
@@ -129,29 +153,32 @@ export class FileCacheStore
   }
 
   async get(key: string): Promise<unknown> {
-    return this.#live(key)?.value
+    return (await this.#read(key))?.value
   }
 
   async has(key: string): Promise<boolean> {
-    return this.#live(key) !== undefined
+    return (await this.#read(key)) !== undefined
   }
 
   async put(key: string, value: unknown, ttlSeconds?: number): Promise<void> {
     const text = encodeEntry(key, value, this.#expiry(ttlSeconds))
     await this.#locked(key, () => writeFileAtomic(this.#path(key), text, { mode: 0o600 }))
+    await this.#maybePrune()
   }
 
   async add(key: string, value: unknown, ttlSeconds?: number): Promise<boolean> {
     const text = encodeEntry(key, value, this.#expiry(ttlSeconds))
-    return this.#locked(key, () => {
+    const added = await this.#locked(key, () => {
       if (this.#live(key) !== undefined) return false
       writeFileAtomic(this.#path(key), text, { mode: 0o600 })
       return true
     })
+    await this.#maybePrune()
+    return added
   }
 
   async increment(key: string, by = 1, ttlSeconds?: number): Promise<number> {
-    return this.#locked(key, () => {
+    const counted = await this.#locked(key, () => {
       const entry = this.#live(key)
       if (entry === undefined || typeof entry.value !== 'number') {
         this.#write(key, by, this.#expiry(ttlSeconds))
@@ -162,10 +189,12 @@ export class FileCacheStore
       this.#write(key, next, entry.expiresAt)
       return next
     })
+    await this.#maybePrune()
+    return counted
   }
 
   async ttl(key: string): Promise<number | undefined> {
-    const expiresAt = this.#live(key)?.expiresAt
+    const expiresAt = (await this.#read(key))?.expiresAt
     if (expiresAt === undefined || expiresAt === null) return undefined
     return Math.max(0, Math.ceil((expiresAt - this.#clock.now()) / 1000))
   }
@@ -282,7 +311,65 @@ export class FileCacheStore
     return lock.expiresAt > this.#clock.now() ? lock : undefined
   }
 
-  /** The entry for `key` when present, well-formed and not expired. */
+  /**
+   * The live entry for `key` (a read outside the key lock). An expired file is deleted on the way,
+   * under the key's lock and only if it is still expired there, so a value another process wrote
+   * in the meantime is never lost.
+   */
+  async #read(key: string): Promise<Entry | undefined> {
+    const path = this.#path(key)
+    const entry = readEntry(path)
+    if (entry === undefined || entry.key !== key) return undefined
+    if (entry.expiresAt === null || entry.expiresAt > this.#clock.now()) return entry
+    await this.#locked(key, () => {
+      if (this.#isExpiredEntry(path)) removeFile(path)
+    })
+    return undefined
+  }
+
+  /**
+   * When this write wins the lottery, sample random entry files of this view's folder and delete
+   * up to `limit` expired ones, each under its own key lock (never the writer's: the write's lock
+   * is released first, so two writers can't wait on each other). Best effort: a failure is left to
+   * the next win or to `cache:prune-stale`.
+   */
+  async #maybePrune(): Promise<void> {
+    if (!wonPruneLottery(this.#pruning)) return
+    const { limit, random } = this.#pruning
+    try {
+      const names = list(this.#directory).filter((name) => ENTRY_FILE.test(name))
+      const sample = Math.min(names.length, limit * SAMPLE_PER_DELETE)
+      let removed = 0
+      for (let index = 0; index < sample && removed < limit; index++) {
+        // A partial Fisher-Yates shuffle: each name is looked at once, in random order, so the
+        // same live files at the start of the folder aren't the only ones ever checked.
+        const pick = index + Math.floor(random() * (names.length - index))
+        const name = names[pick]
+        const current = names[index]
+        if (name === undefined || current === undefined) break
+        names[pick] = current
+        names[index] = name
+        const path = join(this.#directory, name)
+        if (!this.#isExpiredEntry(path)) continue
+        const deleted = await withFileLock(
+          `${path}.lock`,
+          () => this.#isExpiredEntry(path) && removeFile(path),
+          this.#lock,
+        )
+        if (deleted) removed++
+      }
+    } catch {
+      // Best effort (see above): never fail a write that already succeeded.
+    }
+  }
+
+  /** Whether `path` holds a readable entry whose expiry has passed (corrupt files: no). */
+  #isExpiredEntry(path: string): boolean {
+    const entry = readEntry(path)
+    return entry !== undefined && entry.expiresAt !== null && entry.expiresAt <= this.#clock.now()
+  }
+
+  /** The entry for `key` when present, well-formed and not expired (no clean-up: lock holders). */
   #live(key: string): Entry | undefined {
     const entry = readEntry(this.#path(key))
     if (entry === undefined || entry.key !== key) return undefined
@@ -303,10 +390,12 @@ export class FileCacheStore
   }
 
   #path(key: string): string {
+    assertStoreKey(key)
     return join(this.#directory, `${sha256(key)}.json`)
   }
 
   #lockPath(name: string): string {
+    assertStoreKey(name)
     return join(this.#directory, LOCK_FOLDER, `${sha256(name)}.json`)
   }
 }

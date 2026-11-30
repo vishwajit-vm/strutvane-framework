@@ -9,7 +9,7 @@ The 0.3 cache, Laravel's cache in TypeScript. `Cache` and `Cache.store(name)` no
 - **Tenant-safe by default:** inside a tenant context (the request's tenant or `runWithTenant`)
   keys, tags and locks are that tenant's, so `Cache.remember('dashboard', …)` can no longer serve
   one tenant's data to another. `Cache.global()` is the explicit escape hatch,
-  `Cache.forTenant(id)` names a tenant (only the same tenant inside a tenant's request). Stores scope themselves through an optional
+  `Cache.forTenant(id)` names a tenant in jobs and commands; inside any request only the active tenant (trusted cross-tenant code passes `{ crossTenant: true }`). Stores scope themselves through an optional
   `forTenant()`; for stores without it keys are prefixed and a tenant-wide `flush()` is refused.
 - **API:** `get` with a fallback, `many`, `missing`, `putMany`, `forever`, `pull`, `ttl`,
   `increment`/`decrement` with a ttl, ttls as seconds or a `Date` (0 or less forgets),
@@ -24,6 +24,13 @@ The 0.3 cache, Laravel's cache in TypeScript. `Cache` and `Cache.store(name)` no
   `cache` and `cache_locks` tables from `node strut cache:table`. Keys are SHA-256 digests (no
   collation surprises), `add`/`increment`/locks are atomic without table locks.
 - **File store:** tenant folders, cross-process locks, `pruneStale()`.
+- **Bounded storage:** the file and database stores delete expired entries while writing (about one
+  write in 100 deletes up to 100; `prune_odds` / `prune_limit` per store, `0` turns it off), and the
+  file store deletes an expired file it reads. Schedule `cache:prune-stale` daily as well.
+- **One-time values:** `pull()` hands a value to exactly one of several concurrent callers.
+- Keys, tags and lock names with lone UTF-16 surrogates are refused (`cache_key_invalid`,
+  `cache_tag_invalid`): hashed as UTF-8 they would collide with other keys.
+- The database store keeps every tenant in one table without row-level security (see the README).
 - **Commands:** `cache:clear --tags=a,b --tenant=<id>`, `cache:forget --tenant=<id>`,
   `cache:table`, `cache:prune-stale`.
 - **Schema builder:** `t.mediumText()` and `t.longText()` (MEDIUMTEXT/LONGTEXT on MySQL and

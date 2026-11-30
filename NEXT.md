@@ -1,8 +1,8 @@
 # v2/cache: the 0.3 cache (Laravel's cache, TypeScript-native)
 
-Branch `v2/cache`, local only, from framework `main` 79d5b78 (0.2.0-next.2). **Nothing is
-committed** (the lead's instruction: the office git identity is active). Every change is an
-uncommitted file in this worktree (`C:\personal_projects\strutvane-work\fw-cache`).
+Branch `v2/cache`, from framework `main` 79d5b78 (0.2.0-next.2). The cache itself is committed
+as 62c8e3f. The 2026-11-30 review fixes below are **uncommitted** in this worktree
+(`C:\personal_projects\strutvane\packages\_work\fw-cache`); the coordinator commits them.
 
 ## Cache design
 
@@ -116,7 +116,8 @@ uncommitted file in this worktree (`C:\personal_projects\strutvane-work\fw-cache
 - Tag / flexible / guard keys hash the caller's key (`__sv:tagged:<ns>:<sha256(key)>`), so a
   1 KiB user key still fits Redis's 1 KiB key limit.
 - `Cache.forTenant(other)` inside a tenant's request throws `cache_tenant_conflict` (security
-  review M2): an id from user input can't read across tenants. Outside requests it names any tenant.
+  review M2). Since round 2 (L-A) the same holds inside *any* request context, tenant or not,
+  unless trusted code passes `{ crossTenant: true }`. Outside requests it names any tenant.
 - UUID tenant ids are lowercased (the ORM does the same); other ids keep their case.
 - `RateLimiter.attempt()` counts first, then compares (review M1: check-then-hit let a parallel
   burst through). A refused attempt counts too.
@@ -128,6 +129,82 @@ uncommitted file in this worktree (`C:\personal_projects\strutvane-work\fw-cache
 - The cache tables are `{ internal: true, global: true }`: without `global` the ORM statement guard
   refuses the cache's SQL inside every tenant request of a tenancy app (test proves both).
 - `max_value_bytes` ≤ 64 MiB, and ≤ 16 MiB − 1 for a database store (MEDIUMTEXT).
+
+## Security review round 2 fixes (2026-11-30, agent session; uncommitted)
+
+### Fixed (each with tests)
+- **M-B `pull()` one-time values:** `pull` now reads, then returns the value only if *its own*
+  `forget` deleted the entry; losers get their fallback. Contract made explicit on
+  `CacheStore.forget` (one atomic delete that reports its result). Checked: memory (synchronous
+  check-and-delete), file (under the key lock), database (`DELETE … WHERE key = ? AND live`,
+  `rowsAffected`), and `@strutvane/redis` 0.2.0-next.1 (`UNLINK` count > 0; read only, not edited).
+  Tests: contract "exactly one of 24 concurrent forgets" and "exactly one of 50 parallel pulls"
+  (3 rounds, two store objects for shared stores) on every store kind.
+- **M-C unbounded expired entries:** new `src/cache/prune-lottery.ts`. File and database stores
+  run a lottery on `put`/`add`/`increment` (default 1 in 100 deletes up to 100 expired; options
+  `pruning: { odds, limit, random }`, config `prune_odds` / `prune_limit`, `0` = off). Database:
+  table-wide `DELETE … LIMIT` (MySQL/MariaDB) or a limited sub-select (PostgreSQL/SQLite), outer
+  `expiration <= now` re-checked so a re-written row survives; entries first, then locks; never
+  inside the caller's transaction; best effort. File: samples up to 4×limit random entry files of
+  the folder being written, deletes expired ones under their own key lock (after the writer's lock
+  is released). File reads (`get`/`has`/`ttl`) delete an expired file under its key lock
+  (re-checked). Tests: `test/cache/pruning.test.ts` (lottery maths and checks, limit honoured, live
+  and forever entries kept, add/increment take part, odds 0, a 240-key stream stays bounded,
+  database locks + no prune inside a transaction, file read deletion) on file and every database
+  engine; config validation in `cache-commands.test.ts`.
+  **For the skeleton (a different repo; not edited here):** schedule `cache:prune-stale` daily in
+  the generated app's schedule once the scheduler lands; the lottery bounds growth but doesn't
+  remove everything (file-store locks are only pruned by the command).
+- **L-C lone surrogates:** `assertKey` refuses `!isWellFormed()` keys (and so lock names), tags are
+  checked in `normalizeTags`, and every store checks keys again (`assertStoreKey` in memory, file,
+  database), reserved `__sv:` keys included. Whole-class tests: every repository entry point × 5
+  ill-formed strings × 4 repository shapes, and every store method on every store kind.
+- **L-G database lock expiry:** `Math.ceil(now + ttl*1000)` for locks and entries (`#expiry` was
+  `Math.round`; ceil never shortens). Contract test with 10.5 ms and 1.25 s locks and a 1.0005 s
+  entry on every store kind.
+- **L-A `forTenant`:** inside **any** request context (also central requests with no tenant) or a
+  `runWithTenant` context, only the active tenant may be named; anything else is
+  `cache_tenant_conflict` unless trusted code passes `{ crossTenant: true }` (also on the facade
+  and `RateLimiter.forTenant`; new exported type `CacheForTenantOptions`). The id check still
+  applies with the opt-in. `unscopedStore` stays public (cache:prune-stale and packages need it)
+  but its TSDoc and the README now say "trusted maintenance code only" and why. README claim about
+  user input corrected. Tests in `repository.test.ts`.
+- **M-A (documented only, decision below):** README and `database-store.ts` TSDoc say the cache
+  table holds every tenant without RLS and what that means.
+
+### Decision needed from the lead: M-A, tenant isolation of the database cache table
+The `cache` table is `global` (no `tenant_id`, no RLS); tenants are separated only by the store's
+`scope` column and tenant-salted key digests. Any SQL on the app's connection that ignores the
+scope (a bug, raw SQL, a reporting tool on the same role) can read other tenants' cached values.
+Options:
+- **(a) Database-enforced:** add a nullable `tenant_id uuid` (or keep `scope`) and a PostgreSQL
+  RESTRICTIVE policy `tenant_id IS NULL OR tenant_id = app.tenant_id` with `ENABLE` + `FORCE`, the
+  store setting the tenant per statement like the ORM. Matches ADR-0007; PostgreSQL only (MySQL,
+  MariaDB and SQLite stay as today); needs the store to run tenant statements through the
+  tenant-setting path, and the global-row exception must be reviewed (NULL rows readable by all).
+- **(b) Per-tenant encryption:** encrypt tenant-scoped values with a key derived by HKDF from
+  `APP_KEY` and the tenant id (`Encrypter` exists). Works on every engine and also protects backups;
+  costs CPU per read/write, key rotation must re-key or tolerate misses (a cache can just miss),
+  and it doesn't stop row deletion or counting.
+- **(c) Document only** (done now): keep sensitive per-tenant data out of the database store.
+- **Recommendation: (b)** as the default for tenant-scoped values on the database store: it works
+  on all four engines, needs no tenant plumbing in the store, and a cache tolerates a miss on key
+  rotation; add (a) later for PostgreSQL apps that want defence in depth. Needs a short RFC
+  (cache RFC, see below) before implementation.
+
+### Still open (not done in this session)
+- Review findings **L-B, L-D, L-E, L-F** (details in the private findings file).
+- **The cache RFC is missing in the hub** (`docs/rfcs/`): public API added in 0.3 (repository,
+  store capabilities, `forTenant` options, prune lottery config) needs one before release.
+- The full gate (`npm run ci`) was not run (another heavy gate was running); only targeted suites.
+
+### Test results (agent-reported, 2026-11-30; targeted runs only, full gate not run)
+- `STRUTVANE_TEST_DOCKER=require npx vitest run test/cache test/commands/cache-commands.test.ts
+  test/commands/cache-store.test.ts test/facades test/foundation/exports.test.ts
+  test/readme.test.ts`: **15 files, 304 passed, 0 skipped** (memory, file, SQLite, PGlite,
+  PostgreSQL 18, MySQL 8.4, MariaDB 11.4), 139 s. Containers removed afterwards.
+- `npx tsc --noEmit`: clean. `npx biome check .`: no errors (3 pre-existing warnings in untouched
+  test files: `test/console/generators.test.ts`, `test/http/conditional-permissions.test.ts`).
 
 ## Status (2026-11-29, agent session; nothing committed)
 
@@ -180,6 +257,7 @@ uncommitted file in this worktree (`C:\personal_projects\strutvane-work\fw-cache
 - Nothing committed or pushed (lead's instruction); the coordinator commits from this worktree.
 
 ### How to verify
-`cd C:\personal_projects\strutvane-work\fw-cache && npm ci && npm run ci` (Docker on for the real
-servers), or just the cache suites:
+`cd C:\personal_projects\strutvane\packages\_work\fw-cache && npm ci && npm run ci` (Docker on for
+the real servers), or just the cache suites (`STRUTVANE_TEST_DOCKER=require` to insist on the
+servers; `test/cache` includes the new `pruning.test.ts`):
 `npx vitest run test/cache test/commands/cache-commands.test.ts test/commands/cache-store.test.ts test/facades test/schema/text-size.test.ts`.

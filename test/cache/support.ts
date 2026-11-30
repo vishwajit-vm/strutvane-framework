@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url'
 import type { CacheLockStore, CacheStore, PrunableCacheStore } from '../../src/cache/contract.ts'
 import { DatabaseCacheStore } from '../../src/cache/database-store.ts'
 import { FileCacheStore } from '../../src/cache/file-store.ts'
+import type { CachePruneLottery } from '../../src/cache/prune-lottery.ts'
 import { cacheTablesMigration } from '../../src/cache/tables.ts'
 import type { TestClock } from '../../src/core/clock.ts'
 import type { Connection } from '../../src/database/db/connection.ts'
@@ -33,9 +34,20 @@ export interface StoreKind {
   readonly skipped: string | undefined
   /** Whether the store is shared between processes (file, database). */
   readonly shared: boolean
-  /** A fresh, empty store on the given clock; `close` cleans up. */
-  open(clock: TestClock): Promise<OpenStore>
+  /**
+   * A fresh, empty store on the given clock; `close` cleans up. Write-time pruning is off unless
+   * `pruning` is given, so suites that count rows or files stay deterministic.
+   */
+  open(clock: TestClock, options?: OpenOptions): Promise<OpenStore>
 }
+
+/** How to open a store under test. */
+export interface OpenOptions {
+  /** The write-time prune lottery (file and database stores). Default: off. */
+  readonly pruning?: CachePruneLottery
+}
+
+const NO_PRUNING: CachePruneLottery = { odds: 0 }
 
 /** An open store. */
 export interface OpenStore {
@@ -89,9 +101,11 @@ const file: StoreKind = {
   name: 'file',
   skipped: undefined,
   shared: true,
-  open: async (clock) => {
+  open: async (clock, options) => {
     const folder = tempFolder('strut-cache-file-')
-    const make = (): FileCacheStore => new FileCacheStore({ directory: folder.path, clock })
+    const pruning = options?.pruning ?? NO_PRUNING
+    const make = (): FileCacheStore =>
+      new FileCacheStore({ directory: folder.path, clock, pruning })
     return {
       store: make(),
       again: make,
@@ -106,7 +120,8 @@ function databaseKind(engine: (typeof ENGINES)[number]): StoreKind {
     name: `database (${engine.name})`,
     skipped: engine.skipped,
     shared: true,
-    open: async (clock) => {
+    open: async (clock, options) => {
+      const pruning = options?.pruning ?? NO_PRUNING
       const db: OpenDatabase = await engine.open()
       try {
         await createCacheTables(db.connection)
@@ -116,11 +131,11 @@ function databaseKind(engine: (typeof ENGINES)[number]): StoreKind {
       }
       const second = db.second
       return {
-        store: new DatabaseCacheStore({ connection: db.connection, clock }),
+        store: new DatabaseCacheStore({ connection: db.connection, clock, pruning }),
         again:
           second === undefined
-            ? () => new DatabaseCacheStore({ connection: db.connection, clock })
-            : () => new DatabaseCacheStore({ connection: second(), clock }),
+            ? () => new DatabaseCacheStore({ connection: db.connection, clock, pruning })
+            : () => new DatabaseCacheStore({ connection: second(), clock, pruning }),
         connection: db.connection,
         close: () => db.close(),
       }
