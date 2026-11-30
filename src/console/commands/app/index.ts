@@ -1,7 +1,7 @@
 /**
  * The Laravel-style app commands of `node strut`: the `optimize` family, the application cache,
  * key rotation, env encryption, maintenance mode, `session:flush`, `security:check`, `storage:link`,
- * `route:list` and the `make:command`/`make:rule`/`make:observer` generators.
+ * `route:list`, the scheduler (`schedule:*`) and the `make:command`/`make:rule`/`make:observer` generators.
  *
  * They work on an app (`bootstrap/app.ts`), found at or above the working directory. Commands
  * that need the running app load it through {@link AppCommandDeps} (the real loader by default),
@@ -18,6 +18,7 @@ import { keyRotateCommand } from './key-rotate.ts'
 import { maintenanceCommands } from './maintenance.ts'
 import { appMakeCommands } from './make.ts'
 import { routeListCommand } from './route-list.ts'
+import { scheduleCommands } from './schedule.ts'
 import { securityCheckCommand } from './security-check.ts'
 import { sessionFlushCommand } from './session-flush.ts'
 import { storageLinkCommand } from './storage-link.ts'
@@ -44,6 +45,7 @@ export function createAppCommands(deps: AppCommandDeps = DEFAULT_APP_DEPS): read
     securityCheckCommand(deps),
     routeListCommand(deps),
     storageLinkCommand(deps),
+    ...scheduleCommands(deps),
     ...appMakeCommands(),
   ])
 }
