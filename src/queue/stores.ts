@@ -6,6 +6,7 @@
  */
 import type { QueueLockStore } from '../contracts/queue.ts'
 import { type Clock, systemClock } from '../core/clock.ts'
+import { REDACTED, sensitiveKeyMatcher } from '../core/logger/serialize.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { sql } from '../database/sql/fragment.ts'
 import { isMysqlFamily } from '../database/sql/grammar.ts'
@@ -63,20 +64,87 @@ export interface FailedJobStore {
   flush(beforeMs?: number): Promise<number>
 }
 
+/** The longest error message kept, in characters. */
+const MAX_MESSAGE = 2000
+/** Stack frames kept after the first line. */
+const MAX_FRAMES = 20
+
+let matcher: ((key: string) => boolean) | undefined
+function isSensitive(key: string): boolean {
+  matcher ??= sensitiveKeyMatcher()
+  return matcher(key)
+}
+
 /**
- * Describe an error for the failed-job store.
+ * Redact what looks like a secret inside free text, the way a log record redacts sensitive keys
+ * (RFC-0006 §7.2): an error message or stack often quotes the value that caused it, and the
+ * failed-job store ends up in dashboards and backups. Handles `key=value` / `key: value` /
+ * `"key":"value"` pairs whose key is sensitive, credentials in URLs (`scheme://user:pass@host`)
+ * and `Bearer` / `Basic` authorization values.
+ *
+ * @example
+ * redactText('login failed: password=hunter2') // 'login failed: password=[REDACTED]'
+ */
+export function redactText(text: string): string {
+  return redactPairs(
+    text
+      .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/g, `$1 ${REDACTED}`)
+      .replace(
+        /\b([a-z][a-z0-9+.-]*:\/\/)([^\s:@/]+):([^\s@/]+)@/gi,
+        (_match, scheme: string, user: string) => `${scheme}${user}:${REDACTED}@`,
+      ),
+  )
+}
+
+/**
+ * Redact the values of `key=value`-style pairs whose key is sensitive. After a pair whose key
+ * isn't, the scan goes on *inside* its value: in `failed: password=x` the value of `failed` holds
+ * the pair that matters.
+ */
+function redactPairs(text: string): string {
+  const pair = /(["']?)([A-Za-z_][\w.-]*)\1(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&)}\]]+)/g
+  let out = ''
+  let copied = 0
+  for (let match = pair.exec(text); match !== null; match = pair.exec(text)) {
+    const [whole, quote = '', key = '', separator = ''] = match
+    if (isSensitive(key)) {
+      out += `${text.slice(copied, match.index)}${quote}${key}${quote}${separator}${REDACTED}`
+      copied = match.index + whole.length
+    } else {
+      pair.lastIndex = match.index + quote.length * 2 + key.length + separator.length
+    }
+  }
+  return out + text.slice(copied)
+}
+
+/** Redact, then bound: the redaction can make a text a little longer. */
+function boundedRedacted(text: string, max: number): string {
+  return redactText(text.slice(0, max * 2)).slice(0, max)
+}
+
+function keepFrames(stack: string): string {
+  const lines = stack.split('\n')
+  const kept = lines.slice(0, MAX_FRAMES + 1)
+  if (lines.length > kept.length) kept.push(`    … ${lines.length - kept.length} more frame(s)`)
+  return kept.join('\n')
+}
+
+/**
+ * Describe an error for the failed-job store and for logs: the name, the code, and the message
+ * and stack with secret-looking values redacted ({@link redactText}) and bounded in size.
  *
  * @example
  * describeError(new Error('boom')) // { name: 'Error', message: 'boom', stack: '…' }
  */
 export function describeError(error: unknown): FailedJobError {
-  if (!(error instanceof Error)) return { name: 'Error', message: String(error) }
+  if (!(error instanceof Error))
+    return { name: 'Error', message: boundedRedacted(String(error), MAX_MESSAGE) }
   const code = (error as { code?: unknown }).code
   return {
-    name: error.name,
-    message: error.message,
-    ...(typeof code === 'string' ? { code } : {}),
-    ...(error.stack === undefined ? {} : { stack: error.stack }),
+    name: String(error.name).slice(0, 128),
+    message: boundedRedacted(String(error.message), MAX_MESSAGE),
+    ...(typeof code === 'string' ? { code: code.slice(0, 128) } : {}),
+    ...(error.stack === undefined ? {} : { stack: redactText(keepFrames(String(error.stack))) }),
   }
 }
 

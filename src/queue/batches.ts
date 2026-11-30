@@ -41,6 +41,8 @@ export interface BatchStatus {
   readonly finishedAt: number | undefined
   readonly cancelled: boolean
   readonly finished: boolean
+  /** The batch's `onFailure` job has been pushed (once, on its first failure). */
+  readonly caught: boolean
 }
 
 /**
@@ -52,8 +54,22 @@ export interface BatchStatus {
 export interface MemberResult {
   /** `false` when this member had already been counted (a repeated delivery). */
   readonly counted: boolean
+  /**
+   * The member's state after the call (`undefined` for an unknown batch or member). A repeated
+   * delivery reads it to finish what a crashed worker left half-done, and only a member that
+   * really failed may trigger the batch's `onFailure`.
+   */
+  readonly state: MemberState | undefined
   readonly status: BatchStatus | undefined
 }
+
+/**
+ * A batch member's state.
+ *
+ * @example
+ * const state: MemberState = 'done'
+ */
+export type MemberState = 'pending' | 'done' | 'failed'
 
 /**
  * Where batches live.
@@ -70,9 +86,13 @@ export interface BatchRepository {
   find(id: string): Promise<BatchStatus | undefined>
   recordSuccess(batchId: string, jobId: string): Promise<MemberResult>
   recordFailure(batchId: string, jobId: string): Promise<MemberResult>
-  /** Claim the batch's finish (once, when nothing is pending); `true` for the one caller that wins. */
+  /**
+   * Mark the batch finished (once, when nothing is pending); `true` for the one caller that wins.
+   * The manager pushes `onSuccess` / `onFinish` *before* this, so a crash in between repeats the
+   * (idempotent) pushes instead of losing them.
+   */
   claimFinished(batchId: string): Promise<boolean>
-  /** Claim the batch's first failure (once); `true` for the one caller that wins. */
+  /** Mark the batch's first failure handled (once, after `onFailure` was pushed). */
   claimCaught(batchId: string): Promise<boolean>
   /** Cancel the batch; `true` when this call cancelled it. */
   cancel(batchId: string): Promise<boolean>
@@ -89,13 +109,23 @@ function status(row: {
   readonly createdAt: number
   readonly cancelledAt: number | undefined
   readonly finishedAt: number | undefined
+  readonly caughtAt: number | undefined
 }): BatchStatus {
   const finishedJobs = row.total - row.pending
+  // Field by field: the memory repository passes its own record (with its member map) here.
   return {
-    ...row,
+    id: row.id,
+    name: row.name,
+    total: row.total,
+    pending: row.pending,
+    failed: row.failed,
+    createdAt: row.createdAt,
+    cancelledAt: row.cancelledAt,
+    finishedAt: row.finishedAt,
     progress: row.total === 0 ? 100 : Math.floor((finishedJobs / row.total) * 100),
     cancelled: row.cancelledAt !== undefined,
     finished: row.finishedAt !== undefined,
+    caught: row.caughtAt !== undefined,
   }
 }
 
@@ -109,7 +139,7 @@ interface MemoryBatch {
   cancelledAt: number | undefined
   finishedAt: number | undefined
   caughtAt: number | undefined
-  readonly members: Map<string, 'pending' | 'done' | 'failed'>
+  readonly members: Map<string, MemberState>
 }
 
 /**
@@ -152,12 +182,13 @@ export class MemoryBatchRepository implements BatchRepository {
 
   #record(batchId: string, jobId: string, to: 'done' | 'failed'): MemberResult {
     const batch = this.#batches.get(batchId)
-    if (batch === undefined || batch.members.get(jobId) !== 'pending')
-      return { counted: false, status: batch === undefined ? undefined : status(batch) }
+    if (batch === undefined) return { counted: false, state: undefined, status: undefined }
+    const state = batch.members.get(jobId)
+    if (state !== 'pending') return { counted: false, state, status: status(batch) }
     batch.members.set(jobId, to)
     batch.pending -= 1
     if (to === 'failed') batch.failed += 1
-    return { counted: true, status: status(batch) }
+    return { counted: true, state: to, status: status(batch) }
   }
 
   async recordSuccess(batchId: string, jobId: string): Promise<MemberResult> {
@@ -262,7 +293,7 @@ export class DatabaseBatchRepository implements BatchRepository {
 
   async find(id: string): Promise<BatchStatus | undefined> {
     const result = await this.#db.run(
-      sql`SELECT id, name, total_jobs, pending_jobs, failed_jobs, created_at, cancelled_at, finished_at FROM ${sql.id(this.#tables.batches)} WHERE id = ${id}`,
+      sql`SELECT id, name, total_jobs, pending_jobs, failed_jobs, created_at, cancelled_at, finished_at, caught_at FROM ${sql.id(this.#tables.batches)} WHERE id = ${id}`,
     )
     const row = result.rows[0]
     if (row === undefined) return undefined
@@ -275,6 +306,7 @@ export class DatabaseBatchRepository implements BatchRepository {
       createdAt: toInt(row['created_at']),
       cancelledAt: toIntOrUndefined(row['cancelled_at']),
       finishedAt: toIntOrUndefined(row['finished_at']),
+      caughtAt: toIntOrUndefined(row['caught_at']),
     })
   }
 
@@ -293,7 +325,15 @@ export class DatabaseBatchRepository implements BatchRepository {
       )
       return true
     })
-    return { counted, status: await this.find(batchId) }
+    const member = await this.#db.run(
+      sql`SELECT state FROM ${members} WHERE batch_id = ${batchId} AND job_id = ${jobId}`,
+    )
+    const state = member.rows[0]?.['state']
+    return {
+      counted,
+      state: state === 'pending' || state === 'done' || state === 'failed' ? state : undefined,
+      status: await this.find(batchId),
+    }
   }
 
   recordSuccess(batchId: string, jobId: string): Promise<MemberResult> {

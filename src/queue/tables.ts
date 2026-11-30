@@ -1,6 +1,7 @@
 /**
  * The queue's tables (RFC-0006 §7, §8, §10): `jobs`, `failed_jobs`, `queue_locks`, the batch
- * tables `job_batches` and `job_batch_jobs`, and the transactional outbox `queue_outbox`.
+ * tables `job_batches` and `job_batch_jobs`, the transactional outbox `queue_outbox`, and the
+ * completed-job ledger `queue_completed`.
  *
  * Apps create them with `node strut queue:table` (a migration written with the schema builder,
  * so `migrate`, rollbacks and drift checks treat them like any other table). Tests and scripts
@@ -28,6 +29,8 @@ export interface QueueTables {
   readonly batches: string
   readonly batchJobs: string
   readonly outbox: string
+  /** Ids of jobs that finished for good, so a copy of one is never run again. */
+  readonly completed: string
 }
 
 /** The default table names (Laravel's where it has one). */
@@ -38,6 +41,7 @@ export const DEFAULT_QUEUE_TABLES: QueueTables = Object.freeze({
   batches: 'job_batches',
   batchJobs: 'job_batch_jobs',
   outbox: 'queue_outbox',
+  completed: 'queue_completed',
 })
 
 /**
@@ -115,6 +119,19 @@ export async function createQueueTables(
     `${tables.outbox}_dispatched_at_available_at_index`,
     sql`dispatched_at, available_at`,
   )
+  await connection.run(sql`CREATE TABLE IF NOT EXISTS ${sql.id(tables.completed)} (
+    connection VARCHAR(64) NOT NULL,
+    id VARCHAR(64) NOT NULL,
+    outcome VARCHAR(16) NOT NULL,
+    completed_at ${big} NOT NULL,
+    PRIMARY KEY (connection, id)
+  )`)
+  await createIndex(
+    connection,
+    tables.completed,
+    `${tables.completed}_completed_at_index`,
+    sql`completed_at`,
+  )
 }
 
 /** `CREATE INDEX IF NOT EXISTS`, which MySQL and MariaDB lack. */
@@ -147,8 +164,8 @@ export function queueTablesMigration(tables: QueueTables = DEFAULT_QUEUE_TABLES)
   return `import { migration } from '@strutvane/framework/schema'
 
 /**
- * The queue's tables (RFC-0006): waiting jobs, failed jobs, unique-job locks, batches and the
- * transactional outbox. Times are epoch milliseconds.
+ * The queue's tables (RFC-0006): waiting jobs, failed jobs, unique-job locks, batches, the
+ * transactional outbox and the completed-job ledger. Times are epoch milliseconds.
  */
 export default migration({
   up(schema) {
@@ -206,8 +223,17 @@ export default migration({
       t.bigInteger('dispatched_at').nullable()
       t.index(['dispatched_at', 'available_at'])
     })
+    schema.create('${tables.completed}', (t) => {
+      t.string('connection', 64)
+      t.string('id', 64)
+      t.string('outcome', 16)
+      t.bigInteger('completed_at')
+      t.unique(['connection', 'id'])
+      t.index(['completed_at'])
+    })
   },
   down(schema) {
+    schema.dropIfExists('${tables.completed}')
     schema.dropIfExists('${tables.outbox}')
     schema.dropIfExists('${tables.batchJobs}')
     schema.dropIfExists('${tables.batches}')

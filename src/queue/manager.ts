@@ -18,6 +18,12 @@ import { currentTenant, runWithTenant } from '../database/orm/tenancy.ts'
 import { assertTenantId } from '../database/types.ts'
 import { closestMatch } from '../support/str.ts'
 import type { BatchRepository, BatchStatus } from './batches.ts'
+import {
+  type CompletedJobStore,
+  type CompletedOutcome,
+  MemoryCompletedJobStore,
+} from './completed.ts'
+import { settledWithin, withDeadline } from './deadline.ts'
 import { isQueueError, QueueError } from './errors.ts'
 import type { QueueEvent, QueueListener } from './events.ts'
 import {
@@ -27,7 +33,7 @@ import {
   JobCall,
   type RegisteredJob,
 } from './job.ts'
-import type { OutboxStore } from './outbox.ts'
+import type { OutboxMessage, OutboxStore } from './outbox.ts'
 import {
   assertPlainData,
   type BatchInfo,
@@ -37,7 +43,7 @@ import {
   type JsonData,
 } from './payload.ts'
 import type { JobRegistry } from './registry.ts'
-import { type AttemptOutcome, runAttempt } from './runner.ts'
+import { type AttemptOutcome, isLastAttempt, runAttempt } from './runner.ts'
 import { describeError, type FailedJob, type FailedJobStore } from './stores.ts'
 import type { QueueDispatcher } from './tokens.ts'
 
@@ -95,6 +101,11 @@ export interface QueueManagerOptions {
   readonly batches?: BatchRepository
   /** The transactional outbox (database only); without it `viaOutbox` is refused. */
   readonly outbox?: () => OutboxStore | undefined
+  /**
+   * The completed-job ledger: ids that finished, so a copy of one is never run again. Default: a
+   * per-process memory ledger (apps on the database get the shared `queue_completed` table).
+   */
+  readonly completed?: CompletedJobStore
 }
 
 /** Extra envelope fields for one push. */
@@ -105,6 +116,8 @@ interface EnvelopeExtras {
   readonly batch?: BatchInfo | undefined
   readonly id?: string
   readonly tenantId?: string | undefined
+  /** The push delay: signed as `notBefore`, which the ledger counts an envelope's age from. */
+  readonly delaySeconds?: number
 }
 
 /**
@@ -119,9 +132,23 @@ export interface ProcessResult {
   /**
    * `abandoned`: the handler outlived its timeout and its grace period and is still running. The
    * job stays reserved (no second worker gets it before `retryAfter`), and the worker must stop
-   * so its supervisor starts a clean process.
+   * so its supervisor starts a clean process. `duplicate`: the job had already finished (the
+   * completed-job ledger knows its id), so it was not run again. `lost`: the reservation ran out
+   * or could not be renewed, and the job was left for its next delivery.
    */
-  readonly outcome: 'processed' | 'released' | 'failed' | 'poisoned' | 'lost' | 'abandoned'
+  readonly outcome:
+    | 'processed'
+    | 'released'
+    | 'failed'
+    | 'poisoned'
+    | 'lost'
+    | 'abandoned'
+    | 'duplicate'
+  /**
+   * The job is done with, but its `failed()` hook outlived its deadline and grace and is still
+   * running: the worker must stop, like after `abandoned`.
+   */
+  readonly stuck?: boolean
 }
 
 /** Per-call worker overrides. */
@@ -247,6 +274,7 @@ export class QueueManager implements QueueDispatcher {
   /** The lock store unique jobs use. */
   readonly locks: QueueLockStore
   readonly #logger: Logger
+  readonly #completed: CompletedJobStore
   #relayDisabled = false
   /** After a transient outbox error, no relay before this time (ms). */
   #relayRetryAt = 0
@@ -263,6 +291,7 @@ export class QueueManager implements QueueDispatcher {
     this.failed = options.failed
     this.locks = options.locks
     this.#logger = options.logger.child({ component: 'queue' })
+    this.#completed = options.completed ?? new MemoryCompletedJobStore({ clock: this.#clock })
     this.#default = options.defaultConnection
     this.connection(options.defaultConnection)
   }
@@ -397,7 +426,13 @@ export class QueueManager implements QueueDispatcher {
     return outbox === undefined ? 0 : outbox.prune(beforeMs)
   }
 
-  /** Create a batch and push its jobs (see {@link PendingBatch}). */
+  /**
+   * Create a batch and push its jobs (see {@link PendingBatch}). Each member is pushed the way a
+   * single dispatch of it would be: `viaOutbox` members go into the outbox in the caller's
+   * transaction, and `afterCommit` members (the dispatch option, or the connection's default)
+   * wait for the caller's transaction to commit and are never pushed after a rollback (which
+   * cancels the batch).
+   */
   async dispatchBatch(calls: readonly JobCall[], options: BatchOptions): Promise<string> {
     const batches = this.#batches()
     const id = uuidv7()
@@ -415,7 +450,7 @@ export class QueueManager implements QueueDispatcher {
         : { onFinish: this.#step(options.onFinish, 'batch.onFinish') }),
     }
     // Build (and so validate) every envelope before anything is stored or pushed.
-    const members: { envelope: Envelope; call: JobCall; delay: number }[] = []
+    const members: BatchMember[] = []
     for (const [index, call] of calls.entries()) {
       if (call.job.uniqueLock(call.data) !== undefined)
         throw new QueueError(
@@ -424,29 +459,87 @@ export class QueueManager implements QueueDispatcher {
           'Dispatch unique jobs on their own; a skipped member would leave the batch unfinished.',
         )
       const connection = call.options.connection ?? call.job.options.connection ?? this.#default
-      const envelope = await this.#envelope(call, connection, { batch: info })
+      const delay = this.#delaySeconds(call.options)
+      const envelope = await this.#envelope(call, connection, { batch: info, delaySeconds: delay })
       this.#signer.encode(envelope)
-      members.push({ envelope, call, delay: this.#delaySeconds(call.options) })
+      members.push({ envelope, call, delay })
     }
-    const name = options.name ?? ''
-    await batches.create({ id, name, jobIds: members.map((member) => member.envelope.id) })
+    const tenantId = currentTenant()
+    const tx = this.#options.transactions?.()
+    const inTransaction = tx?.inTransaction() === true
+    const outboxed: BatchMember[] = []
+    const now: BatchMember[] = []
+    const later: BatchMember[] = []
+    for (const member of members) {
+      const connection = this.connection(member.envelope.connection)
+      if (member.call.options.viaOutbox === true) outboxed.push(member)
+      else if (inTransaction && (member.call.options.afterCommit ?? connection.afterCommit))
+        later.push(member)
+      else now.push(member)
+    }
+    // An empty batch finishes at once, or after the commit like a member would be pushed.
+    const finishLater =
+      members.length === 0 && inTransaction && this.connection(this.#default).afterCommit
+    await batches.create({
+      id,
+      name: options.name ?? '',
+      jobIds: members.map((member) => member.envelope.id),
+    })
     try {
-      for (const member of members)
-        await this.#push(
+      for (const member of outboxed)
+        await this.#addToOutbox(
           this.connection(member.envelope.connection),
           member.envelope,
           member.delay,
-          member.call.job,
         )
+      for (const member of now) await this.#pushMember(member)
     } catch (error) {
       await batches.cancel(id)
       throw error
     }
-    if (members.length === 0) {
-      const tenantId = currentTenant()
-      await this.#finishBatch(info, tenantId)
+    if (tx !== undefined && (later.length > 0 || finishLater)) {
+      tx.afterCommit(
+        async () => {
+          try {
+            for (const member of later) await this.#pushMember(member)
+            if (members.length === 0) await this.#finishBatch(info, tenantId, this.#default)
+          } catch (error) {
+            // The caller's transaction committed already: nothing to throw to. The batch is
+            // cancelled so it can't wait forever for members that were never pushed.
+            this.#logger.error('A batch dispatched after commit could not be pushed whole.', {
+              batchId: id,
+              error: describeError(error).message,
+            })
+            await this.#cancelQuietly(id)
+          }
+        },
+        () => this.#cancelQuietly(id),
+      )
+    } else if (members.length === 0) {
+      await this.#finishBatch(info, tenantId, this.#default)
     }
     return id
+  }
+
+  #pushMember(member: BatchMember): Promise<void> {
+    return this.#push(
+      this.connection(member.envelope.connection),
+      member.envelope,
+      member.delay,
+      member.call.job,
+    )
+  }
+
+  /** Cancel a batch, logging (never throwing) when the batch store can't be reached. */
+  async #cancelQuietly(id: string): Promise<void> {
+    try {
+      await this.#batches().cancel(id)
+    } catch (error) {
+      this.#logger.error('A batch could not be cancelled.', {
+        batchId: id,
+        error: describeError(error).message,
+      })
+    }
   }
 
   /**
@@ -515,17 +608,18 @@ export class QueueManager implements QueueDispatcher {
     connectionName: string,
     extras: EnvelopeExtras,
   ): Promise<Envelope> {
-    const { chain, chainCatch, unique, batch, id } = extras
+    const { chain, chainCatch, unique, batch, id, delaySeconds = 0 } = extras
     const connection = this.connection(connectionName)
     const options = call.job.options
     const queue = checkQueueName(call.options.queue ?? options.queue ?? connection.defaultQueue)
     const data: JsonData = assertPlainData(call.data)
     await call.job.parse(data)
-    if (connection.driver !== undefined && options.timeout >= connection.retryAfter)
-      throw new QueueError(
-        'queue_timeout_not_below_retry_after',
-        `The "${call.job.name}" job's timeout (${options.timeout}s) is not below the "${connection.name}" connection's retryAfter (${connection.retryAfter}s).`,
-        'Lower the job timeout or raise retryAfter in config/queue.ts: otherwise a slow job is handed to a second worker while it still runs.',
+    if (connection.driver !== undefined)
+      checkTimeoutFits(
+        options.timeout,
+        connection.retryAfter,
+        connection.name,
+        `The "${call.job.name}" job's timeout`,
       )
     const tenantId = 'tenantId' in extras ? extras.tenantId : currentTenant()
     if (tenantId !== undefined) assertTenantId(tenantId)
@@ -538,6 +632,7 @@ export class QueueManager implements QueueDispatcher {
       queue,
       connection: connection.name,
       dispatchedAt: now,
+      ...(delaySeconds > 0 ? { notBefore: now + delaySeconds * 1000 } : {}),
       tries: options.tries,
       backoff: options.backoff,
       timeout: options.timeout,
@@ -574,11 +669,24 @@ export class QueueManager implements QueueDispatcher {
       unique = { key, owner, until: lock.until }
     }
     try {
-      const envelope = await this.#envelope(call, connection.name, { chain, chainCatch, unique })
       const delay = this.#delaySeconds(call.options)
+      const envelope = await this.#envelope(call, connection.name, {
+        chain,
+        chainCatch,
+        unique,
+        delaySeconds: delay,
+      })
       if (call.options.viaOutbox === true) {
         // In the caller's transaction (if any): the job exists exactly when the data committed.
         await this.#addToOutbox(connection, envelope, delay)
+        // A rollback undoes the outbox row, but not a lock held elsewhere (Redis, memory, another
+        // connection): give it back then, or the next dispatch is skipped for `for` seconds.
+        const tx = unique === undefined ? undefined : this.#options.transactions?.()
+        if (tx?.inTransaction() === true)
+          tx.afterCommit(
+            async () => {},
+            () => this.#releaseUniqueQuietly(envelope),
+          )
         return envelope.id
       }
       const push = async (): Promise<void> => {
@@ -587,18 +695,21 @@ export class QueueManager implements QueueDispatcher {
       const afterCommit = call.options.afterCommit ?? connection.afterCommit
       const tx = afterCommit ? this.#options.transactions?.() : undefined
       if (tx?.inTransaction() === true) {
-        tx.afterCommit(async () => {
-          try {
-            await push()
-          } catch (error) {
-            this.#logger.error('A job dispatched after commit could not be pushed.', {
-              jobId: envelope.id,
-              job: envelope.job,
-              error: describeError(error).message,
-            })
-            await this.#releaseUnique(envelope)
-          }
-        }, () => this.#releaseUnique(envelope))
+        tx.afterCommit(
+          async () => {
+            try {
+              await push()
+            } catch (error) {
+              this.#logger.error('A job dispatched after commit could not be pushed.', {
+                jobId: envelope.id,
+                job: envelope.job,
+                error: describeError(error).message,
+              })
+              await this.#releaseUniqueQuietly(envelope)
+            }
+          },
+          () => this.#releaseUniqueQuietly(envelope),
+        )
       } else {
         await push()
       }
@@ -702,10 +813,19 @@ export class QueueManager implements QueueDispatcher {
     const { messages, claim } = claimed
     let pushed = 0
     for (const message of messages) {
+      // Routed by the signed envelope only: the row's connection and queue columns are not
+      // signed, so an edited row can't send a job somewhere else.
+      let envelope: Envelope
       try {
-        const driver = this.connection(message.connection).driver
-        if (driver === undefined) throw new Error(`"${message.connection}" has no queue driver.`)
-        await driver.push(message.queue, message.payload, { id: message.id })
+        envelope = this.#signer.decode(message.payload)
+      } catch (error) {
+        await this.#refuseOutboxRow(outbox, message, claim, error)
+        continue
+      }
+      try {
+        const driver = this.connection(envelope.connection).driver
+        if (driver === undefined) throw new Error(`"${envelope.connection}" has no queue driver.`)
+        await driver.push(envelope.queue, message.payload, { id: envelope.id })
         await outbox.markDispatched(message.id, claim)
         pushed++
       } catch (error) {
@@ -713,7 +833,7 @@ export class QueueManager implements QueueDispatcher {
           'An outbox row could not be pushed; it is retried when its claim runs out.',
           {
             jobId: message.id,
-            connection: message.connection,
+            connection: envelope.connection,
             error: describeError(error).message,
           },
         )
@@ -722,35 +842,78 @@ export class QueueManager implements QueueDispatcher {
     return pushed
   }
 
+  /** An outbox row that doesn't verify: to the failed store, and never pushed. */
+  async #refuseOutboxRow(
+    outbox: OutboxStore,
+    message: OutboxMessage,
+    claim: string,
+    error: unknown,
+  ): Promise<void> {
+    this.#logger.warn('An outbox row was refused and moved to the failed jobs without running.', {
+      jobId: message.id,
+      errorCode: errorCode(error),
+    })
+    await this.#recordFailure({
+      id: message.id,
+      connection: message.connection,
+      queue: message.queue,
+      job: jobNameOf(message.payload),
+      payload: message.payload,
+      error: describeError(error),
+      failedAt: this.#clock.now(),
+    })
+    try {
+      await outbox.markDispatched(message.id, claim)
+    } catch (markError) {
+      this.#logger.error('A refused outbox row could not be marked; it is refused again later.', {
+        jobId: message.id,
+        error: describeError(markError).message,
+      })
+    }
+  }
+
   /** The `sync` path: attempts back to back, in this process; the final error is thrown. */
   async #runSync(envelope: Envelope, job: RegisteredJob): Promise<void> {
     // The same bytes a worker would see: what can't be signed can't run synchronously either.
     this.#signer.encode(envelope)
-    const data = await job.parse(envelope.data)
-    if (envelope.unique?.until === 'processing') await this.#releaseUnique(envelope)
+    const timeoutMs = envelope.timeout * 1000
+    const parsed = await this.#parseFor(job, envelope, timeoutMs)
+    if (parsed.kind !== 'ok') throw parsed.error
+    if (envelope.unique?.until === 'processing') await this.#releaseUniqueQuietly(envelope)
     for (let attempt = 1; ; attempt++) {
       const started = this.#clock.now()
-      const outcome = await this.#attempt(job, data, envelope, attempt, SYNC, {})
+      const outcome = await this.#attempt(job, parsed.data, envelope, attempt, SYNC, {})
       if (outcome.kind === 'done') {
-        await this.#afterSuccess(envelope, SYNC, attempt, started)
+        await this.#successFollowUps(envelope)
+        this.#emitProcessed(envelope, SYNC, attempt, started)
         return
       }
       // A job that keeps releasing itself must still stop: a release counts as an attempt.
       // A timed-out handler may still be running: never start another attempt beside it.
       const final =
         outcome.kind === 'failed' ? outcome.final || outcome.timedOut : attempt >= envelope.tries
-      if (final) {
-        const error =
-          outcome.kind === 'failed'
-            ? outcome.error
-            : new QueueError(
-                'queue_max_attempts_exceeded',
-                `The "${envelope.job}" job released itself on every one of its ${envelope.tries} attempt(s).`,
-                'Raise tries, or stop calling ctx.release() once the condition can no longer change.',
-              )
-        await this.#afterFinalFailure(envelope, error, SYNC, attempt, job, data, undefined)
-        throw error
-      }
+      if (!final) continue
+      const error = outcome.kind === 'failed' ? outcome.error : releasedTooOften(envelope)
+      await this.#recordFinalFailure(envelope, error, SYNC, attempt, undefined)
+      // failed() never runs beside a handler that may still be running: it gets the grace to
+      // stop, and the hook is skipped (and said so) when it doesn't.
+      const stopped =
+        outcome.kind !== 'failed' ||
+        !outcome.timedOut ||
+        (await settledWithin(outcome.settled, DEFAULT_GRACE_MS))
+      if (stopped)
+        await this.#runFailedHook(envelope, error, SYNC, attempt, job, parsed.data, {
+          limitMs: timeoutMs,
+          graceMs: DEFAULT_GRACE_MS,
+        })
+      else
+        this.#logger.error(
+          'A job timed out and its handler is still running, so its failed() hook was not run beside it.',
+          { jobId: envelope.id, job: envelope.job, attempt },
+        )
+      await this.#failureFollowUps(envelope)
+      this.#emitFailed(envelope, SYNC, attempt, error)
+      throw error
     }
   }
 
@@ -760,7 +923,7 @@ export class QueueManager implements QueueDispatcher {
     envelope: Envelope,
     attempt: number,
     connection: string,
-    options: ProcessOptions,
+    options: ProcessOptions & { readonly limitMs?: number },
   ): Promise<AttemptOutcome> {
     this.emit({
       type: 'queue.job.processing',
@@ -781,7 +944,48 @@ export class QueueManager implements QueueDispatcher {
       findBatch: (id) => this.#options.batches?.find(id) ?? Promise.resolve(undefined),
       ...(this.#options.scope === undefined ? {} : { scope: this.#options.scope }),
       ...(options.timeoutSeconds === undefined ? {} : { timeoutSeconds: options.timeoutSeconds }),
+      ...(options.limitMs === undefined ? {} : { limitMs: options.limitMs }),
     })
+  }
+
+  /**
+   * Run `work` the way a handler runs: inside the app scope (container, config, database) and
+   * the job's tenant, so a schema check or a `failed()` hook that reads through the ORM sees the
+   * same tenant scope and RLS setting as `handle()`.
+   */
+  #inJobScope<T>(envelope: Envelope, work: () => Promise<T>): Promise<T> {
+    const scope = this.#options.scope ?? (<R>(inner: () => Promise<R>): Promise<R> => inner())
+    const tenantId = envelope.tenantId
+    return Promise.resolve().then(() =>
+      scope(() => (tenantId === undefined ? work() : runWithTenant(tenantId, work))),
+    )
+  }
+
+  /**
+   * The job's schema check, in the job's scope, with a deadline. A schema that refuses the data
+   * is permanent (`invalid`: a poison message); anything else it throws (a database it reads was
+   * down) or running out of time is an attempt that failed, and is retried like one.
+   */
+  async #parseFor(job: RegisteredJob, envelope: Envelope, limitMs: number): Promise<ParseOutcome> {
+    const result = await withDeadline(
+      this.#inJobScope(envelope, () => job.parse(envelope.data)),
+      limitMs,
+    )
+    if (result.kind === 'ok') return { kind: 'ok', data: result.value }
+    if (result.kind === 'error')
+      return isQueueError(result.error) && result.error.code === 'queue_payload_invalid'
+        ? { kind: 'invalid', error: result.error }
+        : { kind: 'failed', error: result.error, timedOut: false, settled: Promise.resolve() }
+    return {
+      kind: 'failed',
+      error: new QueueError(
+        'queue_job_timed_out',
+        `The "${envelope.job}" job's data check (its schema) ran longer than ${Math.max(0, Math.round(limitMs / 1000))}s.`,
+        'Keep schema checks fast; move lookups that can be slow into the handler, where ctx.signal stops them on timeout.',
+      ),
+      timedOut: true,
+      settled: result.settled,
+    }
   }
 
   /**
@@ -821,7 +1025,6 @@ export class QueueManager implements QueueDispatcher {
   ): Promise<ProcessResult> {
     let envelope: Envelope
     let job: RegisteredJob
-    let data: unknown
     try {
       envelope = this.#signer.decode(reserved.payload)
       // A driver that keeps ids stores each job under its envelope's id: a signed envelope copied
@@ -832,13 +1035,50 @@ export class QueueManager implements QueueDispatcher {
           'A queued job was refused because its row id does not match its signed id (a copied row).',
           'Jobs are written by the framework only; look for something writing to the jobs table directly.',
         )
+      // The signed connection and queue must be where the job was reserved: a row moved to
+      // another queue (or into another connection's table) is refused, never run there.
+      if (envelope.connection !== connection.name || envelope.queue !== reserved.queue)
+        throw new QueueError(
+          'queue_payload_tampered',
+          `A queued job was refused because it was signed for queue "${envelope.queue}" on "${envelope.connection}" but reserved from "${reserved.queue}" on "${connection.name}" (a moved row).`,
+          'Jobs are written by the framework only; to run a failed job again use node strut queue:retry, which routes it by its signed fields.',
+        )
       job = this.jobs.require(envelope.job)
       if (envelope.tenantId !== undefined) assertTenantId(envelope.tenantId)
-      data = await job.parse(envelope.data)
     } catch (error) {
       return this.#poison(connection, driver, reserved, error)
     }
     const attempt = reserved.attempts
+    const ctx: Processing = {
+      connection,
+      driver,
+      reserved,
+      envelope,
+      job,
+      attempt,
+      options,
+      hold: new Reservation(driver, reserved, connection.retryAfter, this.#clock, this.#logger),
+      base: { jobId: envelope.id, job: envelope.job },
+    }
+    // A job that already finished never runs again (a copy put back, or a worker that crashed
+    // after recording it); only its idempotent follow-ups are completed.
+    const completed = await this.#completed.find(connection.name, envelope.id)
+    if (completed !== undefined) return this.#redelivered(ctx, completed)
+    // Older than the ledger remembers: refused by age, so no copy slips through once the record
+    // of its run is gone.
+    const expired = this.#expired(envelope)
+    if (expired !== undefined) return this.#poison(connection, driver, reserved, expired)
+    const timeoutMs = (options.timeoutSeconds ?? envelope.timeout) * 1000
+    const graceMs = options.graceMs ?? DEFAULT_GRACE_MS
+    const parsed = await this.#parseFor(job, envelope, Math.min(timeoutMs, ctx.hold.budgetMs()))
+    if (parsed.kind === 'invalid') return this.#poison(connection, driver, reserved, parsed.error)
+    if (
+      parsed.kind === 'failed' &&
+      parsed.timedOut &&
+      !(await settledWithin(parsed.settled, ctx.hold.graceMs(graceMs)))
+    )
+      return this.#abandon(ctx, 'its data check')
+    const data = parsed.kind === 'ok' ? { value: parsed.data } : undefined
     const now = this.#clock.now()
     if (
       attempt > envelope.tries ||
@@ -849,46 +1089,42 @@ export class QueueManager implements QueueDispatcher {
         `The "${envelope.job}" job was attempted ${attempt - 1} time(s) without finishing; its limit is ${envelope.tries}.`,
         'An earlier attempt probably crashed or killed the worker (memory, a native crash). Check the worker logs around this job id.',
       )
-      await this.#afterFinalFailure(
-        envelope,
-        error,
-        connection.name,
-        attempt,
-        job,
-        data,
-        reserved.payload,
-      )
-      await this.#ack(driver, reserved, envelope)
-      return { jobId: envelope.id, job: envelope.job, outcome: 'failed' }
+      return this.#finalFailure(ctx, error, data)
     }
-    if (envelope.unique?.until === 'processing') await this.#releaseUnique(envelope)
+    if (parsed.kind === 'failed')
+      return this.#failedAttempt(ctx, parsed.error, isLastAttempt(envelope, attempt, now), data)
+    if (envelope.unique?.until === 'processing') await this.#releaseUniqueQuietly(envelope)
+    // Everything so far (the claim, decoding, the ledger, the schema check) ran on the
+    // reservation pop() made: renew it, so the handler gets its whole timeout inside it.
+    if ((await ctx.hold.renew()) === 'lost') return this.#lost(ctx, 'its handler ran')
+    const limitMs = ctx.hold.budgetMs()
+    if (limitMs <= 0) {
+      // Only on a driver that can't renew: too little of the reservation is left to run safely.
+      const ok = await driver.release(reserved, 0)
+      this.#logger.warn(
+        'A job was put back without running: too little of its reservation was left. Raise retryAfter, or use a driver that can renew reservations.',
+        { jobId: envelope.id, job: envelope.job, attempt },
+      )
+      return { ...ctx.base, outcome: ok ? 'released' : 'lost' }
+    }
     const started = this.#clock.now()
-    const outcome = await this.#attempt(job, data, envelope, attempt, connection.name, options)
-    const base = { jobId: envelope.id, job: envelope.job }
+    const outcome = await this.#attempt(job, parsed.data, envelope, attempt, connection.name, {
+      ...options,
+      limitMs,
+    })
     if (outcome.kind === 'failed' && outcome.timedOut) {
       // The handler may still be running: keep the job reserved (so no second worker starts it)
-      // until it really stops. Only then is the attempt released or failed.
-      await driver.extend?.(reserved, connection.retryAfter)
-      const graceMs = options.graceMs ?? 5000
-      const stopped = await Promise.race([
-        outcome.settled.then(() => true),
-        new Promise<boolean>((resolve) => {
-          setTimeout(() => resolve(false), graceMs).unref()
-        }),
-      ])
-      if (!stopped) {
-        this.#logger.error(
-          'A job outlived its timeout and did not stop; it stays reserved and comes back after retryAfter. The worker stops so a clean process can take over.',
-          { jobId: envelope.id, job: envelope.job, attempt, retryAfter: connection.retryAfter },
-        )
-        return { ...base, outcome: 'abandoned' }
-      }
+      // until it really stops. If the reservation can't be kept, don't wait at all: the worker
+      // stops, and the job comes back to a clean process.
+      const renewed = await ctx.hold.renew()
+      const stopped = await settledWithin(
+        outcome.settled,
+        renewed === 'lost' ? 0 : ctx.hold.graceMs(graceMs),
+      )
+      if (!stopped) return this.#abandon(ctx, 'its handler')
+      if (renewed === 'lost') return this.#lost(ctx, 'its timed-out attempt was settled')
     }
-    if (outcome.kind === 'done') {
-      await this.#afterSuccess(envelope, connection.name, attempt, started)
-      const acked = await this.#ack(driver, reserved, envelope)
-      return { ...base, outcome: acked ? 'processed' : 'lost' }
-    }
+    if (outcome.kind === 'done') return this.#succeeded(ctx, started)
     if (outcome.kind === 'released') {
       const ok = await driver.release(reserved, outcome.delaySeconds)
       this.emit({
@@ -900,41 +1136,176 @@ export class QueueManager implements QueueDispatcher {
         attempt,
         delaySeconds: outcome.delaySeconds,
       })
-      return { ...base, outcome: ok ? 'released' : 'lost' }
+      return { ...ctx.base, outcome: ok ? 'released' : 'lost' }
     }
-    if (!outcome.final) {
-      const delay = backoffDelay(envelope.backoff, attempt, this.#options.random)
-      const ok = await driver.release(reserved, delay)
-      this.#logger.warn('A job attempt failed; it will be retried.', {
-        jobId: envelope.id,
-        job: envelope.job,
-        attempt,
-        retryInSeconds: delay,
-        errorCode: errorCode(outcome.error),
-      })
-      this.emit({
-        type: 'queue.job.released',
-        connection: connection.name,
-        queue: envelope.queue,
-        jobId: envelope.id,
-        job: envelope.job,
-        attempt,
-        delaySeconds: delay,
-        errorCode: errorCode(outcome.error),
-      })
-      return { ...base, outcome: ok ? 'released' : 'lost' }
-    }
-    await this.#afterFinalFailure(
-      envelope,
-      outcome.error,
-      connection.name,
+    return this.#failedAttempt(ctx, outcome.error, outcome.final, data)
+  }
+
+  /** An attempt failed: retried with backoff while attempts remain, else failed for good. */
+  async #failedAttempt(
+    ctx: Processing,
+    error: Error,
+    final: boolean,
+    data: ParsedData | undefined,
+  ): Promise<ProcessResult> {
+    if (final) return this.#finalFailure(ctx, error, data)
+    const { envelope, connection, attempt } = ctx
+    const delay = backoffDelay(envelope.backoff, attempt, this.#options.random)
+    const ok = await ctx.driver.release(ctx.reserved, delay)
+    this.#logger.warn('A job attempt failed; it will be retried.', {
+      jobId: envelope.id,
+      job: envelope.job,
       attempt,
-      job,
-      data,
-      reserved.payload,
+      retryInSeconds: delay,
+      errorCode: errorCode(error),
+    })
+    this.emit({
+      type: 'queue.job.released',
+      connection: connection.name,
+      queue: envelope.queue,
+      jobId: envelope.id,
+      job: envelope.job,
+      attempt,
+      delaySeconds: delay,
+      errorCode: errorCode(error),
+    })
+    return { ...ctx.base, outcome: ok ? 'released' : 'lost' }
+  }
+
+  /** The handler succeeded: record it, then the follow-ups, then acknowledge. */
+  async #succeeded(ctx: Processing, started: number): Promise<ProcessResult> {
+    const { connection, envelope } = ctx
+    // Recorded before anything else: from here on a second delivery never runs the handler. If
+    // the record can't be written, the job is not acknowledged (at-least-once).
+    await this.#completed.add(connection.name, envelope.id, 'succeeded')
+    const followUps = await this.#successFollowUps(envelope)
+    this.#emitProcessed(envelope, connection.name, ctx.attempt, started)
+    if (followUps === 'retry') return this.#followUpsLater(ctx, 'processed', false)
+    const acked = await this.#ack(ctx.driver, ctx.reserved, envelope)
+    return { ...ctx.base, outcome: acked ? 'processed' : 'lost' }
+  }
+
+  /** The job failed for good: failed store, failed() hook, ledger, follow-ups, acknowledge. */
+  async #finalFailure(
+    ctx: Processing,
+    error: Error,
+    data: ParsedData | undefined,
+  ): Promise<ProcessResult> {
+    const { connection, envelope, attempt, job, options } = ctx
+    await this.#recordFinalFailure(envelope, error, connection.name, attempt, ctx.reserved.payload)
+    let stuck = false
+    if (data === undefined) {
+      this.#logger.warn("A job's failed() hook was not run: its data could not be checked.", {
+        jobId: envelope.id,
+        job: envelope.job,
+      })
+    } else {
+      // The hook gets the job's timeout too, inside a renewed reservation; a reservation that
+      // can't be kept leaves the hook to the worker that gets the job next.
+      if ((await ctx.hold.renew()) === 'lost') return this.#lost(ctx, 'its failed() hook ran')
+      const timeoutMs = (options.timeoutSeconds ?? envelope.timeout) * 1000
+      const hook = await this.#runFailedHook(
+        envelope,
+        error,
+        connection.name,
+        attempt,
+        job,
+        data.value,
+        {
+          limitMs: Math.min(timeoutMs, ctx.hold.budgetMs()),
+          graceMs: ctx.hold.graceMs(options.graceMs ?? DEFAULT_GRACE_MS),
+        },
+      )
+      stuck = hook === 'stuck'
+    }
+    await this.#completed.add(connection.name, envelope.id, 'failed')
+    const followUps = await this.#failureFollowUps(envelope)
+    this.#emitFailed(envelope, connection.name, attempt, error)
+    if (followUps === 'retry') return this.#followUpsLater(ctx, 'failed', stuck)
+    await this.#ack(ctx.driver, ctx.reserved, envelope)
+    return { ...ctx.base, outcome: 'failed', ...(stuck ? { stuck: true } : {}) }
+  }
+
+  /**
+   * A job the ledger says already finished: never run again. Its follow-ups are repeated (they
+   * are idempotent), which completes a job whose worker crashed after recording it, and is a
+   * no-op for a copy of one that finished long ago.
+   */
+  async #redelivered(ctx: Processing, completed: CompletedOutcome): Promise<ProcessResult> {
+    const { connection, envelope } = ctx
+    this.#logger.warn('A job that already finished was delivered again; it was not run again.', {
+      jobId: envelope.id,
+      job: envelope.job,
+      outcome: completed,
+    })
+    this.emit({
+      type: 'queue.job.skipped',
+      connection: connection.name,
+      queue: envelope.queue,
+      jobId: envelope.id,
+      job: envelope.job,
+      reason: 'already completed',
+    })
+    const followUps =
+      completed === 'succeeded'
+        ? await this.#successFollowUps(envelope)
+        : await this.#failureFollowUps(envelope)
+    if (followUps === 'retry') return this.#followUpsLater(ctx, 'duplicate', false)
+    const acked = await this.#ack(ctx.driver, ctx.reserved, envelope)
+    return { ...ctx.base, outcome: acked ? 'duplicate' : 'lost' }
+  }
+
+  /**
+   * A follow-up failed for a reason that can pass (a database or driver error): put the job back
+   * for a few seconds instead of acknowledging it. It comes back as already finished, so only
+   * the follow-ups run again.
+   */
+  async #followUpsLater(
+    ctx: Processing,
+    outcome: 'processed' | 'failed' | 'duplicate',
+    stuck: boolean,
+  ): Promise<ProcessResult> {
+    const ok = await ctx.driver.release(ctx.reserved, FOLLOW_UP_RETRY_SECONDS)
+    this.#logger.warn(
+      'A job finished, but what has to happen after it is not done yet; it comes back in a few seconds to finish that (it does not run again).',
+      { jobId: ctx.envelope.id, job: ctx.envelope.job, retryInSeconds: FOLLOW_UP_RETRY_SECONDS },
     )
-    await this.#ack(driver, reserved, envelope)
-    return { ...base, outcome: 'failed' }
+    return { ...ctx.base, outcome: ok ? outcome : 'lost', ...(stuck ? { stuck: true } : {}) }
+  }
+
+  /** The handler (or the schema check) outlived its deadline and its grace. */
+  #abandon(ctx: Processing, what: string): ProcessResult {
+    this.#logger.error(
+      `A job outlived its timeout and did not stop (${what}); it stays reserved and comes back after retryAfter. The worker stops so a clean process can take over.`,
+      {
+        jobId: ctx.envelope.id,
+        job: ctx.envelope.job,
+        attempt: ctx.attempt,
+        retryAfter: ctx.connection.retryAfter,
+      },
+    )
+    return { ...ctx.base, outcome: 'abandoned' }
+  }
+
+  /** The reservation could not be kept: stop here and let the job be delivered again. */
+  #lost(ctx: Processing, before: string): ProcessResult {
+    this.#logger.warn(
+      `A job's reservation could not be renewed before ${before}; it was left for the next delivery instead of risking two workers on it.`,
+      { jobId: ctx.envelope.id, job: ctx.envelope.job, attempt: ctx.attempt },
+    )
+    return { ...ctx.base, outcome: 'lost' }
+  }
+
+  /** `queue_job_expired` when the envelope is older than the completed-job ledger remembers. */
+  #expired(envelope: Envelope): QueueError | undefined {
+    const since = envelope.notBefore ?? envelope.dispatchedAt
+    const age = this.#clock.now() - since
+    if (age <= this.#completed.retentionMs) return undefined
+    return new QueueError(
+      'queue_job_expired',
+      `The "${envelope.job}" job became available ${Math.floor(age / 3_600_000)} hour(s) ago, longer than finished jobs are remembered, so it can't be told apart from a copy of one that already ran.`,
+      'If it should still run, use node strut queue:retry with its id (it is re-signed as a new job); raise completed.retentionDays in config/queue.ts for jobs that wait longer.',
+    )
   }
 
   async #ack(driver: QueueDriver, reserved: ReservedJob, envelope: Envelope): Promise<boolean> {
@@ -947,7 +1318,7 @@ export class QueueManager implements QueueDispatcher {
     return acked
   }
 
-/**
+  /**
    * Report an error a worker survived (it backs off and carries on).
    *
    * @example
@@ -1015,29 +1386,7 @@ export class QueueManager implements QueueDispatcher {
     return { jobId: reserved.id, job: name, outcome: 'poisoned' }
   }
 
-  async #afterSuccess(
-    envelope: Envelope,
-    connection: string,
-    attempt: number,
-    started: number,
-  ): Promise<void> {
-    const [next, ...rest] = envelope.chain ?? []
-    if (next !== undefined) {
-      // Pushed before this job is acknowledged, with an id derived from this one: a crash in
-      // between makes the second push a no-op on drivers with idempotent pushes.
-      await this.#followUp(envelope, 'queue_chain_push_failed', () =>
-        this.#pushStep(next, rest, envelope, deriveId(envelope.id, 'chain-next')),
-      )
-    }
-    if (envelope.unique?.until === 'completed') await this.#releaseUnique(envelope)
-    const batch = envelope.batch
-    if (batch !== undefined) {
-      await this.#followUp(envelope, 'queue_batch_update_failed', async () => {
-        const recorded = await this.#batches().recordSuccess(batch.id, envelope.id)
-        if (recorded.counted && recorded.status?.pending === 0)
-          await this.#finishBatch(batch, envelope.tenantId)
-      })
-    }
+  #emitProcessed(envelope: Envelope, connection: string, attempt: number, started: number): void {
     this.emit({
       type: 'queue.job.processed',
       connection,
@@ -1049,71 +1398,7 @@ export class QueueManager implements QueueDispatcher {
     })
   }
 
-  async #afterFinalFailure(
-    envelope: Envelope,
-    error: Error,
-    connection: string,
-    attempt: number,
-    job: RegisteredJob,
-    data: unknown,
-    payload: string | undefined,
-  ): Promise<void> {
-    this.#logger.error('A job failed for good.', {
-      jobId: envelope.id,
-      job: envelope.job,
-      attempt,
-      errorCode: errorCode(error),
-    })
-    if (payload !== undefined) {
-      await this.#recordFailure({
-        id: envelope.id,
-        connection,
-        queue: envelope.queue,
-        job: envelope.job,
-        payload,
-        error: describeError(error),
-        failedAt: this.#clock.now(),
-      })
-    }
-    try {
-      const controller = new AbortController()
-      const hook = (): Promise<void> =>
-        job.onFailure(data, error, {
-          jobId: envelope.id,
-          attempt,
-          queue: envelope.queue,
-          connection,
-          tenantId: envelope.tenantId,
-          signal: controller.signal,
-          log: this.#logger.child({ jobId: envelope.id, job: envelope.job, attempt }),
-          batchId: envelope.batch?.id,
-          batch: () => this.findBatchOf(envelope),
-          release() {},
-          fail() {},
-        })
-      // The same app scope and tenant as handle(): a hook that marks a row failed through the
-      // ORM must see the job's tenant, and facades must find the app.
-      const scope = this.#options.scope ?? (<T>(work: () => Promise<T>): Promise<T> => work())
-      const tenantId = envelope.tenantId
-      await scope(() => (tenantId === undefined ? hook() : runWithTenant(tenantId, hook)))
-    } catch (hookError) {
-      this.#logger.error("A job's failed() hook threw.", {
-        jobId: envelope.id,
-        job: envelope.job,
-        error: describeError(hookError).message,
-      })
-    }
-    const chainCatch = envelope.chainCatch
-    if (chainCatch !== undefined)
-      await this.#followUp(envelope, 'queue_chain_push_failed', () =>
-        this.#pushStep(chainCatch, [], envelope, deriveId(envelope.id, 'chain-catch')),
-      )
-    await this.#releaseUnique(envelope)
-    const batch = envelope.batch
-    if (batch !== undefined)
-      await this.#followUp(envelope, 'queue_batch_update_failed', () =>
-        this.#batchFailure(batch, envelope),
-      )
+  #emitFailed(envelope: Envelope, connection: string, attempt: number, error: Error): void {
     this.emit({
       type: 'queue.job.failed',
       connection,
@@ -1125,22 +1410,113 @@ export class QueueManager implements QueueDispatcher {
     })
   }
 
+  /** Log a final failure and write it to the failed store (when there is a payload to keep). */
+  async #recordFinalFailure(
+    envelope: Envelope,
+    error: Error,
+    connection: string,
+    attempt: number,
+    payload: string | undefined,
+  ): Promise<void> {
+    this.#logger.error('A job failed for good.', {
+      jobId: envelope.id,
+      job: envelope.job,
+      attempt,
+      errorCode: errorCode(error),
+    })
+    if (payload === undefined) return
+    await this.#recordFailure({
+      id: envelope.id,
+      connection,
+      queue: envelope.queue,
+      job: envelope.job,
+      payload,
+      error: describeError(error),
+      failedAt: this.#clock.now(),
+    })
+  }
+
   /**
-   * Run a follow-up (the next chain step, the batch bookkeeping) without letting its failure undo
-   * the job that already ran: the job is still acknowledged, and the failure is logged and
-   * reported (a renamed job or a changed schema in a later deploy is the usual cause).
+   * Run the job's `failed()` hook in the job's scope and tenant, with a deadline like a handler:
+   * on timeout its signal is aborted and it gets the grace to stop. `stuck` when it still hasn't:
+   * the worker finishes the job's bookkeeping and then stops, so a clean process takes over.
    */
-  async #followUp(envelope: Envelope, code: string, work: () => Promise<void>): Promise<void> {
-    try {
-      await work()
-    } catch (error) {
-      this.#logger.error('A job finished, but what had to happen after it could not.', {
+  async #runFailedHook(
+    envelope: Envelope,
+    error: Error,
+    connection: string,
+    attempt: number,
+    job: RegisteredJob,
+    data: unknown,
+    limits: { readonly limitMs: number; readonly graceMs: number },
+  ): Promise<'ok' | 'stuck'> {
+    const controller = new AbortController()
+    const hook = (): Promise<void> =>
+      job.onFailure(data, error, {
+        jobId: envelope.id,
+        attempt,
+        queue: envelope.queue,
+        connection,
+        tenantId: envelope.tenantId,
+        signal: controller.signal,
+        log: this.#logger.child({ jobId: envelope.id, job: envelope.job, attempt }),
+        batchId: envelope.batch?.id,
+        batch: () => this.findBatchOf(envelope),
+        release() {},
+        fail() {},
+      })
+    const result = await withDeadline(this.#inJobScope(envelope, hook), limits.limitMs)
+    if (result.kind === 'ok') return 'ok'
+    if (result.kind === 'error') {
+      this.#logger.error("A job's failed() hook threw.", {
         jobId: envelope.id,
         job: envelope.job,
-        errorCode: code,
-        cause: errorCode(error),
-        error: describeError(error).message,
+        error: describeError(result.error).message,
       })
+      return 'ok'
+    }
+    const timedOut = new QueueError(
+      'queue_job_timed_out',
+      `The "${envelope.job}" job's failed() hook ran longer than ${Math.max(0, Math.round(limits.limitMs / 1000))}s.`,
+      'Keep failed() short (record the failure, notify), and pass ctx.signal to slow calls so they stop on timeout.',
+    )
+    controller.abort(timedOut)
+    this.#logger.error("A job's failed() hook timed out; its signal was aborted.", {
+      jobId: envelope.id,
+      job: envelope.job,
+      errorCode: timedOut.code,
+    })
+    return (await settledWithin(result.settled, limits.graceMs)) ? 'ok' : 'stuck'
+  }
+
+  /**
+   * Run a follow-up (the next chain step, the batch bookkeeping) without letting its failure undo
+   * the job that already ran. A permanent failure (a renamed job or a changed schema in a later
+   * deploy: a `QueueError`) is logged and reported, and the job is still acknowledged; anything
+   * else (a database or driver error) is `retry`: the job comes back to finish its follow-ups.
+   */
+  async #followUp(
+    envelope: Envelope,
+    code: string,
+    work: () => Promise<void>,
+  ): Promise<'ok' | 'retry'> {
+    try {
+      await work()
+      return 'ok'
+    } catch (error) {
+      const permanent = isQueueError(error)
+      this.#logger.error(
+        permanent
+          ? 'A job finished, but what had to happen after it could not.'
+          : 'A job finished, but what has to happen after it failed for now; it is tried again.',
+        {
+          jobId: envelope.id,
+          job: envelope.job,
+          errorCode: code,
+          cause: errorCode(error),
+          error: describeError(error).message,
+        },
+      )
       this.emit({
         type: 'queue.job.failed',
         connection: envelope.connection,
@@ -1149,7 +1525,55 @@ export class QueueManager implements QueueDispatcher {
         job: envelope.job,
         errorCode: code,
       })
+      return permanent ? 'ok' : 'retry'
     }
+  }
+
+  /** After success: the next chain step, the `completed` unique lock, the batch. Idempotent. */
+  async #successFollowUps(envelope: Envelope): Promise<'ok' | 'retry'> {
+    const results: ('ok' | 'retry')[] = []
+    const [next, ...rest] = envelope.chain ?? []
+    if (next !== undefined)
+      // Pushed before this job is acknowledged, with an id derived from this one: a crash in
+      // between makes the second push a no-op on drivers with idempotent pushes (and the ledger
+      // refuses a second run on the others).
+      results.push(
+        await this.#followUp(envelope, 'queue_chain_push_failed', () =>
+          this.#pushStep(next, rest, envelope, deriveId(envelope.id, 'chain-next')),
+        ),
+      )
+    if (envelope.unique?.until === 'completed') await this.#releaseUniqueQuietly(envelope)
+    const batch = envelope.batch
+    if (batch !== undefined)
+      results.push(
+        await this.#followUp(envelope, 'queue_batch_update_failed', async () => {
+          const recorded = await this.#batches().recordSuccess(batch.id, envelope.id)
+          if (recorded.status?.pending === 0)
+            await this.#finishBatch(batch, envelope.tenantId, envelope.connection)
+        }),
+      )
+    return results.includes('retry') ? 'retry' : 'ok'
+  }
+
+  /** After a final failure: the chain's catch job, the unique lock, the batch. Idempotent. */
+  async #failureFollowUps(envelope: Envelope): Promise<'ok' | 'retry'> {
+    const results: ('ok' | 'retry')[] = []
+    const chainCatch = envelope.chainCatch
+    if (chainCatch !== undefined)
+      results.push(
+        await this.#followUp(envelope, 'queue_chain_push_failed', () =>
+          this.#pushStep(chainCatch, [], envelope, deriveId(envelope.id, 'chain-catch')),
+        ),
+      )
+    await this.#releaseUniqueQuietly(envelope)
+    const batch = envelope.batch
+    if (batch !== undefined)
+      results.push(
+        await this.#followUp(envelope, 'queue_batch_update_failed', () =>
+          this.#batchFailure(batch, envelope),
+        ),
+      )
+    return results.includes('retry') ? 'retry' : 'ok'
   }
 
   async #pushStep(
@@ -1164,43 +1588,63 @@ export class QueueManager implements QueueDispatcher {
       ...(step.connection === undefined ? {} : { connection: step.connection }),
     })
     const connectionName = step.connection ?? job.options.connection ?? this.#default
+    const delay = step.delaySeconds ?? 0
     const envelope = await this.#envelope(call, connectionName, {
       chain: rest,
       chainCatch: rest.length > 0 ? parent.chainCatch : undefined,
       id,
       tenantId: parent.tenantId,
+      delaySeconds: delay,
     })
-    await this.#push(this.connection(connectionName), envelope, step.delaySeconds ?? 0, job)
+    await this.#push(this.connection(connectionName), envelope, delay, job)
   }
 
-  /** A batch member failed for good: count it once, run `catch` once, cancel unless allowed. */
+  /**
+   * A batch member failed for good: count it once; on the batch's first failure cancel it
+   * (unless failures are allowed) and push `onFailure`, *then* mark it caught, so a crash in
+   * between repeats the (idempotent) push instead of losing it.
+   */
   async #batchFailure(batch: BatchInfo, envelope: Envelope): Promise<void> {
     const batches = this.#batches()
     const recorded = await batches.recordFailure(batch.id, envelope.id)
-    if (!recorded.counted) return
-    if (await batches.claimCaught(batch.id)) {
+    // Only a member that really failed may trigger onFailure (not a repeated delivery of one
+    // that succeeded).
+    if (recorded.state === 'failed' && recorded.status !== undefined && !recorded.status.caught) {
       if (!batch.allowFailures) await batches.cancel(batch.id)
       if (batch.onFailure !== undefined)
         await this.#pushStep(batch.onFailure, [], envelope, deriveId(batch.id, 'batch-failure'))
+      await batches.claimCaught(batch.id)
     }
-    if (recorded.status?.pending === 0) await this.#finishBatch(batch, envelope.tenantId)
+    if (recorded.status?.pending === 0)
+      await this.#finishBatch(batch, envelope.tenantId, envelope.connection)
   }
 
-  /** Nothing pending: claim the finish once, then push `then` (no failures) and `finally`. */
-  async #finishBatch(batch: BatchInfo, tenantId: string | undefined): Promise<void> {
+  /**
+   * Nothing pending: push `onSuccess` (no failures, not cancelled) and `onFinish`, then mark the
+   * batch finished. The pushes use ids derived from the batch id, so repeating them (two members
+   * finishing at once, a redelivery after a crash) is recognised as the same job.
+   */
+  async #finishBatch(
+    batch: BatchInfo,
+    tenantId: string | undefined,
+    connection: string,
+  ): Promise<void> {
     const batches = this.#batches()
-    if (!(await batches.claimFinished(batch.id))) return
     const status = await batches.find(batch.id)
+    if (status === undefined || status.pending > 0 || status.finished) return
     const parent: Pick<Envelope, 'tenantId'> = tenantId === undefined ? {} : { tenantId }
-    if (
-      batch.onSuccess !== undefined &&
-      status !== undefined &&
-      status.failed === 0 &&
-      !status.cancelled
-    )
+    if (batch.onSuccess !== undefined && status.failed === 0 && !status.cancelled)
       await this.#pushStep(batch.onSuccess, [], parent, deriveId(batch.id, 'batch-success'))
     if (batch.onFinish !== undefined)
       await this.#pushStep(batch.onFinish, [], parent, deriveId(batch.id, 'batch-finish'))
+    if (!(await batches.claimFinished(batch.id))) return
+    // Once per batch (the mark above is a CAS), for dashboards; never the members' data.
+    this.emit({
+      type: 'queue.batch.finished',
+      connection,
+      batchId: batch.id,
+      reason: status.cancelled ? 'cancelled' : status.failed > 0 ? 'failed' : 'succeeded',
+    })
   }
 
   /** The batch of a job's envelope, if any. */
@@ -1216,8 +1660,29 @@ export class QueueManager implements QueueDispatcher {
   }
 
   /**
-   * Push a failed job again (`queue:retry`): the stored payload is verified first, so a tampered
-   * one is refused here too; then it is removed from the failed store.
+   * Release a unique lock without ever failing the job: a lock store that can't be reached
+   * leaves the lock to run out on its own (`for` seconds), which is logged.
+   */
+  async #releaseUniqueQuietly(envelope: Envelope): Promise<void> {
+    try {
+      await this.#releaseUnique(envelope)
+    } catch (error) {
+      this.#logger.warn("A unique job's lock could not be released; it runs out on its own.", {
+        jobId: envelope.id,
+        job: envelope.job,
+        errorCode: 'queue_unique_release_failed',
+        cause: errorCode(error),
+      })
+    }
+  }
+
+  /**
+   * Push a failed job again (`queue:retry`, RFC-0006 §7.2): the stored payload is verified first
+   * (a tampered one is refused), then **re-signed as a new job**: a new id derived from the
+   * failed one (retrying the same record twice is recognised as one job), a fresh dispatch time
+   * and attempt count. The failed job's own id stays recorded as finished, so a copy of its old
+   * payload never runs; and the new row never collides with the old one while a worker is still
+   * acknowledging it. Then the record is removed from the failed store.
    *
    * @example
    * await manager.retryFailed(id)
@@ -1225,24 +1690,173 @@ export class QueueManager implements QueueDispatcher {
   async retryFailed(id: string): Promise<boolean> {
     const record = await this.failed.find(id)
     if (record === undefined) return false
-    const envelope = this.#signer.decode(record.payload)
+    const failed = this.#signer.decode(record.payload)
     // Routed by the signed envelope, never by the (unsigned) failed_jobs columns.
-    const connection = this.connection(envelope.connection)
+    const connection = this.connection(failed.connection)
+    const now = this.#clock.now()
+    const { notBefore: _notBefore, retryUntil, ...kept } = failed
+    const envelope: Envelope = {
+      ...kept,
+      id: deriveId(failed.id, 'retry'),
+      dispatchedAt: now,
+      ...(retryUntil === undefined ? {} : { retryUntil: now + (retryUntil - failed.dispatchedAt) }),
+    }
     if (connection.driver === undefined) {
       await this.#runSync(envelope, this.jobs.require(envelope.job))
     } else {
-      await connection.driver.push(envelope.queue, record.payload, { id: envelope.id })
+      await connection.driver.push(envelope.queue, this.#signer.encode(envelope), {
+        id: envelope.id,
+      })
       this.emit({
         type: 'queue.job.queued',
         connection: connection.name,
         queue: envelope.queue,
         jobId: envelope.id,
         job: envelope.job,
+        reason: `retry of ${failed.id}`,
       })
     }
     await this.failed.forget(id)
     return true
   }
+}
+
+/** Milliseconds a timed-out handler (or hook) gets to stop before it is abandoned. */
+const DEFAULT_GRACE_MS = 5000
+
+/** Seconds before a job whose follow-ups failed for now comes back to finish them. */
+const FOLLOW_UP_RETRY_SECONDS = 10
+
+/**
+ * Seconds a reservation must outlast a job's timeout (RFC-0006 §4): the work before the handler
+ * (claiming, decoding, the ledger, the schema check) and the grace a timed-out handler gets to
+ * stop both happen inside the reservation, plus room for clocks that disagree a little. A job
+ * timeout must therefore be at most `retryAfter - 5` seconds.
+ */
+export const RESERVATION_MARGIN_SECONDS = 5
+
+/**
+ * Throw `queue_timeout_not_below_retry_after` unless `timeout` leaves the reservation margin
+ * below `retryAfter`.
+ *
+ * @example
+ * checkTimeoutFits(60, 90, 'database', 'The "import" job timeout') // ok
+ */
+export function checkTimeoutFits(
+  timeout: number,
+  retryAfter: number,
+  connection: string,
+  what: string,
+): void {
+  if (timeout + RESERVATION_MARGIN_SECONDS < retryAfter) return
+  throw new QueueError(
+    'queue_timeout_not_below_retry_after',
+    `${what} (${timeout}s) does not stay ${RESERVATION_MARGIN_SECONDS}s below the "${connection}" connection's retryAfter (${retryAfter}s).`,
+    `Keep timeouts at most retryAfter - ${RESERVATION_MARGIN_SECONDS}: lower the timeout or raise retryAfter in config/queue.ts, or a slow job could be handed to a second worker while it still runs.`,
+  )
+}
+
+/** One batch member, built and checked before anything is stored or pushed. */
+interface BatchMember {
+  readonly envelope: Envelope
+  readonly call: JobCall
+  readonly delay: number
+}
+
+/** A schema check's outcome on the worker. */
+type ParseOutcome =
+  | { readonly kind: 'ok'; readonly data: unknown }
+  | { readonly kind: 'invalid'; readonly error: Error }
+  | {
+      readonly kind: 'failed'
+      readonly error: Error
+      readonly timedOut: boolean
+      readonly settled: Promise<void>
+    }
+
+/** Data that passed the job's schema (absent when the check couldn't finish). */
+interface ParsedData {
+  readonly value: unknown
+}
+
+/** Everything one job's processing needs, passed between the steps of {@link QueueManager}. */
+interface Processing {
+  readonly connection: QueueConnection
+  readonly driver: QueueDriver
+  readonly reserved: ReservedJob
+  readonly envelope: Envelope
+  readonly job: RegisteredJob
+  readonly attempt: number
+  readonly options: ProcessOptions
+  readonly hold: Reservation
+  readonly base: { readonly jobId: string; readonly job: string }
+}
+
+/**
+ * The reservation a worker holds on one job: when it runs out, renewing it, and how much of it
+ * is left for work. Every step before and after the handler is counted against it.
+ */
+class Reservation {
+  readonly #driver: QueueDriver
+  readonly #job: ReservedJob
+  readonly #seconds: number
+  readonly #clock: Clock
+  readonly #logger: Logger
+  #until: number
+
+  constructor(
+    driver: QueueDriver,
+    job: ReservedJob,
+    seconds: number,
+    clock: Clock,
+    logger: Logger,
+  ) {
+    this.#driver = driver
+    this.#job = job
+    this.#seconds = seconds
+    this.#clock = clock
+    this.#logger = logger
+    this.#until = job.reservedUntil
+  }
+
+  /**
+   * Push the reservation out by the connection's `retryAfter`. `lost` when the driver says it
+   * is no longer ours (or the renewal failed: then it can't be relied on either); `unsupported`
+   * when the driver can't renew, and the original reservation is all there is.
+   */
+  async renew(): Promise<'ok' | 'lost' | 'unsupported'> {
+    if (this.#driver.extend === undefined) return 'unsupported'
+    try {
+      if (!(await this.#driver.extend(this.#job, this.#seconds))) return 'lost'
+    } catch (error) {
+      this.#logger.warn("A job's reservation could not be renewed.", {
+        jobId: this.#job.id,
+        cause: errorCode(error),
+      })
+      return 'lost'
+    }
+    this.#until = this.#clock.now() + this.#seconds * 1000
+    return 'ok'
+  }
+
+  /** Milliseconds of work that still fit, keeping the margin for the grace and clock skew. */
+  budgetMs(): number {
+    return this.#until - this.#clock.now() - RESERVATION_MARGIN_SECONDS * 1000
+  }
+
+  /** The grace a timed-out promise may get: `requested`, but never past the reservation. */
+  graceMs(requested: number): number {
+    return Math.min(requested, Math.max(0, this.#until - this.#clock.now()))
+  }
+}
+
+/** The error of a job that released itself on every attempt. */
+function releasedTooOften(envelope: Envelope): QueueError {
+  return new QueueError(
+    'queue_max_attempts_exceeded',
+    `The "${envelope.job}" job released itself on every one of its ${envelope.tries} attempt(s).`,
+    'Raise tries, or stop calling ctx.release() once the condition can no longer change.',
+  )
 }
 
 /**

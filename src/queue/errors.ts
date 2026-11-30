@@ -23,6 +23,7 @@ export type QueueErrorCode =
   | 'queue_job_duplicate_name'
   | 'queue_job_timed_out'
   | 'queue_max_attempts_exceeded'
+  | 'queue_job_expired'
   | 'queue_job_failed'
   | 'queue_invalid_name'
   | 'queue_invalid_option'

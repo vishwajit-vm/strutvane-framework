@@ -7,6 +7,7 @@ import type { QueueDriver, QueueLockStore } from '../../src/contracts/queue.ts'
 import { type Clock, createTestClock, type TestClock } from '../../src/core/clock.ts'
 import { createLogger } from '../../src/core/logger/logger.ts'
 import { type BatchRepository, MemoryBatchRepository } from '../../src/queue/batches.ts'
+import type { CompletedJobStore } from '../../src/queue/completed.ts'
 import { MemoryQueueDriver } from '../../src/queue/drivers/memory.ts'
 import type { QueueEvent } from '../../src/queue/events.ts'
 import {
@@ -53,6 +54,9 @@ export interface HarnessOptions {
   readonly scope?: <T>(work: () => Promise<T>) => Promise<T>
   readonly batches?: (clock: Clock) => BatchRepository
   readonly outbox?: (clock: Clock) => OutboxStore
+  /** The `main` connection's afterCommit default. */
+  readonly afterCommit?: boolean
+  readonly completed?: (clock: Clock) => CompletedJobStore
 }
 
 /** A manager whose default connection `main` uses the given driver (memory by default). */
@@ -72,7 +76,7 @@ export function harness(options: HarnessOptions = {}): Harness {
         driver,
         defaultQueue: 'default',
         retryAfter: options.retryAfter ?? 90,
-        afterCommit: false,
+        afterCommit: options.afterCommit ?? false,
       },
       {
         name: 'sync',
@@ -92,6 +96,7 @@ export function harness(options: HarnessOptions = {}): Harness {
     logger: createLogger({ level: 'debug', sink: (line) => logs.push(line), clock }),
     random: () => 0.5,
     batches: options.batches?.(clock) ?? new MemoryBatchRepository({ clock }),
+    ...(options.completed === undefined ? {} : { completed: options.completed(clock) }),
     ...(options.outbox === undefined
       ? {}
       : {

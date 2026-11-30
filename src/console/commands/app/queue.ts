@@ -25,7 +25,7 @@ import { discoverJobs } from '../../../queue/discover.ts'
 import { isQueueError } from '../../../queue/errors.ts'
 import type { QueueManager } from '../../../queue/manager.ts'
 import { queueTablesMigration } from '../../../queue/tables.ts'
-import { Worker, type WorkerOptions } from '../../../queue/worker.ts'
+import { WORKER_EXIT, Worker, type WorkerOptions } from '../../../queue/worker.ts'
 import type { AnyCommand } from '../../framework/command.ts'
 import { EXIT, type ExitCode } from '../../framework/exit-codes.ts'
 import { migrationFileName } from '../../make/migration-stubs.ts'
@@ -51,6 +51,26 @@ export const QUEUE_RESTART_KEY = 'strutvane:queue:restart'
 export interface QueueCommandDeps extends AppCommandDeps {
   /** Call `stop` on the first SIGTERM/SIGINT; returns the "stop listening" function. */
   readonly onStopSignal?: (stop: () => void) => () => void
+  /**
+   * Called when the worker stopped because a job handler outlived its timeout and would not stop
+   * (exit code 2). The default makes sure the process really ends (see {@link exitIfStillAlive});
+   * tests that run the command in-process replace it.
+   */
+  readonly onStuckHandler?: (code: number) => void
+}
+
+/** How long the CLI gets to print and shut the app down before a stuck process is ended. */
+const STUCK_EXIT_DELAY_MS = 2000
+
+/**
+ * End the process with `code` if something still keeps it alive shortly after the command
+ * returned. A handler that ignores its timeout may hold a timer or a socket open, and JavaScript
+ * can't cancel it: without this the worker would hang, its supervisor would never restart it,
+ * and the abandoned job would wait. The timer is `unref`'d, so a process that can end by itself
+ * does (with the same exit code) and the timer never fires.
+ */
+function exitIfStillAlive(code: number): void {
+  setTimeout(() => process.exit(code), STUCK_EXIT_DELAY_MS).unref()
 }
 
 function processSignals(stop: () => void): () => void {
@@ -211,6 +231,12 @@ export function queueCommands(deps: QueueCommandDeps): readonly AnyCommand[] {
             try {
               const result = await worker.run()
               ctx.out.info(`Worker stopped (${result.reason}) after ${result.processed} job(s).`)
+              if (result.code === WORKER_EXIT.timedOut) {
+                ctx.out.warn(
+                  'A job outlived its timeout and would not stop; the process ends so the supervisor starts a clean worker. The job comes back after retryAfter.',
+                )
+                ;(deps.onStuckHandler ?? exitIfStillAlive)(result.code)
+              }
               return { data: result, exitCode: result.code as ExitCode }
             } finally {
               stopSignals()
@@ -283,15 +309,32 @@ export function queueCommands(deps: QueueCommandDeps): readonly AnyCommand[] {
                 : ctx.args.ids
             const retried: string[] = []
             const missing: string[] = []
-            for (const id of ids) ((await manager.retryFailed(id)) ? retried : missing).push(id)
-            return { retried, missing }
+            // One record that can't be pushed again (it doesn't verify, names a job or a
+            // connection this app no longer has) is reported and skipped: it never stops the
+            // others, and it stays in the failed store.
+            const refused: { readonly id: string; readonly code: string }[] = []
+            for (const id of ids) {
+              try {
+                ;((await manager.retryFailed(id)) ? retried : missing).push(id)
+              } catch (error) {
+                if (!isQueueError(error)) throw error
+                refused.push({ id, code: error.code })
+              }
+            }
+            return { retried, missing, refused }
           }),
         )
         for (const id of result.retried) ctx.out.success(`Pushed ${id} again.`)
         for (const id of result.missing) ctx.out.warn(`No failed job ${id}.`)
+        for (const { id, code } of result.refused)
+          ctx.out.warn(
+            `Skipped ${id}: it can't be pushed again (${code}). It stays in the failed jobs.`,
+          )
         return {
           data: result,
-          ...(result.missing.length > 0 ? { exitCode: EXIT.FAILURE } : {}),
+          ...(result.missing.length > 0 || result.refused.length > 0
+            ? { exitCode: EXIT.FAILURE }
+            : {}),
         }
       },
     }),

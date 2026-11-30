@@ -155,6 +155,18 @@ export function queueDriverContract(
         }),
     },
     {
+      // The worker refuses a job whose id differs from its signed id when the driver says it
+      // keeps ids: a driver that claims it and doesn't would poison every job.
+      name: 'a driver that declares preservesIds stores each job under the id it is given',
+      run: (make) =>
+        withDriver(make, async ({ driver }) => {
+          if (driver.preservesIds !== true) return
+          const id = '0193a000-0000-7000-8000-00000000c0de'
+          assert.equal(await driver.push('default', '{}', { id }), id)
+          assert.equal((await popOrFail(driver, 'default')).id, id)
+        }),
+    },
+    {
       name: 'invalid queue names are refused',
       run: (make) =>
         withDriver(make, async ({ driver }) => {

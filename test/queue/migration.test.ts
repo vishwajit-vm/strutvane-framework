@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { createTestClock } from '../../src/core/clock.ts'
 import { migrate, rollback } from '../../src/migrations/runner.ts'
 import { DatabaseBatchRepository } from '../../src/queue/batches.ts'
+import { DatabaseCompletedJobStore } from '../../src/queue/completed.ts'
 import { DatabaseQueueDriver } from '../../src/queue/drivers/database.ts'
 import { DatabaseOutboxStore } from '../../src/queue/outbox.ts'
 import { DatabaseFailedJobStore, DatabaseQueueLockStore } from '../../src/queue/stores.ts'
@@ -53,6 +54,7 @@ for (const engine of ENGINES) {
           'job_batch_jobs',
           'job_batches',
           'jobs',
+          'queue_completed',
           'queue_locks',
           'queue_outbox',
         ])
@@ -95,6 +97,13 @@ for (const engine of ENGINES) {
           availableAt: clock.now(),
         })
         expect((await outbox.claim(5, 30)).messages).toHaveLength(1)
+
+        // The ledger's unique (connection, id) makes a second record a no-op on every engine.
+        const completed = new DatabaseCompletedJobStore({ connection, clock })
+        await completed.add('database', 'done-1', 'succeeded')
+        await completed.add('database', 'done-1', 'failed')
+        expect(await completed.find('database', 'done-1')).toBe('succeeded')
+        expect(await completed.find('other', 'done-1')).toBeUndefined()
 
         await rollback(connection, replay)
         const { rows } =

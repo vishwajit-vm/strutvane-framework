@@ -375,7 +375,7 @@ describe('poison messages', () => {
       data: { id: 7 },
       queue: 'default',
       connection: 'main',
-      dispatchedAt: 0,
+      dispatchedAt: h.clock.now(),
       tries: 1,
       backoff: [0],
       timeout: 10,
@@ -449,9 +449,13 @@ describe('unique jobs', () => {
     await runWithDispatcher(h.manager, async () => {
       await Job.dispatch({})
     })
-    expect(await h.locks.acquire(uniqueLockKey('unique-completed', undefined, 'one'), 'other', 1)).toBe(false)
+    expect(
+      await h.locks.acquire(uniqueLockKey('unique-completed', undefined, 'one'), 'other', 1),
+    ).toBe(false)
     await h.manager.processNext('main', ['default'])
-    expect(await h.locks.acquire(uniqueLockKey('unique-completed', undefined, 'one'), 'other', 1)).toBe(true)
+    expect(
+      await h.locks.acquire(uniqueLockKey('unique-completed', undefined, 'one'), 'other', 1),
+    ).toBe(true)
   })
 
   test('the lock expires by itself after `for` seconds', async () => {
@@ -556,7 +560,12 @@ describe('chains', () => {
     await expect(h.manager.processNext('main', ['default'])).rejects.toThrow('worker died')
     h.clock.advance(90_000)
     while (await h.manager.processNext('main', ['default'])) {}
-    expect(runs).toEqual(['1', '1', '2'])
+    // Step 1 was recorded as finished before the crash: its second delivery doesn't run it
+    // again, only repeats the push of step 2 (the same derived id: a no-op).
+    expect(runs).toEqual(['1', '2'])
+    expect(h.events).toContainEqual(
+      expect.objectContaining({ type: 'queue.job.skipped', reason: 'already completed' }),
+    )
   })
 
   test('an empty chain is refused', async () => {

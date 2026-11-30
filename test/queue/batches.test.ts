@@ -173,7 +173,7 @@ describe('batches (memory)', () => {
     ).rejects.toMatchObject({ code: 'queue_invalid_option' })
   })
 
-  test('a member delivered twice (crash before ack) counts once; hooks run once', async () => {
+  test('a member delivered twice (crash before ack) runs once, counts once; hooks run once', async () => {
     let crashOnce = true
     const h = harness({
       driver: (clock) => {
@@ -214,7 +214,8 @@ describe('batches (memory)', () => {
     await expect(h.manager.processNext('main', ['default'])).rejects.toThrow('worker died')
     h.clock.advance(90_000)
     while (await h.manager.processNext('main', ['default'])) {}
-    expect([...log].sort()).toEqual(['hook:then', 'item', 'item'])
+    // The ledger recorded the member before the crash: its second delivery isn't run again.
+    expect([...log].sort()).toEqual(['hook:then', 'item'])
     expect(await h.manager.findBatch(id)).toMatchObject({ total: 1, pending: 0, failed: 0 })
   })
 
@@ -290,7 +291,9 @@ for (const engine of ENGINES) {
         expect(await batches.claimFinished('b1')).toBe(false)
         // Concurrently, in waves: the counters must still end exact (each member counted once).
         for (let start = 2; start < ids.length; start += 20)
-          await Promise.all(ids.slice(start, start + 20).map((id) => batches.recordSuccess('b1', id)))
+          await Promise.all(
+            ids.slice(start, start + 20).map((id) => batches.recordSuccess('b1', id)),
+          )
         expect(await batches.claimFinished('b1')).toBe(true)
         expect(await batches.claimFinished('b1')).toBe(false)
         expect(await batches.find('b1')).toMatchObject({ pending: 0, failed: 1, finished: true })

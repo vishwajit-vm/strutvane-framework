@@ -25,7 +25,7 @@ import type { Clock } from '../core/clock.ts'
 import { systemClock } from '../core/clock.ts'
 import { QueueError } from './errors.ts'
 import { checkQueueName } from './job.ts'
-import type { QueueManager } from './manager.ts'
+import { checkTimeoutFits, type QueueManager } from './manager.ts'
 
 /**
  * Exit codes, Laravel's where it has one.
@@ -66,7 +66,10 @@ export interface WorkerOptions {
   readonly queues?: readonly string[]
   /** Seconds to sleep when every queue is empty (at least 1). Default 3. */
   readonly sleep?: number
-  /** Override every job's timeout, in seconds: at least 1 and below the connection's retryAfter. */
+  /**
+   * Override every job's timeout, in seconds: at least 1, and at most the connection's
+   * retryAfter minus the reservation margin (5 s).
+   */
   readonly timeout?: number
   /**
    * Stop between jobs once the resident set exceeds this many megabytes. Default 512: Laravel's
@@ -145,6 +148,14 @@ export class Worker {
     this.#options = options
     this.#clock = options.clock ?? systemClock
     const connection = manager.connection(options.connection)
+    // Checked here, not in the loop: the loop survives errors by backing off, so a connection
+    // that can never be worked would otherwise make the worker retry forever.
+    if (connection.driver === undefined)
+      throw new QueueError(
+        'queue_invalid_option',
+        `The "${connection.name}" connection runs jobs at dispatch; there is nothing to work.`,
+        'Run the worker on a queued connection, such as database: node strut queue:work database.',
+      )
     this.#connection = connection.name
     const queues = options.queues?.length ? options.queues : [connection.defaultQueue]
     this.#queues = Object.freeze(queues.map(checkQueueName))
@@ -157,12 +168,7 @@ export class Worker {
     wholeAtLeast(options.relayEveryMs, 0, 'relayEveryMs')
     if (options.timeout !== undefined) {
       wholeAtLeast(options.timeout, 1, 'timeout')
-      if (options.timeout >= connection.retryAfter)
-        throw new QueueError(
-          'queue_timeout_not_below_retry_after',
-          `--timeout=${options.timeout} is not below the "${connection.name}" connection's retryAfter (${connection.retryAfter}s).`,
-          'Lower --timeout or raise retryAfter in config/queue.ts: otherwise a slow job is handed to a second worker while it still runs.',
-        )
+      checkTimeoutFits(options.timeout, connection.retryAfter, connection.name, '--timeout')
     }
   }
 
@@ -206,6 +212,7 @@ export class Worker {
     let processed = 0
     let lastRelay = started
     let failures = 0
+    let idle = false
     const restartBaseline = await this.#readRestart()
     this.#manager.emit({
       type: 'queue.worker.started',
@@ -230,7 +237,9 @@ export class Worker {
         // worker: report it, back off (longer each time, up to a minute) and carry on.
         failures++
         this.#manager.reportWorkerError(this.#connection, error)
-        await this.#sleep(Math.min(60_000, Math.max(1000, sleepMs) * 2 ** Math.min(failures - 1, 6)))
+        await this.#sleep(
+          Math.min(60_000, Math.max(1000, sleepMs) * 2 ** Math.min(failures - 1, 6)),
+        )
         continue
       }
       if (result === undefined) {
@@ -238,11 +247,23 @@ export class Worker {
         lastRelay = this.#clock.now()
         if ((await this.#manager.relayOutbox()) > 0) continue
         if (this.#options.stopWhenEmpty === true) return finish('empty', WORKER_EXIT.ok)
+        // Once per idle stretch (not every tick), so a dashboard can show "waiting" cheaply.
+        if (!idle)
+          this.#manager.emit({
+            type: 'queue.worker.idle',
+            connection: this.#connection,
+            reason: this.#queues.join(','),
+          })
+        idle = true
         await this.#sleep(sleepMs)
         continue
       }
+      idle = false
       processed++
-      if (result.outcome === 'abandoned') return finish('timed-out', WORKER_EXIT.timedOut)
+      // Something of this job (its handler, or its failed() hook) is still running and can't be
+      // stopped from here: end the process so the supervisor starts a clean one.
+      if (result.outcome === 'abandoned' || result.stuck === true)
+        return finish('timed-out', WORKER_EXIT.timedOut)
       if (readMemory() > memoryLimit) return finish('memory', WORKER_EXIT.memory)
       if (maxJobs > 0 && processed >= maxJobs) return finish('max-jobs', WORKER_EXIT.ok)
       if (maxTime > 0 && this.#clock.now() - started >= maxTime)

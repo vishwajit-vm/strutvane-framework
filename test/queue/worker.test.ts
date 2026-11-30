@@ -148,9 +148,38 @@ describe('Worker', () => {
     })
     h.jobs.register(Stuck)
     await runWithDispatcher(h.manager, () => Stuck.dispatch({}))
-    const result = await new Worker(h.manager, { graceMs: 50 }).run()
+    const result = await new Worker(h.manager, { graceMs: 50, clock: h.clock }).run()
     expect(result).toEqual({ code: WORKER_EXIT.timedOut, reason: 'timed-out', processed: 1 })
-    expect((await h.failed.all())[0]?.error.code).toBe('queue_job_timed_out')
+    // Abandoned, not failed: the handler may still be running, so the job stays reserved and no
+    // second worker can start it beside the first.
+    expect(await h.failed.all()).toEqual([])
+    expect(h.logs.join('\n')).toContain('outlived its timeout and did not stop')
+    expect(await h.manager.processNext('main', ['default'])).toBeUndefined()
+    // Once the reservation runs out, a clean worker gets it; its one try is used up, so it fails.
+    h.clock.advance(91_000)
+    expect((await h.manager.processNext('main', ['default']))?.outcome).toBe('failed')
+    expect((await h.failed.all())[0]?.error.code).toBe('queue_max_attempts_exceeded')
+  })
+
+  test('a timed-out handler that stops within the grace is retried as usual', async () => {
+    const h = harness()
+    const Late = defineJob({
+      name: 'late',
+      timeout: 1,
+      tries: 2,
+      async handle(_data: unknown, ctx) {
+        await new Promise<void>((resolve) => ctx.signal.addEventListener('abort', () => resolve()))
+      },
+    })
+    h.jobs.register(Late)
+    await runWithDispatcher(h.manager, () => Late.dispatch({}))
+    expect((await h.manager.processNext('main', ['default'], { graceMs: 1000 }))?.outcome).toBe(
+      'released',
+    )
+    expect(h.events.at(-1)).toMatchObject({
+      type: 'queue.job.released',
+      errorCode: 'queue_job_timed_out',
+    })
   })
 
   test('the worker timeout overrides the job timeout', async () => {
@@ -176,8 +205,9 @@ describe('Worker', () => {
       'high',
       'default',
     ])
-    return expect(new Worker(h.manager, { connection: 'sync' }).run()).rejects.toMatchObject({
-      code: 'queue_invalid_option',
-    })
+    // Refused up front: the loop backs off on errors, so it would otherwise retry forever.
+    expect(() => new Worker(h.manager, { connection: 'sync' })).toThrow(
+      expect.objectContaining({ code: 'queue_invalid_option' }),
+    )
   })
 })

@@ -27,6 +27,12 @@ import { type Container, type Token, token } from '../core/container.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { closestMatch } from '../support/str.ts'
 import { type BatchRepository, DatabaseBatchRepository, MemoryBatchRepository } from './batches.ts'
+import {
+  type CompletedJobStore,
+  DatabaseCompletedJobStore,
+  DEFAULT_COMPLETED_RETENTION_MS,
+  MemoryCompletedJobStore,
+} from './completed.ts'
 import { DatabaseQueueDriver } from './drivers/database.ts'
 import { MemoryQueueDriver } from './drivers/memory.ts'
 import { DEFAULT_RETRY_AFTER_SECONDS } from './drivers/shared.ts'
@@ -81,6 +87,12 @@ export interface QueueConfig {
   readonly batching?: { readonly table?: string; readonly jobsTable?: string }
   /** The transactional outbox table. Default `queue_outbox`. */
   readonly outbox?: { readonly table?: string }
+  /**
+   * The completed-job ledger: the table (default `queue_completed`) and how many days finished
+   * job ids are remembered (default 7). Jobs that became available longer ago than that are
+   * refused (`queue_job_expired`) instead of run, so a copy of an old job can't run again.
+   */
+  readonly completed?: { readonly table?: string; readonly retentionDays?: number }
   readonly maxPayloadBytes?: number
 }
 
@@ -349,8 +361,22 @@ export function createQueueManager(options: CreateQueueManagerOptions): QueueMan
             clock: options.clock,
           }),
       )
+  const retentionMs = completedRetention(config.completed?.retentionDays)
+  const completed: CompletedJobStore = sync
+    ? new MemoryCompletedJobStore({ clock: options.clock, retentionMs })
+    : lazyCompleted(
+        () =>
+          new DatabaseCompletedJobStore({
+            connection: options.database(),
+            table: config.completed?.table ?? DEFAULT_QUEUE_TABLES.completed,
+            clock: options.clock,
+            retentionMs,
+          }),
+        retentionMs,
+      )
   let outbox: OutboxStore | undefined
   return new QueueManager({
+    completed,
     batches,
     outbox: () => {
       outbox ??= new DatabaseOutboxStore({
@@ -413,6 +439,30 @@ function lazyBatches(make: () => BatchRepository): BatchRepository {
     claimFinished: (batchId) => get().claimFinished(batchId),
     claimCaught: (batchId) => get().claimCaught(batchId),
     cancel: (batchId) => get().cancel(batchId),
+    prune: (before) => get().prune(before),
+  }
+}
+
+function completedRetention(days: number | undefined): number {
+  if (days === undefined) return DEFAULT_COMPLETED_RETENTION_MS
+  if (!Number.isInteger(days) || days < 1 || days > 3650)
+    throw badConfig(
+      `completed.retentionDays in config/queue.ts must be whole days between 1 and 3650; got ${String(days)}.`,
+      'Keep it above the longest time a job waits (its delay plus its retries); the default is 7.',
+    )
+  return days * 24 * 3_600_000
+}
+
+function lazyCompleted(make: () => CompletedJobStore, retentionMs: number): CompletedJobStore {
+  let store: CompletedJobStore | undefined
+  const get = (): CompletedJobStore => {
+    store ??= make()
+    return store
+  }
+  return {
+    retentionMs,
+    find: (connection, id) => get().find(connection, id),
+    add: (connection, id, outcome) => get().add(connection, id, outcome),
     prune: (before) => get().prune(before),
   }
 }

@@ -108,6 +108,11 @@ export interface Envelope extends WireOptions {
   readonly queue: string
   readonly connection: string
   readonly dispatchedAt: number
+  /**
+   * When a delayed job becomes available (epoch ms); absent when it was available at once. The
+   * completed-job ledger counts an envelope's age from here.
+   */
+  readonly notBefore?: number
   readonly tenantId?: string
   readonly chain?: readonly ChainStep[]
   readonly chainCatch?: ChainStep
@@ -152,7 +157,11 @@ function check(value: unknown, path: string, depth: number, seen: Set<object>): 
   if (typeof value === 'number') {
     // -0 is refused too: JSON writes it as 0, so it could not survive the signed round trip.
     if (Number.isFinite(value) && !Object.is(value, -0)) return
-    throw notPlain(path, Object.is(value, -0) ? '-0' : String(value), 'Use a finite number (not -0), or null.')
+    throw notPlain(
+      path,
+      Object.is(value, -0) ? '-0' : String(value),
+      'Use a finite number (not -0), or null.',
+    )
   }
   if (typeof value === 'bigint')
     throw notPlain(path, 'a bigint', 'Pass it as a string (String(value)).')
@@ -310,7 +319,9 @@ export class EnvelopeSigner {
     // The MAC covers the canonical form, and JSON.stringify writes ±Infinity as null and -0 as 0:
     // a row edited to 1e999 or -0 would still verify, so such numbers are refused here.
     if (!onlyCanonicalNumbers(rest, 0))
-      throw tampered('it contains a number JSON cannot represent (Infinity, -0) or is nested too deep')
+      throw tampered(
+        'it contains a number JSON cannot represent (Infinity, -0) or is nested too deep',
+      )
     return rest
   }
 
@@ -386,6 +397,7 @@ function isEnvelope(value: Record<string, unknown>): value is Record<string, unk
     isStr(value['queue']) &&
     isStr(value['connection']) &&
     isInt(value['dispatchedAt']) &&
+    (value['notBefore'] === undefined || isInt(value['notBefore'])) &&
     isInt(value['tries']) &&
     isInt(value['timeout']) &&
     (backoff === 'exponential' || (Array.isArray(backoff) && backoff.every(isInt))) &&

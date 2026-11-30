@@ -22,6 +22,8 @@ export type QueueEventType =
   | 'queue.worker.started'
   | 'queue.worker.stopping'
   | 'queue.worker.error'
+  | 'queue.worker.idle'
+  | 'queue.batch.finished'
 
 /**
  * One queue event.
@@ -37,6 +39,8 @@ export interface QueueEvent {
   readonly queue?: string
   readonly jobId?: string
   readonly job?: string
+  /** The batch, on `queue.batch.finished`. */
+  readonly batchId?: string
   readonly attempt?: number
   readonly durationMs?: number
   readonly delaySeconds?: number

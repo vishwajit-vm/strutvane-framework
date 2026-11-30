@@ -12,6 +12,7 @@ import { DatabaseConnectionToken } from '../../src/foundation/database.ts'
 import { QueueManagerToken, registerQueueDriver } from '../../src/queue/config.ts'
 import { MemoryQueueDriver } from '../../src/queue/drivers/memory.ts'
 import { defineJob } from '../../src/queue/job.ts'
+import { DatabaseFailedJobStore } from '../../src/queue/stores.ts'
 import { createQueueTables } from '../../src/queue/tables.ts'
 import { appFolder, buildApp, cleanupFolders, sourceUrl, strut, testConfig } from './helpers.ts'
 
@@ -166,10 +167,43 @@ describe('queue commands', () => {
       app: make,
     })
     expect(retried.code).toBe(1)
-    expect(retried.json().data).toEqual({ retried: [id], missing: ['missing-id'] })
+    expect(retried.json().data).toEqual({ retried: [id], missing: ['missing-id'], refused: [] })
     const forgot = await strut(['queue:forget', id, '--json'], { cwd: base, app: make })
     expect(forgot.json().data).toEqual({ id, removed: false })
     expect(forgot.code).toBe(1)
+  })
+
+  it('queue:retry all skips a record that does not verify, reports it, and retries the rest', async () => {
+    const { base, make, app } = await preparedApp()
+    await app.run(async () => {
+      await WriteLine.dispatch({ line: 'fail' })
+      await WriteLine.dispatch({ line: 'fail' })
+    })
+    await new DatabaseFailedJobStore({ connection: app.make(DatabaseConnectionToken) }).log({
+      id: 'not-signed',
+      connection: 'database',
+      queue: 'default',
+      job: 'write-line',
+      payload: '{"job":"write-line"}',
+      error: { name: 'Error', message: 'x' },
+      failedAt: 1,
+    })
+    await app.shutdown()
+    await strut(['queue:work', '--stop-when-empty'], { cwd: base, app: make })
+    const retried = await strut(['queue:retry', 'all', '--json'], { cwd: base, app: make })
+    expect(retried.code).toBe(1)
+    const data = retried.json().data as {
+      retried: string[]
+      missing: string[]
+      refused: { id: string; code: string }[]
+    }
+    expect(data.retried).toHaveLength(2)
+    expect(data.refused).toEqual([{ id: 'not-signed', code: 'queue_payload_tampered' }])
+    // The refused record stays where it was; the retried ones left the failed store.
+    const failed = await strut(['queue:failed', '--json'], { cwd: base, app: make })
+    expect((failed.json().data as { id: string }[]).map((record) => record.id)).toEqual([
+      'not-signed',
+    ])
   })
 
   it('queue:flush and queue:clear are guarded in production', async () => {

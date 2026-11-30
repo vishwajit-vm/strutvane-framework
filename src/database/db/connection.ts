@@ -64,6 +64,33 @@ interface TransactionState {
   }
   /** True while a nested level is open (two parallel savepoints on one connection would interleave). */
   childOpen: boolean
+  /** This level (the transaction or one savepoint), which after-commit callbacks belong to. */
+  readonly level: TransactionLevel
+}
+
+/**
+ * One level of a transaction: the outermost transaction or a savepoint. An after-commit callback
+ * remembers the level it was registered at, so a savepoint that rolls back drops exactly its own
+ * callbacks (and those of savepoints inside it), whatever order siblings registered theirs in.
+ */
+interface TransactionLevel {
+  /** Set when this savepoint rolled back: its work, and every callback under it, is undone. */
+  undone: boolean
+  readonly parent: TransactionLevel | undefined
+}
+
+/** Is `level` (or a level it is nested in) undone? */
+function levelUndone(level: TransactionLevel): boolean {
+  for (let at: TransactionLevel | undefined = level; at !== undefined; at = at.parent)
+    if (at.undone) return true
+  return false
+}
+
+/** Is `level` the same as `ancestor` or nested inside it? */
+function levelWithin(level: TransactionLevel, ancestor: TransactionLevel): boolean {
+  for (let at: TransactionLevel | undefined = level; at !== undefined; at = at.parent)
+    if (at === ancestor) return true
+  return false
 }
 
 /**
@@ -174,6 +201,7 @@ export class Connection {
         afterCommit: [],
       },
       childOpen: false,
+      level: { undone: false, parent: undefined },
     }
     let broken = false
     let result: T | undefined
@@ -246,8 +274,10 @@ export class Connection {
    * Callbacks run one after another, after COMMIT, and must handle their own errors: one that
    * throws is ignored, because the transaction has already committed and must not report a
    * failure. `onRollback` runs instead when the work is undone (the queue releases a unique
-   * lock there). A callback registered after the transaction rolled back (a sibling in
-   * `Promise.all` still running) is dropped, never run: it belongs to undone work.
+   * lock there). A callback registered after the transaction (or its savepoint) rolled back (a
+   * sibling in `Promise.all` still running) is dropped, never run: it belongs to undone work.
+   * Each callback belongs to the level it was registered at: a savepoint that rolls back drops
+   * its own callbacks and those of savepoints inside it, never those of the levels around it.
    *
    * @example
    * await db.transaction(async () => {
@@ -259,10 +289,15 @@ export class Connection {
     callback: () => Promise<void>,
     options: { readonly onRollback?: () => Promise<void> } = {},
   ): Promise<void> {
-    const entry: AfterCommitEntry = { callback, onRollback: options.onRollback }
     const state = this.#transactions.getStore()
+    const entry: AfterCommitEntry = {
+      callback,
+      onRollback: options.onRollback,
+      level: state?.level,
+    }
     if (state === undefined) return runEntries([entry], 'callback')
-    if (state.shared.outcome === 'rolledBack') return runEntries([entry], 'onRollback')
+    if (state.shared.outcome === 'rolledBack' || levelUndone(state.level))
+      return runEntries([entry], 'onRollback')
     if (state.shared.drained) return runEntries([entry], 'callback')
     // Still open, or committing: the list is run after COMMIT (or rolled back with it).
     state.shared.afterCommit.push(entry)
@@ -295,12 +330,11 @@ export class Connection {
       depth: parent.depth + 1,
       shared: parent.shared,
       childOpen: false,
+      level: { undone: false, parent: parent.level },
     }
     // ROLLBACK TO SAVEPOINT also undoes a set_config made inside the savepoint; remember what was
     // set before, so the next tenant statement sets it again instead of running without a tenant.
     const tenantBefore = parent.shared.tenantId
-    // Callbacks registered inside a savepoint that rolls back belong to undone work: drop them.
-    const callbacksBefore = parent.shared.afterCommit.length
     parent.childOpen = true
     try {
       await this.#executeIn(parent, plain(`SAVEPOINT ${name}`))
@@ -313,7 +347,16 @@ export class Connection {
         // Undo only this level, then drop the savepoint; the outer transaction carries on.
         await this.#executeIn(parent, plain(`ROLLBACK TO SAVEPOINT ${name}`))
         parent.shared.tenantId = tenantBefore
-        await runEntries(parent.shared.afterCommit.splice(callbacksBefore), 'onRollback')
+        // Callbacks registered inside this savepoint (at any depth) belong to undone work: drop
+        // them. Callbacks of the levels around it stay, even if they were registered later.
+        child.level.undone = true
+        const all = parent.shared.afterCommit
+        const dropped = all.filter(
+          (entry) => entry.level !== undefined && levelWithin(entry.level, child.level),
+        )
+        const kept = all.filter((entry) => !dropped.includes(entry))
+        all.splice(0, all.length, ...kept)
+        await runEntries(dropped, 'onRollback')
         await this.#executeIn(parent, plain(`RELEASE SAVEPOINT ${name}`))
         throw error
       }
@@ -383,6 +426,8 @@ export class Connection {
 interface AfterCommitEntry {
   readonly callback: () => Promise<void>
   readonly onRollback: (() => Promise<void>) | undefined
+  /** The level it was registered at (`undefined`: outside a transaction, run at once). */
+  readonly level: TransactionLevel | undefined
 }
 
 /**

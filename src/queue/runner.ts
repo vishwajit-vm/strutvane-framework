@@ -5,13 +5,16 @@
  *
  * **Timeouts in JavaScript.** A promise can't be killed. On timeout the attempt is reported as
  * failed (`queue_job_timed_out`) and `ctx.signal` is aborted; `settled` tells the caller when the
- * handler finally stops, so a worker can exit (and be restarted clean) if it never does.
+ * handler finally stops, so a worker can exit (and be restarted clean) if it never does. The
+ * timer keeps the process alive (see `deadline.ts`): a handler waiting on nothing can't let the
+ * process end with code 0 in the middle of a job.
  *
  * @module
  */
 import type { Logger } from '../contracts/logger.ts'
 import { runWithTenant } from '../database/orm/tenancy.ts'
 import type { BatchStatus } from './batches.ts'
+import { withDeadline } from './deadline.ts'
 import { QueueError } from './errors.ts'
 import { checkSeconds, type JobContext, type RegisteredJob } from './job.ts'
 import type { Envelope } from './payload.ts'
@@ -56,6 +59,12 @@ export interface AttemptInput {
   readonly findBatch?: (id: string) => Promise<BatchStatus | undefined>
   /** Overrides the job's timeout (the worker's `--timeout`). */
   readonly timeoutSeconds?: number
+  /**
+   * The most milliseconds the handler may run, whatever its timeout says: what is left of the
+   * worker's reservation (minus a safety margin). A shorter limit than the timeout is reported
+   * as a timeout too, so the handler never runs past the moment another worker could take it.
+   */
+  readonly limitMs?: number
 }
 
 /**
@@ -68,10 +77,6 @@ export function isLastAttempt(envelope: Envelope, attempt: number, now: number):
   return (
     attempt >= envelope.tries || (envelope.retryUntil !== undefined && now >= envelope.retryUntil)
   )
-}
-
-function asError(value: unknown): Error {
-  return value instanceof Error ? value : new Error(String(value))
 }
 
 /**
@@ -113,39 +118,21 @@ export async function runAttempt(input: AttemptInput): Promise<AttemptOutcome> {
     envelope.tenantId === undefined ? handle() : runWithTenant(envelope.tenantId, handle),
   )
   const timeoutSeconds = input.timeoutSeconds ?? envelope.timeout
-  let timer: NodeJS.Timeout | undefined
-  const timedOut = new Promise<'timeout'>((resolve) => {
-    timer = setTimeout(() => resolve('timeout'), timeoutSeconds * 1000)
-    timer.unref()
-  })
-  let result: 'ok' | 'timeout' | { readonly error: Error }
-  try {
-    result = await Promise.race([running.then(() => 'ok' as const), timedOut])
-  } catch (error) {
-    result = { error: asError(error) }
-  } finally {
-    clearTimeout(timer)
-  }
+  const limitMs = Math.min(timeoutSeconds * 1000, input.limitMs ?? Number.POSITIVE_INFINITY)
+  const result = await withDeadline(running, limitMs)
   const last = isLastAttempt(envelope, attempt, input.now())
-  if (result === 'timeout') {
+  if (result.kind === 'timeout') {
     const error = new QueueError(
       'queue_job_timed_out',
-      `The "${job.name}" job ran longer than its ${timeoutSeconds}s timeout.`,
+      limitMs < timeoutSeconds * 1000
+        ? `The "${job.name}" job ran until its reservation was about to run out (${Math.round(limitMs / 1000)}s left of its ${timeoutSeconds}s timeout).`
+        : `The "${job.name}" job ran longer than its ${timeoutSeconds}s timeout.`,
       'Raise the job timeout (below the connection retryAfter), split the work, or pass ctx.signal to slow calls so they stop on timeout.',
     )
     controller.abort(error)
-    return {
-      kind: 'failed',
-      error,
-      final: last,
-      timedOut: true,
-      settled: running.then(
-        () => undefined,
-        () => undefined,
-      ),
-    }
+    return { kind: 'failed', error, final: last, timedOut: true, settled: result.settled }
   }
-  if (result !== 'ok') {
+  if (result.kind === 'error') {
     return {
       kind: 'failed',
       error: result.error,
