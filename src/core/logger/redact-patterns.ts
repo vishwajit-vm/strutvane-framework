@@ -184,7 +184,7 @@ export function asGlobal(re: RegExp): RegExp {
  * Redact secret patterns inside a string (built-ins + `extraPatterns`).
  *
  * @example
- * redactString('db=postgres://app:hunter2@db:5432/x') // 'db=postgres://app:[REDACTED]@db:5432/x'
+ * redactString('db=postgres://app:hunter2@db:5432/x') // 'db=postgres://app:[REDACTED]@db:5432/x' // trufflehog:ignore
  */
 export function redactString(
   value: string,

@@ -49,7 +49,7 @@ const routes: RoutesSource = defineRoutes([
     return ctx.json({ ok: true })
   }),
   Route.get('/boom', () => {
-    throw new Error('kaboom at postgres://app:hunter2@db/x')
+    throw new Error('kaboom at postgres://app:hunter2@db/x') // trufflehog:ignore
   }),
 ])
 

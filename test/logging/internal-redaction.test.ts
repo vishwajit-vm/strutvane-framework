@@ -2,7 +2,7 @@
  * Records the pipeline writes itself (the fallback warning when a channel fails, the Slack
  * "could not send" notice) bypassed the sanitiser, and they quote a transport's error message.
  * A custom transport's error often names its target with credentials (`connect failed
- * postgres://app:secret@db`), and that went to stderr unredacted. Every pipeline-generated record
+ * postgres://app:secret@db`), and that went to stderr unredacted. Every pipeline-generated record // trufflehog:ignore
  * must be redacted like any other.
  */
 import { describe, expect, test } from 'vitest'

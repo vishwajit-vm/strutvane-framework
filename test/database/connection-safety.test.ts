@@ -307,14 +307,14 @@ describe('owner credentials for migrations (DB_MIGRATION_*)', () => {
       {
         APP_ENV: 'production',
         DB_URL: 'postgres://blog_app:runtime@127.0.0.1:6432/blog',
-        DB_MIGRATION_URL: 'postgres://blog_owner:owner@db.example.com:5432/blog',
+        DB_MIGRATION_URL: 'postgres://blog_owner:owner@db.example.com:5432/blog', // trufflehog:ignore
       },
       root,
     )
     // The runtime connection is local (a pooler on this machine): no TLS needed there.
     expect(settings.sslMode).toBeUndefined()
     const owner = migrationSettings(settings)
-    expect(owner.url).toBe('postgres://blog_owner:owner@db.example.com:5432/blog')
+    expect(owner.url).toBe('postgres://blog_owner:owner@db.example.com:5432/blog') // trufflehog:ignore
     expect(owner.sslMode).toBe('verify-full')
     expect(owner.local).toBe(false)
     expect(tlsReport(owner).status).toBe('pass')

@@ -140,7 +140,7 @@ describe('declaredConnections (config/database.ts → connections)', () => {
     ['a typo in a key', { reports: { hots: 'x' } }, 'invalid_database_config'],
     ['a value that is not text', { reports: { port: true } }, 'invalid_database_config'],
     ['a password', { reports: { password: 'p' } }, 'secret_in_config'],
-    ['a url', { reports: { url: 'postgres://u:p@h/db' } }, 'secret_in_config'],
+    ['a url', { reports: { url: 'postgres://u:p@h/db' } }, 'secret_in_config'], // trufflehog:ignore
   ])('refuses %s', (_name, value, code) => {
     const error = bootError(() => declaredConnections(value))
     expect(error.code).toBe(code)
