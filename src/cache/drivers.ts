@@ -16,7 +16,7 @@
  *
  * Failure scenarios (each a `BootError` that names the fix):
  * - a driver name that isn't lowercase letters, digits, `-` or `_`;
- * - a package trying to replace `memory` or `file`, or two packages claiming the same name
+ * - a package trying to replace `memory`, `file` or `database`, or two packages claiming the same name
  *   (silently swapping a store would change where data goes);
  * - a driver registered after the cache manager was built (`register()` is the place).
  *
@@ -55,7 +55,11 @@ export type CacheDriverFactory = (
 ) => CacheStore
 
 /** The drivers the framework ships; packages can't take these names. */
-export const BUILT_IN_CACHE_DRIVERS: readonly string[] = Object.freeze(['memory', 'file'])
+export const BUILT_IN_CACHE_DRIVERS: readonly string[] = Object.freeze([
+  'memory',
+  'file',
+  'database',
+])
 
 const DRIVER_NAME = /^[a-z][a-z0-9_-]{0,63}$/
 
@@ -93,7 +97,7 @@ export class CacheDriverRegistry {
         'duplicate_cache_driver',
         `The cache driver "${driver}" already exists.`,
         BUILT_IN_CACHE_DRIVERS.includes(driver)
-          ? 'The memory and file drivers are built in; give your driver its own name.'
+          ? 'The memory, file and database drivers are built in; give your driver its own name.'
           : 'Two providers registered the same driver. Keep one of them in bootstrap/providers.ts.',
       )
     if (this.#sealed)

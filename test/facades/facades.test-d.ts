@@ -4,6 +4,8 @@
  */
 import { describe, expectTypeOf, it } from 'vitest'
 import type { CacheStore } from '../../src/cache/contract.ts'
+import type { CacheLock } from '../../src/cache/lock.ts'
+import type { CacheRepository, TaggedCache } from '../../src/cache/repository.ts'
 import type { Logger } from '../../src/contracts/logger.ts'
 import type { Database } from '../../src/database/types.ts'
 import {
@@ -27,9 +29,25 @@ describe('facade types', () => {
     expectTypeOf(Cache.remember('n', 60, () => 3)).toEqualTypeOf<Promise<number>>()
     expectTypeOf(Cache.rememberForever('s', async () => 'x')).toEqualTypeOf<Promise<string>>()
     expectTypeOf(Cache.get('k')).toEqualTypeOf<Promise<unknown>>()
-    expectTypeOf(Cache.store('file')).toEqualTypeOf<CacheStore>()
-    // @ts-expect-error a TTL is seconds, not a string
+    expectTypeOf(Cache.store('file')).toEqualTypeOf<CacheRepository>()
+    expectTypeOf(Cache.store('file').unscopedStore).toEqualTypeOf<CacheStore>()
+    expectTypeOf(Cache.flexible('f', [5, 60], () => 3)).toEqualTypeOf<Promise<number>>()
+    expectTypeOf(Cache.tags(['a']).remember('r', 60, () => 'x')).toEqualTypeOf<Promise<string>>()
+    expectTypeOf(Cache.tags('a')).toEqualTypeOf<TaggedCache>()
+    expectTypeOf(Cache.lock('l', 10)).toEqualTypeOf<CacheLock>()
+    expectTypeOf(Cache.lock('l', 10).get(() => 1)).toEqualTypeOf<Promise<number | false>>()
+    expectTypeOf(Cache.lock('l', 10).get()).toEqualTypeOf<Promise<boolean>>()
+    expectTypeOf(Cache.lock('l', 10).block(5, async () => 'x')).toEqualTypeOf<Promise<string>>()
+    expectTypeOf(Cache.global()).toEqualTypeOf<CacheRepository>()
+    void Cache.put('k', 1, new Date())
+    // @ts-expect-error a TTL is seconds or a Date, not a string
     void Cache.put('k', 1, '60')
+    // @ts-expect-error a lock needs its ttl
+    void Cache.lock('l')
+    // @ts-expect-error tags are strings
+    void Cache.tags(42)
+    // @ts-expect-error flexible takes [fresh, stale]
+    void Cache.flexible('k', [5], () => 1)
   })
 
   it('Log takes a message and fields, and hands out a Logger', () => {

@@ -29,7 +29,8 @@ import type { Policy } from '../auth/gate.ts'
 import { PolicyRegistry, PolicyRegistryToken } from '../auth/policies.ts'
 import { CacheManagerToken } from '../cache/contract.ts'
 import { CacheDriverRegistry, CacheDriverRegistryToken } from '../cache/drivers.ts'
-import { createCacheManager } from '../cache/store.ts'
+import { CacheToken, ManagedCacheService } from '../cache/service.ts'
+import { cacheValueLimits, createCacheManager } from '../cache/store.ts'
 import type { AnyCommand } from '../console/framework/command.ts'
 import type { Actor } from '../contracts/actor.ts'
 import {
@@ -1147,10 +1148,32 @@ export class Application implements CoreApplication<object> {
       return createCacheManager({
         basePath: this.basePath,
         clock,
-        config: this.configRepository.has('cache') ? this.configRepository.get('cache') : undefined,
+        config: this.#cacheConfig(),
         drivers: drivers.factories,
+        // The `database` store uses the app's connection, looked up (and opened) on first use.
+        connection: () => {
+          if (!container.has(DatabaseConnectionToken))
+            throw new BootError(
+              'cache_database_unavailable',
+              'A database cache store was used, but this app has no database connection.',
+              'Configure config/database.ts and DB_* in .env, or use the file store (CACHE_STORE=file).',
+            )
+          return container.make(DatabaseConnectionToken)
+        },
       })
     })
+    // Repositories over whatever manager is bound (a package's included): tenant scoping, JSON
+    // checks, tags, locks and flexible for every store.
+    fill(
+      CacheToken,
+      () =>
+        new ManagedCacheService({
+          manager: () => container.make(CacheManagerToken),
+          clock,
+          logger: container.make(LoggerToken),
+          valueLimits: cacheValueLimits(this.#cacheConfig()),
+        }),
+    )
     fill(SessionStoreToken, () => new FileSessionStore(this.basePath))
     fill(IdempotencyStoreToken, () => new MemoryIdempotencyStore())
     fill(RateLimitStoreToken, () =>
@@ -1159,6 +1182,11 @@ export class Application implements CoreApplication<object> {
         : new MemoryCacheStore({ clock }),
     )
     fill(PolicyRegistryToken, () => new PolicyRegistry(this.basePath, container))
+  }
+
+  /** The `cache` config tree, or `undefined` without `config/cache.ts`. */
+  #cacheConfig(): unknown {
+    return this.configRepository.has('cache') ? this.configRepository.get('cache') : undefined
   }
 
   /**

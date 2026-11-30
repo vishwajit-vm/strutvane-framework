@@ -31,7 +31,22 @@ export {
   PolicyRegistryToken,
   type PolicyTarget,
 } from './auth/policies.ts'
-export { type CacheManager, CacheManagerToken, type CacheStore } from './cache/contract.ts'
+export {
+  type CacheLockStore,
+  type CacheManager,
+  CacheManagerToken,
+  type CacheStore,
+  isLockStore,
+  isPrunableStore,
+  isTenantScopableStore,
+  type PrunableCacheStore,
+  type TenantScopableCacheStore,
+} from './cache/contract.ts'
+export {
+  DatabaseCacheStore,
+  type DatabaseCacheStoreOptions,
+  DEFAULT_CACHE_TABLES,
+} from './cache/database-store.ts'
 export {
   BUILT_IN_CACHE_DRIVERS,
   type CacheDriverContext,
@@ -39,20 +54,47 @@ export {
   CacheDriverRegistry,
   CacheDriverRegistryToken,
 } from './cache/drivers.ts'
+export { CacheError, type CacheErrorCode, LockTimeoutError } from './cache/errors.ts'
 export {
   FILE_CACHE_FOLDER,
   FileCacheStore,
   type FileCacheStoreOptions,
 } from './cache/file-store.ts'
+export { isValidTenantId as isValidCacheTenantId, MAX_KEY_BYTES } from './cache/keys.ts'
+export { CacheLock, newLockOwner } from './cache/lock.ts'
+export { type CachePruneLottery, DEFAULT_PRUNE_LOTTERY } from './cache/prune-lottery.ts'
+export { RateLimiter } from './cache/rate-limiter.ts'
+export {
+  type CacheForTenantOptions,
+  CacheRepository,
+  type CacheRepositoryOptions,
+  type CacheScope,
+  type CacheTtl,
+  KeyValueCache,
+  TaggedCache,
+} from './cache/repository.ts'
+export {
+  DEFAULT_MAX_VALUE_BYTES,
+  decodeCacheValue,
+  encodeCacheValue,
+} from './cache/serializer.ts'
+export {
+  type CacheService,
+  CacheToken,
+  ManagedCacheService,
+  type ManagedCacheServiceOptions,
+} from './cache/service.ts'
 // Application core (v2): bootstrap/app.ts, routes, middleware, exceptions, security, stores
 export {
   type CacheConfig,
   type CacheDriver,
   type CacheManagerOptions,
   type CacheStoreConfig,
+  cacheValueLimits,
   createCacheManager,
   StoreCacheManager,
 } from './cache/store.ts'
+export { type CacheTables, cacheTablesMigration } from './cache/tables.ts'
 // Data access and queries
 export {
   createRepository,
@@ -135,7 +177,7 @@ export type {
 export { defer, type HttpContext } from './http/app/context.ts'
 export { ResponseError } from './http/app/errors.ts'
 export { MaintenanceCheckToken } from './http/app/kernel.ts'
-export { MemoryCacheStore } from './http/app/memory-cache.ts'
+export { MemoryCacheStore, type MemoryCacheStoreOptions } from './http/app/memory-cache.ts'
 export {
   type Middleware,
   type MiddlewareClass,
