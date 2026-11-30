@@ -129,8 +129,13 @@ import { type LoggingConfigResult, resolveLoggingConfig } from '../logging/confi
 import { runWithLogContext } from '../logging/context.ts'
 import type { LogManager } from '../logging/manager.ts'
 import { LogManagerToken } from '../logging/token.ts'
+import { MailDriverRegistry, MailDriverRegistryToken } from '../mail/drivers.ts'
 import { checkMaintenance } from '../maintenance/maintenance.ts'
 import { applicationMessages, registerApplicationErrors } from '../messages.ts'
+import {
+  NotificationChannelRegistry,
+  NotificationChannelRegistryToken,
+} from '../notifications/channels.ts'
 import { bindQueue, QueueManagerToken } from '../queue/config.ts'
 import {
   defineRoutes,
@@ -200,8 +205,10 @@ import { defaultDatabaseSettings } from './database-safety.ts'
 import { type EnvSource, loadEnvSource } from './env.ts'
 import { buildUnchecked } from './inject.ts'
 import { ListenerRegistry } from './listeners.ts'
+import { bindMail } from './mail.ts'
 import { spoofedMethod } from './method-spoofing.ts'
 import { NavigationRegistry } from './navigation.ts'
+import { bindNotifications } from './notifications.ts'
 import { PackageMessages } from './package-messages.ts'
 import { type AnyProvider, isProviderClass, type ServiceProvider } from './provider.ts'
 
@@ -486,6 +493,8 @@ export class Application implements CoreApplication<object> {
       this.#packageMessages.over(createMessages()),
     )
     this.#core.container.value(CacheDriverRegistryToken, new CacheDriverRegistry())
+    this.#core.container.value(MailDriverRegistryToken, new MailDriverRegistry())
+    this.#core.container.value(NotificationChannelRegistryToken, new NotificationChannelRegistry())
     // Logging (ADR-0022): the log manager replaces core's stdout fallback as the app's Logger. It
     // is built on first use (the kernel resolves it at boot, after config/logging.ts is loaded),
     // a provider or a test may still rebind LoggerToken, and it is closed (drained, bounded) when
@@ -969,6 +978,14 @@ export class Application implements CoreApplication<object> {
     })
     container.make(QueueManagerToken)
     const appUrl = config.string('app.url', 'http://localhost')
+    bindMail(container, {
+      config,
+      env: boot.env,
+      environment,
+      basePath: this.basePath,
+      appUrl,
+    })
+    bindNotifications(container, { config, environment, tenantColumn: this.#tenantColumn })
     const sessionCookie = container.has(SessionCookieToken)
       ? container.make(SessionCookieToken)
       : sessionCookieName({
