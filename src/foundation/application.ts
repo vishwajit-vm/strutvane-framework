@@ -156,6 +156,7 @@ import {
 import type { ControllerClass } from '../routing/types.ts'
 import { UrlGenerator, UrlGeneratorToken } from '../routing/url.ts'
 import { type AppFilesystemsConfig, storageFromConfig } from '../runtime/storage-config.ts'
+import type { ScheduleDefinition } from '../schedule/schedule.ts'
 import type { AppMetadata } from '../schema/generate/metadata.ts'
 import { checkBootGuards } from '../security/boot-guards.ts'
 import { Encrypter, EncrypterToken } from '../security/encrypter.ts'
@@ -279,6 +280,7 @@ interface Blueprint {
   readonly middleware: ((config: MiddlewareConfig) => void)[]
   readonly exceptions: ((config: ExceptionsConfig) => void)[]
   readonly commands: AnyCommand[]
+  readonly schedules: ScheduleDefinition[]
 }
 
 /**
@@ -300,6 +302,7 @@ export class ApplicationBuilder {
       middleware: [],
       exceptions: [],
       commands: [],
+      schedules: [],
     }
   }
 
@@ -366,6 +369,25 @@ export class ApplicationBuilder {
    */
   withCommands(commands: readonly AnyCommand[]): this {
     this.#blueprint.commands.push(...commands)
+    return this
+  }
+
+  /**
+   * The scheduled tasks (Laravel's `routes/console.php` schedule / `withSchedule`): the default
+   * export of `routes/console.ts`, made with `defineSchedule`. `node strut schedule:run` runs it.
+   *
+   * @example
+   * import schedule from '../routes/console.ts'
+   * Application.configure({ basePath }).withSchedule(schedule).create()
+   */
+  withSchedule(definition: ScheduleDefinition): this {
+    if (typeof definition !== 'function')
+      throw new BootError(
+        'invalid_schedule',
+        'withSchedule() needs a schedule definition.',
+        'Export defineSchedule((schedule) => { … }) from routes/console.ts and pass it: .withSchedule(schedule).',
+      )
+    this.#blueprint.schedules.push(definition)
     return this
   }
 
@@ -442,6 +464,7 @@ export class Application implements CoreApplication<object> {
     readonly group: string | undefined
   }[] = []
   readonly #commands = new Map<string, AnyCommand>()
+  readonly #schedules: ScheduleDefinition[] = []
   #config: ConfigRepository | undefined
   #state: BootedState | undefined
   #booting: Promise<void> | undefined
@@ -480,6 +503,7 @@ export class Application implements CoreApplication<object> {
     this.basePath = blueprint.basePath
     this.events = new ListenerRegistry(blueprint.basePath)
     for (const command of blueprint.commands) this.#commands.set(command.name, command)
+    this.#schedules.push(...blueprint.schedules)
     this.#core = createApp({
       config: {},
       providers: [
@@ -709,6 +733,31 @@ export class Application implements CoreApplication<object> {
    */
   addCommand(command: AnyCommand): void {
     this.#commands.set(command.name, command)
+  }
+
+  /**
+   * Every schedule definition: the app's (`withSchedule`) first, then packages' in the order
+   * their providers added them. `node strut schedule:*` builds the schedule from these.
+   */
+  get schedules(): readonly ScheduleDefinition[] {
+    return [...this.#schedules]
+  }
+
+  /**
+   * Add scheduled tasks from a package's provider (`register()` or `boot()`). They join the
+   * app's own tasks when a `schedule:*` command builds the schedule.
+   *
+   * @example
+   * app.addSchedule((schedule) => schedule.command('billing:sync').hourly().onOneServer())
+   */
+  addSchedule(definition: ScheduleDefinition): void {
+    if (typeof definition !== 'function')
+      throw new BootError(
+        'invalid_schedule',
+        'addSchedule() needs a schedule definition.',
+        'Pass a function: app.addSchedule((schedule) => { schedule.command(…).daily() }).',
+      )
+    this.#schedules.push(definition)
   }
 
   /**

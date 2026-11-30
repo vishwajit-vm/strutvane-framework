@@ -8,6 +8,7 @@ export default defineConfig({
     database: 'src/entries/database.ts',
     schema: 'src/entries/schema.ts',
     queue: 'src/entries/queue.ts',
+    schedule: 'src/entries/schedule.ts',
     // The F-06 replay sandbox's child process: it must sit next to schema.mjs (it maps
     // `@strutvane/framework/schema` to ./schema.mjs) and next to the code that spawns it.
     'replay-worker': 'src/migrations/replay-worker.ts',
