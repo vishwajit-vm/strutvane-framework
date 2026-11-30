@@ -1,3 +1,16 @@
+# release/0.3: framework 0.3 integration (queues + mail/notifications + scheduler + cache), WIP
+
+## Where it stopped (2026-11-30 ~20:45 IST, stopped by the lead)
+- Branch from `origin/main` 606e977 (= 0.2.0-next.4). Merged, no-ff, in order: `v2/queues` (56fb023), `v2/mail` incl. notifications + review fixes (801ddb2), `v2/scheduler` (473e112), `v2/cache` incl. review fixes (b8882f3). Conflicts were resolved by the integration agent keeping both sides.
+- **Uncommitted at the stop, committed as WIP:** feature-interaction work: `src/foundation/queued-notifications.ts` (notifications through the queue), changes in `application.ts`, `mail/contract.ts`, `mail/manager.ts`, `notifications/queue.ts`, `test/cache/pruning.test.ts`, README, new tests `test/commands/queued-notifications.test.ts`, `test/schedule/queue-jobs.test.ts`, changeset `release-0-3-integration.md`.
+- **Not verified:** the gate was running when the lead said stop; no result recorded. Treat this branch as untested.
+
+## Next
+1. Read the WIP diff (last commit) and finish the interaction work; `npx biome check .`, `npx tsc --noEmit`.
+2. `npm ci`, then `STRUTVANE_TEST_DOCKER=require npm run ci` 3× in a row.
+3. Open items: hub RFCs for mail (0007), notifications (0008) and cache; the scheduler lock-store decision; the 0.3 version line (lead's decision; don't run `changeset version` before it); queue-dashboard's peer range must move to this framework version.
+4. PR `release/0.3` → `main` (PR-only); wait for all checks incl. macOS before merging.
+
 # v2/app-runtime: a generated app runs end to end (demo acceptance blockers)
 
 # v2/data-crud: the generated CRUD API, `migrate` generation, dev seeding, ORM errors as problems

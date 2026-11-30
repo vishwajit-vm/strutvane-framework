@@ -1,7 +1,7 @@
 /**
- * How queued notifications reach the queue, without this module importing queue code (the queue
- * lives on its own branch and binds {@link NotificationQueueToken} once both are merged, exactly
- * like `MailQueueToken`).
+ * How queued notifications reach the queue, without this module importing queue code: the app
+ * binds {@link NotificationQueueToken} to its queue at boot (`src/foundation/queued-notifications.ts`,
+ * job `strutvane.notification.send`), and a provider may bind its own instead.
  *
  * One job per notifiable and channel (RFC-0006 §14), so one failing channel retries alone. A job
  * is plain JSON: the notification's registered **type** and data, the notifiable's key (or the
@@ -40,8 +40,8 @@ export interface QueuedNotification {
 }
 
 /**
- * Where queued notifications go. Bound by the queue module (0.3); without a binding, sending a
- * queued notification throws `notification_queue_not_configured`.
+ * Where queued notifications go. The app binds it to its queue at boot (a provider's own binding
+ * wins); without a binding, sending a queued notification throws `notification_queue_not_configured`.
  *
  * @example
  * app.container.value(NotificationQueueToken, { enqueue: async (job) => jobs.push(job) })

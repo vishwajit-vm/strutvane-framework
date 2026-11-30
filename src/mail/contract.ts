@@ -170,8 +170,9 @@ export interface QueuedMail {
 }
 
 /**
- * Where `queue()` sends mails. Bound by the queue module (0.3); without a binding `queue()`
- * throws `mail_queue_not_configured`.
+ * Where `queue()` sends mails. A provider binds it; the framework queue does not yet (it carries
+ * plain JSON, and a `Mailable` is a class instance: a mailable registry is still to be designed).
+ * Without a binding `queue()` throws `mail_queue_not_configured`.
  *
  * @example
  * app.container.value(MailQueueToken, { enqueue: async (mail) => jobs.push(mail) })
@@ -189,7 +190,7 @@ export interface MailQueue {
 export const MailManagerToken: Token<MailManager> = token<MailManager>('strutvane.mail')
 
 /**
- * The container token for the mail queue (bound by the queue module).
+ * The container token for the mail queue (bound by a provider; see {@link MailQueue}).
  *
  * @example
  * app.container.has(MailQueueToken)

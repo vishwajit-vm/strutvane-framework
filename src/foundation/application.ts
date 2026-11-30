@@ -213,6 +213,7 @@ import { NavigationRegistry } from './navigation.ts'
 import { bindNotifications } from './notifications.ts'
 import { PackageMessages } from './package-messages.ts'
 import { type AnyProvider, isProviderClass, type ServiceProvider } from './provider.ts'
+import { bindNotificationQueue } from './queued-notifications.ts'
 
 /**
  * A model class route model binding can use: `{post}` → `Post.resolveRouteBinding(value)`, a 404
@@ -1036,6 +1037,9 @@ export class Application implements CoreApplication<object> {
       appUrl,
     })
     bindNotifications(container, { config, environment, tenantColumn: this.#tenantColumn })
+    // Queued notifications ride on the queue (job strutvane.notification.send), unless a provider
+    // bound its own NotificationQueueToken.
+    bindNotificationQueue(container)
     const sessionCookie = container.has(SessionCookieToken)
       ? container.make(SessionCookieToken)
       : sessionCookieName({

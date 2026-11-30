@@ -213,7 +213,7 @@ export class MailManagerImpl implements MailManager {
       throw new BootError(
         'mail_queue_not_configured',
         'Mail queue() needs a queue, and none is bound in this app.',
-        'Use send() to send now. Queued mail arrives with the 0.3 queue module (node strut install:queue), which binds MailQueueToken.',
+        'Use send() to send now, or a queued notification with a mail channel (it runs on the app queue). Queued mailables need a provider that binds MailQueueToken: the framework queue carries plain JSON and does not serialise a Mailable yet.',
       )
     await queue.enqueue(job)
   }

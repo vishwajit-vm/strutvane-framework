@@ -151,6 +151,31 @@ for (const kind of PRUNING_KINDS) {
         // The entry and one lock went (limit 2); one expired lock is left.
         expect(await store.pruneStale()).toBe(1)
       })
+
+    if (kind.name.startsWith('database'))
+      it('a write from an after-commit callback prunes: the transaction is over by then', async () => {
+        // release/0.3: Connection.afterCommit runs callbacks outside the finished transaction (in
+        // the context they were queued in), so a model-event listener that writes the cache after
+        // the commit takes part in the lottery like any other write.
+        clock = createTestClock(NOW)
+        opened = await kind.open(clock, { pruning: { odds: 1, limit: 5, random: () => 0 } })
+        const { store, connection } = opened
+        if (connection === undefined) throw new Error('a database store kind has a connection')
+        await store.put('old', 1, 1)
+        clock.advance(2_000)
+        const seen: boolean[] = []
+        await connection.transaction(async () => {
+          await store.put('inside', 1)
+          await connection.afterCommit(async () => {
+            seen.push(connection.inTransaction())
+            await store.put('after', 1)
+          })
+        })
+        expect(seen).toEqual([false])
+        // The after-commit write pruned the expired entry; nothing is left for prune-stale.
+        expect(await store.pruneStale()).toBe(0)
+        expect(await store.get('after')).toBe(1)
+      })
   })
 }
 
