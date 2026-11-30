@@ -34,16 +34,27 @@ export interface TableRegistry {}
 export {
   type DatabaseConnectionName,
   type DatabaseKeys,
+  type DatabaseMigrationCredentials,
   type DatabaseSettings,
   type DatabaseSslMode,
   DEFAULT_SQLITE_FILE,
   databaseEngineOf,
   databaseSettings,
   describeDatabase,
+  isLoopbackHost,
+  type LazyDatabaseOptions,
+  migrationSettings,
   type OpenDatabaseOptions,
   openDatabase,
   openDatabaseLazily,
+  tlsReport,
 } from '../database/config.ts'
+export {
+  type CatalogReader,
+  inspectRuntimeRole,
+  type RuntimeRole,
+  runtimeRoleReasons,
+} from '../database/runtime-role.ts'
 export {
   type AnyFactory,
   defineFactory,

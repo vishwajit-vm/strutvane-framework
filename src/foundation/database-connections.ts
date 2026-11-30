@@ -31,16 +31,11 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { type Token, token } from '../core/container.ts'
-import { EnvValidationError } from '../core/index.ts'
-import {
-  type DatabaseSettings,
-  databaseEngineOf,
-  databaseSettings,
-  openDatabaseLazily,
-} from '../database/config.ts'
+import { type DatabaseSettings, databaseEngineOf, databaseSettings } from '../database/config.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { DEFAULT_CONNECTION, isConnectionName } from '../database/db/manager.ts'
 import { BootError } from './boot-error.ts'
+import { invalidDatabaseConfig, openAppConnection } from './database-safety.ts'
 import { Env, type EnvSource } from './env.ts'
 
 /**
@@ -123,7 +118,40 @@ export function declaredConnections(
       )
     declared.set(name, declaration(name, raw))
   }
+  for (const name of declared.keys()) {
+    const clash = keyClash(name, declared)
+    if (clash !== undefined)
+      throw new BootError(
+        'invalid_connection_name',
+        `config/database.ts: "${name}" can't be a connection name: its keys would be read as ${clash}.`,
+        `Give it another name (e.g. ${name.replace(/_?(migration|test)$/, '') || 'extra'}_db); its keys in .env are DB_<NAME>_*.`,
+      )
+  }
   return declared
+}
+
+/**
+ * Key families that end in another key's name: `DB_<NAME>_MIGRATION_URL` and
+ * `DB_<NAME>_TEST_DATABASE`. A connection called `<name>_migration` (or `migration`, next to the
+ * default `DB_*` one) would read the same `.env` lines as another connection's owner credentials.
+ */
+const NESTED_FAMILIES: readonly (readonly [string, string])[] = [
+  ['migration', 'MIGRATION_*'],
+  ['test', 'TEST_DATABASE'],
+]
+
+/** Which other connection's keys `name`'s keys would collide with, or `undefined`. */
+function keyClash(
+  name: string,
+  declared: ReadonlyMap<string, DatabaseConnectionDeclaration>,
+): string | undefined {
+  for (const [word, keys] of NESTED_FAMILIES) {
+    if (name === word) return `the default connection's DB_${keys}`
+    const parent = name.endsWith(`_${word}`) ? name.slice(0, -(word.length + 1)) : undefined
+    if (parent !== undefined && declared.has(parent))
+      return `the "${parent}" connection's ${connectionEnvPrefix(parent)}${keys}`
+  }
+  return undefined
 }
 
 function declaration(name: string, raw: unknown): DatabaseConnectionDeclaration {
@@ -206,23 +234,16 @@ export function namedConnectionSettings(
       `Set ${missing.join(' and ')} in .env (see .env.example), or set it under connections.${name} in config/database.ts.`,
     )
   try {
-    return databaseSettings(merged, root, { prefix, driverKey })
+    return databaseSettings(merged, root, { prefix, driverKey, environment })
   } catch (error) {
-    if (!(error instanceof EnvValidationError)) throw error
-    const keys = error.problems.map((problem) => problem.key)
-    throw new BootError(
-      'invalid_database_config',
-      `The "${name}" database connection has ${keys.length === 1 ? 'a bad setting' : `${keys.length} bad settings`}:\n${error.problems.map((problem) => `  - ${problem.key}: ${problem.message}`).join('\n')}`,
-      `Fix ${keys.join(', ')} in .env (or under connections.${name} in config/database.ts).`,
-      { cause: error },
-    )
+    throw invalidDatabaseConfig(name, error)
   }
 }
 
 /** What a {@link DatabaseManager} needs from the application. */
 export interface DatabaseManagerOptions {
   readonly basePath: string
-  /** `APP_ENV`: `testing` switches every connection to its test database. */
+  /** `APP_ENV`: `testing` switches every connection to its test database; `production` is strict. */
   readonly environment: string
   /** The merged environment (`.env` + process), read when a connection is first used. */
   readonly env: () => EnvSource
@@ -230,6 +251,15 @@ export interface DatabaseManagerOptions {
   readonly connections: () => unknown
   /** The default (`DB_*`) connection. */
   readonly defaultConnection: () => Connection
+  /**
+   * The default connection's settings, for {@link DatabaseManager.settings} (`security:check`).
+   * Without it, `settings('default')` refuses with `database_not_configured`.
+   */
+  readonly defaultSettings?: () => DatabaseSettings
+  /** The app's tenant column, for the runtime-role check of each extra PostgreSQL connection. */
+  readonly tenantColumn?: () => string | undefined
+  /** Where a privileged runtime role is reported outside production. Default: nowhere. */
+  readonly warn?: (message: string) => void
 }
 
 /**
@@ -272,19 +302,55 @@ export class DatabaseManager {
         `The "${name}" database connection was asked for after the application shut down.`,
         'Boot the application again instead of reusing one that was shut down.',
       )
+    const connection = openAppConnection(this.settings(name), {
+      name,
+      tenantColumn: this.#options.tenantColumn ?? (() => undefined),
+      warn: this.#options.warn ?? (() => undefined),
+    })
+    this.#opened.set(name, connection)
+    return connection
+  }
+
+  /**
+   * The app's tenant column (`tenant_id`, `team_id`), or `undefined` when tenancy is off: what the
+   * runtime-role check and `security:check` treat as tenant tables.
+   *
+   * @example
+   * manager.tenantColumn() // 'team_id'
+   */
+  tenantColumn(): string | undefined {
+    return this.#options.tenantColumn?.()
+  }
+
+  /**
+   * The checked settings of the connection called `name` (the default one without a name), read
+   * now from `config/database.ts` and `.env`; nothing is opened. Throws what the first use of the
+   * connection would (`unknown_connection`, `database_not_configured`, `invalid_database_config`).
+   *
+   * @example
+   * tlsReport(manager.settings('reports')).status // 'pass'
+   */
+  settings(name?: string): DatabaseSettings {
+    if (name === undefined || name === DEFAULT_CONNECTION) {
+      const read = this.#options.defaultSettings
+      if (read === undefined)
+        throw new BootError(
+          'database_not_configured',
+          "This DatabaseManager can't describe the default connection: it was built without defaultSettings.",
+          'Pass defaultSettings when constructing it (the application does), or use the DatabaseManager the app binds.',
+        )
+      return read()
+    }
+    if (!isConnectionName(name))
+      throw new BootError(
+        'invalid_connection_name',
+        `${JSON.stringify(name)} is not a database connection name.`,
+        'Use the name declared in config/database.ts under connections: lowercase letters, digits and _.',
+      )
     const declared = this.declarations().get(name)
     if (declared === undefined) throw this.#unknown(name)
     const { basePath, environment } = this.#options
-    const settings = namedConnectionSettings(
-      name,
-      declared,
-      this.#options.env(),
-      basePath,
-      environment,
-    )
-    const connection = openDatabaseLazily(settings)
-    this.#opened.set(name, connection)
-    return connection
+    return namedConnectionSettings(name, declared, this.#options.env(), basePath, environment)
   }
 
   /**

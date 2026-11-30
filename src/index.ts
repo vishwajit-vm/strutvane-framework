@@ -290,8 +290,11 @@ export {
   type RenameResolver,
 } from './migrations/planner.ts'
 export {
+  type AuditDatabase,
+  auditConnection,
   disableTenantRls,
   enableTenantRls,
+  type TenancyAuditOptions,
   type TenancyFinding,
   tenancyAudit,
 } from './migrations/rls.ts'

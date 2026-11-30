@@ -173,6 +173,7 @@ import {
   loadSchemaSnapshot,
 } from './database.ts'
 import { DatabaseManagerToken } from './database-connections.ts'
+import { defaultDatabaseSettings } from './database-safety.ts'
 import { type EnvSource, loadEnvSource } from './env.ts'
 import { buildUnchecked } from './inject.ts'
 import { ListenerRegistry } from './listeners.ts'
@@ -818,16 +819,22 @@ export class Application implements CoreApplication<object> {
     // The data layer: the schema and tenancy for the ORM now, the connection on the first query.
     loadSchemaSnapshot(this.basePath)
     this.#tenantColumn = await configureTenancy(this.basePath, config)
-    bindDatabase(container, {
-      basePath: this.basePath,
-      env: () => databaseEnv(config, boot.env, environment),
-    })
+    // Every connection checks its settings on first use and its runtime role when it opens
+    // (CONSISTENCY #132): production refuses, elsewhere the log says what production would refuse.
+    const databaseSafety = {
+      environment,
+      tenantColumn: () => this.#tenantColumn,
+      warn: (message: string) => logger.warn(message),
+    }
+    const defaultDatabase = (): EnvSource => databaseEnv(config, boot.env, environment)
+    bindDatabase(container, { basePath: this.basePath, env: defaultDatabase, ...databaseSafety })
     bindDatabaseManager(container, {
       basePath: this.basePath,
-      environment,
       env: () => boot.env,
       connections: () =>
         config.has('database.connections') ? config.get('database.connections') : undefined,
+      defaultSettings: () => defaultDatabaseSettings(defaultDatabase(), this.basePath, environment),
+      ...databaseSafety,
     })
     const appUrl = config.string('app.url', 'http://localhost')
     const sessionCookie = container.has(SessionCookieToken)

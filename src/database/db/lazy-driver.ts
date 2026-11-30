@@ -61,7 +61,9 @@ export function lazyDriver(options: LazyDriverOptions): Driver & { readonly open
           try {
             await options.afterOpen(driver)
           } catch (error) {
-            // Fail closed and leak nothing: the engine that failed its checks is never used.
+            // Fail closed and leak nothing: the engine that failed its checks is never used, and
+            // the next statement opens and checks again (the role may have been fixed meanwhile).
+            opening = undefined
             await driver.close().catch(() => undefined)
             throw error
           }

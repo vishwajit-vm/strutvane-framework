@@ -32,6 +32,7 @@ import {
   type DatabaseSettings,
   databaseSettings,
   describeDatabase,
+  migrationSettings,
   openDatabase,
 } from '../database/config.ts'
 import type { Connection } from '../database/db/connection.ts'
@@ -229,16 +230,28 @@ async function withMigrationConnection<T>(
 
 /**
  * The connection a command works on: `--database=<name>` (an extra connection declared in
- * `config/database.ts`, read exactly as the app reads it), or the default `DB_*` one.
+ * `config/database.ts`, read exactly as the app reads it), or the default `DB_*` one, with the
+ * owner credentials (`DB_MIGRATION_*`, `DB_<NAME>_MIGRATION_*`) over the runtime ones when they
+ * are set: every command here changes or reads the schema, and the runtime role owns nothing.
  */
 async function commandDatabase(
   ctx: CommandContextLike,
   root: string,
 ): Promise<{ readonly name?: string; readonly settings: DatabaseSettings }> {
+  const found = await runtimeDatabase(ctx, root)
+  return { ...found, settings: migrationSettings(found.settings) }
+}
+
+/** The runtime settings of the connection `--database` names (the default one without it). */
+async function runtimeDatabase(
+  ctx: CommandContextLike,
+  root: string,
+): Promise<{ readonly name?: string; readonly settings: DatabaseSettings }> {
   const env = commandEnv(ctx)
+  const environment = firstAppEnv(ctx.appEnv, env['APP_ENV']) ?? 'production'
   const name = str(ctx.flags['database'])
   if (name === undefined || name === DEFAULT_CONNECTION)
-    return { settings: databaseSettings(env, root) }
+    return { settings: databaseSettings(env, root, { environment }) }
   if (!isConnectionName(name))
     throw new ValidationError([
       {
@@ -261,7 +274,6 @@ async function commandDatabase(
             : `config/database.ts declares no connection called ${name}. Declared: ${[...declared.keys()].join(', ')}.`,
       },
     ])
-  const environment = firstAppEnv(ctx.appEnv, env['APP_ENV']) ?? 'production'
   return { name, settings: namedConnectionSettings(name, declaration, env, root, environment) }
 }
 

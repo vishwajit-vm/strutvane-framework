@@ -1,165 +1,162 @@
-# v2/env-connections: several databases at once (CONSISTENCY #132, RFC-0007)
+# v2/env-connections: every `.env` key, several databases, connection safety (CONSISTENCY #132)
 
-Branch `v2/env-connections`, from `v2/gaps` b0de9ca (which is being verified for release). Not
-pushed by the agent; the coordinator pushes. Spec: hub `spikes/CONSISTENCY-2026-11-15.md` #132,
-hub `docs/rfcs/0007-database-connections.md` (Draft).
+Branch `v2/env-connections` (worktree `strutvane-work/fw-env`), head 46f7def plus **uncommitted
+work** (2026-11-27: the office git identity was active, so the lead asked for no commits, pushes
+or `gh` today). Based on the older `v2/gaps` b0de9ca, which is now in framework `main` (79d5b78,
+0.2.0-next.2); **not rebased or merged** yet (that needs commits). Spec: hub
+`spikes/CONSISTENCY-2026-11-15.md` #132, hub `docs/rfcs/0007-database-connections.md` (Draft),
+ADR-0007 rule 4.
 
 ## Done
-- `config/database.ts` → `connections`: each extra connection reads `DB_<NAME>_*` (config wins over
-  `.env`; `password`/`url` only from `.env`, refused in config as `secret_in_config`;
-  `DB_<NAME>_TEST_DATABASE` under `APP_ENV=testing`). `databaseSettings(env, root, { prefix,
-  driverKey })` names the prefixed keys in every problem.
-- `DatabaseManager` / `DatabaseManagerToken` (`src/foundation/database-connections.ts`): lazy,
-  checked on first use (never at boot), one connection per name, closed on shutdown; not cached
-  when configuration fails. Errors: `unknown_connection`, `invalid_connection_name`,
-  `database_not_configured`, `invalid_database_config`, `secret_in_config`, `connection_closed`
-  (BootError, hint names the key).
-- ORM: `db.connection(name?)`, `connectionNamed`, `runWithConnections`,
-  `useConnection(connection, name)`, `forgetConnection`; model option `connection`; `Model.on(name)`
-  (cached subclass, same name, `instanceof` kept); `ModelClass` types `on()` and `connection()`.
-- CLI: `--database=<name>` on migrate, migrate:status, rollback, reset, refresh, fresh, db:seed
-  (reads `config/database.ts` like the app; a seeded model declaring the connection finds it).
-- Tests: `test/database/orm/named-connections.test.ts` (unit + SQLite/PGlite side by side),
-  `test/database/orm/app-connections.test.ts` (app + CLI; extra connection on SQLite, MySQL 8.4,
-  MariaDB 11.4, PostgreSQL 18; boot with every optional key empty), type tests in
-  `test/database/orm/types.test.ts`. README, changeset (minor).
+
+### Committed before today (28290f6, 0631fc9, 07723e0, WIP 46f7def)
+- `config/database.ts` → `connections`: each extra connection reads `DB_<NAME>_*` (config wins
+  over `.env`; `password`/`url` only from `.env`, `secret_in_config` otherwise;
+  `DB_<NAME>_TEST_DATABASE` under `APP_ENV=testing`).
+- `DatabaseManager` / `DatabaseManagerToken`: lazy, checked on first use (never at boot), one
+  connection per name, closed on shutdown, not cached when configuration fails.
+- ORM: `db.connection(name?)`, `connectionNamed`, `runWithConnections`, `useConnection(c, name)`,
+  `forgetConnection`; model option `connection`; `Model.on(name)`.
+- CLI: `--database=<name>` on migrate, migrate:status, rollback, reset, refresh, fresh, db:seed.
+- Tests on SQLite, PGlite, MySQL 8.4, MariaDB 11.4, PostgreSQL 18; README; changeset
+  `named-database-connections.md` (minor).
+
+### Uncommitted (2026-11-27), finishing the WIP "connection settings"
+1. **Empty keys never break boot; first use names the key.** The default connection now fails its
+   first use with `invalid_database_config` (a `BootError` whose hint lists every key), like the
+   extra ones (`database_not_configured`, `unknown_connection`, `invalid_connection_name`,
+   `secret_in_config`). Settings are read with the app's `APP_ENV` (passed explicitly; the CLI uses
+   `--env`/`APP_ENV`).
+2. **TLS per connection** (`src/database/config.ts`): a server on this machine (`localhost`,
+   `127.x`, `::1`, a socket, a URL without a host) may use any mode, so local Docker
+   `DB_SSLMODE=disable` keeps working. In production (`APP_ENV=production` or unset) a server on
+   another machine defaults to `verify-full`; `disable`/`prefer` are refused unless
+   `DB_UNSAFE_NO_TLS=true` (`DB_<NAME>_UNSAFE_NO_TLS`). Outside production the mode is used as
+   configured, except `prefer` to another machine, which means `require` (Node drivers can't fall
+   back, so `prefer` would otherwise silently be plaintext; local hosts and Docker `disable` are
+   unaffected). URL `sslmode`/`ssl-mode`/`ssl` become the mode and are removed from the URL; other
+   `ssl*` URL parameters are refused (`DB_SSL_CA` is the one way). Whether a URL's server is on
+   this machine is decided from every endpoint the driver would use: the host part and any
+   `host`/`hostaddr`/`socketPath` query parameter (so `postgres://u@localhost/app?host=remote`
+   counts as remote). Opt-out flags accept only `true`/`1`/`false`/`0`/empty.
+3. **Owner credentials for migrations**: `DB_MIGRATION_URL`, or `DB_MIGRATION_USERNAME` +
+   `DB_MIGRATION_PASSWORD` (`DB_<NAME>_MIGRATION_*`), used by `migrate`, `migrate:status`,
+   `migrate:rollback/reset/refresh/fresh` and `db:seed` (`migrationSettings()`;
+   `src/runtime/schema-commands.ts` → `commandDatabase`). The migration URL gets the TLS rules
+   for its own host and may not carry TLS parameters; a password without a user is refused.
+4. **PostgreSQL runtime role** (`src/database/runtime-role.ts` reads the catalog;
+   `src/foundation/database-safety.ts` decides): when a connection opens (lazy driver
+   `afterOpen`, before its first statement) a role that is a superuser, has the role attribute
+   that exempts it from row-level security, is a member of a role with either (it can `SET ROLE`
+   to it), or owns (or is a member of the owner of) a tenant table with the app's tenant column
+   is refused in production with `privileged_database_role` (hint names the connection's own
+   keys), unless `DB_UNSAFE_PRIVILEGED_ROLE=true`; elsewhere one warning per open in the app log.
+   A refused engine is closed and the next statement opens and checks again (lazy-driver fix).
+   Applies to the default and every named connection.
+5. **`tenancyAudit(db, { column })`** (`src/migrations/rls.ts`): the tenant column is a parameter
+   (`team_id` works; default `tenant_id`), ownership counts role membership (`MEMBER`), and
+   `auditConnection(connection)` adapts an ORM connection.
+6. **`node strut security:check`** adds, per connection: `database:<name>` (bad settings fail;
+   an unconfigured extra connection is skipped), `database-tls:<name>` (mode and host; plaintext
+   to another machine fails in production unless accepted, warns otherwise; `require` warns),
+   `database-migration-tls:<name>` (the same for the owner URL, when set), `database-role:<name>` and `tenancy:<name>` (PostgreSQL; connects once; unreachable = warning).
+   `--offline` skips the server checks. **`doctor` is unchanged on purpose:** it is the static
+   project check in `src/console` (layering: console may use only contracts/core/devkit, and its
+   own header assigns database checks to framework commands); `security:check` is that command.
+7. Connection names whose keys would overlap are refused: `migration`, `test`, and
+   `<name>_migration` / `<name>_test` next to a declared `<name>`.
+8. Exports: `migrationSettings`, `tlsReport`, `isLoopbackHost`, `inspectRuntimeRole`,
+   `runtimeRoleReasons` + types (`/database`); `auditConnection`, `AuditDatabase`,
+   `TenancyAuditOptions` (root). README ("Connection safety, per connection"; tenancyAudit line),
+   changeset `.changeset/database-connection-safety.md` (minor).
+
+### Tests added
+- `test/database/connection-safety.test.ts` (no server): TLS matrix host (9 kinds) × APP_ENV (5)
+  × DB_SSLMODE (6) = 390 cases (incl. `host`/`hostaddr` URL parameters and host lists), URL TLS parameters, opt-out flags, owner credentials, the default
+  connection's error, overlapping names, `inspectRuntimeRole`, `runtimeRoleGuard` (production
+  refuses superuser/owner/member of a privileged role, warns locally, accepted with the flag, catalog error destroys the
+  session, lazy driver closes a refused engine and re-checks), `databaseFindings` on fakes.
+- `test/database/orm/app-safety.test.ts` (real PostgreSQL 18, roles and databases created per run
+  and dropped): migrate with `DB_MIGRATION_URL` and `DB_REPORTS_MIGRATION_URL` → tables owned by
+  the owner role, runtime role owns nothing; production runs as the runtime role on both
+  connections; superuser / RLS-exempt role / owner / member of the RLS-exempt role each refused
+  in production, warned locally, accepted with the flag; the extra connection's error names `DB_REPORTS_*`; `tenancyAudit` with `team_id`
+  (runtime role clean, owner flagged, `NO FORCE` flagged); `security:check` findings per
+  connection; `DB_SSLMODE=disable` to 127.0.0.1 in production.
+
+## Results (2026-11-27, Windows 11, Node 24.21.0, npm 11.19.0, Docker Desktop; agent-reported)
+- `npm ci`, then `STRUTVANE_TEST_DOCKER=require npm run ci` **3x in a row on the final code, all
+  exit 0** (real MySQL 8.4, MariaDB 11.4, PostgreSQL 18 in uniquely named containers, removed
+  after): each 198 test files, **3,713 passed / 17 skipped**, no unhandled rejections; coverage
+  (stmts/branches/funcs/lines) run 1 96.37/90.76/97.15/97.36, run 2 96.38/90.77/97.15/97.36,
+  run 3 96.37/90.75/97.15/97.36 (all above the 90/90/85/90 thresholds). Biome: 3 warnings, all in untouched
+  files (unchanged from before).
+- An earlier full run on the first version of this diff was also green (3,589 passed); the
+  review fixes came after it, so it is not counted.
+- `check-code-rules`, `check-deps`: pass. `npm pack` → 191 files, `check-package`: OK.
+  publint 0.3.25 `--strict`: all good. attw 0.18.5 `--profile esm-only`: all green.
+  `npm audit --omit=dev --audit-level=high`: exit 0 (4 moderate, unchanged from `main`).
+- Failures along the way (all fixed, none weakened): a superuser listed every table as "owned"
+  (pg counts a superuser as a member of every role; now only the attributes are named); the gate
+  was stopped once mid-run to apply the review fixes (its orphaned vitest workers and that run's
+  containers were removed).
+
+## Review (strutvane-ecosystem-guardian, read-only, on the first version of this diff)
+Fixed: a URL `host` parameter counted as local (now every endpoint decides); `prefer` outside
+production to another machine was plaintext (now `require`); membership in a privileged role was
+not reported (now `can SET ROLE to …`); the owner URL's TLS was not in `security:check` (now
+`database-migration-tls:<name>`); TSDoc gaps; a certificate-parameter message named a key that
+does not exist. Layering, error model, `console.*`/`any`/non-null, secrets, cleanup: no findings.
+Not changed (noted): after a refusal in production every statement opens a new pool and reads
+the catalog again (no backoff); a refusal is a configuration error, so this was left simple.
+
+## Half-done / not done
+- Nothing half-done in the code. Not committed (see top).
+- Not rebased onto framework `main` 79d5b78 (expected conflicts: README, NEXT.md, maybe
+  `src/foundation/application.ts`).
 
 ## Next
-- Coordinator: re-run the gate 3x (`npm ci`, `npm run ci`), review, push. Merge after `v2/gaps`.
-- Hub: RFC-0007 to Accepted; integration map §3 row for `DatabaseManagerToken`.
-- Not in scope (RFC-0007 open questions): per-connection migration folders (`--path`), a
-  migration's own connection, read replicas.
+1. When the personal identity is back (`node scripts/identity-check.mjs` OK): commit by path on
+   `v2/env-connections` (suggested: `feat(database): connection safety per connection (TLS,
+   runtime role, owner for migrations)`), signed off; rebase or merge onto `main`; re-run the
+   gate 3x; push; review with the security-reviewer agent.
+2. Hub: RFC-0007 to Accepted with these keys; integration map §3 row for `DatabaseManagerToken`;
+   docs/12 note that the runtime role is checked at connect time.
+3. Skeleton (not this repo): `.env.example` and `config/database.ts` must list the keys below.
+4. Installer (`src/templates/env.ts`, not this repo): the same keys; generated secrets only in
+   `.env`. Docker mode keeps `DB_SSLMODE=disable` (works: local/testing are not production). The
+   opt-in production Dockerfile/compose with host `db` needs TLS, or `DB_UNSAFE_NO_TLS=true`
+   written explicitly with a comment. For PostgreSQL in Docker, consider an init script creating
+   an owner role and a runtime role so local runs show no role warning.
+5. Later (not in #132): per-connection migration folders (`--path`), read replicas.
 
-## How to verify
-`STRUTVANE_TEST_DOCKER=require npx vitest run test/database/orm/named-connections.test.ts
-test/database/orm/app-connections.test.ts` (real servers in uniquely named containers, removed
-after), then the full gate.
-
-# v2/gaps: what add-ons and the docs agent hit in 0.2.0-next.1
-
-Branch `v2/gaps` (from `main` 8b896f0, `main` e395315 merged in). Not pushed by the agent; the
-coordinator pushes. Evidence: the NEXT.md files of redis, search, social-login, log-viewer,
-import-export and health (their `v2/*` branches).
-
-## Done (each with tests that fail on 0.2.0-next.1)
-- **A. Extension points** (`test/foundation/extension-points.test.ts`, `test/devkit/app-patcher.test.ts`,
-  `test/database/orm/events.test.ts`, app-level event test in `test/database/orm/app-database.test.ts`):
-  - root exports: `allows`, `authorize`, `hasAdminRole`, `Policy`, `PolicyDenial`, `PolicyRegistry`
-    (+ `registry.allows()`/`authorize()`, deny without a policy), `PolicyRegistryToken`,
-    `RateLimitStoreToken`, `UsedSignatureStoreToken`, `MemoryUsedSignatureStore`, `MemoryCacheStore`;
-    `AuthUser` was already there. `/testing`: `testClient` (+ `AppTestClient`, `AppTestResponse`).
-  - model events `<model>.created/.updated/.deleted/.restored` as **domain events on the app's
-    EventBus, after commit** (dropped on rollback), with tenant + actor; `modelEventName()`;
-    `afterCommit()` / `Connection.afterCommit()` (`/database`).
-  - `app.env(name)` (merged env, readable in `register()`); `app.config()` works there too.
-  - `app.addMessages(...catalogs)`: live package layer under app + built-in messages.
-  - `CacheDriverRegistryToken` (`extend('redis', factory)`), stores pass their whole entry.
-  - devkit `createAppPatcher` / `context.app` for `bootstrap/providers.ts` + `config/index.ts`
-    (AST-located, idempotent, reversible, fail-safe with printed manual lines).
-- **B. Storage** (`test/storage/public-disk.test.ts`, `test/commands/storage-link.test.ts`):
-  `config/filesystems.ts` read at boot, public disks served at their url path (`/storage/...`),
-  `node strut storage:link [--force]`. Also fixed: active content with a parametrised/odd-case type
-  was served inline by signed links (`isActiveContent`, regression test in `hardening.test.ts`).
-- **C. Docs-agent bugs** (`test/commands/docs-agent-bugs.test.ts`, `test/console/make-migration-first.test.ts`):
-  `--force-debug` on start/dev, 415 `{expected}`, `route:list` `throttle:60,1`, Schema/Migration/
-  Sandbox errors keep their hint in the CLI, `make:model/factory/seeder` write v2 shapes,
-  `app.previous_keys: env.optional(...)` unset no longer reads as "undefined".
-- **D.** 5 changesets (4 minor, 1 patch; pre `next`, `changeset version` NOT run), README
-  ("Storage", "For package authors: extension points").
-
-## Integration-map rows the hub needs (docs/17; describe only, the hub owns the map)
-- §3 tokens: `CacheDriverRegistry` (framework; redis adds `redis`), `RateLimitStore` and
-  `UsedSignatureStore` (framework default memory/cache; redis may replace), `PolicyRegistry`
-  (framework; add-ons such as search read the app's policies), `MessageCatalog` row: packages
-  register through `app.addMessages()`.
-- §5 domain events: `<model>.created/.updated/.deleted` emitted by the framework already listed; add
-  `.restored`, and note they are delivered **after commit** (in-process bus; the outbox is later).
-- §6.1 / installers: `context.app` (devkit) edits `bootstrap/providers.ts` and `config/index.ts`.
-
-## Deferred (and why)
-- A richer session-driver contract for redis (`read/write/touch/destroy`): not in this brief; needs
-  an RFC because auth consumes it.
-- Provider-registered commands in the CLI (follow-up 2 below) and request logging (log-viewer's
-  proposal): separate work.
-- Add-on repos still carry their own patch helpers until they move to `context.app`.
-
-## Gate (2026-11-20, Windows, Node 24, at b5c4317; agent-reported until the coordinator re-runs)
-- `npm ci`, then `npm run ci` 3x in a row: each 3,221 passed / 17 skipped, coverage above
-  90/90/85/90 (run 1: 96.36/90.74/97.28/97.36), no unhandled rejections.
-- An earlier run found an unhandled rejection in the new events test (a test-only race, fixed in
-  b5c4317); nothing was weakened.
-- check-code-rules, check-deps, pack + check-package (187 files), publint 0.3.25 --strict,
-  attw 0.18.5 esm-only: all pass. `npm audit --omit=dev --audit-level=high`: exit 0 (4 moderate,
-  esbuild's dev server, unchanged from main).
-
-## Next
-- Coordinator: re-run the gate, push, review; `changeset version` only at release time.
-- Hub: the integration-map rows above. Add-ons: move their patch helpers to `context.app`, use
-  `app.env()`, `app.addMessages()`, `CacheDriverRegistryToken`, model events and `afterCommit()`.
-
-## How to verify
-Same as below ("How to verify"): `npm ci`, `npm run ci` 3x, code-rules/deps/package checks,
-publint --strict, attw, `npm audit --omit=dev --audit-level=high`.
-
-# v2/merge-0.2: what is left after the merge
-
-`v2/app-core` and `v2/data-layer` merged into one release candidate for `@strutvane/framework`
-0.2.0-next.0 (lockstep core train, CONSISTENCY #128). Status and gate evidence: hub `STATE.md`.
-
-## Follow-ups (not in 0.2.0-next.0)
-1. Before the generated CRUD API (v2 HTTP layer) calls the ORM: an allow-list for request-driven
-   `?include=` relation names, and opt-in totals plus an offset cap for `paginate()` (hub `docs/12`
-   §3.2).
-2. Commands a service provider registers in `register()` are not in the CLI yet (it would need a
-   boot per CLI call); an app's own `withCommands()` commands are.
-3. Node 24 has no `--allow-net`: the replay sandbox closes the network with in-process barriers
-   there. Revisit when the minimum Node version moves.
-
-## fix/ci-cross-platform (Windows and macOS CI for 0.2.0-next.0)
-- **Done:**
-  - The real-server global setup (`test/helpers/db-servers.ts`) needs Docker with Linux
-    containers. A server that can't start is skipped, with the reason in the test title.
-    `STRUTVANE_TEST_DOCKER=require` and Linux CI still fail loudly.
-  - `realRoot()` resolves the project root once, which fixes the macOS `/var` → `/private/var`
-    failures. Linked-root suites cover this on every OS (a junction on Windows).
-  - The idempotency TTL test uses `createTestApp({ clock })`.
-  - The Biome reflow tests get 90 s per call.
-- **Left:** push the branch, confirm the Windows and macOS CI jobs, then merge into `main`. On
-  Windows the real-server suites are skipped by design: GitHub's Windows runners only have
-  Windows containers.
+### Keys the skeleton `.env.example` and installer `env.ts` must list
+Secrets empty in `.env.example`: `*_PASSWORD`, `*_URL`, `*_MIGRATION_URL`, `*_MIGRATION_PASSWORD`.
+- Default: `DB_CONNECTION`, `DB_URL`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_TEST_DATABASE`,
+  `DB_USERNAME`, `DB_PASSWORD`, `DB_SOCKET`, `DB_SSLMODE`, `DB_SSL_CA`, `DB_MIGRATION_URL`,
+  `DB_MIGRATION_USERNAME`, `DB_MIGRATION_PASSWORD`, `DB_MIGRATION_LOCK_TIMEOUT`,
+  `DB_MIGRATION_REPLAY_TIMEOUT`, `DB_UNSAFE_NO_TLS`, `DB_UNSAFE_PRIVILEGED_ROLE`.
+- Each extra connection (`MYSQL`, `PGSQL`, `SQLITE`, or the app's own name): `DB_<NAME>_DRIVER`,
+  `_URL`, `_HOST`, `_PORT`, `_DATABASE`, `_TEST_DATABASE`, `_USERNAME`, `_PASSWORD`, `_SOCKET`,
+  `_SSLMODE`, `_SSL_CA`, `_MIGRATION_URL`, `_MIGRATION_USERNAME`, `_MIGRATION_PASSWORD`,
+  `_UNSAFE_NO_TLS`, `_UNSAFE_PRIVILEGED_ROLE`.
+- Comments to carry: the `UNSAFE` keys are explicit production opt-outs (leave empty); the
+  `MIGRATION_*` keys are the owner role used only by migrate/seed; the runtime role needs
+  `ALTER DEFAULT PRIVILEGES FOR ROLE <owner> IN SCHEMA public GRANT SELECT, INSERT, UPDATE,
+  DELETE ON TABLES TO <app>` (and `USAGE, SELECT ON SEQUENCES`).
 
 ## How to verify
 ```bash
+cd strutvane-work/fw-env
 npm ci
-npm run ci        # 3x in a row; needs Docker for the MySQL/MariaDB/PostgreSQL suites
+STRUTVANE_TEST_DOCKER=require npx vitest run test/database/connection-safety.test.ts \
+  test/database/orm/app-safety.test.ts test/database/orm/app-connections.test.ts \
+  test/database/orm/named-connections.test.ts test/data/rls.test.ts test/commands/security.test.ts
+STRUTVANE_TEST_DOCKER=require npm run ci     # 3x in a row
 node .github/scripts/check-code-rules.mjs && node .github/scripts/check-deps.mjs
 npm pack --pack-destination ../pack && node .github/scripts/check-package.mjs
 npm exec --yes --package=publint@0.3.25 -- publint run ../pack/*.tgz --strict
 npm exec --yes --package=@arethetypeswrong/cli@0.18.5 -- attw ../pack/*.tgz --profile esm-only
 npm audit --omit=dev --audit-level=high
 ```
-
-## fix/release-0.2 (0.2.0-next.0 release blockers from the skeleton; branched from fix/ci-cross-platform)
-Stopped 2026-11-18 at the usage limit; not pushed. Commits: compat 8e88e94, replay timeout 2ec0b7a,
-Application database 2cd9d0b, ConfigOf/RoutesOf e937372, then this WIP commit (resources.json).
-- **Done (committed, targeted suites green; full gate NOT run yet):**
-  1. compat `^0.2.0-next.0`; CLI never refuses itself; hints derive the range from the CLI version
-     (`compatRangeFor`); `test/console/compat.test.ts` (verified red on the old range).
-  2. Application database: lazy `DatabaseConnectionToken` from config/database.ts over DB_*,
-     schema.json + tenancy at boot, `runWithConnection` per request/command, tenant scope per
-     request, closed on shutdown. `test/database/orm/app-database.test.ts` green on SQLite,
-     PostgreSQL, MySQL, MariaDB; `test/database/lazy-driver.test.ts`, `test/foundation/database.test.ts`.
-  4. `ConfigOf`/`RoutesOf` exported; public-entry tsc test (verified red without) + test-d.
-  5. `--replay-timeout` / `DB_MIGRATION_REPLAY_TIMEOUT` (1 s..10 min, default 10 s);
-     `test/runtime/replay-timeout.test.ts`. Changesets for 1, 2, 4, 5; README updated.
-- **Done: 3. resources.json** (WIP 2492d9f + follow-up): `INTERNAL_TABLES` shared with the resource
-  controller, model-derived fillable/hidden (`model-options.ts`), real primary key;
-  `test/schema/resources-from-models.test.ts` green. **Decision (coordinator, 2026-11-18): `users`
-  and `teams` stay on INTERNAL_TABLES (F-01 wins); auth provides its own users screen.** Documented
-  in README.
-- **Next:** the gate:
-  `npm run ci` 3x (≈8.5 min each; baseline was green apart from a failure caused by a mid-run
-  edit), once with `STRUTVANE_TEST_DOCKER=off`; code rules, deps, pack + check-package, publint
-  --strict, attw esm-only, `npm audit --omit=dev --audit-level=high` (commands in "How to verify"
-  above). Skeleton follow-ups: delete its `acceptCompatOnce()` + KNOWN BUG test; regenerate its
-  .strutvane (users now internal); add `DB_MIGRATION_REPLAY_TIMEOUT` to its .env.example/config.
+Real-server suites start uniquely named containers and remove them after.

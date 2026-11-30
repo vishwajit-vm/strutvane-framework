@@ -65,6 +65,13 @@ export interface DatabaseSettings {
   readonly prefix?: string
   /** The server is on this machine (a loopback host or a socket), so plaintext is acceptable. */
   readonly local?: boolean
+  /** Where the driver connects (host, socket, or a URL's real endpoint), for messages. */
+  readonly endpoint?: string
+  /**
+   * `APP_ENV` is `production` (or unset: an unknown environment gets the strict rules). Decides
+   * the TLS rules and whether a privileged PostgreSQL runtime role is refused or only reported.
+   */
+  readonly production?: boolean
   /** `DB_UNSAFE_NO_TLS=true`: plaintext to a remote server in production, accepted explicitly. */
   readonly unsafeNoTls?: boolean
   /**
@@ -88,6 +95,15 @@ export interface DatabaseMigrationCredentials {
   readonly url?: string
   readonly username?: string
   readonly password?: string
+  /**
+   * The TLS mode for the owner connection, by the same rules as the runtime one, checked against
+   * the migration URL's own host (it may differ: a direct endpoint next to a pooler).
+   */
+  readonly sslMode?: DatabaseSslMode
+  /** The migration URL's host is this machine. */
+  readonly local?: boolean
+  /** Where the migration URL connects, for messages. */
+  readonly endpoint?: string
 }
 
 const CONNECTIONS: Readonly<Record<string, DatabaseConnectionName>> = {
@@ -195,26 +211,54 @@ const MYSQL_SSL_MODES: Readonly<Record<string, DatabaseSslMode>> = {
 }
 
 /**
+ * Query parameters that say where a driver connects, overriding the URL's host: libpq's and
+ * node-postgres' `host` / `hostaddr` (a host list or a socket directory) and mysql2's
+ * `socketPath`. They decide whether the server is on this machine, not the URL's host part:
+ * `postgres://u:p@localhost/app?host=db.example.com` goes to `db.example.com`.
+ */
+const ENDPOINT_PARAMS: ReadonlySet<string> = new Set(['host', 'hostaddr', 'socketpath'])
+
+/** A URL with its TLS settings taken out, and where it really connects. */
+interface SplitUrl {
+  readonly url: string
+  /** The TLS mode the URL asked for (`sslmode`, `ssl-mode`, `ssl`), unchecked. */
+  readonly mode?: string
+  /** Every endpoint is this machine (loopback host or socket). */
+  readonly local: boolean
+  /** Where it connects, for messages. */
+  readonly where: string
+}
+
+/**
  * Take the TLS settings out of a connection URL. node-postgres and mysql2 would apply a URL's own
  * `sslmode`/`ssl` *over* the TLS options the framework sets, so a URL could quietly turn TLS off;
  * here they become the connection's mode instead (checked by the same rules as `DB_SSLMODE`), and
  * the URL handed to the driver carries none. Other `ssl*` parameters (certificate files) are
- * refused: `DB_SSL_CA` is the one supported way.
+ * refused: `DB_SSL_CA` is the one supported way. Whether the server is on this machine is decided
+ * from every endpoint the driver would use (the host, and `host`/`hostaddr`/`socketPath`
+ * parameters), so a parameter can't make a remote server count as local.
  */
 function splitUrlTls(
   url: string,
-  key: string,
+  keys: { readonly url: string; readonly sslMode: string; readonly sslCa: string },
   problems: EnvProblem[],
-): { readonly url: string; readonly mode?: string } {
+): SplitUrl {
   let parsed: URL
   try {
     parsed = new URL(url)
   } catch {
-    return { url }
+    // Reported by the URL check; strict (not local) so nothing is relaxed for a broken URL.
+    return { url, local: false, where: 'the URL host' }
   }
   let mode: string | undefined
+  const endpoints: string[] = parsed.hostname === '' ? [] : [parsed.hostname]
   for (const name of [...parsed.searchParams.keys()]) {
     const lower = name.toLowerCase()
+    if (ENDPOINT_PARAMS.has(lower)) {
+      for (const value of parsed.searchParams.getAll(name))
+        endpoints.push(...value.split(',').map((item) => item.trim()))
+      continue
+    }
     if (!lower.startsWith('ssl')) continue
     const raw = (parsed.searchParams.get(name) ?? '').toLowerCase()
     if (lower === 'sslmode') mode = raw
@@ -224,12 +268,29 @@ function splitUrlTls(
         raw === 'true' || raw === '1' ? 'require' : raw === 'false' || raw === '0' ? 'disable' : raw
     else
       problems.push({
-        key,
-        message: `has a "${name}" parameter; set the TLS mode with ${key.replace(/URL$/, 'SSLMODE')} and the CA file with ${key.replace(/URL$/, 'SSL_CA')} instead`,
+        key: keys.url,
+        message: `has a "${name}" parameter; set the TLS mode with ${keys.sslMode} and the CA file with ${keys.sslCa} instead`,
       })
     parsed.searchParams.delete(name)
   }
-  return { url: parsed.toString(), ...(mode !== undefined ? { mode } : {}) }
+  const remote = endpoints.filter((endpoint) => !isLocalEndpoint(endpoint))
+  return {
+    url: parsed.toString(),
+    ...(mode !== undefined ? { mode } : {}),
+    // No endpoint at all: the driver's default, this machine.
+    local: remote.length === 0,
+    where: remote[0] ?? endpoints[0] ?? 'the local socket',
+  }
+}
+
+/** A loopback host, or a socket path (`/run/postgresql`, `C:\…`), or empty (the default). */
+function isLocalEndpoint(endpoint: string): boolean {
+  return (
+    endpoint === '' ||
+    endpoint.startsWith('/') ||
+    /^[a-z]:[\\/]/i.test(endpoint) ||
+    isLoopbackHost(endpoint)
+  )
 }
 
 /** `true`/`1` → true, empty → false, anything else is a problem (a typo must not count as yes). */
@@ -248,11 +309,17 @@ function flag(env: EnvSource, key: string, problems: EnvProblem[]): boolean {
  * **TLS** (`DB_SSLMODE`, or the URL's own `sslmode`): a server on this machine (loopback host or
  * socket) may use any mode. A remote server in production defaults to `verify-full`, and
  * `disable`/`prefer` are refused unless `DB_UNSAFE_NO_TLS=true` says so explicitly: Node drivers
- * can't fall back from TLS, so `prefer` would mean plaintext. Outside production, `prefer` to a
- * remote server means `require` (encrypted).
+ * can't fall back from TLS, so `prefer` would mean plaintext. Outside production the mode is
+ * used as configured (`node strut security:check` warns about plaintext to another machine), so
+ * a local Docker database with `DB_SSLMODE=disable` keeps working.
  *
  * **Migrations** connect with `DB_MIGRATION_URL`, or `DB_MIGRATION_USERNAME` and
  * `DB_MIGRATION_PASSWORD`, when set (see {@link migrationSettings}).
+ *
+ * **Opt-outs** are explicit and per connection: `DB_UNSAFE_NO_TLS=true` (plaintext to another
+ * machine in production) and `DB_UNSAFE_PRIVILEGED_ROLE=true` (a PostgreSQL runtime role that is
+ * a superuser, has `BYPASSRLS` or owns tenant tables, in production). Anything but `true`/`1`,
+ * `false`/`0` or empty is a problem: a typo must never read as yes.
  *
  * @example
  * databaseSettings({ DB_CONNECTION: 'pgsql', DB_DATABASE: 'app' }, '/srv/app').port // 5432
@@ -308,7 +375,11 @@ export function databaseSettings(
   const split =
     rawUrl === undefined || connection === 'sqlite'
       ? undefined
-      : splitUrlTls(rawUrl, key('URL'), problems)
+      : splitUrlTls(
+          rawUrl,
+          { url: key('URL'), sslMode: key('SSLMODE'), sslCa: key('SSL_CA') },
+          problems,
+        )
   const url = split?.url
   const portText = value(env, key('PORT'))
   const port = portText === undefined ? DEFAULT_PORT[connection] : Number(portText)
@@ -337,43 +408,37 @@ export function databaseSettings(
 
   const socket = value(env, key('SOCKET'))
   const host = value(env, key('HOST')) ?? '127.0.0.1'
-  const urlHost = url === undefined ? undefined : hostOf(url)
   const local =
     connection === 'sqlite' ||
-    (url === undefined ? socket !== undefined || isLoopbackHost(host) : isLocalUrlHost(urlHost))
-  const sslMode = tlsMode(sslModeText as DatabaseSslMode | undefined, {
-    local,
-    production: environment === 'production',
+    (split === undefined ? socket !== undefined || isLoopbackHost(host) : split.local)
+  const endpoint = split === undefined ? (socket ?? host) : split.where
+  const production = environment === 'production'
+  const tlsRules = {
+    production,
     unsafeNoTls,
-    where: url === undefined ? (socket ?? host) : (urlHost ?? 'the URL host'),
     key: key('SSLMODE'),
     unsafeKey: key('UNSAFE_NO_TLS'),
     problems,
+  }
+  const sslMode = tlsMode(sslModeText as DatabaseSslMode | undefined, {
+    ...tlsRules,
+    local,
+    where: endpoint,
   })
 
-  const migrationUrl = value(env, key('MIGRATION_URL'))
-  checkUrl(key('MIGRATION_URL'), migrationUrl)
-  const migrationSplit =
-    migrationUrl === undefined || connection === 'sqlite'
+  const migration =
+    connection === 'sqlite'
       ? undefined
-      : splitUrlTls(migrationUrl, key('MIGRATION_URL'), problems)
-  const migrationUser = value(env, key('MIGRATION_USERNAME'))
-  const migrationPassword = env[key('MIGRATION_PASSWORD')]
+      : migrationCredentials(env, key, problems, {
+          checkUrl,
+          sslModeText: sslModeText as DatabaseSslMode | undefined,
+          runtimeMode: sslMode,
+          tlsRules,
+        })
   if (problems.length > 0) throw new EnvValidationError(problems)
 
   const database = value(env, key('DATABASE'))
   const password = env[key('PASSWORD')]
-  const migration: DatabaseMigrationCredentials | undefined =
-    migrationSplit !== undefined
-      ? { url: migrationSplit.url }
-      : migrationUser !== undefined
-        ? {
-            username: migrationUser,
-            ...(migrationPassword !== undefined && migrationPassword !== ''
-              ? { password: migrationPassword }
-              : {}),
-          }
-        : undefined
   const base = {
     connection,
     host,
@@ -382,6 +447,8 @@ export function databaseSettings(
     username: value(env, key('USERNAME')) ?? (connection === 'pgsql' ? 'postgres' : 'root'),
     prefix,
     local,
+    endpoint,
+    production,
     ...(password !== undefined && password !== '' ? { password } : {}),
     ...(url !== undefined ? { url } : {}),
     ...(socket !== undefined ? { socket } : {}),
@@ -389,7 +456,7 @@ export function databaseSettings(
     ...(sslCa !== undefined ? { sslCa } : {}),
     ...(unsafeNoTls ? { unsafeNoTls } : {}),
     ...(unsafePrivilegedRole ? { unsafePrivilegedRole } : {}),
-    ...(migration !== undefined && connection !== 'sqlite' ? { migration } : {}),
+    ...(migration !== undefined ? { migration } : {}),
   }
   if (connection !== 'sqlite') return base
   const file = database ?? DEFAULT_SQLITE_FILE
@@ -404,36 +471,95 @@ function hostOf(url: string): string | undefined {
   }
 }
 
-/** A URL without a host connects through the default socket (this machine). */
-function isLocalUrlHost(host: string | undefined): boolean {
-  return host === undefined || host === '' || isLoopbackHost(host)
+/** The TLS rules every host of one connection is checked with (see {@link tlsMode}). */
+interface TlsRules {
+  readonly production: boolean
+  readonly unsafeNoTls: boolean
+  readonly key: string
+  readonly unsafeKey: string
+  readonly problems: EnvProblem[]
 }
 
-/** The TLS mode a connection really uses, after the rules in {@link databaseSettings}. */
+/**
+ * The TLS mode a connection really uses, after the rules in {@link databaseSettings}. A server on
+ * this machine keeps its mode. Outside production a server on another machine keeps it too,
+ * except `prefer`, which means `require` there: libpq's `prefer` asks for TLS, and Node drivers
+ * can't fall back, so passing it through would silently mean plaintext.
+ */
 function tlsMode(
   mode: DatabaseSslMode | undefined,
-  context: {
-    readonly local: boolean
-    readonly production: boolean
-    readonly unsafeNoTls: boolean
-    readonly where: string
-    readonly key: string
-    readonly unsafeKey: string
-    readonly problems: EnvProblem[]
-  },
+  context: TlsRules & { readonly local: boolean; readonly where: string },
 ): DatabaseSslMode | undefined {
   if (context.local) return mode
-  if (context.production) {
-    if (mode === undefined) return 'verify-full'
-    if ((mode === 'disable' || mode === 'prefer') && !context.unsafeNoTls)
-      context.problems.push({
-        key: context.key,
-        message: `is ${mode} for ${context.where}, a server on another machine, in production: the connection (and its password) would travel unencrypted. Use verify-full (with the CA file for a private CA), or set ${context.unsafeKey}=true to accept plaintext`,
+  if (!context.production) return mode === 'prefer' ? 'require' : mode
+  if (mode === undefined) return 'verify-full'
+  // Node drivers can't fall back from TLS to plaintext, so `prefer` connects without TLS.
+  if ((mode === 'disable' || mode === 'prefer') && !context.unsafeNoTls)
+    context.problems.push({
+      key: context.key,
+      message: `is ${mode} for ${context.where}, a server on another machine, in production: the connection (and its password) would travel unencrypted. Use verify-full (with the CA file for a private CA), or set ${context.unsafeKey}=true to accept plaintext`,
+    })
+  return mode
+}
+
+/**
+ * Read `DB_MIGRATION_URL`, or `DB_MIGRATION_USERNAME` and `DB_MIGRATION_PASSWORD` (with the
+ * connection's prefix). A password without a user is a problem, never ignored: migrating as the
+ * runtime role by mistake is exactly what the keys exist to prevent. The migration URL carries no
+ * TLS parameters of its own: `DB_SSLMODE` applies to it, checked against its own host.
+ */
+function migrationCredentials(
+  env: EnvSource,
+  key: (name: string) => string,
+  problems: EnvProblem[],
+  context: {
+    readonly checkUrl: (urlKey: string, url: string | undefined) => void
+    readonly sslModeText: DatabaseSslMode | undefined
+    readonly runtimeMode: DatabaseSslMode | undefined
+    readonly tlsRules: TlsRules
+  },
+): DatabaseMigrationCredentials | undefined {
+  const urlKey = key('MIGRATION_URL')
+  const migrationUrl = value(env, urlKey)
+  const username = value(env, key('MIGRATION_USERNAME'))
+  const password = env[key('MIGRATION_PASSWORD')]
+  if (migrationUrl !== undefined) {
+    context.checkUrl(urlKey, migrationUrl)
+    const split = splitUrlTls(
+      migrationUrl,
+      { url: urlKey, sslMode: key('SSLMODE'), sslCa: key('SSL_CA') },
+      problems,
+    )
+    if (split.mode !== undefined)
+      problems.push({
+        key: urlKey,
+        message: `has a TLS parameter; migrations use ${key('SSLMODE')} like the app, so remove it from the URL`,
       })
-    return mode
+    const sslMode = tlsMode(context.sslModeText, {
+      ...context.tlsRules,
+      local: split.local,
+      where: split.where,
+    })
+    return {
+      url: split.url,
+      local: split.local,
+      endpoint: split.where,
+      ...(sslMode !== undefined ? { sslMode } : {}),
+    }
   }
-  // Node drivers can't fall back from TLS to plaintext: "prefer" to another machine means TLS.
-  return mode === 'prefer' ? 'require' : mode
+  if (username === undefined) {
+    if (password !== undefined && password !== '')
+      problems.push({
+        key: key('MIGRATION_PASSWORD'),
+        message: `is set without ${key('MIGRATION_USERNAME')}: set the owner role's name too, or remove the password`,
+      })
+    return undefined
+  }
+  return {
+    username,
+    ...(password !== undefined && password !== '' ? { password } : {}),
+    ...(context.runtimeMode !== undefined ? { sslMode: context.runtimeMode } : {}),
+  }
 }
 
 /**
@@ -441,13 +567,26 @@ function tlsMode(
  * the runtime ones (a migration URL wins; a username replaces the user in `DB_URL` too), or the
  * settings unchanged when none are set.
  *
+ * **Why a separate role:** the role that owns a table can turn its row-level security off or drop
+ * its policies, so the role the app runs with must own nothing (ADR-0007 rule 4). The owner's
+ * credentials are needed only by `node strut migrate`, `migrate:*` and `db:seed`.
+ *
  * @example
  * await openDatabase(migrationSettings(settings), { forMigrations: { lockTimeoutMs: 10_000 } })
  */
 export function migrationSettings(settings: DatabaseSettings): DatabaseSettings {
   const { migration, ...runtime } = settings
   if (migration === undefined) return runtime
-  if (migration.url !== undefined) return { ...runtime, url: migration.url }
+  if (migration.url !== undefined) {
+    const { sslMode: _sslMode, ...withoutTls } = runtime
+    return {
+      ...withoutTls,
+      url: migration.url,
+      local: migration.local === true,
+      ...(migration.endpoint !== undefined ? { endpoint: migration.endpoint } : {}),
+      ...(migration.sslMode !== undefined ? { sslMode: migration.sslMode } : {}),
+    }
+  }
   const username = migration.username ?? runtime.username
   const { password: _password, ...withoutPassword } = runtime
   const owner = {
@@ -501,35 +640,51 @@ export interface LazyDatabaseOptions {
 }
 
 /**
- * How a connection's TLS looks, for `node strut security:check` and `doctor`: `fail` only for
- * plaintext to another machine in production (accepted with `DB_UNSAFE_NO_TLS`).
+ * How a connection's TLS looks, for `node strut security:check`.
+ *
+ * | Connection | Status |
+ * |---|---|
+ * | SQLite, or a server on this machine (loopback host, socket) | pass, whatever the mode |
+ * | `verify-full` / `verify-ca` to another machine | pass |
+ * | `require` to another machine (encrypted, certificate not checked) | warn |
+ * | plaintext to another machine, outside production or accepted with `DB_UNSAFE_NO_TLS` | warn |
+ * | plaintext to another machine in production, not accepted | fail (the app refuses it too) |
  *
  * @example
  * tlsReport(settings) // { status: 'pass', detail: 'verify-full to db.example.com' }
  */
 export function tlsReport(settings: DatabaseSettings): {
   readonly status: 'pass' | 'warn' | 'fail'
+  readonly mode: DatabaseSslMode | 'none'
   readonly detail: string
 } {
   if (settings.connection === 'sqlite')
-    return { status: 'pass', detail: 'SQLite file (no network)' }
+    return { status: 'pass', mode: 'none', detail: 'SQLite file (no network)' }
   const mode = settings.sslMode ?? 'disable'
+  const host = settings.url === undefined ? undefined : hostOf(settings.url)
   const where =
-    settings.url === undefined
+    settings.endpoint ??
+    (settings.url === undefined
       ? (settings.socket ?? settings.host)
-      : (hostOf(settings.url) ?? 'the URL host')
+      : host === undefined || host === ''
+        ? 'the local socket'
+        : host)
   if (settings.local === true)
-    return { status: 'pass', detail: `${mode} to ${where} (this machine)` }
+    return { status: 'pass', mode, detail: `${mode} to ${where} (this machine)` }
   if (mode === 'verify-full' || mode === 'verify-ca')
-    return { status: 'pass', detail: `${mode} to ${where}` }
+    return { status: 'pass', mode, detail: `${mode} to ${where}` }
   if (mode === 'require')
     return {
       status: 'warn',
-      detail: `require to ${where}: encrypted, but the server certificate is not verified. Use verify-full.`,
+      mode,
+      detail: `require to ${where}: encrypted, but the server certificate is not verified. Use verify-full (with ${settings.prefix ?? 'DB_'}SSL_CA for a private CA).`,
     }
+  const unsafeKey = `${settings.prefix ?? 'DB_'}UNSAFE_NO_TLS`
+  const accepted = settings.unsafeNoTls === true
   return {
-    status: settings.unsafeNoTls === true ? 'fail' : 'warn',
-    detail: `${mode} to ${where}, another machine: the connection is not encrypted${settings.unsafeNoTls === true ? ` (accepted with ${settings.prefix ?? 'DB_'}UNSAFE_NO_TLS)` : ''}. Use verify-full.`,
+    status: settings.production === true && !accepted ? 'fail' : 'warn',
+    mode,
+    detail: `${mode} to ${where}, another machine: the connection is not encrypted${accepted ? ` (accepted with ${unsafeKey})` : ''}. Use verify-full.`,
   }
 }
 
