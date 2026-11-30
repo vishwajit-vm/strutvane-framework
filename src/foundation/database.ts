@@ -17,19 +17,28 @@
  * in the config tree (or a config cache). With `APP_ENV=testing` and `database.test_database` set,
  * that database is used, so `npm test` never touches local data.
  *
+ * **Extra connections** (`database.connections`, CONSISTENCY #132) are bound the same way, through
+ * the `DatabaseManager` (`database-connections.ts`): each is checked and opened on its first use,
+ * by name, and closed by `shutdown()`.
+ *
  * @module
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { type Container, type Token, token } from '../core/container.ts'
-import { databaseSettings, openDatabaseLazily } from '../database/config.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { configureOrm, ormConfig } from '../database/orm/config.ts'
 import { registerSchema } from '../database/schema/registry.ts'
 import { parseSchemaSnapshot } from '../schema/snapshot.ts'
 import { BootError } from './boot-error.ts'
 import type { ConfigRepository } from './config.ts'
+import {
+  DatabaseManager,
+  type DatabaseManagerOptions,
+  DatabaseManagerToken,
+} from './database-connections.ts'
+import { defaultDatabaseSettings, openAppConnection } from './database-safety.ts'
 import type { EnvSource } from './env.ts'
 
 /**
@@ -87,22 +96,66 @@ function configValue(config: ConfigRepository, path: string): string | undefined
   return typeof value === 'string' && value.trim() !== '' ? value : undefined
 }
 
+/** What {@link bindDatabase} needs: where the app is, its `DB_*` values and its safety context. */
+export interface BindDatabaseOptions {
+  readonly basePath: string
+  /** The `DB_*` values (`.env` with `config/database.ts` over it), read on first use. */
+  readonly env: () => EnvSource
+  /** `APP_ENV` (`production` is strict about TLS and the runtime role). Default: the env's `APP_ENV`. */
+  readonly environment?: string
+  /** The app's tenant column, for the PostgreSQL runtime-role check. Default: none (tenancy off). */
+  readonly tenantColumn?: () => string | undefined
+  /** Where a privileged runtime role is reported outside production. Default: nowhere. */
+  readonly warn?: (message: string) => void
+}
+
 /**
  * Bind the lazy default connection, unless a provider (or a test) bound one already. The settings
- * are read on first use too, so an app that never queries never needs valid `DB_*` keys.
+ * are read on first use too, so an app that never queries never needs valid `DB_*` keys; a bad
+ * value fails that first use with `invalid_database_config`, naming the key. A PostgreSQL
+ * connection checks its runtime role when it opens (see `database-safety.ts`).
  *
  * @example
  * bindDatabase(app.container, { basePath, env: () => databaseEnv(config, source, 'local') })
  */
-export function bindDatabase(
-  container: Container,
-  options: { readonly basePath: string; readonly env: () => EnvSource },
-): void {
+export function bindDatabase(container: Container, options: BindDatabaseOptions): void {
   if (container.has(DatabaseConnectionToken)) return
   container.singleton(
     DatabaseConnectionToken,
-    () => openDatabaseLazily(databaseSettings(options.env(), options.basePath)),
+    () =>
+      openAppConnection(
+        defaultDatabaseSettings(options.env(), options.basePath, options.environment),
+        {
+          name: 'default',
+          tenantColumn: options.tenantColumn ?? (() => undefined),
+          warn: options.warn ?? (() => undefined),
+        },
+      ),
     { dispose: (connection) => connection.close() },
+  )
+}
+
+/**
+ * Bind the {@link DatabaseManager} (the extra connections of `config/database.ts`), unless a
+ * provider or a test bound one already. Nothing is read or opened here: each connection is checked
+ * and opened when it is first used (CONSISTENCY #132), and closed on shutdown.
+ *
+ * @example
+ * bindDatabaseManager(app.container, { basePath, environment, env: () => source, connections: () => undefined })
+ */
+export function bindDatabaseManager(
+  container: Container,
+  options: Omit<DatabaseManagerOptions, 'defaultConnection'>,
+): void {
+  if (container.has(DatabaseManagerToken)) return
+  container.singleton(
+    DatabaseManagerToken,
+    () =>
+      new DatabaseManager({
+        ...options,
+        defaultConnection: () => container.make(DatabaseConnectionToken),
+      }),
+    { dispose: (manager) => manager.close() },
   )
 }
 
