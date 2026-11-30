@@ -49,13 +49,13 @@ export {
   openDatabaseLazily,
   tlsReport,
 } from '../database/config.ts'
-export { SeederError } from '../database/seeding/errors.ts'
 export {
   type CatalogReader,
   inspectRuntimeRole,
   type RuntimeRole,
   runtimeRoleReasons,
 } from '../database/runtime-role.ts'
+export { SeederError } from '../database/seeding/errors.ts'
 export {
   type AnyFactory,
   defineFactory,
