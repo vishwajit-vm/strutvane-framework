@@ -6,30 +6,42 @@
  * // config/cache.ts
  * export default defineConfig((env) => ({
  *   default: env.string('CACHE_STORE', 'file'),
- *   stores: { file: { driver: 'file' }, memory: { driver: 'memory' } },
+ *   stores: {
+ *     file: { driver: 'file' },
+ *     database: { driver: 'database' },
+ *     memory: { driver: 'memory' },
+ *   },
  * }))
  * ```
  *
- * Two drivers ship today:
+ * Three drivers ship:
  * - `memory`: one process, bounded (the framework's `MemoryCacheStore`); the default without a
  *   config file, and what tests use;
  * - `file`: `storage/framework/cache` (or `path`), shared by every process on one machine, with
- *   atomic `add`/`increment` across processes (`FileCacheStore`).
+ *   atomic `add`/`increment`/locks across processes (`FileCacheStore`);
+ * - `database`: the `cache` and `cache_locks` tables (`node strut cache:table`; `table` and
+ *   `lock_table` rename them) on the app's connection, shared by every server
+ *   (`DatabaseCacheStore`).
  *
- * Both names always exist (a config can repoint them). Packages add drivers (`@strutvane/redis`'s
- * `redis`) through the {@link CacheDriverRegistry} (`cache/drivers.ts`), and a store then names
- * that driver. Stores are created on first use, so an app that never touches the file store never
- * creates its folder. A bad config (unknown driver, a default that names no store) stops boot with
- * a friendly error instead of failing on the first cache call.
+ * Every store may set `max_value_bytes` (default 1 MiB): the largest value `Cache` stores there.
+ *
+ * `memory` and `file` always exist (a config can repoint them). Packages add drivers
+ * (`@strutvane/redis`'s `redis`) through the {@link CacheDriverRegistry} (`cache/drivers.ts`), and
+ * a store then names that driver. Stores are created on first use, so an app that never touches the
+ * file store never creates its folder. A bad config (unknown driver, a default that names no
+ * store, a bad table name or limit) stops boot with a friendly error instead of failing on the
+ * first cache call.
  *
  * @module
  */
 import { isAbsolute, join } from 'node:path'
 import type { Clock } from '../core/clock.ts'
+import type { Connection } from '../database/db/connection.ts'
 import { BootError } from '../foundation/boot-error.ts'
 import { MemoryCacheStore } from '../http/app/memory-cache.ts'
 import { closestMatch } from '../support/str.ts'
 import type { CacheManager, CacheStore } from './contract.ts'
+import { DatabaseCacheStore, DEFAULT_CACHE_TABLES } from './database-store.ts'
 import type { CacheDriverFactory } from './drivers.ts'
 import { FILE_CACHE_FOLDER, FileCacheStore } from './file-store.ts'
 
@@ -37,14 +49,23 @@ export { MemoryCacheStore } from '../http/app/memory-cache.ts'
 export { FILE_CACHE_FOLDER, FileCacheStore } from './file-store.ts'
 
 /**
- * The drivers a store can use: the built-in `memory` and `file`, or one a package registered.
+ * The drivers a store can use: the built-in `memory`, `file` and `database`, or one a package
+ * registered.
  *
  * @example
  * const driver: CacheDriver = 'file'
  */
-export type CacheDriver = 'memory' | 'file' | (string & {})
+export type CacheDriver = 'memory' | 'file' | 'database' | (string & {})
 
-const DRIVERS: readonly string[] = ['memory', 'file']
+const DRIVERS: readonly string[] = ['memory', 'file', 'database']
+
+/** The largest `max_value_bytes` a store may set: 64 MiB (a cache is not blob storage). */
+const MAX_VALUE_BYTES_CEILING = 64 * 1024 * 1024
+
+/** The database store's ceiling: MySQL and MariaDB MEDIUMTEXT holds 16 MiB. */
+const DATABASE_VALUE_CEILING = 16 * 1024 * 1024 - 1
+
+const TABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/
 
 /**
  * One store in `config/cache.ts`.
@@ -56,6 +77,12 @@ export interface CacheStoreConfig {
   readonly driver: CacheDriver
   /** File stores only: the folder, relative to the app (or absolute). */
   readonly path?: string
+  /** Database stores only: the entries table. Default `cache`. */
+  readonly table?: string
+  /** Database stores only: the locks table. Default `cache_locks`. */
+  readonly lock_table?: string
+  /** The largest encoded value `Cache` stores here, in bytes. Default 1 MiB. */
+  readonly max_value_bytes?: number
   /** Settings for a package driver (passed to its factory as they are). */
   readonly [option: string]: unknown
 }
@@ -87,6 +114,8 @@ export interface CacheManagerOptions {
   readonly config?: unknown
   /** Drivers packages registered (`CacheDriverRegistry.factories`). */
   readonly drivers?: ReadonlyMap<string, CacheDriverFactory>
+  /** The app's database connection, for `database` stores (resolved on first use). */
+  readonly connection?: () => Connection
 }
 
 /**
@@ -150,12 +179,51 @@ export function createCacheManager(options: CacheManagerOptions): CacheManager {
           ),
           clock: options.clock,
         })
+      if (store.driver === 'database') return databaseStore(name, store, options)
       // readConfig only lets registered drivers through, so `custom` exists here.
       if (custom === undefined) throw unknownDriver(name, store.driver, drivers)
       return custom(store, { store: name, basePath: options.basePath, clock: options.clock })
     })
   }
   return new StoreCacheManager(factories, config.default ?? 'memory')
+}
+
+/**
+ * The `max_value_bytes` of every store that sets one (checked like the rest of the config).
+ *
+ * @example
+ * cacheValueLimits({ stores: { file: { driver: 'file', max_value_bytes: 65536 } } }).get('file') // 65536
+ */
+export function cacheValueLimits(config: unknown): ReadonlyMap<string, number> {
+  const limits = new Map<string, number>()
+  if (typeof config !== 'object' || config === null) return limits
+  const stores = (config as Record<string, unknown>)['stores']
+  if (typeof stores !== 'object' || stores === null) return limits
+  for (const [name, entry] of Object.entries(stores)) {
+    const limit = valueLimit(name, entry)
+    if (limit !== undefined) limits.set(name, limit)
+  }
+  return limits
+}
+
+function databaseStore(
+  name: string,
+  store: CacheStoreConfig,
+  options: CacheManagerOptions,
+): DatabaseCacheStore {
+  const connection = options.connection
+  if (connection === undefined)
+    throw new BootError(
+      'cache_database_unavailable',
+      `The "${name}" cache store uses the database, but this app has no database connection.`,
+      'Configure config/database.ts and DB_* in .env, or use the file store (CACHE_STORE=file).',
+    )
+  return new DatabaseCacheStore({
+    connection,
+    clock: options.clock,
+    table: typeof store.table === 'string' ? store.table : DEFAULT_CACHE_TABLES.entries,
+    lockTable: typeof store.lock_table === 'string' ? store.lock_table : DEFAULT_CACHE_TABLES.locks,
+  })
 }
 
 function folder(basePath: string, path: string): string {
@@ -177,20 +245,48 @@ function readConfig(value: unknown, drivers: ReadonlyMap<string, CacheDriverFact
     throw invalidConfig('cache.stores must map store names to { driver }.')
   const stores: Record<string, CacheStoreConfig> = {}
   for (const [store, entry] of Object.entries(raw)) {
-    const driver =
-      typeof entry === 'object' && entry !== null ? (entry as { driver?: unknown }).driver : entry
-    const path =
-      typeof entry === 'object' && entry !== null ? (entry as { path?: unknown }).path : undefined
-    if (typeof driver !== 'string' || (!DRIVERS.includes(driver) && !drivers.has(driver)))
-      throw unknownDriver(store, driver, drivers)
-    if (driver === 'file' && path !== undefined && (typeof path !== 'string' || path.trim() === ''))
-      throw invalidConfig(`cache.stores.${store}.path must be a folder path.`)
-    // A package driver gets its whole entry (connection names, prefixes…) as written.
     const options =
       typeof entry === 'object' && entry !== null ? (entry as Record<string, unknown>) : {}
+    const driver = typeof entry === 'object' && entry !== null ? options['driver'] : entry
+    if (typeof driver !== 'string' || (!DRIVERS.includes(driver) && !drivers.has(driver)))
+      throw unknownDriver(store, driver, drivers)
+    const path = options['path']
+    if (driver === 'file' && path !== undefined && (typeof path !== 'string' || path.trim() === ''))
+      throw invalidConfig(`cache.stores.${store}.path must be a folder path.`)
+    if (driver === 'database')
+      for (const key of ['table', 'lock_table'] as const) {
+        const table = options[key]
+        if (table !== undefined && (typeof table !== 'string' || !TABLE_NAME.test(table)))
+          throw invalidConfig(
+            `cache.stores.${store}.${key} must be a table name (letters, digits and _, starting with a letter or _).`,
+          )
+      }
+    const limit = valueLimit(store, entry)
+    if (driver === 'database' && limit !== undefined && limit > DATABASE_VALUE_CEILING)
+      throw invalidConfig(
+        `cache.stores.${store}.max_value_bytes can be at most ${DATABASE_VALUE_CEILING} for a database store (MEDIUMTEXT holds 16 MiB on MySQL and MariaDB).`,
+      )
+    // A package driver gets its whole entry (connection names, prefixes…) as written.
     stores[store] = { ...options, driver }
   }
   return { ...(name === undefined ? {} : { default: name }), stores }
+}
+
+/** A store's `max_value_bytes`, checked; `undefined` when it sets none. */
+function valueLimit(store: string, entry: unknown): number | undefined {
+  if (typeof entry !== 'object' || entry === null) return undefined
+  const limit = (entry as Record<string, unknown>)['max_value_bytes']
+  if (limit === undefined) return undefined
+  if (
+    typeof limit !== 'number' ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_VALUE_BYTES_CEILING
+  )
+    throw invalidConfig(
+      `cache.stores.${store}.max_value_bytes must be a whole number of bytes from 1 to ${MAX_VALUE_BYTES_CEILING}.`,
+    )
+  return limit
 }
 
 function unknownDriver(

@@ -302,7 +302,45 @@ export default Application.configure({ basePath: dirname(import.meta.dirname) })
 - **Facades** live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`; `Mail`, `Queue`, `Bus`, `Notification` and `Hash` say "coming in 0.3"). They resolve from the current app's container, so tests can swap them, and the `Route` facade never shadows the `Route` builder.
 - **The database in requests.** Models work in controllers, route closures, middleware, listeners and commands with no setup, Laravel-style. When the app boots it hands the ORM `.strutvane/schema.json` and the tenancy switch (`config/tenancy.ts`), and binds `DatabaseConnectionToken`: the default connection from `config/database.ts` (`default`, `host`, `port`, `database`, `username`, `socket`, `sslmode`, `ssl_ca`) over `DB_*` in `.env`, with `DB_PASSWORD`/`DB_URL` read from the environment when it connects. It is **opened by the first query** (so `/up`, `route:list` and other work that never queries never needs the database, and a database that is down fails only the requests that use it) and closed by `app.shutdown()`. Every request and command resolves its own app's connection, even with two apps in one process. With tenancy on, the tenant an `http.onRequest` hook resolves (the auth package) scopes every model query of that request; a request without one can't read tenant tables (fail closed). With `APP_ENV=testing`, `database.test_database` replaces the database name. To use another connection (a test double, a replica), bind `DatabaseConnectionToken` in a provider's `register()` or on `app.container` before boot. On MySQL and MariaDB the app's connection compiles inserts without `RETURNING` (the row is read back by key), so one grammar fits every server version.
 - **Serving.** `node strut start` (and `dev`) boots `bootstrap/app.ts` before the port opens (`startApplication()`); a broken route or a weak key never starts serving. `--force-debug` starts anyway with `APP_DEBUG=true` in production (debug pages stay off), as the `debug_in_production` hint says. The Node adapter hands the app the socket peer and `waitUntil`, so deferred work runs after the response and a graceful stop waits for it.
-- **Commands.** `node strut list` (`help` is an alias) shows the app commands: `optimize`, `config:cache`, `route:cache`, `event:cache` (and their `:clear`), `event:list`, `route:list [--security]`, `cache:clear`, `cache:forget`, `key:rotate`, `env:encrypt`/`env:decrypt`, `down`/`up`, `session:flush`, `security:check [--audit]`, `storage:link [--force]`, `make:command`, `make:rule`, `make:observer`, plus the commands the app registers with `withCommands()`. A `BootError` is reported with its hint and exit code 3.
+- **Commands.** `node strut list` (`help` is an alias) shows the app commands: `optimize`, `config:cache`, `route:cache`, `event:cache` (and their `:clear`), `event:list`, `route:list [--security]`, `cache:clear`, `cache:forget`, `cache:table`, `cache:prune-stale`, `key:rotate`, `env:encrypt`/`env:decrypt`, `down`/`up`, `session:flush`, `security:check [--audit]`, `storage:link [--force]`, `make:command`, `make:rule`, `make:observer`, plus the commands the app registers with `withCommands()`. A `BootError` is reported with its hint and exit code 3.
+
+### Cache
+
+Laravel's cache, TypeScript-native. `config/cache.ts` names the stores; `Cache` (from `@strutvane/framework/facades`) is the default store and `Cache.store('file')` another one.
+
+```ts
+// config/cache.ts
+export default defineConfig((env) => ({
+  default: env.string('CACHE_STORE', 'file'),
+  stores: {
+    file: { driver: 'file' },                 // storage/framework/cache, every process on one machine
+    database: { driver: 'database' },         // the cache + cache_locks tables, every server
+    memory: { driver: 'memory', max_value_bytes: 65_536 },
+  },
+}))
+```
+
+```ts
+import { Cache } from '@strutvane/framework/facades'
+
+const stats = await Cache.remember('stats', 60, () => computeStats())   // ttl: seconds or a Date
+const feed = await Cache.flexible('feed', [5, 60], () => buildFeed())   // stale-while-revalidate
+await Cache.tags(['posts', `users:${user.id}`]).put('timeline', timeline, 300)
+await Cache.tags(['posts']).flush()                                     // every item tagged posts
+await Cache.lock('reports:monthly', 120).get(() => buildReport())      // one process at a time
+await Cache.increment('visits'); await Cache.add('welcome:42', true, 3600)
+```
+
+The whole Laravel API is there: `get` (with a fallback), `many`, `has`/`missing`, `put` (a ttl of 0 or less forgets), `putMany`, `add`, `forever`, `increment`/`decrement`, `pull`, `forget`, `ttl`, `flush`, `remember`/`rememberForever`, `flexible`, `tags()`, `lock()`/`restoreLock()` (`get`, `block(seconds)`, owner-only `release`, `forceRelease`), plus a `RateLimiter` (`attempt`, `hit`, `tooManyAttempts`, `remaining`, `availableIn`, `clear`).
+
+- **Tenant-safe by default.** Inside a tenant context (a request of a multi-tenant app, or `runWithTenant`) every key, tag and lock belongs to that tenant: `Cache.remember('dashboard', …)` is one entry per tenant, and a tenant's `Cache.flush()` empties only its own entries. `Cache.global()` is the explicit escape hatch for app-wide data (countries, feature flags); `Cache.forTenant(id)` names a tenant in jobs and commands; inside a tenant's request it can only name that same tenant (`cache_tenant_conflict`), so an id from user input can't read across tenants. UUID tenant ids are lowercased (one namespace per tenant, as in the ORM). Malformed tenant ids, or an ORM tenant that differs from the request's, fail closed. Outside a tenant, `flush()` empties the whole store.
+- **JSON only.** Values are `null`, booleans, finite numbers, strings, arrays and plain objects (a `Date` is stored as its ISO string). Anything JSON would silently change (`undefined` in an array, functions, `BigInt`, `NaN`, `Map`, class instances, cycles) and prototype-pollution payloads (`__proto__`, `constructor.prototype`) are refused with `cache_value_not_serializable`; reading never revives classes or code, and a poisoned entry reads as a miss. Each store keeps values up to `max_value_bytes` (default 1 MiB, `cache_value_too_large`). Keys are 1 to 1024 bytes; `__sv:` is reserved for the framework.
+- **Tags** use Laravel's versioned namespaces, so a flush invalidates every item stored under any set containing the tag, on every store, at once. Read an item with the same tags (any order) it was stored with. Invalidated items stay until they expire.
+- **Locks** have a random owner token and always a ttl (a crashed holder can't block forever); only the owner can release (`Cache.restoreLock(name, owner)` in another process). The memory, file and database stores have locks; a store without atomic locks refuses (`cache_locks_unsupported`) instead of emulating them.
+- **The database store:** `node strut cache:table && node strut migrate` creates `cache` and `cache_locks` (SQLite, PostgreSQL, MySQL, MariaDB). Keys are stored as SHA-256 digests (no case- or accent-folding collisions on MySQL), values as `MEDIUMTEXT` on MySQL/MariaDB, and `add`, `increment` and locks are atomic without table locks. Inside `transaction(…)` on the same connection, cache writes commit or roll back with it, so take locks before opening a transaction. Expiry uses each app server's clock: keep servers in sync (NTP). `cache:table` writes the default table names; edit the migration if you set `table`/`lock_table`. A database store keeps values up to 16 MiB.
+- **Rate limits:** `RateLimiter.attempt()` counts first and then compares, so a burst of parallel requests can't slip past the limit; counters are global (a caller's limit holds in every tenant) unless `forTenant(id)` asks for a per-tenant quota.
+- **Package stores** (`@strutvane/redis`) get all of this: the repository works over any `CacheStore`, and uses a store's optional `forTenant()`, `acquireLock()`…, `pruneStale()` when it has them.
+- **Commands:** `cache:clear [--store=] [--tags=a,b] [--tenant=<id>]`, `cache:forget <key> [--store=] [--tenant=<id>]`, `cache:table [--force]`, `cache:prune-stale [--store=]` (schedule it daily for the file and database stores). Tags are per tenant: `--tags` without `--tenant` flushes the app-wide tags. `Cache.store(name).unscopedStore` is the raw store (no tenant scope; its `flush()` empties everything) for maintenance code only.
 
 ### Storage
 
@@ -316,7 +354,7 @@ Add-ons (redis, search, health, log-viewer, social-login, import-export…) depe
 
 - **`app.env(name)`** reads the merged environment (process env, `.env`, the `env` option) from the start of boot, so a provider can read a secret in `register()` without putting it in the config tree. `app.config(path)` also works in `register()`.
 - **`app.addMessages(...catalogs)`** registers a package's message catalogs (`defineMessages` from `/core`) in `register()` or `boot()`. They fill keys nobody else defines: an app's own catalog and the built-in messages always win.
-- **Cache drivers:** `app.make(CacheDriverRegistryToken).extend('redis', (store, { store: name, basePath, clock }) => cacheStore)` in `register()`; any `config/cache.ts` store may then use `{ driver: 'redis', ... }` (its whole entry is passed to the factory).
+- **Cache drivers:** `app.make(CacheDriverRegistryToken).extend('redis', (store, { store: name, basePath, clock }) => cacheStore)` in `register()`; any `config/cache.ts` store may then use `{ driver: 'redis', ... }` (its whole entry is passed to the factory). A store only has to implement `CacheStore`; `Cache` adds tenant scoping, JSON checks, tags and `flexible` on top. Optional capabilities it may add: `forTenant(id)` (`TenantScopableCacheStore`, so tenant flushes work), `acquireLock`/`releaseLock`/`forceReleaseLock`/`lockOwner` (`CacheLockStore`, each one atomic step, so `Cache.lock()` works) and `pruneStale()` (`PrunableCacheStore`). `test/cache/store-contract.test.ts` is the contract a store must pass.
 - **Shared stores:** bind `RateLimitStoreToken` (rate-limit counters) and `UsedSignatureStoreToken` (one-time signed URLs) to share them across servers; `MemoryCacheStore` and `MemoryUsedSignatureStore` are the defaults.
 - **Authorization:** `allows`, `authorize`, `hasAdminRole`, `Policy`, `AuthUser`, and `PolicyRegistryToken`, whose `registry.allows(Post, 'view', user, post)` / `authorize(...)` use the app's own policy (explicit or discovered in `app/policies`) and deny when there is none.
 - **Model events** (`@strutvane/framework/database`): `save()`, `delete()`, `forceDelete()` and `restore()` emit `post.created`, `post.updated` (`payload.changed`), `post.deleted` (`payload.soft`) and `post.restored` on the app's event bus **after commit** (dropped on rollback), with the tenant and actor; `modelEventName(Post, 'created')` gives the name. The payload is the model's `toJSON()` (no hidden or secret columns) plus `table`, `model` and `key`. Query-builder mass updates emit nothing, as in Eloquent. `afterCommit(fn)` / `connection.afterCommit(fn)` runs any work after the outermost commit.
@@ -333,7 +371,7 @@ Validation issues also carry `field`, the dotted path (`items.0.title`), next to
 
 | Item | Status |
 |---|---|
-| Queue, mail; database and Redis cache stores | Not implemented (coming in 0.3). The cache has `memory` and `file` stores today. |
+| Queue, mail | Not implemented (coming in 0.3). The cache is complete (memory, file and database stores; Redis through `@strutvane/redis`). |
 | MySQL in the v1 runtime | v1's `connectDatabase({ driver: 'mysql' })` throws `NotImplementedError`; migration-first apps use MySQL through the ORM (`DB_CONNECTION=mysql`). |
 | Azure Entra ID (passwordless) Postgres | `auth: { kind: 'azure-entra' }` is part of the config shape and throws `NotImplementedError` for now. |
 | Relation paths in filters (`customer.name`), sparse fieldsets, bulk, export, `PUT` | Rejected clearly (`relation_path_unsupported`, `unknown_parameter`) or not routed. |

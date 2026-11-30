@@ -230,6 +230,12 @@ function parseColumn(value: unknown, where: string): ColumnDef {
     out.default = fallback
   }
   if ('length' in raw) out.length = count(raw['length'], `${where}.length`, 1, COLUMN_LIMITS.length)
+  if ('textSize' in raw) {
+    const size = raw['textSize']
+    if (size !== 'medium' && size !== 'long')
+      fail(`${where}.textSize`, "must be 'medium' or 'long'")
+    out.textSize = size
+  }
   if ('precision' in raw)
     out.precision = count(raw['precision'], `${where}.precision`, 1, COLUMN_LIMITS.precision)
   if ('scale' in raw)
