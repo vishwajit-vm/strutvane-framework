@@ -229,15 +229,20 @@ function isBootFailure(value: unknown): value is Error & { readonly provider: st
 /**
  * The framework's friendly errors that carry their own fix: a `BootError`, and the migration
  * errors (`SchemaError`, `MigrationError`, `SandboxError`) that `migrate`, `make:migration` and the
- * replay sandbox throw. They used to fall through to "Unexpected error … report the bug", losing
- * their hint.
+ * replay sandbox throw, and a `SeederError` (a seeder that stopped on an ORM error, such as a
+ * second `db:seed` meeting its own rows). They used to fall through to "Unexpected error … report
+ * the bug", losing their hint.
  */
 const HINTED_ERRORS: ReadonlySet<string> = new Set([
   'BootError',
   'SchemaError',
   'MigrationError',
   'SandboxError',
+  'SeederError',
 ])
+
+/** Hinted errors that mean a run failed against the database, not that the input was bad. */
+const FAILED_RUNS: ReadonlySet<string> = new Set(['MigrationError', 'SeederError'])
 
 function isBootErrorLike(
   error: unknown,
@@ -298,8 +303,8 @@ export function toFailure(error: unknown): CliFailure {
     ].find((value): value is string => typeof value === 'string' && value !== '')
     return {
       code: error.code,
-      // A migration that failed against the database is a failure, not bad input.
-      exitCode: error.name === 'MigrationError' ? EXIT.FAILURE : EXIT.VALIDATION,
+      // A migration or a seeder that failed against the database is a failure, not bad input.
+      exitCode: FAILED_RUNS.has(error.name) ? EXIT.FAILURE : EXIT.VALIDATION,
       params: {
         detail: `${where === undefined ? '' : `${where}: `}${error.message}
   → ${error.hint}`,

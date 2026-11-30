@@ -42,6 +42,7 @@ export {
   openDatabase,
   openDatabaseLazily,
 } from '../database/config.ts'
+export { SeederError } from '../database/seeding/errors.ts'
 export {
   type AnyFactory,
   defineFactory,

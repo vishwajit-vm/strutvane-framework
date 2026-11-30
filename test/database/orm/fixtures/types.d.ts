@@ -164,6 +164,83 @@ export interface NewTeamProject {
   name: string
 }
 
+/** A row of the `customers` table (the generated CRUD API suite). */
+export interface Customer {
+  id: number
+  name: string
+  email: string
+  status: 'active' | 'inactive'
+  credit_limit: string
+  notes: string | null
+  api_token: string | null
+  created_at: Date | null
+  updated_at: Date | null
+  deleted_at: Date | null
+}
+
+/** What creating a customer needs. */
+export interface NewCustomer {
+  name: string
+  email: string
+  status?: 'active' | 'inactive'
+  credit_limit?: string | number
+  notes?: string | null
+  api_token?: string | null
+}
+
+/** A row of the `orders` table. */
+export interface Order {
+  id: number
+  customer_id: number
+  number: string
+  total: string
+  created_at: Date | null
+  updated_at: Date | null
+}
+
+/** What creating an order needs. */
+export interface NewOrder {
+  customer_id: number
+  number: string
+  total?: string | number
+}
+
+/** A row of the `notes` table (the resource access suite). */
+export interface Note {
+  id: number
+  folder_id: number | null
+  owner_id: number
+  status: 'draft' | 'shared' | 'archived'
+  team: string
+  title: string
+  score: number | null
+}
+
+/** What creating a note needs. */
+export interface NewNote {
+  folder_id?: number | null
+  owner_id: number
+  status?: 'draft' | 'shared' | 'archived'
+  team: string
+  title: string
+  score?: number | null
+}
+
+/** A row of the `folders` table. */
+export interface Folder {
+  id: number
+  owner_id: number
+  team: string
+  name: string
+}
+
+/** What creating a folder needs. */
+export interface NewFolder {
+  owner_id: number
+  team: string
+  name: string
+}
+
 /** Every table, with its four shapes. */
 export interface Tables {
   users: { row: User; insert: NewUser; update: Partial<NewUser>; json: UserJson }
@@ -179,6 +256,10 @@ export interface Tables {
     json: object
   }
   tasks: { row: Task; insert: NewTask; update: Partial<NewTask>; json: object }
+  customers: { row: Customer; insert: NewCustomer; update: Partial<NewCustomer>; json: object }
+  orders: { row: Order; insert: NewOrder; update: Partial<NewOrder>; json: object }
+  notes: { row: Note; insert: NewNote; update: Partial<NewNote>; json: object }
+  folders: { row: Folder; insert: NewFolder; update: Partial<NewFolder>; json: object }
   team_projects: {
     row: TeamProject
     insert: NewTeamProject

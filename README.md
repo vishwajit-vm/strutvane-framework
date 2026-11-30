@@ -56,7 +56,7 @@ export class Post extends Model('posts', { fillable: ['title'] }) {
 const page = await Post.query().with('author').orderBy('created_at', 'desc').paginate(25)
 ```
 
-- `node strut migrate` replays the migrations **in a sandboxed child process** (no secrets, no network, a timeout, symlinks refused), applies the pending ones (atomically per migration on PostgreSQL and SQLite; resumable statement by statement on MySQL/MariaDB), regenerates `.strutvane/` (types, `resources.json`, `schema.json`, SQL) and checks for drift. Flags: `--pretend`, `--step`, `--seed`, `--force` (required in production), `--isolated`, `--replay-timeout`. Also `migrate:status`, `migrate:rollback`, `migrate:reset`, `migrate:refresh`, `migrate:fresh`, `db:seed` (`--class`, `--tenant`, `--force`) and `sync`.
+- `node strut migrate` replays the migrations **in a sandboxed child process** (no secrets, no network, a timeout, symlinks refused), applies the pending ones (atomically per migration on PostgreSQL and SQLite; resumable statement by statement on MySQL/MariaDB), regenerates `.strutvane/` (types, `resources.json`, `schema.json`, SQL) and the CRUD API routes (`routes/resources.gen.ts`), checks for drift, and in development runs new seeders once (see "The generated CRUD API"). Flags: `--pretend`, `--step`, `--seed`, `--force` (required in production), `--isolated`, `--replay-timeout`. Also `migrate:status`, `migrate:rollback`, `migrate:reset`, `migrate:refresh`, `migrate:fresh`, `db:seed` (`--class`, `--tenant`, `--force`) and `sync`.
 - **The replay timeout** stops a migration file that hangs (an endless loop, a top-level `await` on something that never settles). It is 10 s by default; on a very busy or slow machine raise it per run with `--replay-timeout=30s` (every command above takes it) or for the project with `DB_MIGRATION_REPLAY_TIMEOUT=30s` in `.env` (the flag wins). Values are milliseconds or `ms`/`s`/`min`, from 1 s to 10 min; anything else is refused naming the flag or key. Code calling `replayInSandbox(dir, { timeoutMs })` gets the same bounds.
 - Engines: **MySQL 8.4+ (default)**, MariaDB (detected from the server version), PostgreSQL (node-postgres or PGlite) and SQLite (`node:sqlite`). Settings: `DB_CONNECTION` (`mysql`, `mariadb`, `pgsql`/`postgres`, `sqlite`), `DB_URL`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`, `DB_SOCKET`, `DB_SSLMODE`, `DB_SSL_CA`.
 - Tenancy: `t.tenant()` columns, composite tenant foreign keys and tenant-prefixed unique indexes in every engine's DDL, the ORM's tenant scope, and PostgreSQL row-level security (ADR-0007) created by the migration. Policies (ADR-0008) apply with `Model.query().wherePolicy(filter, { actor })` on every engine.
@@ -373,6 +373,32 @@ export default defineConfig(() =>
 - **Mistakes:** an invalid `config/logging.ts` fails the boot with every problem listed (`invalid_logging_config`); a bad `.env` value (`LOG_LEVEL=loud`, `LOG_PATH=../../etc`) never does: the default is used and one warning names the key.
 - **Commands:** `node strut log:tail [--level=warning] [--channel=payments] [--grep=text] [--since=15m] [-n 50] [--no-follow]`, `log:list [--channel=…]`, `log:clear [--days=N] [--channel=…]` (asks first; `--force` or `--yes` without a terminal). They read the config without booting the app, so they work when it can't start.
 - **Tests:** bind a memory logger with `app.container.value(LoggerToken, memory)`; `Log.info()` and friends write to it (`critical` → `fatal`, `notice` → `info` for a plain `Logger`). The pipeline's benchmark budgets run with `npm run test:perf`.
+
+### The generated CRUD API
+
+`node strut migrate` gives every table with a model a CRUD API: `routes/resources.gen.ts` (machine-owned, linked once into `routes/api.ts`) registers `Route.apiResource('customers', resourceController(Customer))` plus a `restore` route for soft-deleting tables, and prints `registered: API /api/v1/customers · UI /customers · menu "Customers"` (the prefix is `apiPrefix` in `bootstrap/app.ts`). `@strutvane/ui` needs no file per resource: it reads the manifest, which lists every resource a `ResourceController` serves. Your files win: `app/http/controllers/customer.controller.ts` exporting `CustomerController` replaces the generated controller, `static readonly api = false` on a model opts it out, and a `resources.gen.ts` you edited (its checksum line no longer matches) is never overwritten. In development `migrate` also runs the new seeders once (the `seeders` table remembers them). `node strut db:seed` runs every seeder again on purpose, so a seeder should skip rows that are already there; one that stops on an ORM error (a duplicate e-mail, say) is reported by name with how to fix it, and nothing that run wrote is kept.
+
+What `ResourceController` enforces, deny by default (a resource without a policy file serves admins only; a missing policy method refuses):
+
+- **Lists show exactly what `view` allows.** A policy whose `view(user, record)` reads the record must also say the same rule as list conditions, which the database runs; boot stops with `view_scope_missing` otherwise. Every listed row is checked against `view` as well.
+
+  ```ts
+  // app/policies/invoice.policy.ts (node strut make:policy Invoice --template owner)
+  export default class InvoicePolicy {
+    before(user: AuthUser | null) { return hasAdminRole(user) ? true : undefined }
+    viewAny(user: AuthUser | null) { return user !== null }
+    view(user: AuthUser | null, invoice: Invoice) { return user !== null && invoice.owner_id === Number(user.id) }
+    viewScope(user: AuthUser | null) { return user !== null && [{ column: 'owner_id', equals: Number(user.id) }] }
+    update(user: AuthUser | null, invoice: Invoice) { return this.view(user, invoice) }
+    // Field-level read rules: what this user may read (and filter, sort, search by).
+    readableFields(user: AuthUser | null) { return ['id', 'number', 'total', 'owner_id'] }
+  }
+  ```
+
+- **Writes stay in reach.** `store` and `update` write in a transaction, read the row again and require `view` (and `update`, after an update): a write that hands the row to someone else, or moves it out of the caller's scope, is rolled back with a 403.
+- **Foreign keys point at rows you may see.** Every id a client writes must name a row the caller may `view` under the related model's policy; missing and not visible are the same 422 `not_found`. The model's `belongsTo` named like the column (`customer_id` → `customer()`) says which model that is; boot stops with `unresolved_reference` for a writable foreign key without one.
+- **Includes follow the related policy.** `?include=orders` needs `viewAny` on orders and shows only the orders that policy's scope and `view` allow, with its readable fields.
+- **Errors are problems.** A duplicate unique value is a 422 `unique` issue on the field on every engine (409 `conflict` when the engine doesn't name the index); a dangling reference a 422 `not_found`; deleting a referenced row a 409 `record_in_use`. Request-caused ORM errors never become 500s or leak SQL: `ModelNotFoundError` 404, `TenantRequiredError` 403, `MassAssignmentError` 422, an unknown column name 400 `bad_request`, a malformed tenant id 400 `invalid_tenant_id`.
 
 ### Upgrading to 0.2: lowercase error codes
 
