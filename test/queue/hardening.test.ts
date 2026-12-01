@@ -1033,7 +1033,8 @@ describe('the failed store keeps errors redacted', () => {
     expect(redactText('{"token":"abc.def","id":"7"}')).toBe('{"token":[REDACTED],"id":"7"}')
     expect(redactText("api_key: 'k-123', retry: 3")).toBe('api_key: [REDACTED], retry: 3')
     const leaky = 'connect postgres://app:s3cret@db:5432/main failed' // trufflehog:ignore
-    expect(redactText(leaky)).toBe('connect postgres://app:[REDACTED]@db:5432/main failed')
+    const redacted = 'connect postgres://app:[REDACTED]@db:5432/main failed' // trufflehog:ignore
+    expect(redactText(leaky)).toBe(redacted)
     expect(redactText('the header was Bearer eyJhbGciOi.x.y')).toBe(
       'the header was Bearer [REDACTED]',
     )
