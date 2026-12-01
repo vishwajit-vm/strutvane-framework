@@ -261,8 +261,11 @@ export interface CreateQueueManagerOptions {
  */
 export function createQueueManager(options: CreateQueueManagerOptions): QueueManager {
   const config = readConfig(options.config)
+  // An empty key is an unset key (CONSISTENCY #132): a generated .env lists `QUEUE_CONNECTION=`
+  // with no value, and boot must not stop on a connection called "".
   const fallback =
-    options.env['QUEUE_CONNECTION'] ?? (options.environment === 'testing' ? 'sync' : 'database')
+    nonEmpty(options.env['QUEUE_CONNECTION']) ??
+    (options.environment === 'testing' ? 'sync' : 'database')
   const defined: Record<string, QueueConnectionConfig> = {
     sync: { driver: 'sync' },
     database: { driver: 'database' },
@@ -317,7 +320,7 @@ export function createQueueManager(options: CreateQueueManagerOptions): QueueMan
       afterCommit: connection.afterCommit === true,
     })
   }
-  const defaultConnection = config.default ?? fallback
+  const defaultConnection = nonEmpty(config.default) ?? fallback
   if (!(defaultConnection in defined))
     throw new QueueError(
       'queue_connection_unknown',
@@ -491,4 +494,9 @@ export function bindQueue(
     container.singleton(QueueManagerToken, () => createQueueManager({ ...options, container }))
   if (!container.has(QueueDispatcherToken))
     container.singleton(QueueDispatcherToken, () => container.make(QueueManagerToken))
+}
+
+/** `undefined` for a missing, empty or blank value (an empty `.env` key means "not set"). */
+function nonEmpty(value: string | undefined): string | undefined {
+  return value === undefined || value.trim() === '' ? undefined : value
 }

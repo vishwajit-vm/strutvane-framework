@@ -64,6 +64,23 @@ describe('the queue in an app', () => {
     await database.shutdown()
   })
 
+  it('an empty QUEUE_CONNECTION (or default) is unset, never a connection called "" (#132)', async () => {
+    for (const env of [{ QUEUE_CONNECTION: '' }, { QUEUE_CONNECTION: '  ' }]) {
+      const blank = buildApp(appFolder(), { env }).app
+      await blank.boot()
+      expect(blank.make(QueueManagerToken).defaultConnection).toBe('sync')
+      await blank.shutdown()
+    }
+    // A config/queue.ts default read from an empty key falls back like a missing one.
+    const blankDefault = buildApp(appFolder(), {
+      env: { QUEUE_CONNECTION: '' },
+      config: { ...testConfig, queue: defineConfig(() => ({ default: '' })) },
+    }).app
+    await blankDefault.boot()
+    expect(blankDefault.make(QueueManagerToken).defaultConnection).toBe('sync')
+    await blankDefault.shutdown()
+  })
+
   it('a bad config/queue.ts stops boot with the fix', async () => {
     const unknownDriver = buildApp(appFolder(), {
       config: {

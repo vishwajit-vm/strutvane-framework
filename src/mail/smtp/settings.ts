@@ -4,7 +4,7 @@
  *
  * | Setting | Meaning |
  * |---|---|
- * | `url` (`MAIL_URL`) | `smtp://user:pass@host:port` or `smtps://…`; wins over the discrete keys |
+ * | `url` (`MAIL_URL`) | `smtp://user:pass@host:port` or `smtps://…`; wins over the discrete keys | // trufflehog:ignore
  * | `scheme` (`MAIL_SCHEME`) | `smtp` (STARTTLS when offered) or `smtps` (implicit TLS); unset: `smtps` on port 465 |
  * | `host`, `port` | default `127.0.0.1`, `2525` |
  * | `username`, `password` | SMTP AUTH (PLAIN, else LOGIN) |
@@ -230,7 +230,7 @@ function parseUrl(
   if (value === undefined || value === null || value === '') return undefined
   // The URL may hold a password: errors name the key only.
   if (typeof value !== 'string' || !URL.canParse(value))
-    throw invalid(`${key} (MAIL_URL) must be a URL such as smtp://user:pass@smtp.example.com:587.`)
+    throw invalid(`${key} (MAIL_URL) must be a URL such as smtp://user:pass@smtp.example.com:587.`) // trufflehog:ignore
   const url = new URL(value)
   const scheme = url.protocol.slice(0, -1)
   if (scheme !== 'smtp' && scheme !== 'smtps')

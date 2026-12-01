@@ -79,7 +79,7 @@ function isSensitive(key: string): boolean {
  * Redact what looks like a secret inside free text, the way a log record redacts sensitive keys
  * (RFC-0006 §7.2): an error message or stack often quotes the value that caused it, and the
  * failed-job store ends up in dashboards and backups. Handles `key=value` / `key: value` /
- * `"key":"value"` pairs whose key is sensitive, credentials in URLs (`scheme://user:pass@host`)
+ * `"key":"value"` pairs whose key is sensitive, credentials in URLs (`scheme://user:pass@host`) // trufflehog:ignore
  * and `Bearer` / `Basic` authorization values.
  *
  * @example

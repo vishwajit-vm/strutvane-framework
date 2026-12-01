@@ -520,7 +520,7 @@ describe('MailNotification', () => {
       'JAVASCRIPT:alert(1)',
       'data:text/html,<script>',
       '/relative',
-      'https://user:pass@example.com',
+      'https://user:pass@example.com', // trufflehog:ignore
       'vbscript:x',
       'not a url',
     ])
@@ -595,7 +595,7 @@ describe('links in stored and broadcast data', () => {
       '/\\evil.example/a',
       '/a b',
       'http://evil.example',
-      'https://user:pass@app.example.com',
+      'https://user:pass@app.example.com', // trufflehog:ignore
       'invoices/1',
       '',
     ]) {

@@ -1032,9 +1032,8 @@ describe('the failed store keeps errors redacted', () => {
     )
     expect(redactText('{"token":"abc.def","id":"7"}')).toBe('{"token":[REDACTED],"id":"7"}')
     expect(redactText("api_key: 'k-123', retry: 3")).toBe('api_key: [REDACTED], retry: 3')
-    expect(redactText('connect postgres://app:s3cret@db:5432/main failed')).toBe(
-      'connect postgres://app:[REDACTED]@db:5432/main failed',
-    )
+    const leaky = 'connect postgres://app:s3cret@db:5432/main failed' // trufflehog:ignore
+    expect(redactText(leaky)).toBe('connect postgres://app:[REDACTED]@db:5432/main failed')
     expect(redactText('the header was Bearer eyJhbGciOi.x.y')).toBe(
       'the header was Bearer [REDACTED]',
     )
@@ -1062,7 +1061,7 @@ describe('the failed store keeps errors redacted', () => {
     const Job = defineJob({
       name: 'leaky-error',
       async handle(_data: unknown) {
-        throw new Error('connect postgres://app:s3cret@db/main failed; secret=abc')
+        throw new Error('connect postgres://app:s3cret@db/main failed; secret=abc') // trufflehog:ignore
       },
     })
     h.jobs.register(Job)

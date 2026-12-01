@@ -203,7 +203,7 @@ describe('SMTP settings and the TLS decision', () => {
 
   it('reads MAIL_URL (it wins) without ever echoing it', () => {
     const settings = smtpSettings(
-      { url: 'smtps://user%40x:p%40ss@smtp.example.com', host: 'ignored.example.com', port: 25 },
+      { url: 'smtps://user%40x:p%40ss@smtp.example.com', host: 'ignored.example.com', port: 25 }, // trufflehog:ignore
       smtpContext('production'),
     )
     expect(settings).toMatchObject({
@@ -218,7 +218,7 @@ describe('SMTP settings and the TLS decision', () => {
     for (const url of [
       'http://x',
       'not a url with secret-pass',
-      'smtp://u:%E0%A4%A@x.example.com',
+      'smtp://u:%E0%A4%A@x.example.com', // trufflehog:ignore
     ]) {
       const error = bootError(() => smtpSettings({ url }, smtpContext()))
       expect(error.code).toBe('invalid_mail_config')

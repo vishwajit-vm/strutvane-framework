@@ -37,7 +37,7 @@ export interface MailFacade {
   bcc(recipients: Recipients): PendingMail
   /** Send a mailable to the recipients its `envelope()` names. */
   send(mailable: Mailable): Promise<SentMessage>
-  /** Queue a mailable (needs the 0.3 queue module). */
+  /** Queue a mailable (needs a provider that binds `MailQueueToken`; see the README). */
   queue(mailable: Mailable): Promise<void>
   /** Send a plain-text mail. */
   raw(text: string, options: RawMailOptions): Promise<SentMessage>

@@ -9,7 +9,9 @@
  * - {@link MailManager}: every mailer plus the default one; the facade's service
  *   (`MailManagerToken`).
  * - {@link MailQueue}: how `queue()` hands a mail to the queue. Nothing in the framework binds it
- *   yet; the 0.3 queue module will (RFC-0006 §14), so mail never imports queue code.
+ *   yet: the framework queue carries plain JSON and a `Mailable` is a class instance, so it waits
+ *   for a mailable registry (RFC-0006 §14, mail RFC-0007). A provider may bind it; mail never
+ *   imports queue code. Queued notifications with a `mail` channel already run on the queue.
  *
  * @module
  */

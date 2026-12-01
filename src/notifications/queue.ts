@@ -51,7 +51,8 @@ export interface NotificationQueue {
 }
 
 /**
- * The container token for the notification queue (bound by the queue module).
+ * The container token for the notification queue (bound to the app's queue at boot, unless a
+ * provider bound its own).
  *
  * @example
  * app.container.has(NotificationQueueToken)

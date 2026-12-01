@@ -59,11 +59,19 @@ export function bindNotificationQueue(container: Container): void {
   })
 }
 
-/** The queue routing a notification class asked for (`static queue`), and its `afterCommit`. */
+/**
+ * The queue routing a notification class asked for (`static queue`), and its `afterCommit`.
+ *
+ * `afterCommit` is passed only when it is `true`. A deferred notification already reaches here
+ * after the commit (the manager waits for it), so `true` changes nothing then; `false` is *not*
+ * passed, because it would override a queue connection configured with `afterCommit: true` and
+ * push a job (to Redis, say) for data that may still roll back. Leaving it out lets the
+ * connection's own default decide: the safer of the two always wins.
+ */
 function dispatchOptions(queued: QueuedNotification): DispatchOptions {
   const { connection, queue, delaySeconds } = queued.options
   return {
-    afterCommit: queued.afterCommit,
+    ...(queued.afterCommit ? { afterCommit: true } : {}),
     ...(connection === undefined ? {} : { connection }),
     ...(queue === undefined ? {} : { queue }),
     ...(delaySeconds === undefined ? {} : { delay: delaySeconds }),

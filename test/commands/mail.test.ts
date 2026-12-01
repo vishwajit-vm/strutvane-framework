@@ -88,7 +88,7 @@ describe('mail in an app', () => {
     })
     expect(tls.code).toBe('mail_tls_required')
     expect((await bootFailure({ MAIL_PORT: 'abc' })).code).toBe('invalid_mail_config')
-    const leaked = await bootFailure({ MAIL_URL: 'ftp://user:s3cret-pass@x' })
+    const leaked = await bootFailure({ MAIL_URL: 'ftp://user:s3cret-pass@x' }) // trufflehog:ignore
     expect(`${leaked.message} ${leaked.hint}`).not.toContain('s3cret-pass')
   })
 

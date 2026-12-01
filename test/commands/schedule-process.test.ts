@@ -125,7 +125,10 @@ const ENGINES: readonly Engine[] = [
       const db = await serverDatabase('postgres')
       databases.push(db)
       return {
-        env: { DB_CONNECTION: 'pgsql', DB_URL: db.url },
+        // The test server's only role is the `postgres` superuser, which production refuses
+        // since 0.2 (CONSISTENCY #132; refused and accepted in test/database/connection-safety).
+        // This suite is about two schedulers sharing locks, so it takes the documented opt-out.
+        env: { DB_CONNECTION: 'pgsql', DB_URL: db.url, DB_UNSAFE_PRIVILEGED_ROLE: 'true' },
         connection: new Connection(pgDriver({ connectionString: db.url })),
       }
     },

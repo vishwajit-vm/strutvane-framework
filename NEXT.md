@@ -1,6 +1,40 @@
-# release/0.3: framework 0.3 integration (queues + mail/notifications + scheduler + cache), WIP
+# release/0.3: framework 0.3 integration (queues + mail/notifications + scheduler + cache)
 
-## Where it stopped (2026-11-30 ~20:45 IST, stopped by the lead)
+## Finished (2026-12-01, account A, agent session)
+- **Feature interaction, reviewed and finished** (on top of the WIP f3a080c):
+  - Queued notifications run on the app queue: `src/foundation/queued-notifications.ts` binds
+    `NotificationQueueToken` at kernel boot (after providers registered, so a provider's own
+    binding wins) and registers the job `strutvane.notification.send`; the worker hands the
+    payload to `deliverQueued()` (registered types only, same id, tenant/locale restored).
+    **Fixed:** the binding passed `afterCommit: false` explicitly, which overrode a queue
+    connection configured with `afterCommit: true` (a job pushed inside the transaction, e.g. to
+    Redis, for data that may still roll back). Now `afterCommit` is passed only when `true`; the
+    connection default decides otherwise (test proves it fails with the old code).
+  - New tests in `test/commands/queued-notifications.test.ts`: class queue + delay honoured (test
+    clock), the connection's `afterCommit` default kept, a worker never builds an unregistered
+    type (job fails, nothing delivered), plus the WIP's two tests.
+  - Scheduled jobs: `schedule.job(Job.with(data))` dispatches through the app queue
+    (`test/schedule/queue-jobs.test.ts`); refused payloads fail the task. The scheduler does not
+    use cache locks (it has its own `ScheduleLockStore`), so there is no cache interaction to wire.
+  - Queued mailables: kept as the WIP simplified them (not bound by the framework; a mailable
+    registry needs mail RFC-0007). Stale "bound by the 0.3 queue module" texts fixed in
+    `mail/contract.ts`, `facades/mail.ts`, `notifications/queue.ts`, the manager hint and the
+    `mail` / `notifications` changesets.
+- **Integration bugs the gate found and fixed:**
+  - Empty `QUEUE_CONNECTION=` (or blank `default`) stopped boot with `queue_connection_unknown ""`,
+    breaking #132's "an empty key never breaks boot" (`app-connections.test.ts`). Now empty =
+    unset (`src/queue/config.ts`, test in `test/commands/queue.test.ts`).
+  - `schedule-process.test.ts` on PostgreSQL ran `APP_ENV=production` as the `postgres`
+    superuser, which main's #132 runtime-role check refuses (`schedule_locks_unavailable`). The
+    check stays; the test takes the documented opt-out `DB_UNSAFE_PRIVILEGED_ROLE=true`.
+- **Secrets scan:** the 11 credential-like URLs this branch adds (mail settings/tests,
+  notification tests, `queue/stores.ts`, `queue/hardening.test.ts`) now carry
+  `// trufflehog:ignore`. **But** the unmarked lines also exist in the merged commits 3448f2a
+  (v2/mail), 50420d5 (notifications fixes) and 3ff0241 (v2/queues), and the PR scan reads every
+  commit: open the PR from a squashed branch (as auth#8 → #9) or expect the scan to fail.
+- Gate: see "Results" below.
+
+## Where it stopped before (2026-11-30 ~20:45 IST, stopped by the lead)
 - Branch from `origin/main` 606e977 (= 0.2.0-next.4). Merged, no-ff, in order: `v2/queues` (56fb023), `v2/mail` incl. notifications + review fixes (801ddb2), `v2/scheduler` (473e112), `v2/cache` incl. review fixes (b8882f3). Conflicts were resolved by the integration agent keeping both sides.
 - **Uncommitted at the stop, committed as WIP:** feature-interaction work: `src/foundation/queued-notifications.ts` (notifications through the queue), changes in `application.ts`, `mail/contract.ts`, `mail/manager.ts`, `notifications/queue.ts`, `test/cache/pruning.test.ts`, README, new tests `test/commands/queued-notifications.test.ts`, `test/schedule/queue-jobs.test.ts`, changeset `release-0-3-integration.md`.
 - **Not verified:** the gate was running when the lead said stop; no result recorded. Treat this branch as untested.

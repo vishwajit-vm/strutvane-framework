@@ -492,7 +492,7 @@ export class NotificationManagerImpl implements NotificationManager {
       throw new BootError(
         'notification_queue_not_configured',
         `${type} is queued (static queue), but no queue is configured.`,
-        'Install the queue (config/queue.ts) so it binds NotificationQueueToken, set static queue = false, or use sendNow().',
+        'An Application binds NotificationQueueToken to its queue at boot; a manager built on its own needs a NotificationQueueToken binding (or its queue option). Otherwise set static queue = false, or use sendNow().',
       )
     let reference: NotifiableReference
     if (target.key === undefined) {
