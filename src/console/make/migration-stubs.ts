@@ -100,7 +100,10 @@ export function migrationStub(name: string): string {
 /**
  * The model file `make:migration create_posts_table` writes next to the migration
  * (`app/models/post.ts`, decision #59). Columns come from the generated types, so the model only
- * lists what clients may mass-assign; it starts empty, which is the safe default (F-10).
+ * lists what clients may mass-assign; it starts empty, which is the safe default (F-10). The
+ * first `migrate` that sees the table fills an untouched stub from the migration's columns and
+ * foreign keys (`runtime/model-generation.ts`, which keeps its own copy of this text: a test pins
+ * the two together, so change both).
  *
  * @example
  * modelStub('posts') // "…export class Post extends Model('posts', { fillable: [] }) {}…"
