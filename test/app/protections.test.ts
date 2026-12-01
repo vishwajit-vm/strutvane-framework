@@ -90,15 +90,24 @@ describe('CSRF in every style', () => {
     const prepared = await customApp({ api: defineRoutes([Route.post('/thing', ok)]) }, (m) =>
       m.validateCsrfTokens({ origins: ['https://admin.example.com'] }),
     )
+    const token = { 'x-xsrf-token': tokenFor(prepared), 'sec-fetch-site': 'same-site' }
+    // A trusted origin clears the browser's "same-site" signal, but still needs the token.
     expect(await forgedPost(prepared, '/api/thing', { origin: 'https://admin.example.com' })).toBe(
-      200,
-    )
-    expect(
-      await forgedPost(prepared, '/api/thing', { origin: 'https://admin.example.com.evil.net' }),
-    ).toBe(419)
-    expect(await forgedPost(prepared, '/api/thing', { origin: 'http://admin.example.com' })).toBe(
       419,
     )
+    expect(
+      await forgedPost(prepared, '/api/thing', { origin: 'https://admin.example.com', ...token }),
+    ).toBe(200)
+    // Lookalikes are refused even with a valid token.
+    expect(
+      await forgedPost(prepared, '/api/thing', {
+        origin: 'https://admin.example.com.evil.net',
+        ...token,
+      }),
+    ).toBe(419)
+    expect(
+      await forgedPost(prepared, '/api/thing', { origin: 'http://admin.example.com', ...token }),
+    ).toBe(419)
   })
 
   it('refuses null, "*" and path-carrying trusted origins at boot, all at once', async () => {
@@ -540,7 +549,56 @@ describe('CSRF bypass attempts (attack-style)', () => {
       419,
     )
     expect(await forgedPost(prepared, '/api/posts', { 'sec-fetch-site': 'none' })).toBe(419)
-    expect(await forgedPost(prepared, '/api/posts', { 'sec-fetch-site': 'same-origin' })).toBe(401)
+    // Same-origin headers alone are not a token: any page on the origin sends them.
+    expect(await forgedPost(prepared, '/api/posts', { 'sec-fetch-site': 'same-origin' })).toBe(419)
+    expect(
+      await forgedPost(prepared, '/api/posts', {
+        'sec-fetch-site': 'same-origin',
+        'x-xsrf-token': tokenFor(prepared),
+      }),
+    ).toBe(401)
+  })
+
+  it('the token is required on every unsafe cookie request, whatever the Origin says (the whole class)', async () => {
+    const prepared = await blogApp()
+    const own = { origin: 'http://localhost', 'sec-fetch-site': 'same-origin' }
+    const other = csrfToken(prepared.app.security.csrf.key, 'another-session')
+    const cases: readonly [string, Record<string, string>, number][] = [
+      ['missing token, same-origin Origin', { origin: 'http://localhost' }, 419],
+      ['missing token, same-origin fetch metadata', own, 419],
+      ['missing token, no Origin', {}, 419],
+      ['empty token, same origin', { ...own, 'x-xsrf-token': '' }, 419],
+      ['wrong token, same origin', { ...own, 'x-xsrf-token': 'wrong' }, 419],
+      ['wrong token, no Origin', { 'x-xsrf-token': 'wrong' }, 419],
+      ["another session's token, same origin", { ...own, 'x-xsrf-token': other }, 419],
+      ["another session's token, no Origin", { 'x-csrf-token': other }, 419],
+      [
+        'valid token, cross-site',
+        { 'sec-fetch-site': 'cross-site', 'x-xsrf-token': tokenFor(prepared) },
+        419,
+      ],
+      ['valid token, null Origin', { origin: 'null', 'x-xsrf-token': tokenFor(prepared) }, 419],
+      ['valid token, same origin', { ...own, 'x-xsrf-token': tokenFor(prepared) }, 401],
+      ['valid token, no Origin', { 'x-csrf-token': tokenFor(prepared) }, 401],
+    ]
+    for (const [name, headers, status] of cases) {
+      // JSON bodies (fetch) and form posts (HTML forms) alike.
+      expect(await forgedPost(prepared, '/api/posts', headers), `${name} (json)`).toBe(status)
+      const form = await prepared.client
+        .withHeaders({ ...cookie, ...headers, 'content-type': 'application/x-www-form-urlencoded' })
+        .send('POST', '/api/posts', 'title=x')
+      expect(form.status === 419, `${name} (form)`).toBe(status === 419)
+    }
+    // A form's _token field counts like the header; a wrong one does not.
+    const withField = async (value: string) =>
+      (
+        await prepared.client
+          .withHeaders({ ...cookie, ...own, 'content-type': 'application/x-www-form-urlencoded' })
+          .send('POST', '/api/posts', `title=x&_token=${encodeURIComponent(value)}`)
+      ).status
+    expect(await withField('wrong')).toBe(419)
+    expect(await withField(other)).toBe(419)
+    expect(await withField(tokenFor(prepared))).not.toBe(419)
   })
 
   it('null Origin and sibling subdomains never pass, with or without fetch metadata', async () => {
@@ -553,13 +611,22 @@ describe('CSRF bypass attempts (attack-style)', () => {
       'https://localhost',
     ])
       expect(await forgedPost(prepared, '/api/posts', { origin }), origin).toBe(419)
+    // With a valid token, the browser's own "elsewhere" signals still refuse it.
+    const token = tokenFor(prepared)
+    for (const headers of [
+      { origin: 'null', 'x-xsrf-token': token },
+      { origin: 'not an origin', 'x-xsrf-token': token },
+      { origin: 'http://evil.localhost', 'sec-fetch-site': 'same-site', 'x-xsrf-token': token },
+      { 'sec-fetch-site': 'cross-site', 'x-xsrf-token': token },
+    ])
+      expect(await forgedPost(prepared, '/api/posts', headers), JSON.stringify(headers)).toBe(419)
+    expect(await forgedPost(prepared, '/api/posts', { origin: 'http://localhost' })).toBe(419)
     expect(
       await forgedPost(prepared, '/api/posts', {
-        'sec-fetch-site': 'same-site',
         origin: 'http://localhost',
+        'x-xsrf-token': token,
       }),
-    ).toBe(419)
-    expect(await forgedPost(prepared, '/api/posts', { origin: 'http://localhost' })).toBe(401)
+    ).toBe(401)
   })
 
   it('a session cookie plus a junk bearer header is still checked (CONSISTENCY #124)', async () => {

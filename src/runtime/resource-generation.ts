@@ -32,6 +32,7 @@ import { camelCase, humanize, singularize } from '../core/inflection.ts'
 import type { SchemaState, TableState } from '../schema/columns.ts'
 import type { AppModels } from '../schema/generate/model-options.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
+import { withoutComments } from '../support/source-text.ts'
 import { kebabCase, singular } from '../support/str.ts'
 
 /** The machine-owned routes file, relative to the project root. */
@@ -64,6 +65,12 @@ export interface ResourceGeneration {
   readonly written: readonly string[]
   /** `routes/api.ts` could not be linked automatically: the lines to add by hand. */
   readonly manualLink?: readonly string[]
+  /**
+   * `routes/api.ts` does not import the generated file (it was unlinked, or never linked), so
+   * the generated resources are not served: the lines to add. Only set when there is at least one
+   * resource and the file was not just created (then {@link manualLink} says it).
+   */
+  readonly unlinked?: readonly string[]
   /** `routes/resources.gen.ts` was edited by hand, so it was left as it is (nothing announced). */
   readonly handEdited?: true
   /** Models that could not be used (no export, …), with the reason. */
@@ -152,17 +159,23 @@ export function generateResourceRoutes(
     written.push(RESOURCE_ROUTES_FILE)
   }
   let manualLink: readonly string[] | undefined
+  let unlinked: readonly string[] | undefined
   // routes/api.ts is the developer's: linked once, when the generated file first appears.
   if (!existed) {
     const linked = linkApiRoutes(root)
     if (linked === 'linked') written.push(API_ROUTES_FILE)
     else if (linked === 'manual') manualLink = MANUAL_LINES
+  } else if (plain.length > 0 && !importsGeneratedRoutes(readApiRoutes(root))) {
+    // Never re-added (a removed link is the developer's choice), but never silent either: an
+    // unlinked file means every generated resource answers 404 (acceptance F-01).
+    unlinked = MANUAL_LINES
   }
   return {
     resources: plain,
     added: plain.filter((resource) => !before.has(resource.table)),
     written,
     ...(manualLink === undefined ? {} : { manualLink }),
+    ...(unlinked === undefined ? {} : { unlinked }),
     warnings,
   }
 }
@@ -301,24 +314,61 @@ function renderRoutesFile(
  * its `defineRoutes([` array. Only that exact, unambiguous shape is changed.
  */
 function linkApiRoutes(root: string): 'linked' | 'already' | 'manual' {
+  const source = readApiRoutes(root)
+  if (source === undefined) return 'manual'
+  if (importsGeneratedRoutes(source)) return 'already'
   const file = join(root, ...API_ROUTES_FILE.split('/'))
-  if (!existsSync(file)) return 'manual'
-  const source = readFileSync(file, 'utf8')
-  if (source.includes('resources.gen')) return 'already'
+  // Positions come from the comment-free copy (same offsets), so a commented-out
+  // `export default defineRoutes([` or `import …` line is never edited.
+  const code = withoutComments(source)
   const opening = 'export default defineRoutes(['
-  if (source.split(opening).length !== 2) return 'manual'
-  const lines = source.split('\n')
-  let lastImport = -1
-  for (const [index, line] of lines.entries())
-    if (/^import\s/.test(line) || /^}\s*from\s/.test(line)) lastImport = index
-  if (lastImport === -1) return 'manual'
-  lines.splice(lastImport + 1, 0, "import resources from './resources.gen.ts'")
-  const linked = lines
-    .join('\n')
-    .replace(
-      opening,
-      `${opening}\n  // The CRUD API of your models (routes/resources.gen.ts, rewritten by node strut migrate).\n  ...resources,\n  `,
-    )
+  const at = code.indexOf(opening)
+  if (at === -1 || code.indexOf(opening, at + 1) !== -1) return 'manual'
+  let insertAt = -1
+  let offset = 0
+  for (const line of code.split('\n')) {
+    if (/^import\s/.test(line) || /^}\s*from\s/.test(line)) insertAt = offset + line.length + 1
+    offset += line.length + 1
+  }
+  if (insertAt === -1 || insertAt > at) return 'manual'
+  const afterOpening = at + opening.length
+  const linked = [
+    source.slice(0, insertAt),
+    "import resources from './resources.gen.ts'\n",
+    source.slice(insertAt, afterOpening),
+    '\n  // The CRUD API of your models (routes/resources.gen.ts, rewritten by node strut migrate).\n  ...resources,\n  ',
+    source.slice(afterOpening),
+  ].join('')
   writeFileSync(file, linked)
   return 'linked'
+}
+
+/** The text of `routes/api.ts`, or `undefined` when the app has none. */
+function readApiRoutes(root: string): string | undefined {
+  const file = join(root, ...API_ROUTES_FILE.split('/'))
+  return existsSync(file) ? readFileSync(file, 'utf8') : undefined
+}
+
+/**
+ * `true` when `routes/api.ts` really uses the generated routes: an `import <name> from
+ * './resources.gen…'` statement in code (not in a comment), and `<name>` used again after it.
+ * Searching the text for `resources.gen` was fooled by a comment that mentions the file
+ * (acceptance F-01), so comments are blanked first.
+ *
+ * @example
+ * importsGeneratedRoutes("// see routes/resources.gen.ts\nexport default defineRoutes([])") // false
+ */
+export function importsGeneratedRoutes(source: string | undefined): boolean {
+  if (source === undefined) return false
+  const code = withoutComments(source)
+  const found =
+    /(^|[;\n])\s*import\s+([A-Za-z_$][\w$]*)\s+from\s*(['"])\.\/resources\.gen(?:\.ts|\.js|\.mjs)?\3/.exec(
+      code,
+    )
+  if (found === null) return false
+  const name = found[2] ?? ''
+  const rest = code.slice(0, found.index) + code.slice(found.index + found[0].length)
+  // The default import must be used (`...resources`), not only imported.
+  // `...resources` counts; `other.resources` (a property of something else) does not.
+  return new RegExp(`(^|\\.\\.\\.|[^\\w$.])${name.replaceAll('$', '\\$')}(?![\\w$])`).test(rest)
 }

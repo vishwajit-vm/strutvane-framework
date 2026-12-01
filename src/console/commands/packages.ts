@@ -7,10 +7,10 @@
  * installer's `uninstall()` first (while the package is still present), then removes the
  * dependency. Undeclared flags are passed to the installer as answers (`--methods email`).
  *
- * First-party packages are installed from this CLI's release channel (`@strutvane/auth@next`
- * while the CLI is a `next` prerelease; the bare name on `latest`), because before 1.0 a bare
- * name resolves npm's `latest` tag, which is only the name placeholder. Third-party plugins are
- * installed by their bare name. See `project/channel.ts`.
+ * First-party packages are installed from this CLI's release channel: the bare name for stable and
+ * `next` releases (both on npm's `latest`, decision #131), `@strutvane/auth@canary` while the CLI
+ * is a `canary` prerelease. Third-party plugins are installed by their bare name. See
+ * `project/channel.ts`.
  *
  * Security: package names are validated before anything runs (no paths, URLs or `file:`
  * specs), the installer module must resolve inside the package's directory in `node_modules`,

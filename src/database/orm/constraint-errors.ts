@@ -84,8 +84,49 @@ export class ReferenceViolationError extends OrmError {
 }
 
 /**
- * Turn a driver error from a write on `table` into a {@link UniqueViolationError} or a
- * {@link ReferenceViolationError}; `undefined` when it is neither (rethrow it unchanged).
+ * The engine refused a value itself: a `CHECK` constraint, a number out of the column's range, or
+ * text too long for it. The ORM's casts refuse these first, so this is the safety net for values
+ * written past them (raw SQL, a cast the app wrote): a request can still cause one, so it must be a
+ * 422 problem, never a 500 (acceptance F-06, 2026-12-01). `columns` are the columns the engine
+ * named; empty when it did not say.
+ *
+ * @example
+ * if (error instanceof ValueViolationError) error.columns // ['total']
+ */
+export class ValueViolationError extends OrmError {
+  override readonly name = 'ValueViolationError'
+  /** The table written to. */
+  readonly table: string
+  /** The refused columns, when the engine named them. */
+  readonly columns: readonly string[]
+
+  constructor(table: string, columns: readonly string[], options: { readonly cause: unknown }) {
+    super(
+      'value_violation',
+      `The database refused a value for "${table}"${columns.length === 0 ? '' : ` (${columns.join(', ')})`}: it is out of the column's range or breaks one of its checks. Send a value the column can hold.`,
+    )
+    this.table = table
+    this.columns = Object.freeze([...columns])
+    this.cause = options.cause
+  }
+}
+
+/**
+ * MySQL/MariaDB errors that refuse a value: out of range (1264), too long (1406), truncated (1265),
+ * wrong type (1366), a CHECK constraint (3819, MySQL; 4025, MariaDB).
+ */
+const MYSQL_VALUE_ERRNOS: ReadonlySet<number> = new Set([1264, 1265, 1366, 1406, 3819, 4025])
+
+/**
+ * PostgreSQL SQLSTATEs that refuse a value: CHECK (23514), numeric out of range (22003), text too
+ * long (22001).
+ */
+const POSTGRES_VALUE_STATES: ReadonlySet<string> = new Set(['23514', '22003', '22001'])
+
+/**
+ * Turn a driver error from a write on `table` into a {@link UniqueViolationError}, a
+ * {@link ReferenceViolationError} or a {@link ValueViolationError}; `undefined` when it is none of
+ * them (rethrow it unchanged).
  * `operation` decides what a foreign-key failure means on SQLite, whose message names no side.
  *
  * @example
@@ -135,7 +176,44 @@ export function translateConstraintError(
     return operation === 'delete'
       ? new ReferenceViolationError(table, 'in_use', [], { cause: error })
       : new ReferenceViolationError(table, 'missing', soleForeignKey(state), { cause: error })
+  const sqliteCheck = /CHECK constraint failed: (.+)$/m.exec(message)?.[1]
+  if (sqliteCheck !== undefined)
+    return new ValueViolationError(table, namedColumns(state, sqliteCheck), { cause: error })
+  if (typeof code === 'string' && POSTGRES_VALUE_STATES.has(code))
+    return new ValueViolationError(
+      table,
+      // `column` when PostgreSQL says it; an unnamed inline CHECK is called `<table>_<column>_check`.
+      namedColumns(
+        state,
+        stringProperty(error, 'column') ??
+          /^(.+)_check$/
+            .exec(stringProperty(error, 'constraint') ?? '')?.[1]
+            ?.replace(`${table}_`, '') ??
+          '',
+      ),
+      { cause: error },
+    )
+  if (typeof errno === 'number' && MYSQL_VALUE_ERRNOS.has(errno))
+    return new ValueViolationError(
+      table,
+      namedColumns(state, /column '([^']+)'/.exec(message)?.[1] ?? ''),
+      { cause: error },
+    )
   return undefined
+}
+
+/**
+ * The table's columns named in an engine's text (`abs("total") < 10000000000` → `['total']`):
+ * only real column names, so nothing the client sent is echoed back.
+ */
+function namedColumns(state: TableState | undefined, text: string): string[] {
+  if (state === undefined || text === '') return []
+  // Quoted values ('open') are data, never column names.
+  const code = text.replace(/'(?:[^']|'')*'/g, ' ')
+  const words = new Set(code.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? [])
+  return requestColumns(
+    state.columns.map((column) => column.name).filter((name) => words.has(name)),
+  )
 }
 
 function property(error: object, key: string): unknown {

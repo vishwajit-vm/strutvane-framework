@@ -353,13 +353,14 @@ describe('doctor', () => {
       return checks.find((c) => c.id === 'cli-local')?.hint
     }
     // No lockfile and no packageManager field: npm, the blueprint's package manager.
-    expect(await hint('0.1.0-next.0')).toContain('(npm install @strutvane/framework@next)')
+    expect(await hint('0.1.0-next.0')).toContain('(npm install @strutvane/framework)')
+    expect(await hint('0.3.0-canary.1')).toContain('(npm install @strutvane/framework@canary)')
     expect(await hint('1.0.0')).toContain('(npm install @strutvane/framework)')
     expect(await hint('1.0.0-Weird.0')).toContain('(npm install @strutvane/framework)')
     // The hint never names the absorbed @strutvane/cli: installing it adds a second kernel.
     expect(await hint('0.1.0-next.0')).not.toContain('@strutvane/cli')
     write(root, 'pnpm-lock.yaml', '')
-    expect(await hint('0.1.0-next.0')).toContain('(pnpm add @strutvane/framework@next)')
+    expect(await hint('0.3.0-canary.1')).toContain('(pnpm add @strutvane/framework@canary)')
   })
 
   test('absorbed packages next to the framework fail with a fix (two kernels, duplicate bins)', async () => {

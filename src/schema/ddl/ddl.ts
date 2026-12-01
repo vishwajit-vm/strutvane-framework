@@ -18,6 +18,7 @@ import { disableTenantRls, enableTenantRls } from '../../migrations/rls.ts'
 import { applyOperation } from '../apply.ts'
 import {
   type ColumnDef,
+  decimalIntegerDigits,
   type ForeignKeyDef,
   findColumn,
   findTable,
@@ -121,7 +122,7 @@ function compileAlter(
       action.type === 'dropColumn' && findColumn(table, action.name)?.tenant === true
     const addsTenant = action.type === 'addColumn' && action.column.tenant === true
     if (dropsTenant) statements.push(...tenantRls(table, dialect, 'disable'))
-    statements.push(...compileTableAction(state, table, after, action, dialect))
+    statements.push(...compileTableAction(table, after, action, dialect))
     if (addsTenant) statements.push(...tenantRls(after, dialect, 'enable'))
     state = next
   }
@@ -129,7 +130,6 @@ function compileAlter(
 }
 
 function compileTableAction(
-  state: SchemaState,
   before: TableState,
   after: TableState,
   action: TableAction,
@@ -141,7 +141,7 @@ function compileTableAction(
     case 'addColumn': {
       const composite = action.column.references?.tenant !== undefined
       // SQLite can't add a table constraint to an existing table: rebuild it with the new key.
-      if (composite && dialect === 'sqlite') return rebuildSqliteTable(state, before, after)
+      if (composite && dialect === 'sqlite') return rebuildSqliteTable(before, after)
       const statements = [`ALTER TABLE ${table} ADD COLUMN ${columnSql(action.column, dialect)}`]
       const named = findColumn(after, action.column.name)
       if (composite && named?.references !== undefined) {
@@ -166,7 +166,7 @@ function compileTableAction(
       return [`ALTER TABLE ${table} RENAME COLUMN ${q(action.from)} TO ${q(action.to)}`]
     }
     case 'dropColumn':
-      return dropColumnSql(state, before, after, action.name, dialect)
+      return dropColumnSql(before, after, action.name, dialect)
     case 'addIndex':
       assertIndexFits(after, action.index, dialect)
       return [createIndexSql(before.name, action.index, dialect)]
@@ -176,7 +176,6 @@ function compileTableAction(
 }
 
 function dropColumnSql(
-  state: SchemaState,
   before: TableState,
   after: TableState,
   name: string,
@@ -196,7 +195,7 @@ function dropColumnSql(
   }
   if (dialect === 'postgres') return [`ALTER TABLE ${q(before.name)} DROP COLUMN ${q(name)}`]
   // SQLite's DROP COLUMN refuses columns used by a foreign key: rebuild the table instead.
-  if (column?.references !== undefined) return rebuildSqliteTable(state, before, after)
+  if (column?.references !== undefined) return rebuildSqliteTable(before, after)
   // It also refuses indexed columns, so drop those indexes first (PostgreSQL does this implicitly).
   const coveringIndexes = before.indexes.filter((index) => index.columns.includes(name))
   return [
@@ -206,27 +205,40 @@ function dropColumnSql(
 }
 
 /**
+ * The name prefix of the temporary table a SQLite rebuild creates. The migrator looks for it to
+ * know a migration rebuilds a table ({@link rebuildsSqliteTable}).
+ */
+export const SQLITE_REBUILD_PREFIX = '__strutvane_rebuild_'
+
+/**
+ * `true` when these SQLite statements rebuild a table. The migrator then runs them the way
+ * SQLite documents for table rebuilds (https://sqlite.org/lang_altertable.html, "Making Other
+ * Kinds Of Table Schema Changes"): `PRAGMA foreign_keys = OFF` outside the transaction, the
+ * statements and a `PRAGMA foreign_key_check` inside it, then foreign keys back on.
+ *
+ * @example
+ * rebuildsSqliteTable(upSql(step, 'sqlite')) // true when a foreign key column is dropped
+ */
+export function rebuildsSqliteTable(statements: readonly string[]): boolean {
+  return statements.some((statement) =>
+    statement.startsWith(`CREATE TABLE "${SQLITE_REBUILD_PREFIX}`),
+  )
+}
+
+/**
  * SQLite's documented way to make changes ALTER TABLE can't: build the new table under a
  * temporary name, copy the rows, drop the old table, rename the new one, recreate the indexes.
  *
- * Fail closed: if another table points *at* this one, dropping it would run that table's
- * `ON DELETE` rules against the copied-away rows, so we refuse instead of risking data.
+ * Tables that point *at* this one (and its own self references) keep their rows: the migrator
+ * runs a rebuild with foreign keys off, so `DROP TABLE` runs no `ON DELETE` rule, and checks every
+ * reference with `PRAGMA foreign_key_check` before it commits (fail closed: any broken reference
+ * rolls the whole migration back). The rows keep their ids, so every reference still matches.
+ * Refusing these rebuilds instead (as before acceptance F-05, 2026-12-01) made a Laravel-standard
+ * `dropConstrainedForeignId` in `down()` break `migrate` on SQLite for good.
  */
-function rebuildSqliteTable(state: SchemaState, before: TableState, after: TableState): string[] {
-  const child = state.tables.find(
-    (table) =>
-      table.name !== before.name &&
-      table.columns.some((column) => column.references?.table === before.name),
-  )
-  if (child !== undefined) {
-    throw new SchemaError(
-      'invalid_foreign_key',
-      `Dropping this column on SQLite means rebuilding "${before.name}", but "${child.name}" points at it and could lose rows.`,
-      'Drop the foreign key column in a migration that runs while nothing references the table, or use PostgreSQL for this change.',
-    )
-  }
+function rebuildSqliteTable(before: TableState, after: TableState): string[] {
   const q = (name: string): string => quoteIdentifier(name, 'sqlite')
-  const temporary = `__strutvane_rebuild_${after.name}`
+  const temporary = `${SQLITE_REBUILD_PREFIX}${after.name}`
   const kept = after.columns
     .filter((column) => findColumn(before, column.name) !== undefined)
     .map((column) => q(column.name))
@@ -297,9 +309,7 @@ export function columnSql(column: ColumnDef, dialect: Dialect): string {
   // that PostgreSQL and MySQL refuse. The scale is left to the API and ORM casts (PostgreSQL and
   // MySQL round extra decimals instead of refusing them).
   if (column.kind === 'decimal' && dialect === 'sqlite')
-    parts.push(
-      `CHECK (abs(${name}) < 1${'0'.repeat((column.precision ?? 8) - (column.scale ?? 2))})`,
-    )
+    parts.push(`CHECK (abs(${name}) < 1${'0'.repeat(decimalIntegerDigits(column))})`)
   if (column.kind === 'enum' && !isMysqlFamily(dialect)) {
     const values = (column.values ?? []).map((value) => sqlLiteral(value, dialect)).join(', ')
     parts.push(`CHECK (${name} IN (${values}))`)

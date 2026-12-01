@@ -8,7 +8,7 @@
  * are the API's own policy decisions per actor, with nothing leaked to an actor who may do
  * nothing.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -420,5 +420,47 @@ describe('readAppMetadata and apiVersionOf', () => {
     expect(apiVersionOf('/api')).toBe('')
     expect(apiVersionOf('/api/v1')).toBe('v1')
     expect(apiVersionOf('/api/v12/')).toBe('v12')
+  })
+})
+
+describe('buildAppManifest: column defaults reach the forms (F-08)', () => {
+  /** The acceptance app's own `.strutvane/resources.json` (2026-12-01), as `migrate` wrote it. */
+  const ACCEPTANCE = JSON.parse(
+    readFileSync(join(import.meta.dirname, 'fixtures', 'acceptance', 'resources.json'), 'utf8'),
+  ) as AppMetadata
+
+  it('puts each literal default into the field schema, and nothing where there is none', async () => {
+    const tables = [
+      ['customers', 'Customer'],
+      ['products', 'Product'],
+      ['orders', 'Order'],
+      ['order_items', 'OrderItem'],
+    ] as const
+    const manifest = await build(
+      tables.map(([table, model]) =>
+        resource(table.replace(/_/g, '-'), { ...CUSTOMERS, table, model }, allowAll),
+      ),
+      ACCEPTANCE,
+    )
+    assertUiAccepts(manifest)
+    const field = (table: string, name: string) =>
+      manifest.resources
+        .find((candidate) => candidate.path === table)
+        ?.fields.find((candidate) => candidate.name === name)
+    expect(field('customers', 'is_active')?.schema).toEqual({ type: 'boolean', default: true })
+    expect(field('customers', 'tier')?.schema).toMatchObject({ type: 'string', default: 'bronze' })
+    expect(field('customers', 'loyalty_points')?.schema).toEqual({ type: 'integer', default: 0 })
+    expect(field('products', 'active')?.schema).toEqual({ type: 'boolean', default: true })
+    expect(field('products', 'stock')?.schema).toEqual({ type: 'integer', default: 0 })
+    expect(field('orders', 'status')?.schema).toMatchObject({ default: 'draft' })
+    // A decimal has no other hint: the default alone.
+    expect(field('orders', 'total')?.schema).toEqual({ default: 0 })
+    expect(field('order-items', 'quantity')?.schema).toEqual({ type: 'integer', default: 1 })
+    // No default, no `default` key (and a nullable column's null default adds nothing).
+    expect(field('customers', 'name')?.schema).not.toHaveProperty('default')
+    for (const resource of manifest.resources)
+      for (const described of resource.fields)
+        if (described.schema !== undefined && 'default' in described.schema)
+          expect(described.schema['default'], `${resource.path}.${described.name}`).not.toBeNull()
   })
 })

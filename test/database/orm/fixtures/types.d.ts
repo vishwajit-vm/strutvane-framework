@@ -194,6 +194,7 @@ export interface Order {
   customer_id: number
   number: string
   total: string
+  quantity: number
   created_at: Date | null
   updated_at: Date | null
 }
@@ -203,6 +204,7 @@ export interface NewOrder {
   customer_id: number
   number: string
   total?: string | number
+  quantity?: number
 }
 
 /** A row of the `notes` table (the resource access suite). */

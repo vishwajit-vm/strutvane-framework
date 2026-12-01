@@ -17,7 +17,11 @@ import {
   toProblem,
   ValidationError,
 } from '../core/index.ts'
-import { ReferenceViolationError, UniqueViolationError } from '../database/orm/constraint-errors.ts'
+import {
+  ReferenceViolationError,
+  UniqueViolationError,
+  ValueViolationError,
+} from '../database/orm/constraint-errors.ts'
 import {
   CastError,
   MassAssignmentError,
@@ -107,6 +111,7 @@ export function normalizeError(raw: unknown, where: 'query' | 'body' = 'query'):
  * | `UniqueViolationError`, columns unknown | 409 `conflict` |
  * | `ReferenceViolationError` `missing` | 422, issue `not_found` on the foreign key (409 `conflict` when unnamed) |
  * | `ReferenceViolationError` `in_use` | 409 `record_in_use` |
+ * | `ValueViolationError` (CHECK, out of range, too long) | 422, issue `invalid` on the named columns (on the body when unnamed) |
  * | `ModelNotFoundError` | 404 `not_found` (never 403: it doesn't confirm the row exists) |
  * | `MassAssignmentError` | 422, issue `unknown_field` |
  * | `CastError` | 422, issue `invalid` on the column |
@@ -157,6 +162,13 @@ function ormProblem(error: unknown): StrutvaneError | undefined {
           options,
         )
   }
+  if (error instanceof ValueViolationError)
+    return new ValidationError(
+      error.columns.length === 0
+        ? [{ path: [], code: 'invalid' }]
+        : error.columns.map((column) => ({ path: [column], code: 'invalid' })),
+      options,
+    )
   if (error instanceof ModelNotFoundError) return new NotFoundError(undefined, options)
   if (error instanceof MassAssignmentError)
     return new ValidationError([{ path: [error.field], code: 'unknown_field' }], options)

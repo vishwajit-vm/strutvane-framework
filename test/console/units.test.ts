@@ -220,10 +220,12 @@ describe('version', () => {
 })
 
 describe('release channel', () => {
-  test('stable → latest, prerelease id → its channel (as the release script tags it)', () => {
+  test('stable and next → latest, other prerelease ids → their channel (as the release script tags them)', () => {
     expect(releaseChannel('1.2.3')).toBe('latest')
     expect(releaseChannel('1.2.3+build.1')).toBe('latest')
-    expect(releaseChannel('0.1.0-next.0')).toBe('next')
+    // Decision #131: the release script publishes `next` pre-releases to `latest`.
+    expect(releaseChannel('0.1.0-next.0')).toBe('latest')
+    expect(releaseChannel('0.2.0-next.4')).toBe('latest')
     expect(releaseChannel('0.2.0-canary.20261114')).toBe('canary')
     expect(releaseChannel('1.0.0-rc-1.2')).toBe('rc-1')
     expect(releaseChannel(CLI_VERSION)).toMatch(/^[a-z][a-z0-9-]*$/)
@@ -247,7 +249,8 @@ describe('release channel', () => {
   })
 
   test('channelSpec names the channel except on latest', () => {
-    expect(channelSpec('@strutvane/cli', '0.1.0-next.0')).toBe('@strutvane/cli@next')
+    expect(channelSpec('@strutvane/cli', '0.1.0-next.0')).toBe('@strutvane/cli')
+    expect(channelSpec('@strutvane/cli', '0.3.0-canary.2')).toBe('@strutvane/cli@canary')
     expect(channelSpec('@strutvane/cli', '1.0.0')).toBe('@strutvane/cli')
   })
 })

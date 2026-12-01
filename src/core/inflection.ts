@@ -78,7 +78,10 @@ function singularizeOne(word: string): string {
   const irregular = IRREGULAR_SINGULARS.get(word)
   if (irregular !== undefined) return irregular
   if (word.endsWith('ies')) return `${word.slice(0, -3)}y`
-  if (/(s|x|z|ch|sh)es$/.test(word)) return word.slice(0, -2)
+  // "boxes", "matches", "classes", "statuses", "buses": the "es" was added. A plain "-ses" was
+  // not: "warehouses" → "warehouse", "databases" → "database", "houses" → "house" (acceptance
+  // F-12: it gave "Warehous"). A vowel before "-uses" means a word ending in "-use".
+  if (/(x|z|ch|sh|ss|[^aeiou]us)es$/.test(word)) return word.slice(0, -2)
   // "status" and "bus" are already singular; only strip a plain trailing "s".
   if (word.endsWith('s') && !word.endsWith('ss') && !word.endsWith('us')) return word.slice(0, -1)
   return word
