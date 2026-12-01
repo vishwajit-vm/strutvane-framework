@@ -116,7 +116,9 @@ export type ClassPolicyTemplate = 'default' | 'owner' | 'readonly'
  * A model's policy (`app/policies/post.policy.ts`, found by name), as a class with Laravel's
  * methods. Deny by default: a missing method refuses.
  *
- * - `default` / `readonly`: signed-in users may list and view; nothing else until you add it.
+ * - `default`: admins may do everything (as the admin-only fallback it replaces); other signed-in
+ *   users may list and view, nothing else until you add it.
+ * - `readonly`: signed-in users, admins included, may list and view; nobody writes through the API.
  * - `owner`: admins may do everything; everyone else sees and changes only rows whose integer
  *   `owner_id` is their own id.
  *
@@ -178,12 +180,31 @@ export default class ${model}Policy {
   }
 }
 `
-  return `import type { AuthUser } from '@strutvane/framework'
+  // `default` keeps what the admin-only fallback gave admins (acceptance F-09: admins lost create,
+  // update and delete the moment the file appeared); `readonly` is read-only for everyone.
+  const readonly = template === 'readonly'
+  const imports = readonly
+    ? "import type { AuthUser } from '@strutvane/framework'"
+    : "import { type AuthUser, hasAdminRole } from '@strutvane/framework'"
+  const who = readonly
+    ? ` * Read-only for everyone, admins included: signed-in users may list and view, and nobody may
+ * create, update or delete through the API (rows come from seeders or your own server code).`
+    : ` * Admins may do everything (as before this file existed); other signed-in users may list and
+ * view. Strutvane denies by default: a method that is missing (create, update, delete) refuses
+ * everyone else. Add them as your rules become clear.`
+  const before = readonly
+    ? ''
+    : `  before(user: AuthUser | null): boolean | undefined {
+    return hasAdminRole(user) ? true : undefined
+  }
+
+`
+  return `${imports}
 import type { ${model} } from '../models/${file}.ts'
 
 /**
- * Who may do what with \`${table}\`. Strutvane denies by default: a method that is missing (create,
- * update, delete) refuses. Add them as your rules become clear.
+ * Who may do what with \`${table}\`.
+${who}
  *
  * view() decides for one row and viewScope() says the same as list conditions the database runs
  * (true: every row, false: none, or [{ column, equals }]): the CRUD API lists only rows that pass
@@ -192,7 +213,7 @@ import type { ${model} } from '../models/${file}.ts'
  *   viewScope: [{ column: 'owner_id', equals: Number(user.id) }]
  */
 export default class ${model}Policy {
-  viewAny(user: AuthUser | null): boolean {
+${before}  viewAny(user: AuthUser | null): boolean {
     return user !== null
   }
 

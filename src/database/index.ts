@@ -39,7 +39,11 @@ export { sqliteDriver } from './db/sqlite-driver.ts'
 export { Builder, type FilterOperator } from './orm/builder.ts'
 export { type Cast, cast, json } from './orm/casts.ts'
 export { configureOrm, type OrmConfig, type UnsafeTenancyEvent } from './orm/config.ts'
-export { ReferenceViolationError, UniqueViolationError } from './orm/constraint-errors.ts'
+export {
+  ReferenceViolationError,
+  UniqueViolationError,
+  ValueViolationError,
+} from './orm/constraint-errors.ts'
 export {
   CastError,
   LazyLoadingError,

@@ -36,7 +36,7 @@ import type { Connection } from '../database/db/connection.ts'
 import type { Row } from '../database/db/driver.ts'
 import { type SqlFragment, sql } from '../database/sql/fragment.ts'
 import { findColumn, findTable, type SchemaState } from '../schema/columns.ts'
-import { downSql, upSql } from '../schema/ddl/ddl.ts'
+import { downSql, rebuildsSqliteTable, upSql } from '../schema/ddl/ddl.ts'
 import type { Dialect } from '../schema/ddl/dialect.ts'
 import { SchemaError } from '../schema/errors.ts'
 import type { ReplayedStep } from '../schema/operations.ts'
@@ -457,6 +457,45 @@ function dialectOf(connection: Connection): Dialect {
   return connection.grammar.dialect
 }
 
+/**
+ * Run one migration's statements (or its `down()`) in one transaction.
+ *
+ * A SQLite table rebuild (`rebuildsSqliteTable`) follows SQLite's documented procedure instead
+ * (https://sqlite.org/lang_altertable.html, "Making Other Kinds Of Table Schema Changes"):
+ * foreign keys are switched off *before* the transaction (the pragma does nothing inside one), so
+ * dropping the old table runs no `ON DELETE` rule against the tables that point at it; inside the
+ * transaction, `PRAGMA foreign_key_check` must find no broken reference before the commit, or the
+ * whole migration rolls back (fail closed); foreign keys are always switched back on. The
+ * connection is pinned for all of it, so no other statement runs with foreign keys off.
+ * (Acceptance F-05, 2026-12-01: these rebuilds used to be refused, which broke `migrate` on
+ * SQLite for good once a referenced table got a foreign key column.)
+ */
+async function ddlTransaction(
+  connection: Connection,
+  statements: readonly string[],
+  work: () => Promise<void>,
+): Promise<void> {
+  if (dialectOf(connection) !== 'sqlite' || !rebuildsSqliteTable(statements))
+    return connection.transaction(work)
+  await connection.session(async () => {
+    await exec(connection, 'PRAGMA foreign_keys = OFF')
+    try {
+      await connection.transaction(async () => {
+        await work()
+        const broken = await connection.run(sql`PRAGMA foreign_key_check`)
+        if (broken.rows.length > 0) {
+          const first = broken.rows[0] as Row
+          throw new Error(
+            `the table rebuild would leave ${broken.rows.length} broken foreign key reference(s), the first in "${String(first['table'])}" pointing at "${String(first['parent'])}"`,
+          )
+        }
+      })
+    } finally {
+      await exec(connection, 'PRAGMA foreign_keys = ON')
+    }
+  })
+}
+
 function nullableNumber(value: unknown): number | null {
   return value === null || value === undefined ? null : Number(value)
 }
@@ -693,7 +732,7 @@ async function applyOne(
     // Transactional DDL: the statements and the bookkeeping row commit together, or not at all.
     let index = 0
     try {
-      await connection.transaction(async () => {
+      await ddlTransaction(connection, statements, async () => {
         for (; index < statements.length; index++) {
           const statement = statements[index] as string
           onEvent?.({ type: 'statement', migration: step.name, index, sql: statement })
@@ -779,7 +818,7 @@ async function undo(
     if (!isMysqlFamily(dialect)) {
       let index = 0
       try {
-        await connection.transaction(async () => {
+        await ddlTransaction(connection, statements, async () => {
           for (; index < statements.length; index++) {
             const statement = statements[index] as string
             onEvent?.({ type: 'statement', migration: step.name, index, sql: statement })

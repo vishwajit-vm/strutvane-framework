@@ -1,5 +1,31 @@
 # @strutvane/framework
 
+## 0.2.0-next.5
+
+### Minor Changes
+
+- The CSRF check is stricter: every unsafe request that carries the session cookie needs the session's token (`X-XSRF-TOKEN`, `X-CSRF-TOKEN` or a form's `_token`), as the security model describes; same-origin request headers are no longer accepted in its place. `Sec-Fetch-Site: cross-site` / `same-site` and a `null` or malformed `Origin` are refused even with a token, unless the `Origin` is the app's own or listed in `csrf.origins`. `@strutvane/ui` and the generated client already send the token; server-rendered forms need `csrf_field()` / `<CsrfField />`.
+
+### Patch Changes
+
+- CLI fixes from the 2026-12-01 acceptance run:
+  
+  - `node strut add <package>` installs first-party packages by their bare name while the framework is a `next` pre-release: those releases are on npm's `latest` (decision #131) and the `next` dist-tags are gone. `canary`-style pre-releases still name their tag.
+  - `make:policy` (`default` template) keeps the admin `before()` bypass the admin-only fallback gave, so admins don't lose create, update and delete when the file appears; `--template readonly` is now read-only for everyone, admins included (it used to be the same file as `default`).
+  - The registry accepts class policies (`export default class CustomerPolicy { … }`), so `make:*` no longer warns `unexpected_default_export` and `node strut routes` no longer fails on them.
+  - Singular names: `warehouses` → `Warehouse` (was `Warehous`), `databases` → `Database`, `houses` → `House`.
+- Generated CRUD API fixes from the 2026-12-01 acceptance run of a new app:
+  
+  - `node strut migrate` links `routes/resources.gen.ts` into `routes/api.ts` even when a comment in `routes/api.ts` mentions the generated file (the skeleton's does): it now looks for a real `import … from './resources.gen.ts'` that is used, not for the text. When the generated file exists but `routes/api.ts` does not use it, every migrate prints the two lines to add instead of staying silent.
+  - The UI manifest (`/.well-known/strutvane.json`) lists resources that have no policy file for the admins the API serves them to (the generated controller's admin-only fallback); everyone else still sees nothing of them.
+  - Manifest fields carry the column's literal default as `schema.default` (`{ type: 'boolean', default: true }`), so create forms can start from it.
+- SQLite: a migration that adds or drops a foreign key column on a table other tables point at (`t.foreignId('warehouse_id').constrained()` with `dropConstrainedForeignId` in `down()`) no longer breaks `migrate` and `sync`. The table rebuild runs as SQLite documents it: foreign keys off outside the transaction, `PRAGMA foreign_key_check` before the commit (any broken reference rolls the migration back), foreign keys back on. Rows in the tables that point at it are kept, whatever their `ON DELETE` rule.
+- Values a column can't hold are a 422 on the field on every engine, never a 500:
+  
+  - The generated validation checks a decimal's digits before and after the point against its `precision` and `scale` (`too_big`), and a `t.integer()` value against the signed 32-bit range it has on PostgreSQL and MySQL (`too_big` / `too_small`). The ORM's casts refuse the same values (`CastError`), for writes that skip the API.
+  - New `ValueViolationError` (exported from `@strutvane/framework/database`): an engine's CHECK, out-of-range or too-long error on a write becomes a 422 `validation_failed` with an `invalid` issue on the columns the engine named.
+  - New `ResourceField.precision` / `scale` (optional).
+
 ## 0.2.0-next.4
 
 ### Patch Changes

@@ -15,7 +15,11 @@ import {
   type SchemaState,
   tenantColumnOf,
 } from '../../src/schema/columns.ts'
-import { compileOperations, createSchemaSql } from '../../src/schema/ddl/ddl.ts'
+import {
+  compileOperations,
+  createSchemaSql,
+  rebuildsSqliteTable,
+} from '../../src/schema/ddl/ddl.ts'
 import type { Dialect } from '../../src/schema/ddl/dialect.ts'
 import { SchemaError } from '../../src/schema/errors.ts'
 import { recordOperations, type SchemaBuilder } from '../../src/schema/migration.ts'
@@ -428,14 +432,16 @@ describe.each(engines)('on %s, a row can never point at another tenant', (_name,
     ).rejects.toThrow(/unique|duplicate/i)
   })
 
-  test('a rebuild is refused on SQLite while other tables point at the table', () => {
+  // Acceptance F-05: these rebuilds used to be refused; the migrator now runs them with foreign
+  // keys off and a foreign_key_check before commit (test/migrations/v2/referenced-rebuild.test.ts).
+  test('a rebuild of a table other tables point at compiles to a guarded rebuild on SQLite', () => {
     const add = (schema: SchemaBuilder): void =>
       schema.table(
         'labels',
         (t) => void t.foreignUuid('project_id').nullable().constrained('projects'),
       )
     const compiled = () => compileOperations(state, recordOperations(add, state), dialect)
-    if (dialect === 'sqlite') expect(compiled).toThrow(SchemaError)
+    if (dialect === 'sqlite') expect(rebuildsSqliteTable(compiled())).toBe(true)
     else expect(compiled()).toHaveLength(2)
   })
 

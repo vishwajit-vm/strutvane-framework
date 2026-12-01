@@ -65,6 +65,7 @@ export default migration({
       t.foreignId('customer_id').constrained()
       t.string('number', 30).unique()
       t.decimal('total', 12, 2).default(0)
+      t.integer('quantity').default(1)
       t.timestamps()
     })
   },
@@ -527,6 +528,75 @@ describe.each(ENGINES)('the generated CRUD API over ORM models on $name', (engin
         ;(await asA.getJson(`/api/tasks/${id}`)).assertJsonPath('data.title', 'A1')
         // No tenant: refused (fail closed), never an unscoped list.
         ;(await client.getJson('/api/tasks')).assertProblem(403, 'tenant_required')
+        await app.shutdown()
+      } finally {
+        await drop()
+      }
+    },
+  )
+})
+
+/**
+ * Acceptance F-06 / F-15 (2026-12-01): `1e13` into a `decimal(12, 2)` was a 500 (SQLite's CHECK),
+ * and 3,000,000,000 into a 32-bit `integer` was stored on SQLite (and an engine error elsewhere).
+ * Every value a column can't hold is now a 422 on the field, the same on every engine, both
+ * through the generated validation and through `Model.create()` (the ORM's casts).
+ */
+describe.each(ENGINES)('values a column cannot hold on $name (F-06, F-15)', (engine) => {
+  test.skipIf(engine.skipped !== undefined)(
+    engine.skipped === undefined ? 'are 422 problems on the field' : `skipped: ${engine.skipped}`,
+    async () => {
+      const root = appFolder(false)
+      const { env, drop } = await engine.database()
+      try {
+        await migrate(root, env)
+        const app = application(root, env)
+        await app.boot()
+        const admin = testClient(app).withoutCsrf().actingAs(ADMIN)
+        const created = await admin.postJson('/api/customers', { name: 'C', email: 'c@x.test' })
+        created.assertStatus(201)
+        const customer = (created.json as { data: { id: number } }).data.id
+        let n = 0
+        const order = (extra: Record<string, unknown>) =>
+          admin.postJson('/api/orders', { customer_id: customer, number: `N-${++n}`, ...extra })
+        const refused = async (extra: Record<string, unknown>, field: string, code: string) => {
+          const response = await order(extra)
+          response.assertProblem(422, 'validation_failed')
+          const issues = (response.json as { issues: { path: string[]; code: string }[] }).issues
+          expect(issues, JSON.stringify(extra)).toEqual([
+            expect.objectContaining({ path: [field], code }),
+          ])
+          assertNoSqlLeak(response.text)
+        }
+
+        // decimal(12, 2): 10 digits before the point, 2 after.
+        await refused({ total: 1e13 }, 'total', 'too_big')
+        await refused({ total: '10000000000' }, 'total', 'too_big')
+        await refused({ total: '-10000000000.00' }, 'total', 'too_big')
+        await refused({ total: 1e21 }, 'total', 'too_big')
+        await refused({ total: '1.234' }, 'total', 'too_big')
+        await refused({ total: 1e-7 }, 'total', 'too_big')
+        ;(await order({ total: '9999999999.99' })).assertStatus(201)
+        ;(await order({ total: -9999999999.99 })).assertStatus(201)
+        ;(await order({ total: '0001.50' })).assertStatus(201)
+        // integer: a signed 32-bit column on every engine.
+        await refused({ quantity: 3_000_000_000 }, 'quantity', 'too_big')
+        await refused({ quantity: 2_147_483_648 }, 'quantity', 'too_big')
+        await refused({ quantity: -2_147_483_649 }, 'quantity', 'too_small')
+        ;(await order({ quantity: 2_147_483_647 })).assertStatus(201)
+        ;(await order({ quantity: -2_147_483_648 })).assertStatus(201)
+
+        // Past the API, the ORM refuses the same values (CastError → 422 `invalid`), and an engine
+        // CHECK failure that slips past every check is a 422, never a 500.
+        const raw = await admin.postJson('/api/raw-customers', {
+          name: 'R',
+          email: 'r@x.test',
+          credit_limit: '12345678901',
+        })
+        raw
+          .assertProblem(422, 'validation_failed')
+          .assertJsonPath('issues.0.path', ['credit_limit'])
+        assertNoSqlLeak(raw.text)
         await app.shutdown()
       } finally {
         await drop()

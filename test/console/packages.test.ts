@@ -63,14 +63,16 @@ function installingSpawner(root: string) {
 
 describe('add', () => {
   test('first-party packages come from the CLI release channel; others by bare name', async () => {
-    expect(installSpec('@strutvane/auth', '0.1.0-next.0')).toBe('@strutvane/auth@next')
+    // Decision #131: `next` pre-releases are on `latest`, and npm has no `next` tags any more.
+    expect(installSpec('@strutvane/auth', '0.2.0-next.4')).toBe('@strutvane/auth')
     expect(installSpec('@strutvane/auth', '0.2.0-canary.3')).toBe('@strutvane/auth@canary')
     expect(installSpec('@strutvane/auth', '1.0.0')).toBe('@strutvane/auth')
     expect(installSpec('@strutvane/auth', '1.0.0-0')).toBe('@strutvane/auth')
     expect(installSpec('strutvane-plugin-x', '0.1.0-next.0')).toBe('strutvane-plugin-x')
     expect(installSpec('@acme/strutvane-plugin-x', '0.1.0-next.0')).toBe('@acme/strutvane-plugin-x')
     for (const [version, spec] of [
-      ['0.1.0-next.0', '@strutvane/demo@next'],
+      ['0.2.0-next.4', '@strutvane/demo'],
+      ['0.3.0-canary.1', '@strutvane/demo@canary'],
       ['1.0.0', '@strutvane/demo'],
     ] as const) {
       const root = makeProject({ 'pnpm-lock.yaml': '', '.env.example': '' })

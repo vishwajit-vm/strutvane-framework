@@ -231,6 +231,43 @@ export const COLUMN_LIMITS: { readonly length: number; readonly precision: numbe
   precision: 65,
 }
 
+/**
+ * What a `t.integer()` column holds: a signed 32-bit integer (`INT` on MySQL/MariaDB, `INTEGER`
+ * on PostgreSQL). SQLite would store more, so the API and the ORM check the range themselves and
+ * every engine accepts and refuses the same values (acceptance F-15, 2026-12-01).
+ *
+ * @example
+ * INTEGER_RANGE.max // 2147483647
+ */
+export const INTEGER_RANGE: { readonly min: number; readonly max: number } = {
+  min: -2_147_483_648,
+  max: 2_147_483_647,
+}
+
+/**
+ * `t.decimal(name)`'s defaults when a column (or older metadata) names no precision or scale.
+ *
+ * @example
+ * DECIMAL_DEFAULTS.scale // 2
+ */
+export const DECIMAL_DEFAULTS: { readonly precision: number; readonly scale: number } = {
+  precision: 8,
+  scale: 2,
+}
+
+/**
+ * How many digits a decimal column holds before the decimal point (`decimal(12, 2)` → 10).
+ *
+ * @example
+ * decimalIntegerDigits({ precision: 12, scale: 2 }) // 10
+ */
+export function decimalIntegerDigits(column: {
+  readonly precision?: number | undefined
+  readonly scale?: number | undefined
+}): number {
+  return (column.precision ?? DECIMAL_DEFAULTS.precision) - (column.scale ?? DECIMAL_DEFAULTS.scale)
+}
+
 export const EMPTY_SCHEMA: SchemaState = Object.freeze({ tables: Object.freeze([]) })
 
 /**

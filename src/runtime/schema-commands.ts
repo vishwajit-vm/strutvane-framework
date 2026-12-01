@@ -345,6 +345,10 @@ async function announceResources(
     ctx.out.warn(
       `routes/api.ts was left as it is (it has no single \`export default defineRoutes([\`). Add the generated CRUD routes yourself:\n  ${generation.manualLink.join('\n  ')}`,
     )
+  if (generation.unlinked !== undefined)
+    ctx.out.warn(
+      `routes/api.ts does not use ${RESOURCE_ROUTES_FILE}, so the generated CRUD API (${generation.resources.length} resource(s)) is not served. Add:\n  ${generation.unlinked.join('\n  ')}`,
+    )
   const prefix = apiPrefixOf(root)
   for (const resource of generation.added) ctx.out.success(registeredLine(resource, prefix))
 }

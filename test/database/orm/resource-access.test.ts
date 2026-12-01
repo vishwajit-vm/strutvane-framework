@@ -602,7 +602,9 @@ describe('the generated class policies keep their promises, on SQLite', () => {
     ({ id: String(id), type: 'user', roles: ['member'], attrs: {} }) as AuthUser
 
   /** Boot an app whose notes policy is exactly what `make:policy` writes (discovered from disk). */
-  async function withGeneratedPolicy(template: 'default' | 'owner'): Promise<Application> {
+  async function withGeneratedPolicy(
+    template: 'default' | 'owner' | 'readonly',
+  ): Promise<Application> {
     const root = appFolder()
     // The stub imports the published package; point it at this checkout's source instead.
     write(
@@ -647,7 +649,9 @@ describe('the generated class policies keep their promises, on SQLite', () => {
     expect(((await admin.getJson('/api/notes')).json as { data: unknown[] }).data).toHaveLength(4)
   })
 
-  test('default: signed-in users list every row and can change none', async () => {
+  const adminUser = { id: '9', type: 'user', roles: ['admin'], attrs: {} } as AuthUser
+
+  test('default: signed-in users list every row and can change none; admins keep every right (F-09)', async () => {
     const app = await withGeneratedPolicy('default')
     const two = testClient(app).withoutCsrf().actingAs(member(2))
     expect(((await two.getJson('/api/notes')).json as { data: unknown[] }).data).toHaveLength(4)
@@ -655,6 +659,28 @@ describe('the generated class policies keep their promises, on SQLite', () => {
       403,
       'forbidden',
     )
+    // Acceptance F-09: admins got 403 here once the file replaced the admin-only fallback.
+    const admin = testClient(app).withoutCsrf().actingAs(adminUser)
+    const created = await admin.postJson('/api/notes', { owner_id: 2, team: 'a', title: 'y' })
+    created.assertStatus(201)
+    const id = (created.json as { data: { id: number } }).data.id
+    ;(await admin.patchJson(`/api/notes/${id}`, { title: 'z' })).assertStatus(200)
+    ;(await admin.deleteJson(`/api/notes/${id}`)).assertStatus(204)
+  })
+
+  test('readonly: differs from default, and nobody writes, admins included (F-09)', async () => {
+    expect(policyStub('notes', 'readonly')).not.toBe(policyStub('notes', 'default'))
+    const app = await withGeneratedPolicy('readonly')
+    for (const user of [member(2), adminUser]) {
+      const client = testClient(app).withoutCsrf().actingAs(user)
+      expect(((await client.getJson('/api/notes')).json as { data: unknown[] }).data).toHaveLength(
+        4,
+      )
+      ;(await client.postJson('/api/notes', { owner_id: 2, team: 'a', title: 'x' })).assertProblem(
+        403,
+        'forbidden',
+      )
+    }
   })
 })
 

@@ -11,6 +11,7 @@
  *    cannot know: the TypeScript type of a JSON column, or a custom transformation (Laravel's
  *    `Attribute::make(get:, set:)` accessors/mutators).
  */
+import { DECIMAL_DEFAULTS, decimalIntegerDigits, INTEGER_RANGE } from '../../schema/columns.ts'
 import type { ColumnDef } from '../schema/snapshot.ts'
 import { type Dialect, isMysqlFamily } from '../sql/grammar.ts'
 import { CastError } from './errors.ts'
@@ -162,16 +163,28 @@ export function toDatabase(
       // A number is checked as JavaScript prints it (its shortest exact form), never via toFixed:
       // toFixed *rounds*, so 10.555 became 10.55 and 0.1 + 0.2 became 0.30 without an error.
       const text = typeof value === 'number' ? String(value) : value
-      return canonicalDecimal(
+      const scale = column.scale ?? DECIMAL_DEFAULTS.scale
+      const stored = canonicalDecimal(
         text,
-        column.scale ?? 2,
+        scale,
         () =>
           new CastError(
             table,
             column.name,
-            `"${text}" is not a decimal with at most ${column.scale ?? 2} decimal places`,
+            `"${text}" is not a decimal with at most ${scale} decimal places`,
           ),
       )
+      // Past the column's precision the engines disagree (SQLite's CHECK fails, PostgreSQL and
+      // MySQL raise their own errors), and the API answered 500: refuse it here, the same way on
+      // every engine (acceptance F-06, 2026-12-01).
+      const digits = decimalIntegerDigits(column)
+      if (integerDigitsOf(stored) > digits)
+        throw new CastError(
+          table,
+          column.name,
+          `${text} has more than ${digits} digit(s) before the decimal point`,
+        )
+      return stored
     }
     case 'enum':
       if (typeof value !== 'string' || !(column.values ?? []).includes(value)) {
@@ -188,8 +201,18 @@ export function toDatabase(
       return stringToDatabase(table, column, value)
     case 'uuid':
       return uuidToDatabase(table, column, value)
+    case 'integer': {
+      // A 32-bit column on PostgreSQL and MySQL; SQLite would keep more (acceptance F-15).
+      const integer = integerToDatabase(table, column, value)
+      if (integer < INTEGER_RANGE.min || integer > INTEGER_RANGE.max)
+        throw new CastError(
+          table,
+          column.name,
+          `${String(integer)} is outside the integer range ${INTEGER_RANGE.min} to ${INTEGER_RANGE.max} (use t.bigInteger() for larger numbers)`,
+        )
+      return integer
+    }
     case 'id':
-    case 'integer':
     case 'bigInteger':
     case 'foreignId':
       return integerToDatabase(table, column, value)
@@ -315,6 +338,11 @@ function inYearRange(date: Date): boolean {
 }
 
 const DECIMAL = /^(-?)(\d+)(?:\.(\d+))?$/
+
+/** Digits before the decimal point of canonical decimal text, leading zeros left out (`0.50` → 0). */
+function integerDigitsOf(text: string): number {
+  return (DECIMAL.exec(text)?.[2] ?? '').replace(/^0+/, '').length
+}
 
 /**
  * Canonical decimal text with exactly `scale` decimals (`10.5` → `"10.50"`). Values with more

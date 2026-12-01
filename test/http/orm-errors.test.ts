@@ -7,7 +7,13 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, test } from 'vitest'
-import { ReferenceViolationError, UniqueViolationError } from '../../src/database/index.ts'
+import {
+  ReferenceViolationError,
+  registerSchema,
+  UniqueViolationError,
+  ValueViolationError,
+} from '../../src/database/index.ts'
+import { translateConstraintError } from '../../src/database/orm/constraint-errors.ts'
 import {
   CastError,
   LazyLoadingError,
@@ -57,6 +63,20 @@ const CASES: readonly {
     error: () => new ReferenceViolationError('customers', 'in_use', [], { cause: driver }),
     status: 409,
     code: 'record_in_use',
+  },
+  {
+    name: 'value-named',
+    error: () => new ValueViolationError('orders', ['total'], { cause: driver }),
+    status: 422,
+    code: 'validation_failed',
+    issue: { path: ['total'], code: 'invalid' },
+  },
+  {
+    name: 'value-unnamed',
+    error: () => new ValueViolationError('orders', [], { cause: driver }),
+    status: 422,
+    code: 'validation_failed',
+    issue: { path: [], code: 'invalid' },
   },
   {
     name: 'not-found',
@@ -172,5 +192,76 @@ describe('ORM errors as problems', () => {
     ;(await testClient(app()).getJson('/api/lazy')).assertProblem(500, 'internal_error')
     for (const code of ['no_connection', 'unknown_relation', 'raw_sql_not_template', 'not_a_model'])
       expect(normalizeError(new OrmUsageError(code, 'x'))).toBeInstanceOf(OrmUsageError)
+  })
+})
+
+describe('engine value errors become ValueViolationError (F-06), naming only real columns', () => {
+  const withCode = (message: string, extra: Record<string, unknown>): Error =>
+    Object.assign(new Error(message), extra)
+  test.each([
+    ['SQLite CHECK', new Error('CHECK constraint failed: abs("total") < 10000000000'), ['total']],
+    // A value in the CHECK text that happens to be a column name is not a column.
+    [
+      'SQLite enum CHECK',
+      new Error(`CHECK constraint failed: "status" IN ('open', 'total')`),
+      ['status'],
+    ],
+    [
+      'PostgreSQL CHECK',
+      withCode('violates check constraint', { code: '23514', constraint: 'orders_total_check' }),
+      ['total'],
+    ],
+    ['PostgreSQL numeric overflow', withCode('numeric field overflow', { code: '22003' }), []],
+    ['PostgreSQL too long', withCode('value too long', { code: '22001' }), []],
+    [
+      'MySQL out of range',
+      withCode("Out of range value for column 'quantity' at row 1", { errno: 1264 }),
+      ['quantity'],
+    ],
+    [
+      'MySQL too long',
+      withCode("Data too long for column 'number' at row 1", { errno: 1406 }),
+      ['number'],
+    ],
+    ['MySQL CHECK', withCode("Check constraint 'orders_chk_1' is violated.", { errno: 3819 }), []],
+    [
+      'MariaDB CHECK',
+      withCode('CONSTRAINT `orders.status` failed for `shop`.`orders`', { errno: 4025 }),
+      [],
+    ],
+    [
+      'a column the table does not have',
+      new Error('CHECK constraint failed: "secret_column" > 0'),
+      [],
+    ],
+  ])('%s', (_name, error, columns) => {
+    registerSchema({
+      version: 1,
+      tables: {
+        orders: {
+          name: 'orders',
+          columns: [
+            { name: 'id', kind: 'id', nullable: false },
+            { name: 'number', kind: 'string', nullable: false, length: 30 },
+            { name: 'status', kind: 'enum', nullable: false, values: ['open', 'total'] },
+            { name: 'total', kind: 'decimal', nullable: false, precision: 12, scale: 2 },
+            { name: 'quantity', kind: 'integer', nullable: false },
+          ],
+          indexes: [],
+        },
+      },
+    } as never)
+    try {
+      const translated = translateConstraintError(error, 'orders', 'write')
+      expect(translated).toBeInstanceOf(ValueViolationError)
+      expect((translated as ValueViolationError).columns).toEqual(columns)
+      expect((translated as ValueViolationError).code).toBe('value_violation')
+    } finally {
+      registerSchema({ version: 1, tables: {} })
+    }
+  })
+
+  test('other driver errors are left alone', () => {
+    expect(translateConstraintError(new Error('disk I/O error'), 'orders', 'write')).toBeUndefined()
   })
 })
