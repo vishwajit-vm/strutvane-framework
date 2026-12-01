@@ -59,6 +59,7 @@ import type {
   ResourceModel,
   ResourceReadAccess,
   ResourceRecord,
+  ResourceReference,
 } from './resource-model.ts'
 
 /**
@@ -634,7 +635,8 @@ export abstract class ResourceController<
  *   `index` can't be limited to the rows `view` allows (a list would show rows `view` refuses).
  * - `unresolved_reference`: a writable foreign key whose target model can't be found (no
  *   `belongsTo` named like the column), so the "caller may view the row it points at" check
- *   could never pass.
+ *   could never pass. When the relation exists but can't be used (the related model's options
+ *   are invalid, it points at another table), the error carries that reason instead.
  *
  * @example
  * checkResourceAccess('PostController', Post, Post.metadata(), new PostPolicy())
@@ -658,8 +660,22 @@ export function checkResourceAccess(
       field.kind !== 'id' &&
       (fillable === undefined ? field.fillable : fillable.includes(field.name))
     if (field.references === undefined || !writable) continue
-    if (model.reference?.(field.name) === undefined) {
-      const relation = camelCase(field.name.replace(/_id$/, ''))
+    const relation = camelCase(field.name.replace(/_id$/, ''))
+    let reference: ResourceReference | undefined
+    try {
+      reference = model.reference?.(field.name)
+    } catch (error) {
+      // The relation exists but can't be used (the related model's options are invalid, it
+      // points at another table…): say that, with the ORM's own message, not "no relation".
+      const reason = error instanceof Error ? error.message : String(error)
+      throw new BootError(
+        'unresolved_reference',
+        `${controllerName} lets clients write ${model.name}.${field.name}, a foreign key to "${field.references}", but ${model.name}.${relation}() can't be used: ${reason}`,
+        `Fix the problem above (in ${model.name} or in the model its ${relation}() relation returns). Every id a client writes is checked against that model's view() policy, so the resource is not served until the relation works.`,
+        { cause: error },
+      )
+    }
+    if (reference === undefined) {
       throw new BootError(
         'unresolved_reference',
         `${controllerName} lets clients write ${model.name}.${field.name}, a foreign key to "${field.references}", but ${model.name} has no relation that says which model that is.`,

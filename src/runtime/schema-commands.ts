@@ -3,7 +3,7 @@
  *
  * | Command | Does |
  * |---|---|
- * | `migrate [--pretend] [--step] [--seed] [--force] [--isolated]` | apply pending migrations, regenerate `.strutvane/` and `routes/resources.gen.ts`, check drift; in development run new seeders once (`--seed`: all of them again) |
+ * | `migrate [--pretend] [--step] [--seed] [--force] [--isolated]` | apply pending migrations, fill new tables' untouched model stubs (`fillable`, `belongsTo`), regenerate `.strutvane/` and `routes/resources.gen.ts`, check drift; in development run new seeders once (`--seed`: all of them again) |
  * | `migrate:status` | ran (with batch), pending and drifted migrations |
  * | `migrate:rollback [--step=N] [--batch=N] [--pretend] [--force]` | undo the last batch (or N migrations) |
  * | `migrate:reset [--force]` | undo every migration |
@@ -73,6 +73,7 @@ import { schemaSnapshot } from '../schema/snapshot.ts'
 import { realRoot } from '../support/real-path.ts'
 import { firstAppEnv } from './app-env.ts'
 import { migrationLockTimeoutMs, migrationReplayTimeoutMs } from './migrations.ts'
+import { fillNewModels } from './model-generation.ts'
 import { importDefault, loadDotEnv } from './project.ts'
 import {
   apiPrefixOf,
@@ -311,6 +312,15 @@ function reporter(ctx: CommandContextLike): (event: MigrationEvent) => void {
   }
 }
 
+/**
+ * Give each new table's untouched model stub its `fillable` and `belongsTo` relations (issue #13),
+ * before `.strutvane/resources.json` is derived from the models. Never touches an edited model.
+ */
+function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void {
+  for (const file of fillNewModels(root, replay.state, readAppModels(root)))
+    ctx.out.info(`Filled ${file} from its migration (fillable and belongsTo relations)`)
+}
+
 /** After a schema change: regenerate `.strutvane/` and compare the database with the replay. */
 async function afterChange(
   ctx: CommandContextLike,
@@ -318,6 +328,7 @@ async function afterChange(
   connection: Connection,
   replay: Replay,
 ): Promise<void> {
+  fillModels(ctx, root, replay)
   for (const file of syncArtifacts(root, replay, (message) => ctx.out.warn(message)))
     ctx.out.info(`Updated ${file}`)
   await announceResources(ctx, root, replay)
@@ -690,11 +701,9 @@ export const schemaCommands: readonly ContributedCommand[] = Object.freeze([
     flags: { 'replay-timeout': replayTimeoutFlag },
     async run(ctx) {
       const { root } = project(ctx)
-      const written = syncArtifacts(
-        root,
-        await replayProject(root, replayTimeout(ctx)),
-        (message) => ctx.out.warn(message),
-      )
+      const replay = await replayProject(root, replayTimeout(ctx))
+      fillModels(ctx, root, replay)
+      const written = syncArtifacts(root, replay, (message) => ctx.out.warn(message))
       if (written.length === 0) ctx.out.success('.strutvane/ is up to date.')
       for (const file of written) ctx.out.success(`Updated ${file}`)
       return { data: { written } }
