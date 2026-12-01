@@ -10,6 +10,7 @@ import {
   columnType,
   compileOperations,
   createSchemaSql,
+  rebuildsSqliteTable,
 } from '../../src/schema/ddl/ddl.ts'
 import { type Dialect, SqlParams, sqlLiteral } from '../../src/schema/ddl/dialect.ts'
 import { SchemaError } from '../../src/schema/errors.ts'
@@ -176,7 +177,7 @@ describe('engine-specific ALTER handling', () => {
     ])
   })
 
-  test('SQLite refuses a rebuild that could cascade into child tables (fail closed)', () => {
+  test('SQLite rebuilds a table other tables point at (the migrator runs it with foreign keys off, F-05)', () => {
     const withChildren = state((schema) => {
       schema.create('comments', (t) => {
         t.id()
@@ -185,8 +186,14 @@ describe('engine-specific ALTER handling', () => {
     }, base)
     const drop = (schema: SchemaBuilder): void =>
       schema.table('posts', (t) => t.dropConstrainedForeignId('author_id'))
-    expect(() => compile(withChildren, drop, 'sqlite')).toThrow(SchemaError)
-    expect(() => compile(withChildren, drop, 'sqlite')).toThrow(/"comments" points at it/)
+    const sqlite = compile(withChildren, drop, 'sqlite')
+    expect(sqlite[0]).toMatch(/^CREATE TABLE "__strutvane_rebuild_posts"/)
+    expect(rebuildsSqliteTable(sqlite)).toBe(true)
+    expect(
+      rebuildsSqliteTable(
+        compile(base, (schema) => schema.table('posts', (t) => t.dropColumn('code')), 'sqlite'),
+      ),
+    ).toBe(false)
     // PostgreSQL drops the column in place, so there is nothing to refuse.
     expect(compile(withChildren, drop, 'postgres')).toEqual([
       'ALTER TABLE "posts" DROP COLUMN "author_id"',

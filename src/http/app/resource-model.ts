@@ -81,6 +81,10 @@ export interface ResourceField {
   /** Never serialised, never writable. */
   readonly hidden: boolean
   readonly maxLength?: number
+  /** A decimal's total digits (`decimal(12, 2)` → 12); `t.decimal`'s default 8 when absent. */
+  readonly precision?: number
+  /** A decimal's digits after the point (`decimal(12, 2)` → 2); default 2 when absent. */
+  readonly scale?: number
   /** The allowed values of an enum-like column. */
   readonly options?: readonly string[]
   /** The table a foreign key points at. */

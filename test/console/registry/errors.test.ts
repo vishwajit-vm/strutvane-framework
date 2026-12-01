@@ -44,6 +44,28 @@ describe('per-file errors (with file:line:column and a fix hint)', () => {
     expect([d.line, d.column]).toEqual([1, 16])
   })
 
+  test('class policies (the v2 form make:policy writes) are accepted, in every spelling (F-10)', () => {
+    const policies = {
+      'app/policies/user.policy.ts':
+        "import type { AuthUser } from '@strutvane/framework'\nexport default class UserPolicy {\n  before(user: AuthUser | null) { return user?.roles.includes('admin') ? true : undefined }\n}\n",
+      'app/policies/customer.policy.ts': 'export default class {\n  viewAny() { return true }\n}\n',
+      'app/policies/order.policy.ts':
+        'class OrderPolicy {\n  viewAny() { return true }\n}\nexport default OrderPolicy\n',
+      'app/policies/tag.policy.ts':
+        'export class TagPolicy {\n  viewAny() { return true }\n}\nexport default TagPolicy\n',
+    }
+    expect(diagnosticsFor(policies).map(formatDiagnostic)).toEqual([])
+    // Anything else in app/policies is still refused.
+    expect(only({ 'app/policies/odd.policy.ts': 'export default { viewAny: true }\n' }).code).toBe(
+      'unexpected_default_export',
+    )
+    expect(
+      only({
+        'app/policies/alias.policy.ts': 'const notAClass = {}\nexport default notAClass\n',
+      }).code,
+    ).toBe('unexpected_default_export')
+  })
+
   test('the wrong define* for the folder (defineResource in app/models)', () => {
     const d = only({
       'app/models/wrong.model.ts':

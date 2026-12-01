@@ -19,6 +19,7 @@ import { configureOrm, registerSchema } from '../../src/database/index.ts'
 import { Application } from '../../src/foundation/application.ts'
 import type { AuthUser } from '../../src/foundation/registry.ts'
 import { defineRoutes, type RouteEntry } from '../../src/routing/route.ts'
+import { importsGeneratedRoutes } from '../../src/runtime/resource-generation.ts'
 import { testClient } from '../../src/testing/app-client.ts'
 import { APP_KEY } from '../app/helpers.ts'
 
@@ -59,6 +60,20 @@ const model = (name: string, table: string, extra = ''): string =>
 export class ${name} extends Model('${table}', { fillable: ${FILLABLE[table] ?? '[]'} }) {${extra}}
 `
 const API_ROUTES = `// API routes, served under /api.
+import { defineRoutes, Route } from '@strutvane/framework'
+import { HealthController } from '../app/http/controllers/health.controller.ts'
+
+export default defineRoutes([Route.get('/health', HealthController).name('api.health')])
+`
+/**
+ * The skeleton's `template/routes/api.ts`, verbatim (strutvane-skeleton main, 2026-12-01). Copied
+ * because CI never sees a sibling checkout. Its comment names `routes/resources.gen.ts`, which
+ * made migrate believe the file was already linked (acceptance F-01).
+ */
+const SKELETON_API_ROUTES = `// API routes, served under /api/v1 (bootstrap/app.ts \`apiPrefix\`) with the api middleware group
+// (CSRF for cookie requests, the \`api\` rate limiter). A later /api/v2 is a second prefix.
+//
+// The CRUD routes for your models are added by \`node strut migrate\` (routes/resources.gen.ts).
 import { defineRoutes, Route } from '@strutvane/framework'
 import { HealthController } from '../app/http/controllers/health.controller.ts'
 
@@ -200,6 +215,36 @@ describe('migrate generates the CRUD API (FW-4)', () => {
     expect(read(root, 'routes/api.ts')).toBe(API_ROUTES)
   })
 
+  test("the skeleton's routes/api.ts gets linked although its comment names the generated file (F-01)", async () => {
+    const root = appFolder()
+    write(root, 'routes/api.ts', SKELETON_API_ROUTES)
+    const output = await migrate(root)
+    const api = read(root, 'routes/api.ts')
+    expect(importsGeneratedRoutes(api)).toBe(true)
+    expect(api).toContain(
+      "health.controller.ts'\nimport resources from './resources.gen.ts'\n\nexport default",
+    )
+    expect(api).toContain('defineRoutes([\n  // The CRUD API')
+    expect(api).toContain("...resources,\n  Route.get('/health'")
+    // The skeleton's own comment is kept as it was.
+    expect(api).toContain('// The CRUD routes for your models are added by `node strut migrate`')
+    expect(output.info).toContain('Updated routes/api.ts')
+    expect(output.warn.join('\n')).not.toContain('routes/api.ts')
+  })
+
+  test('an app whose generated file exists but is not linked is told so on every migrate (F-01)', async () => {
+    const root = appFolder()
+    write(root, 'routes/api.ts', SKELETON_API_ROUTES)
+    // As next.4 left it: resources.gen.ts written, api.ts untouched.
+    await migrate(root)
+    write(root, 'routes/api.ts', SKELETON_API_ROUTES)
+    const output = await migrate(root)
+    expect(read(root, 'routes/api.ts')).toBe(SKELETON_API_ROUTES)
+    expect(output.warn.join('\n')).toContain(
+      "routes/api.ts does not use routes/resources.gen.ts, so the generated CRUD API (1 resource(s)) is not served. Add:\n  import resources from './resources.gen.ts'",
+    )
+  })
+
   test('an api.ts of another shape is left alone, with the lines to add printed', async () => {
     const root = appFolder()
     const custom =
@@ -248,6 +293,23 @@ describe('migrate generates the CRUD API (FW-4)', () => {
     const id = String((list.json as { data: { id: number }[] }).data[0]?.id)
     ;(await admin.deleteJson(`/api/customers/${id}`)).assertStatus(204)
     ;(await admin.postJson(`/api/customers/${id}/restore`, {})).assertStatus(200)
+
+    // The manifest follows the same policy as the API (acceptance F-02): the admin the API
+    // serves gets the screens; a member and a guest, whom it refuses, see nothing of it.
+    const manifestOf = async (as: AuthUser | null) => {
+      const scoped = as === null ? client : client.actingAs(as)
+      const response = await scoped.getJson('/.well-known/strutvane.json')
+      response.assertStatus(200)
+      return (response.json as { resources: { path: string; capabilities: object }[] }).resources
+    }
+    expect(await manifestOf(ADMIN)).toMatchObject([
+      {
+        path: 'customers',
+        capabilities: { list: true, view: true, create: true, update: true, delete: true },
+      },
+    ])
+    expect(await manifestOf(MEMBER)).toEqual([])
+    expect(await manifestOf(null)).toEqual([])
 
     // A policy file wins over the admin-only default.
     write(

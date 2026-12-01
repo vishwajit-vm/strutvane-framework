@@ -672,7 +672,7 @@ export class Application implements CoreApplication<object> {
   /**
    * Add routes from a package's provider (call it in `register()`). They get their own prefix and
    * middleware group. Without a group they still get the `csrf` middleware (unsafe methods with
-   * the session cookie need a same-origin request or the token); a route that must take
+   * the session cookie need the session's token); a route that must take
    * cross-site posts (a webhook) opts out with `.withoutMiddleware('csrf')`.
    *
    * @example
@@ -1549,9 +1549,15 @@ export class Application implements CoreApplication<object> {
       if (path === undefined || path.includes('{') || path.includes('/')) continue
       const metadata = controller.resourceMetadata()
       if (isInternalResource(metadata)) continue
+      // The same order the controller uses to authorize (and boot to check): its own policy,
+      // else app/policies, else its fallback (ADMIN_ONLY for generated controllers). Leaving the
+      // fallback out hid every policy-less resource from admins whom the API serves
+      // (acceptance F-02, 2026-12-01). Deny by default still holds: without one of the three the
+      // resource is listed for nobody.
       const policy =
         (controller.explicitPolicy() as Policy<unknown> | undefined) ??
-        (await registry.discover(controller.resourceModel()))
+        (await registry.discover(controller.resourceModel())) ??
+        (controller.fallbackPolicy() as Policy<unknown> | undefined)
       resources.push({ path, actions, metadata, policy })
     }
     return resources

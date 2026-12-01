@@ -26,6 +26,22 @@ describe('inflection', () => {
     ['person', 'people'],
     ['news', 'news'],
     ['blog_post', 'blog_posts'],
+    // Acceptance F-12 (2026-12-01): "-ses" plurals of words ending in "se" lost the "e".
+    ['warehouse', 'warehouses'],
+    ['database', 'databases'],
+    ['house', 'houses'],
+    ['course', 'courses'],
+    ['purchase', 'purchases'],
+    ['license', 'licenses'],
+    ['response', 'responses'],
+    ['case', 'cases'],
+    ['address', 'addresses'],
+    ['class', 'classes'],
+    ['bus', 'buses'],
+    ['match', 'matches'],
+    ['wish', 'wishes'],
+    ['tax', 'taxes'],
+    ['product_warehouse', 'product_warehouses'],
   ])('%s ⇄ %s', (singular, plural) => {
     expect(pluralize(singular)).toBe(plural)
     expect(singularize(plural)).toBe(singular)

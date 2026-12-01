@@ -272,30 +272,50 @@ describe('CSRF: cross-site requests that ride on the session cookie are refused'
 })
 
 describe('CSRF: the app’s own pages and non-browser clients still work', () => {
-  it('same-origin requests pass on Sec-Fetch-Site or an exact Origin', async () => {
+  it("the app's own pages pass with the token; same-origin headers alone never do", async () => {
     const app = await boot({ publicUrl: 'https://app.example.com' })
     const cookie = `strutvane_session=${SESSION}`
-    expect(
-      (await send(app, 'POST', `${BASE}/ping`, { cookie, 'sec-fetch-site': 'same-origin' })).status,
-    ).toBe(204)
-    expect(
-      (await send(app, 'POST', `${BASE}/ping`, { cookie, origin: 'https://app.example.com' }))
-        .status,
-    ).toBe(204)
+    const xsrf = token()
+    for (const headers of [
+      { 'sec-fetch-site': 'same-origin' },
+      { origin: 'https://app.example.com' },
+      { origin: 'https://localhost' },
+      {},
+    ]) {
+      expect((await send(app, 'POST', `${BASE}/ping`, { cookie, ...headers })).status).toBe(419)
+      expect(
+        (await send(app, 'POST', `${BASE}/ping`, { cookie, ...headers, 'x-xsrf-token': xsrf }))
+          .status,
+      ).toBe(204)
+    }
     // The request's own (allowlisted) host counts as the app's origin, with the scheme the app
-    // is served over (https here, from APP_URL), e.g. a second host name of the same app.
+    // is served over (https here, from APP_URL); another scheme is just another origin, which a
+    // fetch-metadata "same-site" signal then refuses even with the token.
     expect(
-      (await send(app, 'POST', `${BASE}/ping`, { cookie, origin: 'https://localhost' })).status,
-    ).toBe(204)
-    expect(
-      (await send(app, 'POST', `${BASE}/ping`, { cookie, origin: 'http://localhost' })).status,
+      (
+        await send(app, 'POST', `${BASE}/ping`, {
+          cookie,
+          origin: 'http://localhost',
+          'sec-fetch-site': 'same-site',
+          'x-xsrf-token': xsrf,
+        })
+      ).status,
     ).toBe(419)
     await app.close()
-    // Local development over http without APP_URL: the page's own origin passes.
+    // Local development over http without APP_URL: the page's own origin with its token passes.
     const local = await boot()
     expect(
-      (await send(local, 'POST', `${BASE}/ping`, { cookie, origin: 'http://localhost' })).status,
+      (
+        await send(local, 'POST', `${BASE}/ping`, {
+          cookie,
+          origin: 'http://localhost',
+          'x-xsrf-token': xsrf,
+        })
+      ).status,
     ).toBe(204)
+    expect(
+      (await send(local, 'POST', `${BASE}/ping`, { cookie, origin: 'http://localhost' })).status,
+    ).toBe(419)
   })
 
   it('a valid token passes in X-XSRF-TOKEN, X-CSRF-TOKEN or a form _token field', async () => {
@@ -341,6 +361,8 @@ describe('CSRF: the app’s own pages and non-browser clients still work', () =>
     const ok = await send(app, 'POST', `${BASE}/ping`, {
       cookie: `strutvane_session=${SESSION}`,
       origin: 'https://admin.example.com',
+      'sec-fetch-site': 'same-site',
+      'x-xsrf-token': token(),
     })
     expect(ok.status).toBe(204)
     await app.close()
@@ -378,6 +400,7 @@ describe('CSRF: the XSRF-TOKEN cookie for front-end code', () => {
     const login = await send(app, 'POST', '/login', {
       cookie: `strutvane_session=${SESSION}`,
       'sec-fetch-site': 'same-origin',
+      'x-xsrf-token': token(),
     })
     const xsrf = login.headers.getSetCookie().find((c) => c.startsWith('XSRF-TOKEN='))
     expect(xsrf).toContain(`XSRF-TOKEN=${token('rotated')}`)

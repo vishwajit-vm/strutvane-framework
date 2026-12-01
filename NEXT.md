@@ -1,3 +1,75 @@
+# fix/acceptance-blockers: defects from the 2026-12-01 acceptance run (0.2.0-next.5)
+
+Branch `fix/acceptance-blockers` from `origin/main` 606e977 (= 0.2.0-next.4), worktree
+`C:\personal_projects\strutvane\packages\_work\fw-acc`. Report with repro steps:
+`packages/_work/_acceptance/ACCEPTANCE-2026-12-01.md` (app in `_acceptance/acc-app`).
+Version bumped to **0.2.0-next.5** (`npx changeset version`; changesets in `.changeset/pre/`).
+Not merged, no PR (the coordinator merges after verifying the gate 3×).
+
+## Done (each with a test that fails on next.4)
+- **F-01** `linkApiRoutes()` (`src/runtime/resource-generation.ts`) now detects a real, used
+  `import … from './resources.gen.ts'` in comment-free code (`src/support/source-text.ts`
+  `withoutComments`), not the text `resources.gen`; edits are placed by offsets in the
+  comment-free copy. An existing but unlinked generated file prints the two lines on every
+  migrate (`unlinked`). Tests: `test/runtime/resource-generation.test.ts` (skeleton's real
+  `routes/api.ts`, verbatim), `test/support/source-text.test.ts` (class + fuzz).
+- **F-02** `Application.#collectManifestResources` uses controller policy → app/policies →
+  `fallbackPolicy()` (ADMIN_ONLY), the controller's own order. Test: the generated-routes test
+  asserts admin sees the resource, member and guest see nothing.
+- **F-05** SQLite rebuilds of referenced tables are no longer refused (`src/schema/ddl/ddl.ts`);
+  the migrator runs any rebuild with `PRAGMA foreign_keys = OFF` outside the transaction,
+  `PRAGMA foreign_key_check` inside (fail closed), foreign keys back on, on a pinned session
+  (`ddlTransaction` in `src/migrations/runner.ts`). Test: `test/migrations/v2/referenced-rebuild.test.ts`
+  (the report's migrations, every engine; RESTRICT/CASCADE/SET NULL children + self reference;
+  broken reference rolls back).
+- **F-06 / F-15** generated validation bounds decimals (precision/scale, `too_big`) and
+  `t.integer()` (±2^31); ORM casts refuse the same (`CastError`); new `ValueViolationError`
+  maps CHECK / out-of-range / too-long engine errors to 422. Tests: `test/database/orm/resource-crud.test.ts`
+  ("values a column cannot hold", every engine), `test/database/orm/casts-range.test.ts`,
+  `test/http/orm-errors.test.ts`.
+- **F-07** the CSRF token is required for every unsafe cookie request (`src/http/csrf.ts`); fetch
+  metadata / Origin is an extra refusing layer. Finding: the acceptance script's "no Origin"
+  cases actually sent the default same Origin (client.mjs merges `origin: BASE` first); a real
+  no-Origin request was already refused. The real gap was "same Origin, no/wrong token" passing,
+  which blueprint §5.2 allowed and the security model (doc 12) did not. Tests:
+  `test/app/protections.test.ts` (whole class, json + form), `test/http/csrf.test.ts`.
+- **F-08** (coordinator) manifest fields carry literal column defaults as `schema.default`
+  (`src/http/app/manifest.ts`). Test: `test/app/manifest.test.ts` against the acceptance app's
+  real resources.json (`test/app/fixtures/acceptance/resources.json`).
+- **add channel** (coordinator) `releaseChannel()` maps `next` to `latest` like the release
+  script (decision #131), so `node strut add redis` installs `@strutvane/redis`. Tests updated in
+  `test/console/{units,packages,commands}.test.ts`.
+- **F-09** `make:policy` default keeps the admin `before()`; readonly is read-only for everyone.
+  **F-10** the registry accepts class policies. **F-12** `warehouses` → `Warehouse`.
+
+## Results
+Windows 11, Node 24.21.0, npm 11.19.0, Docker running (PostgreSQL, MySQL, MariaDB suites ran:
+no "skipped:" titles). `npm ci` exit 0, then `STRUTVANE_TEST_DOCKER=require npm run ci` 3× in a
+row, all exit 0 *(agent-reported until the coordinator re-runs it)*:
+
+| run | tests | coverage (stmts / branches / funcs / lines) | time |
+|---|---|---|---|
+| 1 | 4,428 passed / 18 skipped (240 files) | 96.22 / 90.51 / 97.18 / 97.35 | 276 s |
+| 2 | 4,428 passed / 18 skipped | 96.23 / 90.55 / 97.20 / 97.35 | 364 s |
+| 3 | 4,428 passed / 18 skipped | 96.23 / 90.55 / 97.20 / 97.35 | 294 s |
+
+An earlier attempt failed once on a real test (`test/schema/tenancy.test.ts` still expected the
+old SQLite rebuild refusal); fixed before the three green runs. No load timeouts seen.
+
+## Left / follow-ups
+- The `strutvane` launcher package (npx repo) has its own copy of the release-channel rule
+  (`launcher.ts`); it needs the same `next` → `latest` change there (other repo).
+- Hub docs disagree on CSRF: blueprint §5.2 (doc 18) says "same-origin `Sec-Fetch-Site`, an
+  exact `Origin`, or a session-bound token"; doc 12 says tokens for unsafe methods. This branch
+  follows doc 12; doc 18 §5.2 needs an update (hub, ADR or decision entry).
+- Auth and other add-ons that relied on same-origin headers instead of the token in their own
+  tests should be re-run against 0.2.0-next.5 before release.
+- Not done: hasMany relation fields in the manifest (optional), F-03/F-04/F-08 UI side,
+  F-11, F-13, F-14, F-16..F-27. The manifest still offers `restore: false` (no resource route).
+
+
+---
+
 # v2/app-runtime: a generated app runs end to end (demo acceptance blockers)
 
 # v2/data-crud: the generated CRUD API, `migrate` generation, dev seeding, ORM errors as problems

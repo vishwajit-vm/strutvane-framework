@@ -228,7 +228,7 @@ function fullField(
 ): FieldDescriptor {
   const target = field.references === undefined ? undefined : modelOfTable.get(field.references)
   const widget = WIDGETS[field.input]
-  const schema = schemaOf(field.cast, field.maxLength, field.options)
+  const schema = withDefault(schemaOf(field.cast, field.maxLength, field.options), field.default)
   return {
     name: field.name,
     type:
@@ -271,6 +271,20 @@ function basicField(field: ResourceMetadata['fields'][number]): FieldDescriptor 
     ...(field.options === undefined ? {} : { enumValues: field.options }),
     ...(schema === undefined ? {} : { schema }),
   }
+}
+
+/**
+ * The column's default as JSON Schema's `default` keyword (`{ type: 'boolean', default: true }`),
+ * so create forms start from it instead of an empty value that the API then refuses or that
+ * overrides the default (acceptance F-08, 2026-12-01). Migrations only allow literal defaults, so
+ * every value here is one; `null` adds nothing (an empty field already means it).
+ */
+function withDefault(
+  schema: JsonSchema | undefined,
+  value: FieldMetadata['default'],
+): JsonSchema | undefined {
+  if (value === undefined || value === null) return schema
+  return { ...schema, default: value }
 }
 
 /** Client-side validation hints (the API validates again; this only helps forms). */

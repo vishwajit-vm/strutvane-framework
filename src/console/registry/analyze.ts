@@ -233,6 +233,12 @@ export function analyzeFile(file: DiscoveredFile, text: string): FileAnalysis {
 
   if (convention.kind === 'route') return done(analyzeRoutes(value, imports))
 
+  // A class policy (`export default class CustomerPolicy { … }`, what make:policy, the README and
+  // the skeleton write) is the v2 form: the framework's gate discovers it by file name at runtime,
+  // so the registry has nothing to record and nothing to complain about (acceptance F-10,
+  // 2026-12-01: every make:* printed `unexpected_default_export` and `routes` exited 3).
+  if (convention.kind === 'policy' && isClassExport(value, program)) return done([])
+
   // Every other convention default-exports a call to its define* function.
   const expected = convention.define ?? ''
   if (value.type !== 'CallExpression') {
@@ -552,4 +558,19 @@ export function analyzeFile(file: DiscoveredFile, text: string): FileAnalysis {
     }
     return routes
   }
+}
+
+/**
+ * `true` when the default export is a class: `export default class X {}`, `export default class {}`
+ * or `export default X` naming a class declared in the same file.
+ */
+function isClassExport(value: Node, program: Node): boolean {
+  if (value.type === 'ClassDeclaration' || value.type === 'ClassExpression') return true
+  const name = value.type === 'Identifier' ? identifierName(value) : undefined
+  if (name === undefined) return false
+  return children(program, 'body').some((statement) => {
+    const declared =
+      statement.type === 'ExportNamedDeclaration' ? child(statement, 'declaration') : statement
+    return declared?.type === 'ClassDeclaration' && identifierName(child(declared, 'id')) === name
+  })
 }

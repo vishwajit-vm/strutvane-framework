@@ -3,13 +3,16 @@
  *
  * CSRF only matters when the browser attaches the credential by itself, which means the session
  * cookie. So the rule is: every POST, PUT, PATCH or DELETE that carries the session cookie must
- * prove it comes from the app's own pages, by one of:
+ * prove it comes from the app's own pages, with **both**:
  *
- * 1. `Sec-Fetch-Site: same-origin`;
- * 2. an `Origin` header exactly equal to the app's origin (`APP_URL`, or the request's own
- *    allowlisted host) or a configured trusted origin, with no `Sec-Fetch-Site` saying otherwise.
- *    `null` never passes, and neither does a sibling subdomain (`same-site`);
- * 3. a valid token in `X-XSRF-TOKEN` / `X-CSRF-TOKEN`, or in a urlencoded form's `_token` field.
+ * 1. a valid token in `X-XSRF-TOKEN` / `X-CSRF-TOKEN`, or in a urlencoded form's `_token` field
+ *    (security model: CSRF tokens for every unsafe method; blueprint §5.2: "a plain form post
+ *    without a token is rejected"). A same-origin `Origin` or `Sec-Fetch-Site` is not enough on
+ *    its own: any other page on the same origin sends them too;
+ * 2. no browser signal that it comes from elsewhere: `Sec-Fetch-Site: cross-site` or `same-site`
+ *    (a sibling subdomain), an `Origin` of `null` or a malformed one are refused even with a
+ *    valid token, unless the `Origin` is the app's own (`APP_URL`, or the request's allowlisted
+ *    host) or a configured trusted origin.
  *
  * Otherwise the answer is 419 with problem code `csrf_token_mismatch` (CONSISTENCY #30).
  *
@@ -220,7 +223,7 @@ export interface CsrfVerifyInfo {
 
 /**
  * The CSRF check itself, with no framework around it: `true` when the request may proceed (a
- * safe method, no session cookie, an excepted path, a same-origin request or a valid token),
+ * safe method, no session cookie, an excepted path, or a valid token from a page that no browser signal places on another site),
  * `false` when it must be refused with 419 `csrf_token_mismatch`. Both the Hono middleware below
  * and the application kernel's `csrf` middleware call it, so there is one implementation.
  *
@@ -237,7 +240,10 @@ export async function verifyCsrf(
   // No session cookie: the browser attached no credential by itself, so nothing can be forged.
   if (session === undefined) return true
   if (excepted(settings, info.path ?? routerPath(request))) return true
-  if (sameOrigin(request.headers, settings, info.ownOrigin)) return true
+  // Two layers, both required: the browser's own signals must not say "another site", and the
+  // request must carry the session's token. Headers alone never pass: a same-origin Origin or
+  // `Sec-Fetch-Site: same-origin` also comes from any other page served on the same origin.
+  if (foreignSignals(request.headers, settings, info.ownOrigin)) return false
   return validToken(request, settings, session)
 }
 
@@ -268,7 +274,7 @@ export function csrfProtection(settings: ResolvedCsrf, info: CsrfRequestInfo): M
       c.res.headers.append('set-cookie', cookie)
     } catch {
       // Immutable headers (a Response passed through untouched): the token cookie is issued on
-      // the next response instead. Until then same-origin requests still pass on their headers.
+      // the next response instead. Until then front ends keep the token they already hold.
     }
   }
 }
@@ -278,21 +284,31 @@ function excepted(settings: ResolvedCsrf, path: string): boolean {
   return settings.except.some((p) => matchesPathPattern(p, path))
 }
 
-function sameOrigin(
+/**
+ * `true` when the browser itself says the request comes from somewhere else, which refuses it even
+ * with a valid token: `Sec-Fetch-Site: cross-site` or `same-site` (a sibling subdomain), or an
+ * `Origin` of `null` (sandboxed frames, `data:` URLs) or one that isn't an origin at all. An
+ * `Origin` the app trusts (its own, `APP_URL`, `csrf.origins`) clears those signals. A request
+ * without these headers (an older browser, a non-browser client) is decided by the token alone.
+ *
+ * A different but well-formed `Origin` without fetch metadata is left to the token too, so a dev
+ * proxy that rewrites `Host` doesn't break the app; a page on another site can't read the token.
+ */
+function foreignSignals(
   headers: Headers,
   settings: ResolvedCsrf,
   ownOrigin: string | undefined,
 ): boolean {
-  const fetchSite = headers.get('sec-fetch-site')
-  if (fetchSite === 'same-origin') return true
-  // `same-site` (a sibling subdomain) and `cross-site` never pass on headers alone; `none` is a
-  // user-typed navigation, which then still needs a matching Origin.
-  if (fetchSite !== null && fetchSite !== 'none') return false
   const origin = headers.get('origin')
-  if (origin === null || origin === 'null') return false
-  const normalised = exactOrigin(origin)
-  if (normalised === undefined) return false
-  return settings.origins.includes(normalised) || normalised === ownOrigin
+  const normalised = origin === null ? undefined : exactOrigin(origin)
+  if (
+    normalised !== undefined &&
+    (settings.origins.includes(normalised) || normalised === ownOrigin)
+  )
+    return false
+  if (origin !== null && normalised === undefined) return true
+  const fetchSite = headers.get('sec-fetch-site')
+  return fetchSite === 'cross-site' || fetchSite === 'same-site'
 }
 
 async function validToken(
