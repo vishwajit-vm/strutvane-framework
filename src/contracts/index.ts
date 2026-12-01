@@ -78,6 +78,7 @@ export type {
   TextOperator,
 } from './query-filter.ts'
 export { FILTER_OPERATORS } from './query-filter.ts'
+export type { PushOptions, QueueDriver, QueueLockStore, ReservedJob } from './queue.ts'
 export type {
   InferInput,
   InferOutput,

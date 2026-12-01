@@ -126,6 +126,9 @@ describe('overwriting a public file', () => {
       mounts,
     )
     expect(before?.status).toBe(200)
+    // Close the response's file handle: an unread body keeps the file open, and Windows may then
+    // refuse the rename over it (EPERM) before the clock failure this test is about.
+    await before?.body?.cancel()
     // The replacement is private; the write fails after the bytes are in place.
     failClock = true
     await expect(
@@ -138,7 +141,10 @@ describe('overwriting a public file', () => {
       new Request('http://localhost/storage/docs/report.png'),
       mounts,
     )
-      .then((response) => response?.status)
+      .then(async (response) => {
+        await response?.body?.cancel()
+        return response?.status
+      })
       .catch((error: unknown) => (error as { status?: number }).status ?? 404)
     expect(after).toBe(404)
     failClock = false

@@ -361,7 +361,8 @@ export function columnType(column: ColumnDef, dialect: Dialect): string {
     case 'slug':
       return `VARCHAR(${length})${binaryCollation(column, dialect)}`
     case 'text':
-      return 'TEXT'
+      if (!isMysqlFamily(dialect) || column.textSize === undefined) return 'TEXT'
+      return column.textSize === 'long' ? 'LONGTEXT' : 'MEDIUMTEXT'
     case 'uuid':
       return dialect === 'postgres'
         ? 'UUID'

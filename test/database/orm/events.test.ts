@@ -7,18 +7,25 @@
  * never for rolled-back work, and carry no hidden columns.
  */
 import { describe, expect, test } from 'vitest'
+import { currentContext, runWithContext } from '../../../src/core/context.ts'
 import {
   afterCommit,
+  currentTenant,
   type ModelEventDispatcher,
   type ModelEventPayload,
   modelEventName,
   runWithModelEvents,
+  runWithTenant,
+  sql,
   transaction,
 } from '../../../src/database/index.ts'
 import { Post } from './fixtures/app/models/post.ts'
 import { Tag } from './fixtures/app/models/tag.ts'
 import { type Engine, engines, engineTitle, useEngine } from './support/engines.ts'
 import { makePost, makeTag, makeUser } from './support/seed.ts'
+
+const TENANT_A = '0193a0b2-0000-7000-8000-00000000000a'
+const TENANT_B = '0193a0b2-0000-7000-8000-00000000000b'
 
 interface Seen {
   readonly type: string
@@ -143,6 +150,77 @@ function suite(engine: Engine): void {
         )
     })
     expect(String(await late)).toMatch(/already finished/)
+  })
+
+  test('a callback runs in the async context it was queued in, outside the transaction', async () => {
+    // The whole class: tenant, request context (locale, actor…) and any other AsyncLocalStorage
+    // value come from where afterCommit() was called, never from whoever opened the transaction.
+    const seen: unknown[] = []
+    const record = async (label: string): Promise<void> => {
+      seen.push({
+        label,
+        tenant: currentTenant(),
+        locale: currentContext()?.locale,
+        requestId: currentContext()?.requestId,
+        inTransaction: connection().inTransaction(),
+      })
+      // A statement in the callback runs on its own, not in the finished transaction.
+      await connection().run(sql`SELECT 1 AS one`)
+    }
+    const opened = (opener: () => Promise<void>) =>
+      runWithContext({ requestId: 'outer', locale: 'en' }, opener)
+    // Opened outside any tenant; queued as tenant B with another locale.
+    await opened(() =>
+      transaction(async () => {
+        await runWithTenant(TENANT_B, () =>
+          runWithContext({ locale: 'hi' }, () => afterCommit(() => record('no tenant → B'))),
+        )
+      }),
+    )
+    // Opened as tenant A; queued as tenant B.
+    await opened(() =>
+      runWithTenant(TENANT_A, () =>
+        transaction(async () => {
+          await runWithTenant(TENANT_B, () => afterCommit(() => record('A → B')))
+          // Queued in A's own chain with a narrower context: runs as A, with that context.
+          await runWithContext({ requestId: 'job' }, () =>
+            afterCommit(() => record('A, own context')),
+          )
+        }),
+      ),
+    )
+    // A savepoint's callbacks keep their own context when the savepoint hands them up.
+    await runWithTenant(TENANT_A, () =>
+      transaction(async () => {
+        await transaction(async () => {
+          await runWithTenant(TENANT_B, () => afterCommit(() => record('savepoint → B')))
+        })
+      }),
+    )
+    expect(seen).toEqual([
+      {
+        label: 'no tenant → B',
+        tenant: TENANT_B,
+        locale: 'hi',
+        requestId: 'outer',
+        inTransaction: false,
+      },
+      { label: 'A → B', tenant: TENANT_B, locale: 'en', requestId: 'outer', inTransaction: false },
+      {
+        label: 'A, own context',
+        tenant: TENANT_A,
+        locale: 'en',
+        requestId: 'job',
+        inTransaction: false,
+      },
+      {
+        label: 'savepoint → B',
+        tenant: TENANT_B,
+        locale: undefined,
+        requestId: undefined,
+        inTransaction: false,
+      },
+    ])
   })
 
   test('save, delete, forceDelete and restore emit created/updated/deleted/restored', async () => {

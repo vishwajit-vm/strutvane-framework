@@ -56,6 +56,21 @@ export interface RunOptions {
  */
 export type AfterCommitCallback = () => void | Promise<void>
 
+/**
+ * Options for {@link Connection.afterCommit}.
+ *
+ * @example
+ * await db.afterCommit(push, { onRollback: () => locks.release(key, owner) })
+ */
+export interface AfterCommitOptions {
+  /**
+   * Runs instead of the callback when the work is undone: the transaction, or the savepoint the
+   * callback was registered in, rolled back. The queue gives a unique-job lock back here. Its
+   * errors are ignored (the rollback already happened; the caller sees the original error).
+   */
+  readonly onRollback?: AfterCommitCallback
+}
+
 /** The state of one open transaction level, carried by AsyncLocalStorage. */
 interface TransactionState {
   readonly session: DriverSession
@@ -65,11 +80,44 @@ interface TransactionState {
    * Shared by every level of one transaction: the tenant set with set_config, and whether the
    * transaction has ended (async work started inside it may still be running afterwards).
    */
-  readonly shared: { tenantId: string | undefined; ended: boolean }
+  readonly shared: {
+    tenantId: string | undefined
+    ended: boolean
+    /**
+     * Callbacks for after the outermost COMMIT, in registration order (see
+     * Connection.afterCommit). Each remembers its level, so a savepoint rollback drops its own.
+     */
+    readonly afterCommit: AfterCommitEntry[]
+  }
   /** True while a nested level is open (two parallel savepoints on one connection would interleave). */
   childOpen: boolean
-  /** Callbacks queued at this level; a released savepoint hands them to its parent. */
-  readonly afterCommit: AfterCommitCallback[]
+  /** This level (the transaction or one savepoint), which after-commit callbacks belong to. */
+  readonly level: TransactionLevel
+}
+
+/**
+ * One level of a transaction: the outermost transaction or a savepoint. An after-commit callback
+ * remembers the level it was registered at, so a savepoint that rolls back drops exactly its own
+ * callbacks (and those of savepoints inside it), whatever order siblings registered theirs in.
+ */
+interface TransactionLevel {
+  /** Set when this savepoint rolled back: its work, and every callback under it, is undone. */
+  undone: boolean
+  readonly parent: TransactionLevel | undefined
+}
+
+/** Is `level` (or a level it is nested in) undone? */
+function levelUndone(level: TransactionLevel): boolean {
+  for (let at: TransactionLevel | undefined = level; at !== undefined; at = at.parent)
+    if (at.undone) return true
+  return false
+}
+
+/** Is `level` the same as `ancestor` or nested inside it? */
+function levelWithin(level: TransactionLevel, ancestor: TransactionLevel): boolean {
+  for (let at: TransactionLevel | undefined = level; at !== undefined; at = at.parent)
+    if (at === ancestor) return true
+  return false
 }
 
 /**
@@ -122,11 +170,31 @@ export class Connection {
 
   /**
    * Run `callback` after the current transaction commits: at once (awaited) outside a
-   * transaction, never if the transaction (or the savepoint it was queued in) rolls back.
+   * transaction, never if the transaction (or the savepoint it was queued in) rolls back. Model
+   * events use it, and the queue (RFC-0006 §3) pushes `afterCommit` jobs through it, so a worker
+   * never picks up a job whose data isn't visible yet.
    *
-   * After a commit every queued callback runs, in order, even when one of them fails; then
-   * `transaction()` rejects with the first failure (an `AggregateError` for several). The data
-   * stays committed: a failing callback can't undo it, so make callbacks retry-safe.
+   * After a commit every queued callback runs, in order, once the transaction's connection is
+   * back in the pool (SQLite has only one), even when one of them fails; then `transaction()`
+   * rejects with the first failure (an `AggregateError` for several). The data stays committed: a
+   * failing callback can't undo it, so make callbacks retry-safe. (The queue's own callbacks
+   * catch and log their push failures, so a dispatch never makes a committed transaction reject.)
+   *
+   * Each callback belongs to the level it was registered at: a savepoint that rolls back drops
+   * its own callbacks and those of savepoints inside it, never those of the levels around it,
+   * whatever order siblings registered theirs in. `options.onRollback` runs instead of a dropped
+   * callback (the queue gives a unique-job lock back there); a registration made after its
+   * savepoint already rolled back (a sibling in `Promise.all` still running) runs `onRollback` at
+   * once. A registration after the whole transaction ended is refused: that is un-awaited work.
+   *
+   * **Where a callback runs:** in the async context it was *queued* in (its tenant, request
+   * context and locale: everything carried by AsyncLocalStorage), minus the finished transaction.
+   * Without this it would inherit the context of whoever called `transaction()`: work queued
+   * inside `runWithTenant(b, …)` within a transaction started as another tenant (or as none)
+   * would run as that other tenant after the commit. The snapshot is taken here, at queue time;
+   * only this connection's transaction is left, so the callback's statements run on their own
+   * (a `session()` pin around the transaction still applies, as before). `onRollback` runs where
+   * the rollback happens.
    *
    * @example
    * await db.transaction(async () => {
@@ -134,14 +202,27 @@ export class Connection {
    *   await db.afterCommit(() => mailer.send(receipt)) // only if the order really exists
    * })
    */
-  async afterCommit(callback: AfterCommitCallback): Promise<void> {
+  async afterCommit(
+    callback: AfterCommitCallback,
+    options: AfterCommitOptions = {},
+  ): Promise<void> {
     const state = this.#transactions.getStore()
     if (state === undefined) return callback()
     if (state.shared.ended)
       throw new Error(
         'This transaction has already finished, so afterCommit() has nothing to wait for. Call it inside transaction(…) before the callback returns.',
       )
-    state.afterCommit.push(callback)
+    // The queue-time context (see above); the ended transaction is left so statements don't
+    // join it ("already finished") but run after the commit like any other statement.
+    const resume = AsyncLocalStorage.snapshot()
+    const entry: AfterCommitEntry = {
+      callback: () => resume(() => this.#transactions.exit(callback)),
+      onRollback: options.onRollback,
+      level: state.level,
+    }
+    // Its savepoint already rolled back: the work it waits for will never commit.
+    if (levelUndone(state.level)) return runRollbackHooks([entry])
+    state.shared.afterCommit.push(entry)
   }
 
   /**
@@ -196,12 +277,14 @@ export class Connection {
     const state: TransactionState = {
       session,
       depth: 1,
-      shared: { tenantId: undefined, ended: false },
+      shared: { tenantId: undefined, ended: false, afterCommit: [] },
       childOpen: false,
-      afterCommit: [],
+      level: { undone: false, parent: undefined },
     }
     let broken = false
-    let result: T
+    let result: T | undefined
+    let failed = false
+    let failure: unknown
     try {
       await this.#execute(session, plain('BEGIN'))
       await this.#applyTenant(state, options.tenantId)
@@ -212,15 +295,22 @@ export class Connection {
       await this.#execute(session, plain('COMMIT'))
     } catch (error) {
       state.shared.ended = true
-      state.afterCommit.length = 0
       broken = await this.#rollback(session)
-      throw error
+      failed = true
+      failure = error
     } finally {
       if (pinned === undefined) session.release(broken)
     }
-    // After the connection went back to the pool: a callback may query (outside the transaction).
-    await runAfterCommit(state.afterCommit.splice(0))
-    return result
+    // After the connection went back to the pool: a callback that queries (the queue pushing a
+    // job, or releasing its lock) must not wait for the connection this transaction held (SQLite
+    // has only one).
+    const entries = state.shared.afterCommit.splice(0)
+    if (failed) {
+      await runRollbackHooks(entries)
+      throw failure
+    }
+    await runAfterCommit(entries)
+    return result as T
   }
 
   /**
@@ -278,7 +368,7 @@ export class Connection {
       depth: parent.depth + 1,
       shared: parent.shared,
       childOpen: false,
-      afterCommit: [],
+      level: { undone: false, parent: parent.level },
     }
     // ROLLBACK TO SAVEPOINT also undoes a set_config made inside the savepoint; remember what was
     // set before, so the next tenant statement sets it again instead of running without a tenant.
@@ -290,14 +380,21 @@ export class Connection {
       try {
         const result = await this.#transactions.run(child, fn)
         await this.#executeIn(parent, plain(`RELEASE SAVEPOINT ${name}`))
-        // The savepoint's work now belongs to the parent: so do its after-commit callbacks.
-        parent.afterCommit.push(...child.afterCommit)
+        // The savepoint's callbacks stay in the shared list: its work now belongs to the parent.
         return result
       } catch (error) {
-        child.afterCommit.length = 0
+        // Callbacks registered inside this savepoint (at any depth) belong to undone work: drop
+        // them. Callbacks of the levels around it stay, even if they were registered later.
+        // Marked before the ROLLBACK statement, so a failing rollback can't leave them queued.
+        child.level.undone = true
+        const all = parent.shared.afterCommit
+        const dropped = all.filter((entry) => levelWithin(entry.level, child.level))
+        const kept = all.filter((entry) => !dropped.includes(entry))
+        all.splice(0, all.length, ...kept)
         // Undo only this level, then drop the savepoint; the outer transaction carries on.
         await this.#executeIn(parent, plain(`ROLLBACK TO SAVEPOINT ${name}`))
         parent.shared.tenantId = tenantBefore
+        await runRollbackHooks(dropped)
         await this.#executeIn(parent, plain(`RELEASE SAVEPOINT ${name}`))
         throw error
       }
@@ -363,12 +460,21 @@ export class Connection {
   }
 }
 
+/** One `afterCommit` registration inside a transaction. */
+interface AfterCommitEntry {
+  /** The callback, already wrapped to run in the context it was queued in. */
+  readonly callback: () => void | Promise<void>
+  readonly onRollback: AfterCommitCallback | undefined
+  /** The level it was registered at: a rollback of that level (or one around it) drops it. */
+  readonly level: TransactionLevel
+}
+
 /** Run every after-commit callback in order; report failures once all of them ran. */
-async function runAfterCommit(callbacks: readonly AfterCommitCallback[]): Promise<void> {
+async function runAfterCommit(entries: readonly AfterCommitEntry[]): Promise<void> {
   const errors: unknown[] = []
-  for (const callback of callbacks) {
+  for (const entry of entries) {
     try {
-      await callback()
+      await entry.callback()
     } catch (error) {
       errors.push(error)
     }
@@ -376,6 +482,20 @@ async function runAfterCommit(callbacks: readonly AfterCommitCallback[]): Promis
   if (errors.length === 1) throw errors[0]
   if (errors.length > 1)
     throw new AggregateError(errors, `${errors.length} after-commit callbacks failed`)
+}
+
+/**
+ * Run the `onRollback` hooks of dropped callbacks, in order. A throwing one never stops the rest
+ * and is ignored: the rollback already happened, and the caller sees the error that caused it.
+ */
+async function runRollbackHooks(entries: readonly AfterCommitEntry[]): Promise<void> {
+  for (const entry of entries) {
+    try {
+      await entry.onRollback?.()
+    } catch {
+      // Ignored by design (see above): hooks report their own errors (the queue logs them).
+    }
+  }
 }
 
 /** SQL the connection writes itself (transaction control): no values, no identifiers from input. */

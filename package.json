@@ -47,6 +47,14 @@
       "types": "./dist/schema.d.mts",
       "default": "./dist/schema.mjs"
     },
+    "./queue": {
+      "types": "./dist/queue.d.mts",
+      "default": "./dist/queue.mjs"
+    },
+    "./schedule": {
+      "types": "./dist/schedule.d.mts",
+      "default": "./dist/schedule.mjs"
+    },
     "./commands": {
       "types": "./dist/commands.d.mts",
       "default": "./dist/commands.mjs"

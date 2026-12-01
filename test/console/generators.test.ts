@@ -69,6 +69,7 @@ const hostile = fc.oneof(
     'hasOwnProperty',
     '1); process.exit(1); (',
     "'); require('child_process').execSync('x'); ('",
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: an injection payload, on purpose
     '`${globalThis.x}`',
     '*/ evil() /*',
     'a\nimport x from "y"',
