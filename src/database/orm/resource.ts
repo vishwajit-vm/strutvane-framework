@@ -227,6 +227,12 @@ export async function presentRecord(
  * like the column (`customer_id` → `customer()`), whose model must own the referenced table.
  * `undefined` when the column isn't a foreign key, or the model has no such relation.
  *
+ * Only a *missing* relation is `undefined`. A relation that exists but can't be used throws, so
+ * the boot check reports the real problem instead of "no relation": the related model's own
+ * options are invalid (for example a privilege-like column in its `fillable` without
+ * `allowSensitive`), the method isn't a relation, or it points at a different table than the
+ * column references (`reference_mismatch`).
+ *
  * @example
  * referenceOf(Order, 'customer_id') // { model: Customer, key: 'id' }
  */
@@ -235,15 +241,22 @@ export function referenceOf(model: ResourceSource, column: string): ResourceRefe
     (candidate) => candidate.name === column,
   )?.references
   if (references === undefined) return undefined
+  const name = camelCase(column.replace(/_id$/, ''))
   let related: unknown
   try {
-    related = model.relation(camelCase(column.replace(/_id$/, ''))).relatedModel()
+    related = model.relation(name).relatedModel()
   } catch (error) {
-    if (error instanceof OrmUsageError) return undefined
+    // Swallowing every OrmUsageError here hid a broken related model behind "Order has no
+    // relation" (issue #13): only the relation being absent means "the model can't say".
+    if (error instanceof OrmUsageError && error.code === 'unknown_relation') return undefined
     throw error
   }
-  if (!isModelRuntime(related) || related.table !== references.table || !isResourceModel(related))
-    return undefined
+  if (!isModelRuntime(related) || !isResourceModel(related)) return undefined
+  if (related.table !== references.table)
+    throw new OrmUsageError(
+      'reference_mismatch',
+      `${model.name}.${name}() points at "${related.table}" (${related.name}), but ${model.table}.${column} references "${references.table}". Point the relation at the model of "${references.table}".`,
+    )
   return { model: related, key: references.column }
 }
 
