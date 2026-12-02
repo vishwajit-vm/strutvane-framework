@@ -1,5 +1,101 @@
 # @strutvane/framework
 
+## 0.3.0
+
+### Minor Changes
+
+- 95aeb13: The 0.3 cache, Laravel's cache in TypeScript. `Cache` and `Cache.store(name)` now return a
+  `CacheRepository` over any store (memory, file, the new `database` store, or a package's such as
+  `@strutvane/redis`):
+  
+  - **Tenant-safe by default:** inside a tenant context (the request's tenant or `runWithTenant`)
+    keys, tags and locks are that tenant's, so `Cache.remember('dashboard', …)` can no longer serve
+    one tenant's data to another. `Cache.global()` is the explicit escape hatch,
+    `Cache.forTenant(id)` names a tenant in jobs and commands; inside any request only the active tenant (trusted cross-tenant code passes `{ crossTenant: true }`). Stores scope themselves through an optional
+    `forTenant()`; for stores without it keys are prefixed and a tenant-wide `flush()` is refused.
+  - **API:** `get` with a fallback, `many`, `missing`, `putMany`, `forever`, `pull`, `ttl`,
+    `increment`/`decrement` with a ttl, ttls as seconds or a `Date` (0 or less forgets),
+    `flexible` (stale-while-revalidate), `tags()` with correct invalidation on every store, atomic
+    `lock()` / `restoreLock()` (`get`, `block`, owner-only `release`, `forceRelease`), and a
+    `RateLimiter` (`attempt`, `hit`, `tooManyAttempts`, `remaining`, `availableIn`, `clear`).
+  - **JSON only:** values that JSON would silently change (functions, `BigInt`, `NaN`, `Map`, class
+    instances, cycles) and prototype-pollution payloads are refused with
+    `cache_value_not_serializable`; `max_value_bytes` per store (default 1 MiB) with
+    `cache_value_too_large`. The memory store now hands out copies, never live references.
+  - **Database store:** `{ driver: 'database' }` on SQLite, PostgreSQL, MySQL and MariaDB, with the
+    `cache` and `cache_locks` tables from `node strut cache:table`. Keys are SHA-256 digests (no
+    collation surprises), `add`/`increment`/locks are atomic without table locks.
+  - **File store:** tenant folders, cross-process locks, `pruneStale()`.
+  - **Bounded storage:** the file and database stores delete expired entries while writing (about one
+    write in 100 deletes up to 100; `prune_odds` / `prune_limit` per store, `0` turns it off), and the
+    file store deletes an expired file it reads. Schedule `cache:prune-stale` daily as well.
+  - **One-time values:** `pull()` hands a value to exactly one of several concurrent callers.
+  - Keys, tags and lock names with lone UTF-16 surrogates are refused (`cache_key_invalid`,
+    `cache_tag_invalid`): hashed as UTF-8 they would collide with other keys.
+  - The database store keeps every tenant in one table without row-level security (see the README).
+  - **Commands:** `cache:clear --tags=a,b --tenant=<id>`, `cache:forget --tenant=<id>`,
+    `cache:table`, `cache:prune-stale`.
+  - **Schema builder:** `t.mediumText()` and `t.longText()` (MEDIUMTEXT/LONGTEXT on MySQL and
+    MariaDB, TEXT elsewhere).
+  - New exports: `CacheRepository`, `TaggedCache`, `CacheLock`, `RateLimiter`, `CacheToken`,
+    `ManagedCacheService`, `DatabaseCacheStore`, `cacheTablesMigration`, `CacheError`,
+    `LockTimeoutError`, the optional store capabilities (`TenantScopableCacheStore`,
+    `CacheLockStore`, `PrunableCacheStore`) and their guards.
+  
+  Upgrading: code that typed `Cache.store()` as `CacheStore` keeps working (the repository has every
+  store method; `.unscopedStore` is the raw store). Cached values that are not plain JSON now throw instead of
+  being silently changed. Keys starting with `__sv:` are reserved.
+- 95aeb13: Mail (0.3): the `Mail` facade is real now (it no longer throws `facade_not_available`). `Mailable` classes (`envelope()`, `content()`, `attachments()`), `Mail.to(…).cc(…).bcc(…).send(mail)`, `Mail.raw()`, `Mail.mailer(name)` and `Mail.fake()` with assertions. Transports `smtp` (no new dependency: STARTTLS, implicit TLS, AUTH PLAIN/LOGIN), `log` (subject, addresses and bodies only in local/testing) and `array`; add-ons register more with `MailDriverRegistryToken`. Config from `config/mail.ts` or Laravel's `MAIL_*` keys, checked at boot. `{{ placeholder }}` templates and the `html` tag escape by default and run no code; `Attachment.fromData()` / `fromPath()` with size limits. Security: header injection refused (CR/LF anywhere), strict addresses, no Bcc header, TLS required for remote SMTP outside local/testing and whenever credentials are set (`MAIL_ALLOW_PLAINTEXT=true` is the explicit opt-out), certificates always verified (`MAIL_TLS_CA` for a private CA), timeouts on every step, credentials never logged. Errors are `MailError` (`mail_invalid_message`, `mail_transport_failed`). New command `node strut mail:test <to>`. `queue()` hands mail to `MailQueueToken`, which a provider binds (the framework queue does not serialise a `Mailable` yet; see the 0.3 integration notes).
+- 95aeb13: Notifications (0.3): the `Notification` facade is real now (it no longer throws `facade_not_available`). Notification classes (`static type`, `via()`, `toMail()`, `toDatabase()`, `toBroadcast()`, `shouldSend()`) or `defineNotification({ … })`, sent with `notify(user, n)`, `notifyNow()`, `Notification.send()` / `sendNow()` and on demand with `Notification.route('mail', address)`. Channels: `mail` (`MailNotification` with greeting, lines, one action button and catalog texts in the notifiable's locale, or any `Mailable`, through the mail manager), `database` (the `notifications` table from `node strut notifications:table`, tenant-scoped with PostgreSQL row-level security when tenancy is on) and `broadcast` (an interface for a realtime add-on, `NotificationBroadcasterToken`); add-ons register more with `NotificationChannelRegistryToken`. Channels are delivered independently (`notification_delivery_failed` carries every report), per-notifiable rate limits (`static rateLimit`), `afterCommit`, locales, domain events `notification.sent` / `notification.failed`, `Notification.fake()` with assertions. The in-app bell's API, `notificationRoutes()` (list with cursor pagination, unread count, mark read/unread, mark all read, delete): authenticated, only the signed-in user's own notifications in the request's tenant, identical 404s for foreign, missing and malformed ids. Stored data is plain JSON, size-limited, with secret-looking keys refused; ids are random UUIDs. `node strut notifications:prune`. Queued notifications go to `NotificationQueueToken` (bound to the app's queue at boot; see the 0.3 integration notes), and `manager.deliverQueued(job)` rebuilds only registered types.
+  
+  Also: `db.afterCommit()` callbacks now run in the async context they were queued in (tenant, request context, locale), outside the finished transaction, instead of in the context of whoever opened the transaction; a deferred notification is therefore stored, counted, queued and reported as the tenant of its `notify()` call, and the manager refuses to send one whose commit callback comes back in another tenant (`context_lost`). The bell's routes carry their own `csrf` and `throttle:api`, so they stay protected outside the `api` group. Link keys in `toDatabase()` / `toBroadcast()` data (`url`, `link`, `action`, `actionUrl`…) accept only `https:` URLs (`http:` in local/testing) or app paths (`invalid_action_url` otherwise).
+- 95aeb13: Queues (RFC-0006): `defineJob` jobs with retries and backoff, timeouts, unique jobs, chains,
+  batches, the transactional outbox, `afterCommit` dispatch and the tenant restored in the worker;
+  signed plain-data payloads (no code, no secrets); the `database` driver (SQLite, MySQL, MariaDB,
+  PostgreSQL), plus `sync` and `memory`; failed jobs; `config/queue.ts` and `QUEUE_CONNECTION`; the
+  `Queue` and `Bus` facades; `node strut queue:table`, `queue:work`, `queue:restart`,
+  `queue:failed`, `queue:retry`, `queue:forget`, `queue:flush`, `queue:clear`,
+  `queue:prune-batches` and `queue:prune-outbox`; `Connection.afterCommit()` (with an `onRollback`
+  callback); the `@strutvane/framework/queue` subpath, and `queueDriverContract` on `/testing` for
+  add-on drivers.
+  
+  Robustness: a handler that outlives its timeout and grace is abandoned still reserved (never two
+  attempts side by side) and `queue:work` exits with code 2, also when the handler keeps the process
+  alive; the worker survives database errors by backing off; chain and batch follow-ups that fail
+  never undo the job that ran; unique locks are per tenant; a copied jobs row, an edited
+  `failed_jobs` column or a number JSON can't represent never steers a job.
+  
+  Reservations and finished jobs: a job `timeout` must be at most the connection's `retryAfter`
+  minus 5 seconds; the worker renews the reservation before the handler and before `failed()`, and
+  leaves a job for its next delivery when the reservation can't be renewed. Finished job ids are
+  recorded in the new `queue_completed` table (7 days by default, `completed.retentionDays`) before
+  acknowledging, so a later delivery of the same id doesn't run again and only completes its
+  follow-ups; older jobs are moved to the failed jobs as `queue_job_expired`. `queue:retry`
+  re-signs the job as a new one with an id derived from the failed one, and reports (and keeps) a
+  record that doesn't verify. The schema check and `failed()` run in the job's scope and tenant
+  with a deadline; a check that fails for a reason other than invalid data is retried. Batch
+  callbacks are pushed before the batch is marked, members that couldn't be followed up come back
+  to finish, and batch members respect `afterCommit` and `viaOutbox`. A savepoint that rolls back
+  drops exactly its own `afterCommit` callbacks. Jobs run only on the queue and connection they
+  were signed for, and the outbox relay routes by the signed job. Errors stored for failed jobs are
+  redacted and bounded. A lock that can't be released never fails a job that ran.
+- 95aeb13: 0.3 integration of queues, mail, notifications, the scheduler and the cache:
+  
+  - `Connection.afterCommit(callback, { onRollback })`: one implementation for model events, the queue and notifications. A savepoint that rolls back drops exactly the callbacks registered inside it (whatever order siblings registered theirs in) and runs their `onRollback` (the queue gives a unique-job lock back there). Callbacks still run in the async context they were queued in, failures still make `transaction()` reject after the commit, and a registration after the transaction ended is still refused; a queue dispatch refused that way now rejects and releases its unique lock (a batch is cancelled). New exported type `AfterCommitOptions`.
+  - Queued notifications (`static queue = { … }`) run on the app's queue: the app binds `NotificationQueueToken` at boot and registers the job `strutvane.notification.send`, which a worker hands to `deliverQueued()`. A provider's own `NotificationQueueToken` still wins. Queued mailables (`Mail.queue()`) still need a provider binding.
+  - An empty `QUEUE_CONNECTION=` (or a blank `default` in `config/queue.ts`) counts as unset, like every other empty `.env` key (#132): boot falls back to `sync` under `APP_ENV=testing`, else `database`, instead of stopping on a connection called "". A queued notification without its own `afterCommit` keeps the queue connection's `afterCommit` default.
+  - `schedule.job(Job.with(data))` takes a queue job call and dispatches it through the app's queue; a refused payload fails the task.
+  - Facades: `Queue`, `Bus`, `Mail` and `Notification` are all real; only `Hash` still says "coming in 0.3".
+- 95aeb13: Add the task scheduler (`@strutvane/framework/schedule`), Laravel's task scheduling for TypeScript:
+  `defineSchedule` in `routes/console.ts`, `Application.configure().withSchedule()` and
+  `app.addSchedule()` for packages; `command()` (a `node strut` child process, no shell), `exec()`,
+  `call()` (in-process) and `job()` (anything with `dispatch()`) tasks; cron expressions and
+  Laravel's frequency helpers; per-task time zones with DST-safe due checks; `withoutOverlapping()`
+  and `onOneServer()` through the new `schedule_locks` table (atomic on SQLite, PostgreSQL, MySQL
+  and MariaDB, with expiry); `when`/`skip`, `environments`, maintenance mode, `runInBackground`,
+  `timeout` (stops the whole process tree), hooks, output files and opt-in `logOutput()`; and the commands `schedule:run`, `schedule:work` (graceful
+  SIGTERM), `schedule:list`, `schedule:test`, `schedule:table` and `schedule:clear-locks`.
+
 ## 0.2.0-next.6
 
 ### Patch Changes

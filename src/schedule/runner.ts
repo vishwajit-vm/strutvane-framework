@@ -37,6 +37,12 @@ export interface ProcessRunOptions {
   readonly output?: OutputTarget
   /** How much of the output to keep in memory for logs and hooks (default 4 KB, the tail). */
   readonly captureBytes?: number
+  /**
+   * After the process exits, how long to wait for its pipes to close (default 2 s). A detached
+   * grandchild that inherited them keeps them open; past this the run ends anyway. Internal: tests
+   * widen it so "a timeout after the exit is no timeout" doesn't depend on machine load.
+   */
+  readonly pipeDrainMs?: number
 }
 
 /**
@@ -188,7 +194,7 @@ export function runProcess(
         child.stdout?.destroy()
         child.stderr?.destroy()
         finish()
-      }, PIPE_DRAIN_MS)
+      }, options.pipeDrainMs ?? PIPE_DRAIN_MS)
       timers.push(drain)
     })
     child.on('close', () => finish())

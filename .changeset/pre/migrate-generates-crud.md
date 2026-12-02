@@ -1,5 +1,0 @@
----
-'@strutvane/framework': minor
----
-
-`node strut migrate` generates the CRUD API (acceptance FW-4): every table with a model gets a `ResourceController` route set in the machine-owned `routes/resources.gen.ts` (with a `restore` route for soft-deleting tables), linked once into `routes/api.ts`, and each new resource is announced with the DX contract's line, using the app's real API prefix from `bootstrap/app.ts` (`registered: API /api/v1/customers · UI /customers · menu "Customers"`). The UI needs no file of its own: `@strutvane/ui` builds screens and the sidebar from the manifest, which lists every resource a `ResourceController` serves. Idempotent; the developer's files win: an own `<Model>Controller` replaces the generated one, `static readonly api = false` opts a model out, a removed link stays removed, and a hand-edited `resources.gen.ts` (its checksum line no longer matching) is never overwritten. A writable foreign key without its `belongsTo` is reported before the API would refuse to boot.

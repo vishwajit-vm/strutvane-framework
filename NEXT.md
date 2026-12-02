@@ -1,5 +1,55 @@
 # release/0.3: framework 0.3 integration (queues + mail/notifications + scheduler + cache)
 
+## STOPPED 2026-12-02 ~15:20 IST at the lead's 13% weekly cap (coordinator)
+- Everything below is committed as WIP and pushed (no merge). **Gate status (`STRUTVANE_TEST_DOCKER=require npm run ci`, logs `packages/_work/_test-logs/fw-030-gate-*.log`):** c1 5,743 passed / 26 skipped; c2 the same; c3 5,722 passed / 26 skipped of 5,769 (21 tests not reported: the run did not finish cleanly, check the log); d1 interrupted by the stop. So NOT 3x green yet.
+- **Next:** re-run the gate 3x on a quiet machine; then push, wait for all PR checks incl. macOS, mark PR #14 ready, merge (release workflow stages 0.3.0), the lead approves. Then merge the other session's framework `fix/vapt-hardening` (it branches from main).
+
+## 2026-12-02 (account A, agent session): PR #14 made releasable as 0.3.0
+Branch `release/0.3-pr` (PR #14), worktree `packages/_work/fw-030`.
+- **Merged `origin/main` 030fc5d (0.2.0-next.6, PR #15 e2e-relations)**, no-ff. Only conflict:
+  this file (both sections kept). Code, CHANGELOG and package.json merged cleanly.
+- **macOS CI failure, root cause:** `test/schedule/scheduler.test.ts` "runs exec() tasks with the
+  app as working directory" compared the child's `process.cwd()` with the temp folder as a string.
+  On macOS `os.tmpdir()` is under `/var`, a symlink to `/private/var`, and a child's cwd is the
+  OS's physical path, so the strings differ (`/private/var/...` vs `/var/...`). Test bug, not a
+  scheduler bug (the scheduler passes `cwd: app.basePath` unchanged). **Fix:** compare real paths
+  (`realpathSync.native`, case-insensitive on Windows) and a new test runs the task in an app root
+  reached through a link (`test/helpers/linked-root.ts`: symlink on POSIX, junction on Windows), so
+  the class reproduces on Linux too, not only on macOS.
+- **Flaky test found by the gate, fixed:** `test/schedule/runner.test.ts` "does not wait forever
+  for pipes a grandchild keeps open" used a 500 ms timeout that had to fire after the child exited;
+  under load node's start alone took longer, so `timedOut` was true. `runProcess` got an internal
+  `pipeDrainMs` option (default 2 s, unchanged; `runner.ts` is not exported) and the test uses a
+  3 s timeout with a 4 s drain window and a 15 s grandchild.
+- **Version 0.3.0 (plain 0.x, the lead 2026-12-01):** `npx changeset pre exit`; the 113 consumed
+  pre-release changesets in `.changeset/pre/` removed (each one's text was checked to be in
+  CHANGELOG.md under a `0.2.0-next.N` heading; changesets 3 would otherwise fold all of them into
+  the new entry); `package.json` version set to the pre line's base `0.2.0` before
+  `npx changeset version`, because from `0.2.0-next.6` a `minor` changeset gives `0.2.0`
+  (`semver.inc('0.2.0-next.6', 'minor')`; tried, it produced 0.2.0), and 0.2.0 is never published.
+  Result: **0.3.0**, CHANGELOG `## 0.3.0` with the six 0.3 changesets (all `minor`).
+  `strutvane.compat` → `^0.3.0` (the framework's own compat test requires it); lockfile root
+  version synced. `.github/scripts/publish-if-new.mjs` (synced, unchanged): `distTagFor('0.3.0')`
+  is `latest`, and 0.3.0 > the current `latest` 0.2.0-next.6, so it stages 0.3.0 as `latest`.
+
+### Results (2026-12-02, Windows 11, Node 24.21.0, npm 11.19.0, Docker)
+`npm ci` exit 0, then `STRUTVANE_TEST_DOCKER=require npm run ci` *(agent-reported)*:
+RESULTS_PLACEHOLDER
+
+### Open items (this branch)
+1. Coordinator: re-run the gate, check PR #14 CI (macOS), then mark ready and merge (release
+   workflow stages 0.3.0 as `latest`; the lead approves on npmjs.com).
+2. Hub RFCs: mail (RFC-0007, incl. a mailable registry so `Mail.queue()` runs on the framework
+   queue), notifications (RFC-0008), cache.
+3. Scheduler lock store: own `schedule_locks` table today; the queue's store, cache locks or Redis
+   as the default is undecided.
+4. queue-dashboard: `@strutvane/framework` peer range `^0.2.0-next.0` → `^0.3.0` (its branch
+   `v2/queue-dashboard`), and every add-on's `strutvane.compat` / peer range for the 0.3 train.
+5. `src/core/errors/legacy-codes.ts` still says "Uppercase codes stop being accepted in 0.3"; that
+   breaking change is NOT in 0.3.0. Decide: drop them now or change the text to a later version.
+6. Other repos still in changesets pre mode exit at their next release (same `0.2.0` baseline
+   step if they want 0.3.0).
+
 ## Finished (2026-12-01, account A, agent session)
 - **`origin/main` 8feaabe (0.2.0-next.5, PR #12 acceptance fixes) merged in**, no-ff. Only
   conflict: this file (both sides kept; the fix/acceptance-blockers notes follow below). The

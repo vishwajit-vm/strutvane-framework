@@ -55,15 +55,22 @@ describe('runProcess', () => {
   it('does not wait forever for pipes a grandchild keeps open', async () => {
     // The repository as working directory: Windows locks the folder a lingering process runs in.
     // The child starts a detached grandchild that inherits stdout, then exits at once.
-    const grandchild = `require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 8000)'], { stdio: 'inherit', detached: true }).unref(); process.stdout.write('parent done')`
+    const grandchild = `require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'inherit', detached: true }).unref(); process.stdout.write('parent done')`
     const started = Date.now()
-    // A timeout shorter than the pipe drain: the process already exited, so it is no timeout.
-    const result = await runProcess({ ...node(grandchild), cwd: process.cwd() }, { timeoutMs: 500 })
+    // The timeout fires after the child exited but while its pipes are still draining: no timeout.
+    // The window is wide (exit within 3 s, drain 4 s after it) so a loaded machine, where starting
+    // node alone can take most of a second, can't push the exit past the timeout (it once did with
+    // a 500 ms timeout: timedOut was true).
+    const result = await runProcess(
+      { ...node(grandchild), cwd: process.cwd() },
+      { timeoutMs: 3000, pipeDrainMs: 4000 },
+    )
     expect(result.timedOut).toBe(false)
     expect(result.exitCode).toBe(0)
     expect(result.output).toContain('parent done')
-    expect(Date.now() - started).toBeLessThan(7000)
-  }, 20_000)
+    // Returned on the drain limit, long before the grandchild (15 s) lets go of the pipes.
+    expect(Date.now() - started).toBeLessThan(14_000)
+  }, 30_000)
 
   it('captures nothing with captureBytes 0, and the tail otherwise', async () => {
     const folder = tempFolder()

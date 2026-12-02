@@ -37,7 +37,7 @@ It is one repo of the **Strutvane** ecosystem. On branch `v2/consolidate` it als
 - **Deferred (documented in README):** mail views and API drivers, MySQL in the v1 runtime, Azure Entra passwordless (config shape kept, throws `NotImplementedError`), relation paths in filters, sparse fieldsets, bulk/export/PUT, custom actions.
 - Tests in `test/` run on real engines (PGlite + libSQL): migrations, RLS (as a non-owner role), SQL ↔ memory property tests, end-to-end HTTP, OpenAPI validation, upload attacks, type-level tests (`*.test-d.ts`). `test/readme.test.ts` runs the README examples: update both together.
 - Gate: `npm run ci` (lint → typecheck → tests + coverage 90/90/85/90 → build). npm 11.19+; `.npmrc` enforces `strict-allow-scripts` (approvals in `package.json` `allowScripts`) and `min-release-age`. Never run pnpm here.
-- Changesets is in pre mode (`next` tag).
+- Changesets left pre mode at 0.3.0 (the lead, 2026-12-01: plain 0.x from now on, no `-next.N`). The consumed pre-release changesets were removed; their text is in CHANGELOG.md under `0.2.0-next.N`.
 - Design first: read this package's spec and the ADRs, and write or extend an RFC before changing any public API.
 - The source of truth for decisions is `../../docs/00-executive-summary.md`. If anything here conflicts with it, that file wins.
 - The package spec is `../../docs/06-package-framework.md` (online: https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md).

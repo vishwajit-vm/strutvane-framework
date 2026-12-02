@@ -3,7 +3,7 @@
  * one server, expiry, a failing store), child processes (success, failure, timeout, missing
  * program, output files), callbacks and jobs (errors, timeouts, signals), hooks and logs.
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createTestClock } from '../../src/core/clock.ts'
@@ -11,9 +11,13 @@ import { MemoryScheduleLockStore, type ScheduleLockStore } from '../../src/sched
 import { buildSchedule, type Schedule } from '../../src/schedule/schedule.ts'
 import { Scheduler } from '../../src/schedule/scheduler.ts'
 import type { TaskHookEvent } from '../../src/schedule/task.ts'
+import { linkFolder, removeLinks } from '../helpers/linked-root.ts'
 import { cleanup, fakeApp, fakeCli, harness, MemoryLogger, tempFolder } from './support.ts'
 
-afterEach(cleanup)
+afterEach(() => {
+  removeLinks() // the links first, never their targets
+  cleanup()
+})
 
 const T0 = Date.UTC(2026, 10, 27, 10, 0)
 const MINUTE = 60_000
@@ -435,14 +439,35 @@ describe('child processes', () => {
     expect(report.results[1]?.status).toBe('success')
   })
 
-  it('runs exec() tasks with the app as working directory', async () => {
-    const folder = tempFolder()
+  /**
+   * The child's `process.cwd()` is the OS's physical path, so an app root reached through a link
+   * (macOS temp folders: `/var` is a symlink to `/private/var`; a symlinked checkout; a Windows
+   * junction or 8.3 short name) comes back spelled differently. Compare real paths, never strings.
+   */
+  async function childCwd(basePath: string): Promise<string> {
     const { scheduler } = harness(
       [(s) => void s.exec(process.execPath, ['-e', 'process.stdout.write(process.cwd())'])],
-      { app: fakeApp({ basePath: folder }) },
+      { app: fakeApp({ basePath }) },
     )
-    const output = (await scheduler.runDue(T0)).results[0]?.outcome?.output ?? ''
-    expect(output.toLowerCase()).toBe(folder.toLowerCase())
+    return (await scheduler.runDue(T0)).results[0]?.outcome?.output ?? ''
+  }
+  const samePath = (path: string): string => {
+    const real = realpathSync.native(path)
+    return process.platform === 'win32' ? real.toLowerCase() : real
+  }
+
+  it('runs exec() tasks with the app as working directory', async () => {
+    const folder = tempFolder()
+    expect(samePath(await childCwd(folder))).toBe(samePath(folder))
+  })
+
+  it('runs exec() tasks in the app root reached through a link (symlink / junction)', async ({
+    skip,
+  }) => {
+    const folder = tempFolder()
+    const linked = linkFolder(folder)
+    if ('skipped' in linked) return skip(linked.skipped)
+    expect(samePath(await childCwd(linked.path))).toBe(samePath(folder))
   })
 
   it('fails command tasks without a launcher (schedule_no_cli)', async () => {
