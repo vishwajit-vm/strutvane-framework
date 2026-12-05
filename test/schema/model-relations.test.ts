@@ -1,0 +1,604 @@
+/**
+ * Relations come from the model (RFC-0009, acceptance F-11): the pieces under the HTTP suite
+ * (`test/database/orm/relations-include.test.ts`).
+ *
+ * 1. `parseRelationMethod`: the one rule both sides use to decide that a method is a relation,
+ *    from its text. Accepts the shapes source files, Node's type stripping, Vite's SSR runner and
+ *    esbuild produce; refuses everything else (fail closed), and never throws (fuzzed).
+ * 2. `readAppModels`: relation methods read from model files without running them, keys resolved
+ *    with the ORM's own defaults; anything unreadable is reported and left out.
+ * 3. `generateMetadata`: a resource with a model lists exactly its declared, schema-backed
+ *    relations (never one to an internal table); without a model, names still come from foreign
+ *    keys. Pure pivot tables are flagged and hidden from the sidebar.
+ * 4. The manifest leaves pure pivots out (only those); `migrate` announces a pivot as API-only.
+ */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import fc from 'fast-check'
+import { afterAll, describe, expect, test } from 'vitest'
+import {
+  type DeclaredRelation,
+  defaultBelongsToKey,
+  defaultHasManyKey,
+  defaultPivot,
+  isFullyReadable,
+  parseRelationMethod,
+  relationSingular,
+} from '../../src/database/orm/relation-methods.ts'
+import { buildAppManifest, type ManifestResource } from '../../src/http/app/manifest.ts'
+import type { ResourceMetadata } from '../../src/http/app/resource-model.ts'
+import { registeredLine } from '../../src/runtime/resource-generation.ts'
+import { applyOperations } from '../../src/schema/apply.ts'
+import { EMPTY_SCHEMA } from '../../src/schema/columns.ts'
+import { generateMetadata, isPurePivot } from '../../src/schema/generate/metadata.ts'
+import { type ModelOptions, readAppModels } from '../../src/schema/generate/model-options.ts'
+import { recordOperations } from '../../src/schema/migration.ts'
+
+const folders: string[] = []
+afterAll(() => {
+  for (const folder of folders) rmSync(folder, { recursive: true, force: true })
+})
+
+function project(files: Readonly<Record<string, string>>): string {
+  const root = mkdtempSync(join(tmpdir(), 'sv-relations-'))
+  folders.push(root)
+  for (const [path, content] of Object.entries(files)) {
+    const file = join(root, ...path.split('/'))
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, content)
+  }
+  return root
+}
+
+describe('parseRelationMethod: a relation is a one-line return this.<kind>(…)', () => {
+  test.each([
+    ["items() { return this.hasMany(OrderItem, 'order_id') }", 'items', 'hasMany'],
+    [
+      'customer(): BelongsTo<typeof Customer> { return this.belongsTo(Customer) }',
+      'customer',
+      'belongsTo',
+    ],
+    [
+      'public tags() {\n    return this.belongsToMany(Tag, "post_tag");\n  }',
+      'tags',
+      'belongsToMany',
+    ],
+    ['override owner() { return this.belongsTo(User, `owner_id`,) }', 'owner', 'belongsTo'],
+    ['posts() { return this.hasMany<typeof Post>(Post) }', 'posts', 'hasMany'],
+    // Node's type stripping: the return type becomes spaces.
+    [
+      "author()                     { return this.belongsTo(User, 'author_id') }",
+      'author',
+      'belongsTo',
+    ],
+    // Vite's SSR runner and esbuild's CommonJS output rewrite imported names.
+    [
+      'items() {\n\t\treturn this.hasMany((0,__vite_ssr_import_2__.OrderItem), "order_id");\n\t}',
+      'items',
+      'hasMany',
+    ],
+    [
+      'items() { return this.hasMany(import_order_item.OrderItem, "order_id"); }',
+      'items',
+      'hasMany',
+    ],
+  ])('accepts %j', (source, name, kind) => {
+    expect(parseRelationMethod(source)).toMatchObject({ name, kind })
+  })
+
+  test('reads the related class and the keys', () => {
+    expect(
+      parseRelationMethod(
+        "tags() { return this.belongsToMany(Tag, 'post_tag', 'post_id', 'tag_id') }",
+      ),
+    ).toEqual({
+      name: 'tags',
+      kind: 'belongsToMany',
+      args: [
+        { identifier: 'Tag' },
+        { literal: 'post_tag' },
+        { literal: 'post_id' },
+        { literal: 'tag_id' },
+      ],
+    })
+    expect(
+      parseRelationMethod('items() { return this.hasMany((0, mod.OrderItem)) }')?.args,
+    ).toEqual([{ identifier: 'OrderItem' }])
+    expect(parseRelationMethod('items() { return this.hasMany(OrderItem, KEY) }')?.args).toEqual([
+      { identifier: 'OrderItem' },
+      { identifier: 'KEY' },
+    ])
+    expect(
+      parseRelationMethod("items() { return this.hasMany(OrderItem, 'a' + 'b') }")?.args,
+    ).toEqual([{ identifier: 'OrderItem' }, { unreadable: true }])
+  })
+
+  test('arguments that would evaluate code are unreadable, and an unreadable method never runs', () => {
+    // A template with `${…}` and a chain on `this` both evaluate something (a getter could run
+    // app code), so neither is a plain key or model name.
+    for (const source of [
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: model source text, on purpose
+      'items() { return this.hasMany(OrderItem, `${this.key}`) }',
+      'items() { return this.hasMany(this.related, "order_id") }',
+      'items() { return this.hasMany(OrderItem, this.key) }',
+    ]) {
+      const declared = parseRelationMethod(source)
+      expect(declared?.args.some((arg) => 'unreadable' in arg)).toBe(true)
+      expect(declared === undefined ? true : isFullyReadable(declared)).toBe(false)
+    }
+    // A plain template literal is still a literal.
+    expect(
+      parseRelationMethod('items() { return this.hasMany(OrderItem, `order_id`) }')?.args,
+    ).toEqual([{ identifier: 'OrderItem' }, { literal: 'order_id' }])
+  })
+
+  test.each([
+    ['async', 'async items() { return this.hasMany(OrderItem) }'],
+    ['a generator', '*items() { return this.hasMany(OrderItem) }'],
+    ['a getter', 'get items() { return this.hasMany(OrderItem) }'],
+    ['static', 'static items() { return this.hasMany(OrderItem) }'],
+    ['parameters', 'items(key) { return this.hasMany(OrderItem, key) }'],
+    ['an extra statement', 'items() { log(); return this.hasMany(OrderItem) }'],
+    ['a chained call', 'items() { return this.hasMany(OrderItem).orderBy("id") }'],
+    ['a call in the arguments', 'items() { return this.hasMany(pick(), "order_id") }'],
+    ['a comment in the body', 'items() { /* lines */ return this.hasMany(OrderItem) }'],
+    ['not this', 'items() { return other.hasMany(OrderItem) }'],
+    ['another method', 'items() { return this.query(OrderItem) }'],
+    ['a plain function', 'function items() { return this.hasMany(OrderItem) }'],
+    ['an arrow field', 'items = () => this.hasMany(OrderItem)'],
+    ['a side effect', 'sendInvoice() { mail.send(this); return undefined }'],
+    ['very long source', `items() { return this.hasMany(OrderItem, '${'x'.repeat(2_000)}') }`],
+  ])('refuses %s', (_label, source) => {
+    expect(parseRelationMethod(source)).toBeUndefined()
+  })
+
+  test('never throws, and only accepts what it can explain (fuzzed)', () => {
+    const relationish = fc
+      .array(
+        fc.constantFrom(
+          'items',
+          '(',
+          ')',
+          '{',
+          '}',
+          ' ',
+          'return',
+          'this',
+          '.',
+          'hasMany',
+          'belongsTo',
+          ',',
+          "'k'",
+          'X',
+          ';',
+          '(0,',
+          '/*',
+          '*/',
+          '\n',
+        ),
+        { maxLength: 30 },
+      )
+      .map((parts) => parts.join(''))
+    fc.assert(
+      fc.property(fc.oneof(fc.string({ maxLength: 300 }), relationish), (source) => {
+        const parsed = parseRelationMethod(source)
+        if (parsed === undefined) return
+        // Whatever it accepts names a method and calls one of the three relation kinds.
+        expect(source).toContain(parsed.name)
+        expect(source).toMatch(/this\s*\.\s*(belongsTo|hasMany|belongsToMany)/)
+      }),
+      { numRuns: 2_000 },
+    )
+  })
+})
+
+describe('the ORM default key names, shared with the metadata', () => {
+  test('singulars and keys', () => {
+    expect(relationSingular('categories')).toBe('category')
+    expect(relationSingular('addresses')).toBe('address')
+    expect(relationSingular('order_items')).toBe('order_item')
+    expect(relationSingular('staff')).toBe('staff')
+    expect(defaultBelongsToKey('customers')).toBe('customer_id')
+    expect(defaultHasManyKey('orders')).toBe('order_id')
+    // Laravel's pivot: the two singulars in alphabetical order, whichever side declares it.
+    expect(defaultPivot('products', 'categories')).toEqual({
+      table: 'category_product',
+      foreignPivotKey: 'product_id',
+      relatedPivotKey: 'category_id',
+    })
+    expect(defaultPivot('categories', 'products').table).toBe('category_product')
+  })
+})
+
+const IMPORT = "import { Model } from '@strutvane/framework/database'\n"
+
+describe('readAppModels: relation methods read from the model files', () => {
+  test('names, kinds and keys, with the ORM defaults and import aliases', () => {
+    const root = project({
+      'app/models/order.ts': `${IMPORT}import { OrderItem as Line } from './order-item.ts'
+import { Customer } from './customer.ts'
+export class Order extends Model('orders', { fillable: ['number'] }) {
+  customer() { return this.belongsTo(Customer) }
+  items(): unknown { return this.hasMany(Line, 'order_id') }
+  sendInvoice() { return undefined }
+  static helper() { return this.hasMany(Line) }
+}
+`,
+      'app/models/order-item.ts': `${IMPORT}export class OrderItem extends Model('order_items', {}) {}\n`,
+      'app/models/customer.ts': `${IMPORT}export class Customer extends Model('customers', {}) {}\n`,
+      'app/models/nested/product.ts': `${IMPORT}import { Category } from '../category.ts'
+export default class Product extends Model('products', {}) {
+  categories() { return this.belongsToMany(Category) }
+}
+`,
+      'app/models/category.ts': `${IMPORT}import Product from './nested/product.ts'
+export class Category extends Model('categories', {}) {
+  products() { return this.belongsToMany(Product, 'category_product', 'category_id', 'product_id') }
+}
+`,
+    })
+    const { tables, problems } = readAppModels(root)
+    expect(problems).toEqual([])
+    expect(tables.get('orders')?.relations).toEqual([
+      {
+        name: 'customer',
+        kind: 'belongsTo',
+        table: 'customers',
+        foreignKey: 'customer_id',
+        ownerKey: 'id',
+      },
+      {
+        name: 'items',
+        kind: 'hasMany',
+        table: 'order_items',
+        foreignKey: 'order_id',
+        ownerKey: 'id',
+      },
+    ])
+    const fromProducts = tables.get('products')?.relations
+    const fromCategories = tables.get('categories')?.relations
+    expect(fromProducts).toEqual([
+      {
+        name: 'categories',
+        kind: 'belongsToMany',
+        table: 'categories',
+        foreignKey: 'product_id',
+        ownerKey: 'id',
+        pivot: { table: 'category_product', relatedKey: 'category_id' },
+      },
+    ])
+    // Defaults on one side, spelled out on the other: the same pivot and keys.
+    expect(fromCategories?.[0]?.pivot).toEqual({
+      table: 'category_product',
+      relatedKey: 'product_id',
+    })
+    expect(tables.get('order_items')?.relations).toEqual([])
+  })
+
+  test('a relation that cannot be read is reported and left out (fail closed)', () => {
+    const root = project({
+      'app/models/order.ts': `${IMPORT}const KEY = 'order_id'
+export class Order extends Model('orders', {}) {
+  items() { return this.hasMany(Missing) }
+  lines() { return this.hasMany(Order, KEY) }
+  extra() { return this.belongsTo(Order, 'a', 'b', 'c') }
+  ok() { return this.belongsTo(Order, 'parent_id') }
+}
+`,
+    })
+    const { tables, problems } = readAppModels(root)
+    expect(tables.get('orders')?.relations?.map((relation) => relation.name)).toEqual(['ok'])
+    expect(problems).toHaveLength(3)
+    for (const name of ['items', 'lines', 'extra'])
+      expect(problems.some((problem) => problem.includes(`Order.${name}()`))).toBe(true)
+    expect(problems[0]).toContain("can't be included")
+  })
+
+  test('two classes with one name for different tables: relations to it are ambiguous', () => {
+    const root = project({
+      'app/models/a.ts': `${IMPORT}export class Item extends Model('items', {}) {}\n`,
+      'app/models/b.ts': `${IMPORT}export class Item extends Model('other_items', {}) {}\n`,
+      'app/models/order.ts': `${IMPORT}import { Item } from './a.ts'
+export class Order extends Model('orders', {}) { items() { return this.hasMany(Item) } }
+`,
+    })
+    const { tables, problems } = readAppModels(root)
+    expect(tables.get('orders')?.relations).toEqual([])
+    expect(problems.some((problem) => problem.includes('two classes named Item'))).toBe(true)
+  })
+
+  test('two models for one table keep only the relations both declare', () => {
+    const root = project({
+      'app/models/post.ts': `${IMPORT}export class Post extends Model('posts', {}) {
+  parent() { return this.belongsTo(Post, 'parent_id') }
+  children() { return this.hasMany(Post, 'parent_id') }
+}
+export class PublishedPost extends Model('posts', {}) {
+  parent() { return this.belongsTo(Post, 'parent_id') }
+}
+`,
+    })
+    expect(
+      readAppModels(root)
+        .tables.get('posts')
+        ?.relations?.map((relation) => relation.name),
+    ).toEqual(['parent'])
+  })
+})
+
+/** orders → order_items ← products ↔ categories (pivot), users (internal), a tenant pivot. */
+const state = applyOperations(
+  EMPTY_SCHEMA,
+  recordOperations((schema) => {
+    schema.create('customers', (t) => {
+      t.id()
+      t.string('name')
+    })
+    schema.create('users', (t) => {
+      t.id()
+      t.string('email')
+    })
+    schema.create('orders', (t) => {
+      t.id()
+      t.foreignId('customer_id').constrained()
+      t.foreignId('user_id').constrained()
+      t.timestamps()
+    })
+    schema.create('products', (t) => {
+      t.id()
+      t.string('name')
+    })
+    schema.create('order_items', (t) => {
+      t.id()
+      t.foreignId('order_id').constrained()
+      t.foreignId('product_id').constrained()
+      t.integer('quantity')
+    })
+    schema.create('categories', (t) => {
+      t.id()
+      t.string('name')
+    })
+    schema.create('category_product', (t) => {
+      t.id()
+      t.foreignId('category_id').constrained().cascadeOnDelete()
+      t.foreignId('product_id').constrained().cascadeOnDelete()
+      t.timestamps()
+    })
+    schema.create('product_user', (t) => {
+      t.foreignId('product_id').constrained()
+      t.foreignId('user_id').constrained()
+    })
+  }, EMPTY_SCHEMA),
+)
+
+const table = (name: string) => {
+  const found = state.tables.find((candidate) => candidate.name === name)
+  if (found === undefined) throw new Error(`no table ${name}`)
+  return found
+}
+
+function model(name: string, relations: readonly DeclaredRelation[]): ModelOptions {
+  return {
+    model: name,
+    file: `app/models/${name}.ts`,
+    fillable: [],
+    hidden: [],
+    allowSensitive: [],
+    relations,
+  }
+}
+
+describe('generateMetadata: relations from the model, pivots without a screen', () => {
+  test('a model lists exactly its declared, schema-backed relations', () => {
+    const models = new Map<string, ModelOptions>([
+      [
+        'orders',
+        model('Order', [
+          {
+            name: 'customer',
+            kind: 'belongsTo',
+            table: 'customers',
+            foreignKey: 'customer_id',
+            ownerKey: 'id',
+          },
+          {
+            name: 'items',
+            kind: 'hasMany',
+            table: 'order_items',
+            foreignKey: 'order_id',
+            ownerKey: 'id',
+          },
+          // Not backed: the column doesn't exist.
+          {
+            name: 'shop',
+            kind: 'belongsTo',
+            table: 'customers',
+            foreignKey: 'shop_id',
+            ownerKey: 'id',
+          },
+          // Never: the related table is internal.
+          {
+            name: 'user',
+            kind: 'belongsTo',
+            table: 'users',
+            foreignKey: 'user_id',
+            ownerKey: 'id',
+          },
+        ]),
+      ],
+      [
+        'products',
+        model('Product', [
+          {
+            name: 'categories',
+            kind: 'belongsToMany',
+            table: 'categories',
+            foreignKey: 'product_id',
+            ownerKey: 'id',
+            pivot: { table: 'category_product', relatedKey: 'category_id' },
+          },
+          // Not backed: no such pivot table.
+          {
+            name: 'tags',
+            kind: 'belongsToMany',
+            table: 'categories',
+            foreignKey: 'product_id',
+            ownerKey: 'id',
+            pivot: { table: 'product_tag', relatedKey: 'tag_id' },
+          },
+          // Not backed: the pivot has no such column.
+          {
+            name: 'wrong',
+            kind: 'belongsToMany',
+            table: 'categories',
+            foreignKey: 'item_id',
+            ownerKey: 'id',
+            pivot: { table: 'category_product', relatedKey: 'category_id' },
+          },
+        ]),
+      ],
+      ['customers', model('Customer', [])],
+    ])
+    const metadata = generateMetadata(state, {}, models)
+    const relations = (name: string) =>
+      metadata.resources.find((resource) => resource.table === name)?.relations
+    expect(relations('orders')?.map((relation) => relation.name)).toEqual(['customer', 'items'])
+    expect(relations('products')).toEqual([
+      {
+        name: 'categories',
+        kind: 'belongsToMany',
+        resource: 'categories',
+        foreignKey: 'product_id',
+        ownerKey: 'id',
+        pivot: { table: 'category_product', relatedKey: 'category_id' },
+      },
+    ])
+    // A model that declares nothing lists nothing (the derived `orders` could never be included).
+    expect(relations('customers')).toEqual([])
+    // Without a model: names derived from foreign keys, as before.
+    expect(relations('order_items')?.map((relation) => relation.name)).toEqual(['order', 'product'])
+  })
+
+  test('pure pivots are flagged and hidden; an override can show one again', () => {
+    expect(isPurePivot(state, table('category_product'))).toBe(true)
+    // A quantity makes it an entity of its own.
+    expect(isPurePivot(state, table('order_items'))).toBe(false)
+    // A key to an internal table (users): not a pivot between two resources.
+    expect(isPurePivot(state, table('product_user'))).toBe(false)
+    expect(isPurePivot(state, table('orders'))).toBe(false)
+    const metadata = generateMetadata(state)
+    const pivot = metadata.resources.find((resource) => resource.table === 'category_product')
+    expect(pivot).toMatchObject({ pivot: true, sidebar: { hidden: true } })
+    expect(
+      metadata.resources.find((resource) => resource.table === 'products')?.pivot,
+    ).toBeUndefined()
+    const shown = generateMetadata(state, { category_product: { hidden: false } })
+    expect(
+      shown.resources.find((resource) => resource.table === 'category_product')?.sidebar.hidden,
+    ).toBe(false)
+  })
+
+  test('a pivot between tenant tables is still a pivot', () => {
+    const tenantState = applyOperations(
+      EMPTY_SCHEMA,
+      recordOperations((schema) => {
+        schema.create('labels', (t) => {
+          t.uuid('id').primary()
+          t.tenant()
+        })
+        schema.create('tasks', (t) => {
+          t.uuid('id').primary()
+          t.tenant()
+        })
+        schema.create('label_task', (t) => {
+          t.tenant()
+          t.foreignUuid('label_id').constrained('labels')
+          t.foreignUuid('task_id').constrained('tasks')
+        })
+      }, EMPTY_SCHEMA),
+    )
+    const pivot = tenantState.tables.find((candidate) => candidate.name === 'label_task')
+    if (pivot === undefined) throw new Error('no pivot')
+    expect(isPurePivot(tenantState, pivot)).toBe(true)
+  })
+})
+
+describe('the manifest and migrate output for a pivot', () => {
+  const pathsIn = async (metadata: ReturnType<typeof generateMetadata>): Promise<string[]> => {
+    const controllerMeta = (tableName: string, modelName: string): ResourceMetadata =>
+      ({
+        table: tableName,
+        model: modelName,
+        primaryKey: 'id',
+        label: { singular: modelName, plural: `${modelName}s` },
+        fields: [],
+      }) as unknown as ResourceMetadata
+    const allowAll = { before: () => true }
+    const resources: ManifestResource[] = [
+      {
+        path: 'products',
+        actions: new Set(['index', 'show']),
+        metadata: controllerMeta('products', 'Product'),
+        policy: allowAll,
+      },
+      {
+        path: 'category-product',
+        actions: new Set(['index', 'store']),
+        metadata: controllerMeta('category_product', 'CategoryProduct'),
+        policy: allowAll,
+      },
+    ]
+    const manifest = await buildAppManifest({
+      app: { name: 'Shop', apiVersion: '' },
+      resources,
+      metadata,
+      user: null,
+      now: () => new Date(0),
+    })
+    return manifest.resources.map((resource) => resource.path)
+  }
+
+  test('a pure pivot is not in the manifest; its neighbours are', async () => {
+    expect(await pathsIn(generateMetadata(state))).toEqual(['products'])
+  })
+
+  test('only pivots leave: an app hiding an entity keeps its screen, `hidden: false` shows a pivot', async () => {
+    // `hidden` overrides had no effect on the manifest before RFC-0009; they still don't for
+    // entities, so no app loses a screen it has today.
+    expect(await pathsIn(generateMetadata(state, { products: { hidden: true } }))).toEqual([
+      'products',
+    ])
+    expect(
+      (await pathsIn(generateMetadata(state, { category_product: { hidden: false } }))).sort(),
+    ).toEqual(['category-product', 'products'])
+  })
+
+  test('migrate announces a pivot as API-only', () => {
+    expect(
+      registeredLine(
+        {
+          table: 'category_product',
+          model: 'CategoryProduct',
+          route: 'category-product',
+          menu: 'Category product',
+          ownController: false,
+          pivot: true,
+        },
+        '/api',
+      ),
+    ).toBe('registered: API /api/category-product (pivot table: no screen or menu entry)')
+    expect(
+      registeredLine(
+        {
+          table: 'products',
+          model: 'Product',
+          route: 'products',
+          menu: 'Products',
+          ownController: false,
+        },
+        '/api',
+      ),
+    ).toBe('registered: API /api/products · UI /products · menu "Products"')
+  })
+})

@@ -27,6 +27,7 @@ import {
   pascalCase,
   singularize,
 } from '../../core/inflection.ts'
+import type { DeclaredRelation } from '../../database/orm/relation-methods.ts'
 import {
   type ColumnDef,
   type ColumnKind,
@@ -144,18 +145,27 @@ export interface FieldMetadata {
 }
 
 /**
- * A relation between two resources, for eager loading and relation pickers.
+ * A relation between two resources, for `?include=` and relation pickers. For a resource with a
+ * model, these are exactly the model's declared relation methods (RFC-0009); without one, they are
+ * derived from foreign keys.
  *
  * @example
  * const author: RelationMetadata = { name: 'author', kind: 'belongsTo', resource: 'users', foreignKey: 'author_id', ownerKey: 'id' }
+ * const tags: RelationMetadata = { name: 'tags', kind: 'belongsToMany', resource: 'tags', foreignKey: 'post_id', ownerKey: 'id', pivot: { table: 'post_tag', relatedKey: 'tag_id' } }
  */
 export interface RelationMetadata {
+  /** The include name: the model's method name (`items`), or a derived name without a model. */
   readonly name: string
-  readonly kind: 'belongsTo' | 'hasMany'
+  readonly kind: 'belongsTo' | 'hasMany' | 'belongsToMany'
   readonly resource: string
-  /** The column holding the id: on this table for `belongsTo`, on the other table for `hasMany`. */
+  /**
+   * The column holding the id: on this table for `belongsTo`, on the other table for `hasMany`,
+   * on the pivot table for `belongsToMany`.
+   */
   readonly foreignKey: string
   readonly ownerKey: string
+  /** `belongsToMany` only: the pivot table and its column pointing at the related row. */
+  readonly pivot?: { readonly table: string; readonly relatedKey: string }
 }
 
 /**
@@ -181,7 +191,16 @@ export interface ResourceMetadata {
   readonly perPage: number
   readonly fields: readonly FieldMetadata[]
   readonly relations: readonly RelationMetadata[]
+  /**
+   * Sidebar position. `hidden: true` (a pure pivot table by default, or an override) means no
+   * screen: the manifest leaves the resource out, while its API is still served.
+   */
   readonly sidebar: { readonly order: number; readonly hidden: boolean }
+  /**
+   * A pure pivot table (RFC-0009): two foreign keys and nothing else but `id`, timestamps and the
+   * tenant column. It links rows of two other resources, so it gets an API but no screen.
+   */
+  readonly pivot?: true
   /** The tenant column, when rows belong to one tenant (`t.tenant()`). */
   readonly tenant?: string
   /** Shared reference data every tenant may see (`{ global: true }`). */
@@ -290,6 +309,7 @@ function resourceFor(
   )
   const has = (name: string): boolean => table.columns.some((column) => column.name === name)
   const tenant = tenantColumnOf(table)
+  const pivot = isPurePivot(state, table)
   return {
     table: table.name,
     model,
@@ -305,8 +325,12 @@ function resourceFor(
     defaultSort: has('created_at') ? '-created_at' : '-id',
     perPage: DEFAULT_PER_PAGE,
     fields: capSearchable(table.columns.map((column) => fieldFor(table, column, options))),
-    relations: relationsOf(state, table),
-    sidebar: { order: 0, hidden: false },
+    relations:
+      options?.relations === undefined
+        ? relationsOf(state, table)
+        : declaredRelationsOf(state, table, options.relations),
+    sidebar: { order: 0, hidden: pivot },
+    ...(pivot ? { pivot: true } : {}),
     ...(tenant === undefined ? {} : { tenant: tenant.name }),
     ...(table.global === true ? { global: true } : {}),
   }
@@ -489,6 +513,59 @@ function titleFieldOf(table: TableState): string {
   return table.columns.find((column) => column.kind === 'slug')?.name ?? 'id'
 }
 
+/**
+ * The model's declared relations that the schema backs (RFC-0009): every key column exists, and
+ * neither the related table nor the pivot is internal. Anything else is left out, so it can't be
+ * included (fail closed).
+ */
+function declaredRelationsOf(
+  state: SchemaState,
+  table: TableState,
+  declared: readonly DeclaredRelation[],
+): RelationMetadata[] {
+  const find = (name: string): TableState | undefined =>
+    state.tables.find((candidate) => candidate.name === name && !isInternal(candidate))
+  const has = (owner: TableState | undefined, column: string): boolean =>
+    owner?.columns.some((candidate) => candidate.name === column) === true
+  return declared.flatMap((relation): RelationMetadata[] => {
+    const related = find(relation.table)
+    const { name, kind, foreignKey, ownerKey } = relation
+    const base = { name, kind, resource: relation.table, foreignKey, ownerKey }
+    if (kind === 'belongsTo') return has(table, foreignKey) && has(related, ownerKey) ? [base] : []
+    if (kind === 'hasMany') return has(related, foreignKey) && has(table, ownerKey) ? [base] : []
+    const pivot = relation.pivot === undefined ? undefined : find(relation.pivot.table)
+    return relation.pivot !== undefined &&
+      related !== undefined &&
+      has(pivot, foreignKey) &&
+      has(pivot, relation.pivot.relatedKey)
+      ? [{ ...base, pivot: { table: relation.pivot.table, relatedKey: relation.pivot.relatedKey } }]
+      : []
+  })
+}
+
+/** Columns a pure pivot may have besides its two foreign keys. */
+const PIVOT_EXTRAS: ReadonlySet<string> = new Set(['id', 'created_at', 'updated_at'])
+
+/**
+ * A pure pivot table: exactly two foreign keys to tables that are not internal, and otherwise only
+ * `id`, `created_at` / `updated_at` and the tenant column. A table with anything else (a quantity,
+ * a role) is an entity of its own and keeps its screen.
+ *
+ * @example
+ * isPurePivot(state, productTag) // true for product_tag (id, product_id, tag_id)
+ */
+export function isPurePivot(state: SchemaState, table: TableState): boolean {
+  if (isInternal(table)) return false
+  const internal = new Set(state.tables.filter(isInternal).map((other) => other.name))
+  const keys = table.columns.filter((column) => column.references !== undefined)
+  if (keys.length !== 2 || keys.some((key) => internal.has(key.references?.table ?? '')))
+    return false
+  return table.columns.every(
+    (column) =>
+      column.references !== undefined || column.tenant === true || PIVOT_EXTRAS.has(column.name),
+  )
+}
+
 function relationsOf(state: SchemaState, table: TableState): RelationMetadata[] {
   const internal = new Set(state.tables.filter(isInternal).map((other) => other.name))
   const belongsTo: RelationMetadata[] = table.columns.flatMap((column) =>
@@ -542,7 +619,7 @@ function withSidebarOrder(
       ...(override?.label === undefined ? {} : { label: override.label }),
       sidebar: {
         order: override?.sidebarOrder ?? Number.POSITIVE_INFINITY,
-        hidden: override?.hidden ?? false,
+        hidden: override?.hidden ?? resource.sidebar.hidden,
       },
     }
   })

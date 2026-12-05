@@ -19,6 +19,7 @@ import {
   attribute,
   type ModelRuntime,
   type RelationContract,
+  type RelationShape,
   type StoredCallback,
   setLoaded,
 } from './runtime.ts'
@@ -96,6 +97,21 @@ export class BelongsToRelation<TRelated extends AnyModelClass>
    */
   relatedModel(): ModelRuntime {
     return this.#related
+  }
+
+  /**
+   * Kind, related table and keys (RFC-0009).
+   *
+   * @example
+   * Post.relation('author').describe() // { kind: 'belongsTo', table: 'users', foreignKey: 'author_id', ownerKey: 'id' }
+   */
+  describe(): RelationShape {
+    return {
+      kind: 'belongsTo',
+      table: this.#related.table,
+      foreignKey: this.#foreignKey,
+      ownerKey: this.#ownerKey,
+    }
   }
 
   async eagerLoad(
@@ -203,6 +219,21 @@ export class HasManyRelation<TRelated extends AnyModelClass>
    */
   relatedModel(): ModelRuntime {
     return this.#related
+  }
+
+  /**
+   * Kind, related table and keys (RFC-0009).
+   *
+   * @example
+   * User.relation('posts').describe() // { kind: 'hasMany', table: 'posts', foreignKey: 'author_id', ownerKey: 'id' }
+   */
+  describe(): RelationShape {
+    return {
+      kind: 'hasMany',
+      table: this.#related.table,
+      foreignKey: this.#foreignKey,
+      ownerKey: this.#localKey,
+    }
   }
 
   async eagerLoad(
@@ -393,6 +424,23 @@ export class BelongsToManyRelation<TRelated extends AnyModelClass>
    */
   relatedModel(): ModelRuntime {
     return this.#related
+  }
+
+  /**
+   * Kind, related table, keys and pivot (RFC-0009). `ownerKey` is `id`: the pivot points at
+   * the parent's primary key.
+   *
+   * @example
+   * Post.relation('tags').describe() // { kind: 'belongsToMany', table: 'tags', foreignKey: 'post_id', ownerKey: 'id', pivot: { table: 'post_tag', relatedKey: 'tag_id' } }
+   */
+  describe(): RelationShape {
+    return {
+      kind: 'belongsToMany',
+      table: this.#related.table,
+      foreignKey: this.#foreignPivotKey,
+      ownerKey: 'id',
+      pivot: { table: this.#pivot, relatedKey: this.#relatedPivotKey },
+    }
   }
 
   async eagerLoad(

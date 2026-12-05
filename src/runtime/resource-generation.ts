@@ -30,6 +30,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { camelCase, humanize, singularize } from '../core/inflection.ts'
 import type { SchemaState, TableState } from '../schema/columns.ts'
+import { isPurePivot } from '../schema/generate/metadata.ts'
 import type { AppModels } from '../schema/generate/model-options.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
 import { withoutComments } from '../support/source-text.ts'
@@ -54,6 +55,8 @@ export interface GeneratedResource {
   readonly menu: string
   /** `true` when the app's own controller is used. */
   readonly ownController: boolean
+  /** A pure pivot table (RFC-0009): an API, but no screen or menu entry. */
+  readonly pivot?: true
 }
 
 /** What {@link generateResourceRoutes} did. */
@@ -128,6 +131,7 @@ export function generateResourceRoutes(
       route,
       menu: humanize(table.name),
       ownController: controller !== undefined,
+      ...(isPurePivot(state, table) ? { pivot: true as const } : {}),
       importLine:
         controller ??
         (exported === 'default'
@@ -185,9 +189,12 @@ export function generateResourceRoutes(
  *
  * @example
  * registeredLine(resource, '/api') // 'registered: API /api/customers · UI /customers · menu "Customers"'
+ * registeredLine(pivot, '/api') // 'registered: API /api/product-tag (pivot table: no screen or menu entry)'
  */
 export function registeredLine(resource: GeneratedResource, apiPrefix: string): string {
   const prefix = `/${apiPrefix.replace(/^\/+|\/+$/g, '')}`.replace(/^\/$/, '')
+  if (resource.pivot === true)
+    return `registered: API ${prefix}/${resource.route} (pivot table: no screen or menu entry)`
   return `registered: API ${prefix}/${resource.route} · UI /${resource.route} · menu "${resource.menu}"`
 }
 

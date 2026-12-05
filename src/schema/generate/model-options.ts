@@ -20,6 +20,14 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { parseSync } from 'oxc-parser'
+import {
+  type DeclaredRelation,
+  defaultBelongsToKey,
+  defaultHasManyKey,
+  defaultPivot,
+  parseRelationMethod,
+  type RelationMethodSource,
+} from '../../database/orm/relation-methods.ts'
 
 /**
  * One model's mass-assignment settings. `fillable: undefined` means the model declares none, so
@@ -35,6 +43,11 @@ export interface ModelOptions {
   readonly fillable: readonly string[] | undefined
   readonly hidden: readonly string[]
   readonly allowSensitive: readonly string[]
+  /**
+   * The model's declared relations, keys resolved (RFC-0009): its one-line relation methods.
+   * `undefined` when unknown (no model): the metadata then derives names from foreign keys.
+   */
+  readonly relations?: readonly DeclaredRelation[]
 }
 
 /** The models found, by table, and every problem that made one fail closed. */
@@ -68,17 +81,122 @@ export function readAppModels(root: string): AppModels {
   const problems: string[] = []
   const tables = new Map<string, ModelOptions>()
   if (!existsSync(dir)) return { tables, problems }
+  const found: FoundModel[] = []
   for (const file of modelFiles(dir, problems)) {
     const label = relative(root, file).replaceAll('\\', '/')
-    for (const found of modelsIn(label, readFileSync(file, 'utf8'), problems)) {
-      const existing = tables.get(found.table)
-      tables.set(
-        found.table,
-        existing === undefined ? found.options : stricter(existing, found.options),
-      )
+    found.push(...modelsIn(label, readFileSync(file, 'utf8'), problems))
+  }
+  const tableOfClass = classTables(found, problems)
+  for (const model of found) {
+    const options: ModelOptions = {
+      ...model.options,
+      relations: resolveRelations(model, tableOfClass, problems),
     }
+    const existing = tables.get(model.table)
+    tables.set(model.table, existing === undefined ? options : stricter(existing, options))
   }
   return { tables, problems }
+}
+
+/** A `Model('<table>', …)` call found in a file, with its class's relation methods as written. */
+interface FoundModel {
+  readonly table: string
+  readonly options: Omit<ModelOptions, 'relations'>
+  readonly methods: readonly RelationMethodSource[]
+  /** The file's imports: local name → imported name (`import { Tag as T }`: T → Tag). */
+  readonly imports: ReadonlyMap<string, string>
+}
+
+/**
+ * Class name → table, for resolving `this.hasMany(OrderItem)`. A class name used for two
+ * different tables is ambiguous, so relations to it are left out.
+ */
+function classTables(
+  found: readonly FoundModel[],
+  problems: string[],
+): ReadonlyMap<string, string> {
+  const tables = new Map<string, string>()
+  const ambiguous = new Set<string>()
+  for (const { table, options } of found) {
+    const existing = tables.get(options.model)
+    if (existing !== undefined && existing !== table) ambiguous.add(options.model)
+    tables.set(options.model, table)
+  }
+  for (const name of ambiguous) {
+    tables.delete(name)
+    problems.push(
+      `app/models has two classes named ${name} for different tables, so relations to ${name} are not in .strutvane/resources.json. Give each class its own name.`,
+    )
+  }
+  return tables
+}
+
+/**
+ * The relation methods of one model, keys resolved exactly as the ORM resolves them (its own
+ * defaults). One that can't be resolved from the text (an unknown class, a key that isn't a
+ * string literal, too many arguments) is reported and left out: fail closed.
+ */
+function resolveRelations(
+  model: FoundModel,
+  tableOfClass: ReadonlyMap<string, string>,
+  problems: string[],
+): DeclaredRelation[] {
+  const relations: DeclaredRelation[] = []
+  for (const method of model.methods) {
+    const [target, ...rest] = method.args
+    const className =
+      target !== undefined && 'identifier' in target
+        ? (model.imports.get(target.identifier) ?? target.identifier)
+        : undefined
+    const table = className === undefined ? undefined : tableOfClass.get(className)
+    const keys: string[] = []
+    for (const arg of rest) if ('literal' in arg) keys.push(arg.literal)
+    const max = method.kind === 'belongsToMany' ? 3 : 2
+    if (table === undefined || keys.length !== rest.length || keys.length > max) {
+      problems.push(
+        `${model.options.file}: ${model.options.model}.${method.name}() could not be read (the first argument must be a model class in app/models, the others string literals), so it is not in .strutvane/resources.json and can't be included.`,
+      )
+      continue
+    }
+    relations.push(relationWithKeys(method, model.table, table, keys))
+  }
+  return relations
+}
+
+/** The relation with the given keys, else the ORM's defaults (`belongsTo(User)` → `user_id`). */
+function relationWithKeys(
+  method: RelationMethodSource,
+  ownTable: string,
+  table: string,
+  keys: readonly string[],
+): DeclaredRelation {
+  const [first, second, third] = keys
+  const { name, kind } = method
+  if (kind === 'belongsTo')
+    return {
+      name,
+      kind,
+      table,
+      foreignKey: first ?? defaultBelongsToKey(table),
+      ownerKey: second ?? 'id',
+    }
+  if (kind === 'hasMany')
+    return {
+      name,
+      kind,
+      table,
+      foreignKey: first ?? defaultHasManyKey(ownTable),
+      ownerKey: second ?? 'id',
+    }
+  const pivot = defaultPivot(ownTable, table)
+  return {
+    name,
+    kind,
+    table,
+    foreignKey: second ?? pivot.foreignPivotKey,
+    ownerKey: 'id',
+    pivot: { table: first ?? pivot.table, relatedKey: third ?? pivot.relatedPivotKey },
+  }
 }
 
 function modelFiles(dir: string, problems: string[]): string[] {
@@ -108,26 +226,30 @@ function modelFiles(dir: string, problems: string[]): string[] {
 }
 
 /** Every `Model('<table>', { … })` call in one file, with the class that extends it when named. */
-function modelsIn(
-  label: string,
-  source: string,
-  problems: string[],
-): { table: string; options: ModelOptions }[] {
+function modelsIn(label: string, source: string, problems: string[]): FoundModel[] {
   const parsed = parseSync(label, source, { sourceType: 'module', lang: 'ts' })
   if (parsed.errors.length > 0) {
     problems.push(`${label} could not be parsed, so its model settings were not read.`)
     return []
   }
-  const found: { table: string; options: ModelOptions }[] = []
+  const program = parsed.program as unknown as Node
+  const imports = importsOf(program)
+  // `class Order extends Model('orders', …) { items() { … } }`: the call node → the class's methods.
+  const methodsOfCall = new Map<Node, RelationMethodSource[]>()
+  const found: FoundModel[] = []
   const visit = (node: Node, owner: string | undefined): void => {
+    const isClass = node.type === 'ClassDeclaration' || node.type === 'ClassExpression'
     // `class User extends Model('users', …)`: remember the class name for messages.
-    const className =
-      node.type === 'ClassDeclaration' || node.type === 'ClassExpression'
-        ? identifierName(node['id'])
-        : undefined
+    const className = isClass ? identifierName(node['id']) : undefined
+    if (isClass && isNode(node['superClass'])) {
+      const superClass = unwrap(node['superClass'])
+      if (superClass.type === 'CallExpression')
+        methodsOfCall.set(superClass, relationMethods(source, node))
+    }
     if (node.type === 'CallExpression' && identifierName(node['callee']) === 'Model') {
       const model = modelCall(label, node, owner ?? 'model', problems)
-      if (model !== undefined) found.push(model)
+      if (model !== undefined)
+        found.push({ ...model, methods: methodsOfCall.get(node) ?? [], imports })
     }
     for (const value of Object.values(node)) {
       if (Array.isArray(value)) {
@@ -135,8 +257,45 @@ function modelsIn(
       } else if (isNode(value)) visit(value, className ?? owner)
     }
   }
-  visit(parsed.program as unknown as Node, undefined)
+  visit(program, undefined)
   return found
+}
+
+/**
+ * The class's one-line relation methods, decided by the same text rule the running ORM applies
+ * to `Function.prototype.toString()` (`parseRelationMethod`), so both sides list the same names.
+ */
+function relationMethods(source: string, classNode: Node): RelationMethodSource[] {
+  const classBody = classNode['body']
+  const members = isNode(classBody) ? classBody['body'] : undefined
+  const methods: RelationMethodSource[] = []
+  for (const member of Array.isArray(members) ? members : []) {
+    if (!isNode(member) || member.type !== 'MethodDefinition') continue
+    if (member['kind'] !== 'method' || member['static'] === true || member['computed'] === true)
+      continue
+    const { start, end } = member
+    if (typeof start !== 'number' || typeof end !== 'number') continue
+    const parsed = parseRelationMethod(source.slice(start, end))
+    if (parsed !== undefined && parsed.name === identifierName(member['key'])) methods.push(parsed)
+  }
+  return methods
+}
+
+/** `import { Tag as T } from …`: T → Tag. Default and namespace imports are not mapped. */
+function importsOf(program: Node): ReadonlyMap<string, string> {
+  const imports = new Map<string, string>()
+  const statements = program['body']
+  for (const statement of Array.isArray(statements) ? statements : []) {
+    if (!isNode(statement) || statement.type !== 'ImportDeclaration') continue
+    const specifiers = statement['specifiers']
+    for (const specifier of Array.isArray(specifiers) ? specifiers : []) {
+      if (!isNode(specifier) || specifier.type !== 'ImportSpecifier') continue
+      const local = identifierName(specifier['local'])
+      const imported = identifierName(specifier['imported'])
+      if (local !== undefined && imported !== undefined) imports.set(local, imported)
+    }
+  }
+  return imports
 }
 
 function modelCall(
@@ -144,7 +303,7 @@ function modelCall(
   call: Node,
   model: string,
   problems: string[],
-): { table: string; options: ModelOptions } | undefined {
+): { table: string; options: Omit<ModelOptions, 'relations'> } | undefined {
   const args = Array.isArray(call['arguments']) ? call['arguments'].filter(isNode) : []
   const [tableArg, optionsArg] = args
   const table = tableArg !== undefined ? stringLiteral(tableArg) : undefined
@@ -194,12 +353,16 @@ function stricter(a: ModelOptions, b: ModelOptions): ModelOptions {
     a.fillable === undefined || b.fillable === undefined
       ? undefined
       : a.fillable.filter((column) => b.fillable?.includes(column))
+  // Relations: only those both models declare, the same way.
+  const key = (relation: DeclaredRelation): string => JSON.stringify(relation)
+  const declaredByB = new Set((b.relations ?? []).map(key))
   return {
     model: `${a.model} and ${b.model}`,
     file: `${a.file}, ${b.file}`,
     fillable,
     hidden: [...new Set([...a.hidden, ...b.hidden])],
     allowSensitive: a.allowSensitive.filter((column) => b.allowSensitive.includes(column)),
+    relations: (a.relations ?? []).filter((relation) => declaredByB.has(key(relation))),
   }
 }
 
