@@ -2,7 +2,8 @@
  * Turning anything thrown during a request into an RFC 9457 problem (RFC-0003), via core's
  * `toProblem`. Known errors keep their code and status; framework-internal errors (filter,
  * sort, cursor, body) become validation issues at the right `query.*` / `body` path; anything
- * unexpected becomes a 500 with only a reference id, and the details go to the logger.
+ * unexpected becomes a 500 with only a reference id, and the details go to the logger. A busy or
+ * unreachable database is a 503 with `Retry-After` (see `database/transient-errors.ts`).
  *
  * @module
  */
@@ -13,6 +14,7 @@ import {
   type IssueInput,
   type Messages,
   NotFoundError,
+  ServiceUnavailableError,
   StrutvaneError,
   toProblem,
   ValidationError,
@@ -29,6 +31,7 @@ import {
   OrmUsageError,
   TenantRequiredError,
 } from '../database/orm/errors.ts'
+import { isTransientDatabaseError } from '../database/transient-errors.ts'
 import { FilterError } from '../query/bind.ts'
 import { CursorError, SortError } from '../query/sort.ts'
 
@@ -47,6 +50,12 @@ function unwrapHookError(error: unknown): unknown {
     current = current.cause
   return current instanceof StrutvaneError ? current : error
 }
+
+/**
+ * The `Retry-After` (seconds) on a 503 for a busy database: long enough for a pool slot, a lock or a
+ * restarting server to come free, short enough that an interactive client simply retries.
+ */
+const DATABASE_RETRY_AFTER_SECONDS = 2
 
 /** Map framework-internal errors to the public error model; others pass through unchanged. */
 export function normalizeError(raw: unknown, where: 'query' | 'body' = 'query'): unknown {
@@ -83,6 +92,11 @@ export function normalizeError(raw: unknown, where: 'query' | 'body' = 'query'):
   }
   const orm = ormProblem(error)
   if (orm !== undefined) return orm
+  // A busy or briefly unreachable database (exhausted pool, timeout, lost connection, deadlock) is
+  // a 503 the client may retry, never a 500 that says the app is broken. The driver's message
+  // stays in the cause, for the server log only.
+  if (isTransientDatabaseError(error))
+    return new ServiceUnavailableError(DATABASE_RETRY_AFTER_SECONDS, { cause: error })
   if (error instanceof SortError) {
     return new ValidationError(
       [
