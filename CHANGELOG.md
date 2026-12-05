@@ -1,5 +1,22 @@
 # @strutvane/framework
 
+## 0.3.2
+
+### Patch Changes
+
+- Fixes from the 0.3 acceptance run:
+  
+  - `queue:work`, `queue:failed`, `queue:forget` and `queue:flush` on an app without the queue tables stop with exit code 3 and `queue_tables_missing`, with the hint `node strut queue:table, then node strut migrate`, instead of an internal error.
+  - `queue:work --max-time` also stops a worker that is waiting for jobs, and `queue:work --once` processes the next job, if there is one, then stops.
+  - Generated files type-check under an app's strict tsconfig: `t.string('id', 64).primary()` (used by the `queue:table` migration) is typed, the factory stub has no unused parameters, and the `make:migration` alter and blank stubs have no unused ones either.
+  - New factories are filled from their migration while they are still the untouched stub (fake values for each column a row needs), so the seeders `make:migration --seeder` writes work on the first `migrate`.
+  - Seeders get `skip(reason)`: a skipped seeder is reported as `Skipped …`, never as seeded, and is not recorded, so `migrate` offers it again. The `--seeder` stub uses it.
+  - `models` and `permissions` say that a table without a policy serves admins only (the generated controller's fallback).
+  - `routes` in an app is the `route:list` listing, and `route:list` names the request hooks that answer paths before routing.
+  - No false schema drift warning after `migrate:rollback`.
+  - `filter[field]=value` in the generated CRUD API means `filter[field][eq]=value`, as documented.
+  - `make:resource` in an app points to `make:controller <Name>Controller --resource`.
+
 ## 0.3.1
 
 ### Patch Changes
