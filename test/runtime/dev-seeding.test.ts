@@ -276,6 +276,64 @@ export default defineSeeder({
     )
   })
 
+  test('a seeder that calls skip() is not recorded as seeded (G-11)', async () => {
+    // The make:migration --seeder stub skips a table that already has rows; 0.3.1 printed
+    // "Seeded …" and recorded it, so the seeder never ran again once the table was emptied.
+    const root = appFolder()
+    write(
+      root,
+      'database/seeders/blank.seeder.ts',
+      `import { defineSeeder } from '${SRC}/entries/database.ts'
+import { Customer } from '../../app/models/customer.ts'
+export default defineSeeder({
+  async run({ skip }) {
+    if (await Customer.query().exists()) return skip('customers already has rows')
+    await Customer.forceCreate({ email: 'never@example.test' })
+  },
+})
+`,
+    )
+    const first = await command('migrate', root, 'local')
+    expect(first.lines).toContain(
+      'info Skipped BlankSeeder (customers already has rows); migrate offers it again next time',
+    )
+    expect(first.lines.join('\n')).not.toContain('Seeded BlankSeeder')
+    expect(await counts(root)).toEqual({ customers: 3, ledger: ['CustomerSeeder'] })
+
+    const seeded = await command('db:seed', relocate(root), 'local', { class: 'BlankSeeder' })
+    expect(seeded.lines).toContain('info Skipped BlankSeeder (customers already has rows)')
+    expect(seeded.lines.join('\n')).not.toContain('Seeded BlankSeeder')
+  })
+
+  test('no false schema drift after migrate:rollback (F-13)', async () => {
+    const root = appFolder()
+    write(
+      root,
+      'database/migrations/2026_01_02_000000_add_name_to_customers_table.ts',
+      `import { migration } from '@strutvane/framework/schema'
+export default migration({
+  up(schema) { schema.table('customers', (t) => { t.string('name').nullable() }) },
+  down(schema) { schema.table('customers', (t) => { t.dropColumn('name') }) },
+})
+`,
+    )
+    const migrated = await command('migrate', root, 'testing')
+    expect(migrated.lines.join('\n')).not.toContain('Schema drift')
+    const rolledBack = await command('migrate:rollback', root, 'testing', { step: '1' })
+    expect(rolledBack.lines.join('\n')).not.toContain('Schema drift')
+    // A real difference is still reported: a column added by hand, outside the migrations.
+    const connection = await openDatabase(databaseSettings(SQLITE, root))
+    try {
+      await connection.run(
+        sql`ALTER TABLE ${sql.id('customers')} ADD COLUMN ${sql.id('extra')} TEXT`,
+      )
+    } finally {
+      await connection.close()
+    }
+    const after = await command('migrate', relocate(root), 'testing')
+    expect(after.lines.some((line) => line.startsWith('warn Schema drift'))).toBe(true)
+  })
+
   test('a migration may not create the seeders table', async () => {
     const root = appFolder()
     write(

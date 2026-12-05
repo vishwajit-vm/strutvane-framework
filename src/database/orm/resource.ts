@@ -12,7 +12,8 @@
  * hidden and secret columns are never filtered, sorted, searched, selected or included.
  *
  * Wire format (ADR-0011, the one `@strutvane/ui` sends): `filter[field][op]=v` (repeat the key
- * for `in`), `sort=-created_at,name`, `search=text`, `page[number]`, `page[size]`,
+ * for `in`), and the documented shorthand `filter[field]=v` for `eq` (acceptance F-16: it was
+ * refused as an unknown parameter), `sort=-created_at,name`, `search=text`, `page[number]`, `page[size]`,
  * `page[total]=true`, `include=customer,orders`, `fields=name,email`. Unknown parameters are
  * refused (422 `unknown_parameter`), and every problem is reported at once.
  *
@@ -82,6 +83,8 @@ const MAX_IN_VALUES = 100
 const MAX_SEARCH = 200
 const MAX_SEARCH_WORDS = 5
 const FILTER_KEY = /^filter\[([^\][]*)\]\[([^\][]*)\]$/
+/** `filter[status]=draft`: the same as `filter[status][eq]=draft`. */
+const FILTER_SHORTHAND = /^filter\[([^\][]*)\]$/
 const SINGLE_KEYS: ReadonlySet<string> = new Set([
   'sort',
   'search',
@@ -152,6 +155,11 @@ export async function listForRequest(
     const filter = FILTER_KEY.exec(key)
     if (filter !== null) {
       applyFilter(builder, meta, filter[1] ?? '', filter[2] ?? '', query.getAll(key), issues)
+      continue
+    }
+    const shorthand = FILTER_SHORTHAND.exec(key)
+    if (shorthand !== null) {
+      applyFilter(builder, meta, shorthand[1] ?? '', 'eq', query.getAll(key), issues)
       continue
     }
     if (!SINGLE_KEYS.has(key))

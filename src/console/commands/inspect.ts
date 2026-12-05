@@ -12,6 +12,7 @@
  */
 
 import { readFileSync } from 'node:fs'
+import { actionLabel } from '../../routing/router.ts'
 import { type AnyCommand, type CommandContext, defineCommand } from '../framework/command.ts'
 import { CliError } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
@@ -23,6 +24,7 @@ import { discover } from '../registry/discover.ts'
 import { formatDiagnostic } from '../registry/errors.ts'
 import type { Registry } from '../registry/registry.ts'
 import { runAppModels, runAppPermissions } from './app/inspect.ts'
+import { listAppRoutes } from './app/route-list.ts'
 import { DEFAULT_APP_DEPS, withBootedApp } from './app/support.ts'
 
 /** The default API prefix for automatic routes. */
@@ -153,8 +155,22 @@ export const routesCommand: AnyCommand = defineCommand({
     'node strut routes --json',
   ],
   run(ctx) {
-    const { registry, root } = compile(ctx)
     const method = ctx.flags.method?.toUpperCase()
+    const projectRoot = ctx.requireProject().root
+    // An application's routes are the booted app's: the same listing as route:list (this printed
+    // an empty table in apps, because apps have no v1 registry; acceptance G-09).
+    if (isApplicationRoot(projectRoot)) {
+      const { path, model } = ctx.flags
+      return listAppRoutes(
+        { cwd: ctx.cwd, project: ctx.project, out: ctx.out, flags: {} },
+        DEFAULT_APP_DEPS,
+        (route) =>
+          (path === undefined || route.uri.includes(path)) &&
+          (method === undefined || route.methods.some((candidate) => candidate === method)) &&
+          (model === undefined || actionLabel(route.action).startsWith(`${model}Controller`)),
+      )
+    }
+    const { registry, root } = compile(ctx)
     const rows = routeTable(root, registry).filter(
       (r) =>
         (method === undefined || r.method === method) &&

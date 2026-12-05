@@ -39,9 +39,10 @@ describe('make:migration (migration-first)', () => {
     expect(read(root, 'database/seeders/post.seeder.ts')).toContain(
       'PostFactory.count(10).create()',
     )
-    // Safe to run again (SKEL-1): a table that already has rows is left as it is.
+    // Safe to run again (SKEL-1): a table that already has rows is left as it is, and reported
+    // as skipped rather than seeded (G-11).
     expect(read(root, 'database/seeders/post.seeder.ts')).toContain(
-      'if (await Post.query().exists()) return',
+      "if (await Post.query().exists()) return skip('posts already has rows')",
     )
     const database = read(root, 'database/seeders/database.seeder.ts')
     expect(database).toContain("import PostSeeder from './post.seeder.ts'")
@@ -76,7 +77,7 @@ describe('make:migration (migration-first)', () => {
     ).toBe(0)
     expect(
       read(root, 'database/migrations/2026_11_14_093000_add_subtitle_to_posts_table.ts'),
-    ).toContain("schema.table('posts', (t) => {")
+    ).toContain("schema.table('posts', () => {")
     expect(existsSync(join(root, 'app/models/post.ts'))).toBe(false)
     expect(existsSync(join(root, 'database/factories/post.factory.ts'))).toBe(true)
     expect(existsSync(join(root, 'database/seeders/post.seeder.ts'))).toBe(false)
@@ -85,7 +86,7 @@ describe('make:migration (migration-first)', () => {
         .code,
     ).toBe(0)
     expect(read(root, 'database/migrations/2026_11_20_000000_backfill_slugs.ts')).toContain(
-      'up(schema) {}',
+      'up() {',
     )
     const refused = await cli(['make:migration', 'backfill_more', '--seeder', '--json'], {
       cwd: root,
@@ -258,5 +259,17 @@ describe('make:policy in migration-first apps (FW-5: class policies with a list 
     expect(existsSync(join(root, 'app/policies/invoice.policy.ts'))).toBe(false)
     const missing = await cli(['make:policy', 'Ghost'], { cwd: root })
     expect(missing.code).not.toBe(0)
+  })
+
+  test('make:resource in an app points to a resource controller (F-24)', async () => {
+    // 0.3.1 said "app/models/post.model.ts is missing", a v1 path an app never has.
+    const root = v2Project({ 'app/models/post.ts': 'export class Post {}\n' })
+    const r = await cli(['make:resource', 'Post', '--json'], { cwd: root })
+    expect(r.code).toBe(2)
+    const error = r.json().error as { code?: string; message?: string } | undefined
+    expect(error?.code).toBe('invalid_argument')
+    expect(error?.message).toContain('node strut make:controller PostController --resource')
+    expect(r.stdout + r.stderr).not.toContain('post.model.ts')
+    expect(existsSync(join(root, 'app/resources'))).toBe(false)
   })
 })

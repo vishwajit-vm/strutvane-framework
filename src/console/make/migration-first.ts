@@ -81,12 +81,13 @@ import ${model}Factory from '../factories/${file}.factory.ts'
 
 /**
  * Seeds the \`${table}\` table. In development \`node strut migrate\` runs it once (the
- * \`seeders\` table remembers it); \`node strut db:seed\` runs it again on purpose, and then a
- * table that already has rows is left as it is, so a second run never trips a unique column.
+ * \`seeders\` table remembers it); \`node strut db:seed\` runs it again on purpose. A table that
+ * already has rows is left as it is (reported as skipped), so a second run never trips a unique
+ * column.
  */
 export default defineSeeder({
-  async run() {
-    if (await ${model}.query().exists()) return
+  async run({ skip }) {
+    if (await ${model}.query().exists()) return skip('${table} already has rows')
     await ${model}Factory.count(${count}).create()
   },
 })
@@ -228,17 +229,25 @@ ${before}  viewAny(user: AuthUser | null): boolean {
 `
 }
 
-/** A model's factory (#89). */
+/**
+ * A model's factory (#89). It type-checks as written (an app's strict tsconfig refuses an unused
+ * `({ faker, sequence })`, acceptance F-23), and `node strut migrate` fills it in from the
+ * migration while it is still exactly this text, the way it fills the model (acceptance G-11:
+ * the seeder of a new table failed on its first run because its factory was empty). A test pins
+ * it to `pristineFactoryStub` in the runtime, which the console may not import.
+ */
 export function factoryStub(table: string): string {
   const model = modelNameForTable(table)
   const file = singularize(table).replace(/_/g, '-')
   return `import { defineFactory } from '@strutvane/framework/database'
 import { ${model} } from '../../app/models/${file}.ts'
 
-/** Fake \`${table}\` rows for seeders and tests. Fill in the columns your migration adds. */
-export default defineFactory(${model}, ({ faker, sequence }) => ({
-  // title: \`\${faker.sentence()} #\${sequence}\`,
-}))
+/**
+ * Fake \`${table}\` rows for seeders and tests. \`node strut migrate\` fills this in from the
+ * migration's columns while the file is unchanged; after that it is yours. Values come from
+ * \`({ faker, sequence }) => ({ title: faker.sentence() })\`.
+ */
+export default defineFactory(${model}, () => ({}))
 `
 }
 

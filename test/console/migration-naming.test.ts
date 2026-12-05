@@ -79,8 +79,10 @@ describe('make:migration', () => {
   test("stubs match the intent, like Laravel's create/update/blank stubs", () => {
     expect(migrationStub('create_posts_table')).toContain("schema.create('posts', (t) => {")
     expect(migrationStub('create_posts_table')).toContain("schema.dropIfExists('posts')")
-    expect(migrationStub('add_subtitle_to_posts_table')).toContain("schema.table('posts', (t) => {")
-    expect(migrationStub('backfill_slugs')).toContain('up(schema) {}')
+    // No unused parameters in an untouched stub: an app's strict typecheck refuses them (F-23).
+    expect(migrationStub('add_subtitle_to_posts_table')).toContain("schema.table('posts', () => {")
+    expect(migrationStub('backfill_slugs')).toContain('up() {')
+    expect(migrationStub('backfill_slugs')).toContain('down() {')
   })
 })
 

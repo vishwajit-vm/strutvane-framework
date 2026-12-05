@@ -13,6 +13,7 @@ import { currentTenant, runWithTenant } from '../../src/database/orm/tenancy.ts'
 import { MemoryBatchRepository } from '../../src/queue/batches.ts'
 import { QueueDriversToken, registerQueueDriver } from '../../src/queue/config.ts'
 import { MemoryQueueDriver } from '../../src/queue/drivers/memory.ts'
+import { isMissingTableError, type QueueError } from '../../src/queue/errors.ts'
 import { defineJob } from '../../src/queue/job.ts'
 import { uniqueLockKey } from '../../src/queue/manager.ts'
 import type { OutboxStore } from '../../src/queue/outbox.ts'
@@ -102,6 +103,58 @@ describe('the worker survives a bad turn', () => {
       expect.objectContaining({ type: 'queue.worker.error', connection: 'main' }),
     )
     expect(h.logs.join('\n')).toContain('backs off and carries on')
+  })
+
+  test('a missing queue table is not a bad turn: run() fails at once with the fix (G-03)', async () => {
+    let pops = 0
+    const h = harness({
+      driver: (clock) => {
+        const driver = flakyDriver(new MemoryQueueDriver({ clock, retryAfter: 90 }), {})
+        return {
+          ...driver,
+          pop: async () => {
+            pops++
+            throw Object.assign(new Error('SQLITE_ERROR: no such table: jobs'), {
+              code: 'SQLITE_ERROR',
+            })
+          },
+        }
+      },
+    })
+    const started = Date.now()
+    // No --stop-when-empty and an hour of sleep: before, this worker looped for ever.
+    const failure = await new Worker(h.manager, { sleep: 3600 }).run().then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    expect(Date.now() - started).toBeLessThan(5000)
+    expect(pops).toBe(1)
+    expect(failure).toMatchObject({ name: 'QueueError', code: 'queue_tables_missing' })
+    expect((failure as QueueError).hint).toBe(
+      'Create them: node strut queue:table, then node strut migrate.',
+    )
+    expect((failure as Error).message).toContain('for the "main" connection')
+    expect(h.events.at(-1)).toMatchObject({
+      type: 'queue.worker.stopping',
+      reason: 'tables-missing',
+    })
+  })
+
+  test('--max-time ends an idle worker and a backing-off one on time (G-04)', async () => {
+    const idle = harness()
+    const started = Date.now()
+    const result = await new Worker(idle.manager, { maxTime: 1, sleep: 3600 }).run()
+    expect(result).toMatchObject({ reason: 'max-time', processed: 0 })
+    expect(Date.now() - started).toBeLessThan(5000)
+    const failing = harness({
+      driver: (clock) =>
+        flakyDriver(new MemoryQueueDriver({ clock, retryAfter: 90 }), { pop: () => true }),
+    })
+    const again = Date.now()
+    expect(await new Worker(failing.manager, { maxTime: 1, sleep: 3600 }).run()).toMatchObject({
+      reason: 'max-time',
+    })
+    expect(Date.now() - again).toBeLessThan(5000)
   })
 
   test('stop() during the back-off ends the worker at once', async () => {
@@ -571,5 +624,28 @@ describe('observability events (RFC-0006 §12)', () => {
       'succeeded',
       'failed',
     ])
+  })
+})
+
+describe('isMissingTableError (G-03)', () => {
+  test.each([
+    ['SQLite', new Error('SQLITE_ERROR: no such table: jobs')],
+    ['PostgreSQL code', Object.assign(new Error('boom'), { code: '42P01' })],
+    ['PostgreSQL text', new Error('relation "failed_jobs" does not exist')],
+    ['MySQL code', Object.assign(new Error('boom'), { code: 'ER_NO_SUCH_TABLE' })],
+    ['MySQL errno', Object.assign(new Error('boom'), { errno: 1146 })],
+    ['MariaDB text', new Error("Table 'app.jobs' doesn't exist")],
+    ['wrapped', new Error('query failed', { cause: new Error('no such table: jobs') })],
+  ])('%s is a missing table', (_name, error) => {
+    expect(isMissingTableError(error)).toBe(true)
+  })
+
+  test.each([
+    ['a missing database', new Error('database "app" does not exist')],
+    ['a missing role', new Error('role "worker" does not exist')],
+    ['a reset connection', new Error('connection reset (pop)')],
+    ['not an error', 'no such table: jobs'],
+  ])('%s is not', (_name, error) => {
+    expect(isMissingTableError(error)).toBe(false)
   })
 })

@@ -129,7 +129,14 @@ describe('models on an application (FW-11)', () => {
         softDeletes: false,
         tenant: false,
       },
-      { name: 'Order', file: null, policy: null, softDeletes: true, tenant: true },
+      {
+        name: 'Order',
+        file: null,
+        policy: null,
+        fallback: 'admins',
+        softDeletes: true,
+        tenant: true,
+      },
     ])
     // Hidden fields stay hidden; foreign keys name their table.
     expect(models[0]?.['fields']).toEqual([
@@ -140,8 +147,19 @@ describe('models on an application (FW-11)', () => {
       { name: 'customer_id', type: 'foreignId', target: 'customers' },
     ])
     const text = await cli(['models', '--model', 'Order'], { cwd: root, env })
-    expect(text.stdout).toContain('none: every action is denied')
+    // Not "every action is denied": admins get full CRUD through the generated controller's
+    // fallback until the policy exists (acceptance G-08).
+    expect(text.stdout).toContain(
+      "none: admins only (the generated controller's fallback); everyone else is denied until node strut make:policy Order",
+    )
+    expect(text.stdout).not.toContain('every action is denied')
     expect(text.stdout).not.toContain('Customer')
+  })
+
+  it('names the own controller fallback when app/http/controllers/<model>.controller.ts exists', () => {
+    const root = inspectableApp({ 'app/http/controllers/order.controller.ts': 'export {}\n' })
+    expect(appModels(root).find((model) => model.name === 'Order')?.fallback).toBe('controller')
+    expect(appModels(root).find((model) => model.name === 'Customer')?.fallback).toBeNull()
   })
 
   it('gives app-relative policy paths when the project is reached through a link', () => {
@@ -167,7 +185,7 @@ describe('models on an application (FW-11)', () => {
 })
 
 describe('permissions on an application (FW-11)', () => {
-  it('lists abilities with their routes, policy abilities, and models denied by default', async () => {
+  it('lists abilities with their routes, policy abilities, and the admin fallback of models without a policy', async () => {
     const root = inspectableApp()
     const run = await cli(['permissions', '--json'], { cwd: root, env })
     expect(run.code).toBe(0)
@@ -183,7 +201,11 @@ describe('permissions on an application (FW-11)', () => {
     ])
     expect(data.rows[0]?.routes).toEqual(['GET /api/customers'])
     expect(data.rows[1]?.source).toBe('app/policies/customer.policy.ts')
-    expect(data.rows[3]).toMatchObject({ kind: 'denied' })
+    expect(data.rows[3]).toMatchObject({
+      kind: 'fallback',
+      source:
+        'admins only (generated controller); others denied until app/policies/order.policy.ts',
+    })
     // A new folder: each node strut command is its own process, and an app imported once is
     // cached by the module loader.
     const only = await cli(['permissions', '--model', 'Customer', '--json'], {

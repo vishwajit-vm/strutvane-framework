@@ -33,6 +33,11 @@ export interface RunSeedersOptions {
   readonly skip?: (name: string) => boolean
   /** Remember the seeders that ran, inside the run's transaction (the `seeders` table). */
   readonly record?: (names: readonly string[]) => Promise<void>
+  /**
+   * Told about each seeder that called `skip()`. Skipped seeders are left out of the names the
+   * run resolves to and of `record`.
+   */
+  readonly onSkip?: (name: string, reason: string | undefined) => void
 }
 
 /** `post.seeder.ts` → `PostSeeder`, `invoice-line.seeder.ts` → `InvoiceLineSeeder`. */
@@ -54,7 +59,10 @@ export function seederNameForFile(file: string): string {
  */
 export async function runSeeders(root: Seeder, options: RunSeedersOptions): Promise<string[]> {
   const ran: string[] = []
+  const skipped = new Set<string>()
   const done = new Set<SeederLike>()
+  /** The seeders running now, innermost last: `skip()` marks the innermost one. */
+  const running: string[] = []
   const faker = createFaker(options.seed)
   const nameOf = (seeder: SeederLike): string =>
     (seeder as Seeder).anonymous === true
@@ -77,26 +85,36 @@ export async function runSeeders(root: Seeder, options: RunSeedersOptions): Prom
         if (seeder !== root && options.skip?.(nameOf(seeder)) === true) continue
         const name = nameOf(seeder)
         ran.push(name)
+        running.push(name)
         try {
           await (seeder.run as (context: SeedContext) => Promise<void> | void)(context)
         } catch (error) {
           // An ORM error names the table, not the seeder: name it, with the way out (SKEL-1).
           throw seederFailure(name, error)
+        } finally {
+          running.pop()
         }
       }
     },
+    skip(reason) {
+      const name = running.at(-1)
+      if (name === undefined || skipped.has(name)) return
+      skipped.add(name)
+      options.onSkip?.(name, reason)
+    },
   }
+  const seeded = (): string[] => ran.filter((name) => !skipped.has(name))
   useConnection(options.connection)
   const work = (): Promise<void> =>
     options.connection.transaction(async () => {
       await context.call(root)
-      await options.record?.(ran)
+      await options.record?.(seeded())
     })
   // Seeders without --tenant run with no tenant on purpose (they create the tenants, global data
   // and the first rows of every tenant), so their hand-written SQL may name tenant tables.
   if (options.tenantId === undefined) await runWithoutTenant('seeders', work)
   else await runWithTenant(options.tenantId, work)
-  return ran
+  return seeded()
 }
 
 /** Thrown inside the dry run's transaction to roll it back. */
@@ -126,6 +144,8 @@ export async function seedersCalledBy(
       const list: readonly SeederLike[] = Array.isArray(seeders) ? seeders : [seeders as SeederLike]
       for (const seeder of list) if (!listed.includes(seeder)) listed.push(seeder)
     },
+    // Only the call list is read here; nothing runs, so there is nothing to skip.
+    skip() {},
   }
   useConnection(options.connection)
   try {
@@ -192,6 +212,8 @@ export interface PendingSeedResult {
   readonly failed: readonly { readonly name: string; readonly error: unknown }[]
   /** Seeders skipped because their `run()` is still empty. */
   readonly empty: readonly string[]
+  /** Seeders that called `skip()` (not recorded, so they are offered again next time). */
+  readonly skipped: readonly { readonly name: string; readonly reason: string | undefined }[]
 }
 
 /**
@@ -216,13 +238,14 @@ export async function seedPending(
   const ran: string[] = []
   const failed: { name: string; error: unknown }[] = []
   const empty: string[] = []
+  const skipped: { name: string; reason: string | undefined }[] = []
   let listed: SeederLike[]
   try {
     listed = await seedersCalledBy(root, options)
   } catch (error) {
     // The root's own run() threw while its call list was read (for example a lookup of rows a
     // child seeder creates): nothing ran, and migrate reports it instead of failing.
-    return { ran, failed: [{ name: nameOf(root), error }], empty }
+    return { ran, failed: [{ name: nameOf(root), error }], empty, skipped }
   }
   for (const seeder of listed) {
     const name = nameOf(seeder)
@@ -236,6 +259,7 @@ export async function seedPending(
         ...options,
         skip: (nested) => done.has(nested),
         record,
+        onSkip: (skippedName, reason) => skipped.push({ name: skippedName, reason }),
       })
       for (const each of names) done.add(each)
       ran.push(...names)
@@ -247,5 +271,5 @@ export async function seedPending(
       })
     }
   }
-  return { ran, failed, empty }
+  return { ran, failed, empty, skipped }
 }

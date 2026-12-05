@@ -65,13 +65,14 @@ import {
   rollback,
 } from '../migrations/runner.ts'
 import { replayInSandbox } from '../migrations/sandbox.ts'
-import { EMPTY_SCHEMA } from '../schema/columns.ts'
+import { EMPTY_SCHEMA, type SchemaState } from '../schema/columns.ts'
 import { buildArtifacts, writeArtifacts } from '../schema/generate/artifacts.ts'
 import { readAppModels } from '../schema/generate/model-options.ts'
 import type { Replay } from '../schema/replay.ts'
 import { schemaSnapshot } from '../schema/snapshot.ts'
 import { realRoot } from '../support/real-path.ts'
 import { firstAppEnv } from './app-env.ts'
+import { fillNewFactories } from './factory-generation.ts'
 import { migrationLockTimeoutMs, migrationReplayTimeoutMs } from './migrations.ts'
 import { fillNewModels } from './model-generation.ts'
 import { importDefault, loadDotEnv } from './project.ts'
@@ -319,6 +320,9 @@ function reporter(ctx: CommandContextLike): (event: MigrationEvent) => void {
 function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void {
   for (const file of fillNewModels(root, replay.state, readAppModels(root)))
     ctx.out.info(`Filled ${file} from its migration (fillable and belongsTo relations)`)
+  // After the models, so a seeder that runs in this migrate finds a factory with values.
+  for (const file of fillNewFactories(root, replay.state))
+    ctx.out.info(`Filled ${file} from its migration (fake values for each column a row needs)`)
 }
 
 /** After a schema change: regenerate `.strutvane/` and compare the database with the replay. */
@@ -332,8 +336,33 @@ async function afterChange(
   for (const file of syncArtifacts(root, replay, (message) => ctx.out.warn(message)))
     ctx.out.info(`Updated ${file}`)
   await announceResources(ctx, root, replay)
-  const drift = schemaDrift(replay.state, await introspect(connection), connection.grammar.dialect)
+  const applied = appliedState(
+    replay,
+    new Set((await migrationStatus(connection, replay)).ran.map((row) => row.migration)),
+  )
+  const drift = schemaDrift(applied, await introspect(connection), connection.grammar.dialect)
   for (const line of drift) ctx.out.warn(`Schema drift: ${line}`)
+}
+
+/**
+ * The schema the database should have now: what the migrations that ran build, not every file's.
+ * Comparing with the full replay after `migrate:rollback` reported the rolled-back columns as
+ * drift ("in the migrations but not in the database", acceptance F-13), though the database was
+ * exactly right. When a pending migration sits between ran ones (`migrate:status` shows it), it
+ * falls back to the full replay, as before.
+ *
+ * @example
+ * appliedState(replay, new Set(['2026_01_01_000000_create_posts_table'])).tables.length // 1
+ */
+export function appliedState(replay: Replay, ran: ReadonlySet<string>): SchemaState {
+  let last = -1
+  replay.migrations.forEach((step, index) => {
+    if (ran.has(step.name)) last = index
+  })
+  if (last === -1) return EMPTY_SCHEMA
+  for (let index = 0; index < last; index++)
+    if (!ran.has(replay.migrations[index]?.name ?? '')) return replay.state
+  return replay.migrations[last]?.after ?? replay.state
 }
 
 /**
@@ -397,12 +426,18 @@ async function seedWith(
     connection,
     env: options.appEnv,
     names,
+    onSkip: (name, reason) => ctx.out.info(skippedLine(name, reason)),
     ...(options.tenantId !== undefined
       ? { tenantId: options.tenantId }
       : { record: (done: readonly string[]) => recordSeeders(connection, done, new Date()) }),
   })
   for (const name of ran) ctx.out.success(`Seeded ${name}`)
   return ran
+}
+
+/** `Skipped PostSeeder (posts already has rows)`: a seeder that called `skip()`. */
+function skippedLine(name: string, reason: string | undefined): string {
+  return `Skipped ${name}${reason === undefined || reason === '' ? '' : ` (${reason})`}`
 }
 
 /** Every `database/seeders/*.seeder.ts`, by name and by identity (anonymous ones named by file). */
@@ -458,6 +493,8 @@ async function seedNewInDevelopment(
     (done) => recordSeeders(connection, done, new Date()),
   )
   for (const name of result.ran) ctx.out.success(`Seeded ${name} (new; it won't run again)`)
+  for (const { name, reason } of result.skipped)
+    ctx.out.info(`${skippedLine(name, reason)}; migrate offers it again next time`)
   for (const { name, error } of result.failed)
     ctx.out.warn(
       `${name} failed and was rolled back: ${error instanceof Error ? error.message : String(error)} Fix it (often its factory), then run node strut migrate again or node strut db:seed --class ${name}.`,
