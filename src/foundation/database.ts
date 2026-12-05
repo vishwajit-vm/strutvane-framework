@@ -14,8 +14,8 @@
  * **Where the settings come from.** `config/database.ts` (`default`, `host`, `port`, `database`,
  * `username`, `socket`, `sslmode`, `ssl_ca`) wins over `.env`, like every other config value; the
  * password and `DB_URL` are read from the environment when the connection opens, so they never sit
- * in the config tree (or a config cache). With `APP_ENV=testing` and `database.test_database` set,
- * that database is used, so `npm test` never touches local data.
+ * in the config tree (or a config cache). With `APP_ENV=testing` and `database.test_database` (or
+ * `DB_TEST_DATABASE`) set, that database is used, so `npm test` never touches local data.
  *
  * **Extra connections** (`database.connections`, CONSISTENCY #132) are bound the same way, through
  * the `DatabaseManager` (`database-connections.ts`): each is checked and opened on its first use,
@@ -40,6 +40,7 @@ import {
 } from './database-connections.ts'
 import { defaultDatabaseSettings, openAppConnection } from './database-safety.ts'
 import type { EnvSource } from './env.ts'
+import { withTestDatabase } from './test-database.ts'
 
 /**
  * The application's default ORM connection (models, `transaction()`). Bound when the app boots,
@@ -68,7 +69,7 @@ const CONFIG_KEYS: readonly (readonly [string, string])[] = [
 
 /**
  * The `DB_*` values the app connects with: `.env` first, then `config/database.ts` over it, then
- * the test database when `APP_ENV=testing`.
+ * the test database when `APP_ENV=testing` (`database.test_database`, else `DB_TEST_DATABASE`).
  *
  * @example
  * databaseEnv(config, { DB_CONNECTION: 'sqlite' }, 'local')['DB_CONNECTION'] // 'sqlite'
@@ -83,9 +84,11 @@ export function databaseEnv(
     const value = configValue(config, `database.${key}`)
     if (value !== undefined) merged[name] = value
   }
-  const testDatabase = configValue(config, 'database.test_database')
-  if (environment === 'testing' && testDatabase !== undefined) merged['DB_DATABASE'] = testDatabase
-  return merged
+  // config/database.ts `test_database` first, then DB_TEST_DATABASE: the same switch the
+  // database commands use (test-database.ts), so the app and `node strut migrate` agree.
+  return withTestDatabase(merged, environment, {
+    testDatabase: configValue(config, 'database.test_database'),
+  })
 }
 
 /** A config value as text (numbers too: a port), or undefined when unset or empty. */
