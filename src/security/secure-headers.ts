@@ -67,7 +67,11 @@ export interface HeaderOptions {
   readonly hsts?: HstsOptions | false
   readonly permissionsPolicy?: string
   readonly referrerPolicy?: string
-  /** `Cache-Control` when the response has none. Default: `no-store` for `api`, none for `page`. */
+  /**
+   * `Cache-Control` when the response has none. Default: `no-store` for `api`; for `page`, none on
+   * anonymous responses and `no-store` on personal ones ({@link HeaderRequest.personal}).
+   * `false` adds none, not even on personal responses.
+   */
   readonly cacheControl?: string | false
 }
 
@@ -94,11 +98,17 @@ export interface ResolvedHeaders {
   readonly hsts: string | undefined
   /** Headers set on every response that has none of its own. */
   readonly fixed: readonly (readonly [string, string])[]
+  /**
+   * `Cache-Control` for a personal response that has none of its own: the configured
+   * `cacheControl` unless a shared cache may store it ({@link sharedCacheMayStore}), else
+   * `no-store`; `undefined` with `cacheControl: false`.
+   */
+  readonly personalCacheControl?: string | undefined
 }
 
 /**
  * What one response needs: its nonce, whether the client connection is HTTPS (from the socket or
- * a trusted proxy), and the environment.
+ * a trusted proxy), the environment, and whether it is for one user only.
  *
  * @example
  * const request: HeaderRequest = { nonce: createCspNonce(), secure: true, environment: 'production' }
@@ -107,6 +117,13 @@ export interface HeaderRequest {
   readonly nonce: string
   readonly secure: boolean
   readonly environment: string
+  /**
+   * `true` when the response is for one user only: the request was authenticated (an actor was
+   * resolved, or it carried `Authorization`), or the response sets a cookie. It then gets
+   * `Cache-Control: no-store` unless it set its own, so no browser or shared cache keeps a copy
+   * someone else could be shown (docs/12 §8). Default `false`.
+   */
+  readonly personal?: boolean
 }
 
 /** The path the `page` CSP reports violations to (served by the framework). */
@@ -212,6 +229,14 @@ export function resolveHeaders(options: HeaderOptions, where: HeaderEnvironment)
     cspReportOnly: options.cspReportOnly === true,
     hsts,
     fixed: Object.freeze(fixed),
+    // A configured value a shared cache may store (`public`, `s-maxage`) is fine for anonymous
+    // pages but never for one user's response: that one falls back to `no-store`.
+    personalCacheControl:
+      options.cacheControl === false
+        ? undefined
+        : cacheControl !== undefined && !sharedCacheMayStore(cacheControl)
+          ? cacheControl
+          : 'no-store',
   })
 }
 
@@ -289,6 +314,27 @@ export function cspValue(csp: ReadonlyMap<string, readonly string[]>, nonce: str
 }
 
 /**
+ * `true` when a `Cache-Control` value lets a shared cache (a CDN, a proxy) store the response:
+ * `public` or `s-maxage`, without `private` or `no-store`. Directive names are
+ * case-insensitive (RFC 9111 §5.2).
+ *
+ * **Why:** a response for one user, or one that sets a cookie, must never get such a value by
+ * default, or the next visitor could be served it.
+ *
+ * @example
+ * sharedCacheMayStore('public, max-age=60') // true
+ * sharedCacheMayStore('private, max-age=60') // false
+ */
+export function sharedCacheMayStore(cacheControl: string): boolean {
+  const directives = cacheControl
+    .toLowerCase()
+    .split(',')
+    .map((part) => part.trim().split('=')[0] ?? '')
+  if (directives.includes('private') || directives.includes('no-store')) return false
+  return directives.includes('public') || directives.includes('s-maxage')
+}
+
+/**
  * Add the security headers to a response's headers, keeping any the response set itself. HSTS
  * only when `secure` and in production. Throws a `TypeError` for a malformed nonce (a bug in the
  * caller: a nonce with `;` or `'` would inject into the policy).
@@ -304,7 +350,16 @@ export function applySecurityHeaders(
   const setDefault = (name: string, value: string): void => {
     if (!headers.has(name)) headers.set(name, value)
   }
+  // Only a value the handler set itself outranks the personal default; the configured
+  // `cacheControl` among the fixed headers does not (it may be `public` for anonymous pages).
+  const handlerCacheControl = headers.has('cache-control')
   for (const [name, value] of resolved.fixed) setDefault(name, value)
+  if (
+    request.personal === true &&
+    resolved.personalCacheControl !== undefined &&
+    !handlerCacheControl
+  )
+    headers.set('cache-control', resolved.personalCacheControl)
   if (
     resolved.csp !== undefined &&
     !headers.has('content-security-policy') &&

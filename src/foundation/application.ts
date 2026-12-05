@@ -1047,11 +1047,21 @@ export class Application implements CoreApplication<object> {
           secure: appUrl.startsWith('https:'),
         })
     if (!container.has(SessionCookieToken)) container.value(SessionCookieToken, sessionCookie)
+    // TRUST_PROXY (config/app.ts `trustProxy`): the proxy count the generated config documents.
+    // withMiddleware's own trustProxies() wins; a value that is not a number stops the boot.
+    const trustProxy = config.has('app.trustProxy') ? config.get('app.trustProxy') : undefined
+    if (trustProxy !== undefined && typeof trustProxy !== 'number')
+      throw new BootError(
+        'insecure_configuration',
+        `config('app.trustProxy') is ${JSON.stringify(trustProxy)}, not a number of proxies.`,
+        'Set TRUST_PROXY in .env to how many proxies run in front of the app (0 to 32; 0 = none), read with env.integer() in config/app.ts.',
+      )
     const security = this.#middleware.security.resolve({
       appUrl,
       environment,
       keyring,
       sessionCookie,
+      ...(trustProxy === undefined ? {} : { configuredProxyHops: trustProxy }),
     })
     container.value(SecurityToken, security)
     const errors = container.make(ErrorRegistryToken)

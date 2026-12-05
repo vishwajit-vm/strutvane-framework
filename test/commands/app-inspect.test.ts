@@ -226,6 +226,29 @@ describe('doctor and registry:build on an application (FW-11)', () => {
     expect(boot?.hint).toBeTruthy()
   })
 
+  it('warns about an https APP_URL when no proxy is trusted, and only then', async () => {
+    const dotenv = (url: string): string =>
+      Object.entries({ ...testEnv, APP_URL: url })
+        .map(([key, value]) => `${key}=${value}`)
+        .join('\n')
+    const checksOf = async (url: string) =>
+      (
+        (
+          await cli(['doctor', '--json'], { cwd: inspectableApp({ '.env': dotenv(url) }), env })
+        ).json().data as {
+          checks: { id: string; status: string; message: string; hint?: string }[]
+        }
+      ).checks
+    const https = await checksOf('https://northwind.example.com')
+    expect(https.find((check) => check.id === 'app-boots')?.status).toBe('ok')
+    const proxy = https.find((check) => check.id === 'proxy-https')
+    expect(proxy?.status).toBe('warn')
+    expect(proxy?.message).toContain('TRUST_PROXY=0')
+    expect(proxy?.hint).toContain('TRUST_PROXY')
+    const http = await checksOf('http://northwind.example.com')
+    expect(http.some((check) => check.id === 'proxy-https')).toBe(false)
+  })
+
   it('warns about an add-on installed but not registered in bootstrap/providers.ts (AUTH-2)', async () => {
     const auth = {
       'node_modules/@strutvane/auth/package.json': JSON.stringify({

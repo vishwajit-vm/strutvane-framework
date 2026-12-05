@@ -98,10 +98,12 @@ describe('security headers', () => {
     expect(
       (await send(testing.app, 'http://localhost/page')).headers.get('strict-transport-security'),
     ).toBeNull()
+    // An http APP_URL, so only the connection decides (an https APP_URL turns HSTS on by itself:
+    // personal-responses.test.ts).
     const production = await customApp(routes, (m) => m.trustProxies({ at: ['10.0.0.0/8'] }), {
       APP_ENV: 'production',
       APP_DEBUG: 'false',
-      APP_URL: 'https://blog.example.com',
+      APP_URL: 'http://blog.example.com',
     })
     const overHttps = await send(
       production.app,

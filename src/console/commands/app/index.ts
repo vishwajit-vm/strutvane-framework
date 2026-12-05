@@ -3,7 +3,7 @@
  * key rotation, env encryption, maintenance mode, the log files (`log:tail`, `log:list`,
  * `log:clear`), the `queue:*` commands, `mail:test`, `notifications:table`, `notifications:prune`,
  * `session:flush`, `security:check`, `storage:link`, `route:list`, the scheduler (`schedule:*`)
- * and the `make:command`/`make:rule`/`make:observer` generators.
+ * and the `make:command`/`make:rule`/`make:observer`/`make:controller` generators.
  *
  * They work on an app (`bootstrap/app.ts`), found at or above the working directory. Commands
  * that need the running app load it through {@link AppCommandDeps} (the real loader by default),

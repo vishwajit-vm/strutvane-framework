@@ -17,7 +17,7 @@ import { type Token, token } from '../../core/container.ts'
 import { StrutvaneError } from '../../core/errors/errors.ts'
 import { corsHeaders, corsPreflight } from '../../security/cors.ts'
 import type { Keyring } from '../../security/keyring.ts'
-import { applySecurityHeaders } from '../../security/secure-headers.ts'
+import { applySecurityHeaders, sharedCacheMayStore } from '../../security/secure-headers.ts'
 import type { ResolvedSecurity } from '../../security/settings.ts'
 import { xsrfCookieFor } from '../csrf.ts'
 import { requestTimeout } from '../request-timeout.ts'
@@ -177,10 +177,20 @@ export function decorateResponse(
       if (name !== 'set-cookie') copy.headers.set(name, value)
   }
   corsHeaders(ctx.request, security.cors, copy.headers)
+  // HTTPS as the browser sees it: the connection (or a trusted proxy) says so, or `APP_URL` is
+  // https. TLS often ends at a proxy the app was not told to trust; the session cookie already
+  // follows `APP_URL`, and the XSRF cookie and HSTS must not be weaker than it.
+  const secure = ctx.state.secure || security.httpsAppUrl === true
+  // For one user only: no cache may keep it (docs/12 §8), unless the handler set its own policy.
+  const personal =
+    ctx.user !== null ||
+    ctx.request.headers.has('authorization') ||
+    copy.headers.getSetCookie().length > 0
   applySecurityHeaders(copy.headers, security.headers, {
     nonce: ctx.nonce,
-    secure: ctx.state.secure,
+    secure,
     environment: options.environment,
+    personal,
   })
   copy.headers.set('X-Request-Id', ctx.state.requestId)
   // A response a shared cache may store (`Cache-Control: public`) must never carry a per-visitor
@@ -191,9 +201,15 @@ export function decorateResponse(
         security.csrf,
         ctx.request.headers.get('cookie'),
         copy.headers.getSetCookie(),
-        ctx.state.secure,
+        secure,
       )
-  if (xsrf !== undefined) copy.headers.append('set-cookie', xsrf)
+  if (xsrf !== undefined) {
+    copy.headers.append('set-cookie', xsrf)
+    // The token cookie alone makes a response personal too.
+    const personalCache = security.headers.personalCacheControl
+    if (personalCache !== undefined && !copy.headers.has('cache-control'))
+      copy.headers.set('cache-control', personalCache)
+  }
   return copy
 }
 
@@ -205,10 +221,5 @@ export function decorateResponse(
  * isSharedCacheable(new Headers({ 'cache-control': 'public, max-age=60' })) // true
  */
 export function isSharedCacheable(headers: Headers): boolean {
-  const directives = (headers.get('cache-control') ?? '')
-    .toLowerCase()
-    .split(',')
-    .map((part) => part.trim().split('=')[0] ?? '')
-  if (directives.includes('private') || directives.includes('no-store')) return false
-  return directives.includes('public') || directives.includes('s-maxage')
+  return sharedCacheMayStore(headers.get('cache-control') ?? '')
 }

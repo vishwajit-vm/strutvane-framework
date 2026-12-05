@@ -62,7 +62,9 @@ describe('MIME encoding', () => {
     expect(head).toContain('From: Sender <sender@example.com>')
     expect(mail.encoded.messageId).toMatch(/^<[0-9a-f-]{36}@example\.com>$/)
     expect(raw).not.toContain('secret-audit')
-    expect(raw.toLowerCase()).not.toContain('bcc')
+    // No Bcc header line. Not a plain "bcc" substring check: the random hex Message-ID and
+    // MIME boundary contain "bcc" in about 1 run in 80, which made this test flaky.
+    expect(raw).not.toMatch(/^bcc\s*:/im)
     expect(mail.encoded.envelope).toEqual({
       from: 'sender@example.com',
       recipients: ['ada@example.com', 'cc@example.com', 'secret-audit@example.com'],
