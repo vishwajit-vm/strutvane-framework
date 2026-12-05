@@ -51,6 +51,7 @@ import { Builder, type EagerTree, loadRelations } from './builder.ts'
 import { ormConfig } from './config.ts'
 import { CastError, OrmUsageError } from './errors.ts'
 import type { ModelBase } from './model.ts'
+import type { DeclaredRelation } from './relation-methods.ts'
 import { attribute, isModelRuntime, type ModelRuntime, setLoaded } from './runtime.ts'
 import type { AnyModelClass } from './types.ts'
 
@@ -117,6 +118,7 @@ export function resourceMetadataOf(model: ResourceSource): OrmResourceMetadata {
     fillable: model.options.fillable,
     hidden: model.options.hidden ?? [],
     allowSensitive: model.options.allowSensitive ?? [],
+    relations: declaredRelations(model),
   }
   const meta = resourceMetadataForTable(
     { tables: Object.values(snapshot.tables) },
@@ -125,6 +127,25 @@ export function resourceMetadataOf(model: ResourceSource): OrmResourceMetadata {
   )
   cache.set(model, { schema: snapshot, meta })
   return meta
+}
+
+/**
+ * The model's declared relations with their keys (RFC-0009): its one-line relation methods
+ * (`relationNames()`, read from source, never run to find them), each resolved through the ORM.
+ * A relation that can't be resolved (a missing column, a related class that isn't a model) is
+ * left out, so it can't be included; the boot check reports broken `belongsTo` relations on its
+ * own (`referenceOf`).
+ */
+function declaredRelations(model: ResourceSource): DeclaredRelation[] {
+  const relations: DeclaredRelation[] = []
+  for (const name of model.relationNames()) {
+    try {
+      relations.push({ name, ...model.relation(name).describe() })
+    } catch (error) {
+      if (!(error instanceof OrmUsageError)) throw error
+    }
+  }
+  return relations
 }
 
 /**

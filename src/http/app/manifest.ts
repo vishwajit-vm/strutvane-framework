@@ -19,7 +19,9 @@
  *   that defines the method). The API still decides per row; this only says whether to show the
  *   button.
  * A resource the actor can do nothing with is left out, so a guest learns nothing about which
- * resources and fields exist. Hidden and secret fields are never described.
+ * resources and fields exist. Hidden and secret fields are never described. A pure pivot table
+ * (`"pivot": true` with `sidebar.hidden` in `resources.json`, RFC-0009) is left out too: it has
+ * an API, but no screen.
  *
  * @module
  */
@@ -121,9 +123,13 @@ export async function buildAppManifest(options: AppManifestOptions): Promise<Res
   )
   const described: { readonly order: number; readonly descriptor: ResourceDescriptor }[] = []
   for (const resource of options.resources) {
+    const full = generated.get(resource.metadata.table)
+    // No screen for a pure pivot table (RFC-0009): the UI builds a sidebar entry for every
+    // resource it is given, and a pivot is plumbing. Its API is still served. Only pivots: an
+    // app's own `hidden` override keeps its old meaning, and `hidden: false` brings a pivot back.
+    if (full?.pivot === true && full.sidebar.hidden) continue
     const capabilities = await capabilitiesFor(resource, options.user)
     if (!Object.values(capabilities).some(Boolean)) continue
-    const full = generated.get(resource.metadata.table)
     const descriptor = describe(resource, full, capabilities, modelOfTable)
     // A resource with no field to show can't be rendered, and the UI refuses a whole manifest
     // with one bad resource in it: leave it out instead of breaking every screen.
