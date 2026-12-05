@@ -66,6 +66,20 @@ export interface UuidColumnBuilder extends ColumnBuilder<string> {
 }
 
 /**
+ * A string column. `.primary()` makes it the table's primary key, a key your code sets itself
+ * (Laravel's `$table->string('key')->primary()`): what the framework's own lookup tables use
+ * (cache entries, queued jobs, locks). The ORM and the CRUD API never generate it, so a model the
+ * API creates rows for wants `t.id()` or `t.uuid('id').primary()` instead.
+ *
+ * @example
+ * t.string('key', 255).primary()
+ */
+export interface StringColumnBuilder extends ColumnBuilder<string> {
+  /** Make this column the primary key (its values come from your code). */
+  primary(): this
+}
+
+/**
  * A slug column. Slugs are unique automatically, and `.from('title')` says which column the
  * CRUD API should build the slug from when the client doesn't send one.
  *
@@ -120,7 +134,12 @@ export interface ForeignUuidColumnBuilder extends ColumnBuilder<string> {
  * Callers only ever see the narrow interfaces, so they can't call `from()` on a boolean.
  */
 class ColumnDraft
-  implements SlugColumnBuilder, ForeignIdColumnBuilder, ForeignUuidColumnBuilder, UuidColumnBuilder
+  implements
+    SlugColumnBuilder,
+    ForeignIdColumnBuilder,
+    ForeignUuidColumnBuilder,
+    UuidColumnBuilder,
+    StringColumnBuilder
 {
   readonly #table: string
   #column: { -readonly [K in keyof ColumnDef]: ColumnDef[K] }
@@ -359,7 +378,7 @@ export class Blueprint {
   }
 
   /** A short text column, 255 characters unless you say otherwise. */
-  string(name: string, length = 255): ColumnBuilder<string> {
+  string(name: string, length = 255): StringColumnBuilder {
     assertPositiveInteger(this.#table, name, 'length', length)
     return this.#add({ name, kind: 'string', nullable: false, length })
   }

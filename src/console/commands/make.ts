@@ -567,6 +567,13 @@ export const makeResourceCommand: AnyCommand = defineCommand({
   examples: ['node strut make:resource Invoice --actions approve,send --hooks beforeCreate'],
   async run(ctx) {
     const n = modelNames(ctx.args.model)
+    // Resource files belong to strutvane.config.ts projects. An app customises its CRUD API in a
+    // resource controller; say so instead of "post.model.ts is missing" (acceptance F-24).
+    if (isMigrationFirstProject(ctx.requireProject().root))
+      throw usageError('invalid_argument', {
+        detail: `make:resource is for strutvane.config.ts projects. In an app, customise the ${n.pascal} API with a resource controller: node strut make:controller ${n.pascal}Controller --resource (node strut migrate then serves it).`,
+        command: ctx.command,
+      })
     requireModel(ctx, n)
     const data = await applyGenerator(ctx, resourceGenerator, {
       model: n.pascal,

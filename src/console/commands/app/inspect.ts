@@ -9,7 +9,9 @@
  *   `.env` and no boot needed, so it works on a fresh clone.
  * - **permissions:** the booted app: abilities defined with `defineAbility()`, every model's
  *   policy (registered or discovered in `app/policies`) and its abilities, and the routes that use
- *   `can:<ability>`. A model without a policy is listed as denied: Strutvane denies by default.
+ *   `can:<ability>`. A model without a policy is still deny by default, but not "every action is
+ *   denied": the controller's fallback policy applies (admins only for the generated controller
+ *   and the `make:controller --resource` stub), and both commands now say so (acceptance G-08).
  *
  * @module
  */
@@ -31,8 +33,14 @@ export interface AppModelRow {
   readonly table: string
   /** `app/models/<name>.ts` when it exists, else `null`. */
   readonly file: string | null
-  /** `app/policies/<name>.policy.ts` when it exists, else `null` (every action is denied). */
+  /** `app/policies/<name>.policy.ts` when it exists, else `null`. */
   readonly policy: string | null
+  /**
+   * Who may use the model's API without a policy file: `admins` (the generated controller's
+   * fallback, `ADMIN_ONLY`) or `controller` (its own controller's `fallbackPolicy()`). `null`
+   * when a policy file exists.
+   */
+  readonly fallback: 'admins' | 'controller' | null
   readonly fields: readonly {
     readonly name: string
     readonly type: string
@@ -59,11 +67,13 @@ export function appModels(root: string): AppModelRow[] {
     path === undefined ? null : relative(realRoot, path).replace(/\\/g, '/')
   return metadata.resources.map((resource) => {
     const model = join('app', 'models', `${kebabCase(resource.model)}.ts`)
+    const policy = fromRoot(policyFile(root, resource.model))
     return {
       name: resource.model,
       table: resource.table,
       file: existsSync(join(root, model)) ? model.replace(/\\/g, '/') : null,
-      policy: fromRoot(policyFile(root, resource.model)),
+      policy,
+      fallback: policy === null ? fallbackOf(root, resource.model) : null,
       fields: resource.fields
         .filter((field) => !field.hidden)
         .map((field) => ({
@@ -94,7 +104,7 @@ export function runAppModels(
       `${out.style.bold(model.name)} ${out.style.dim(model.file ?? `(table ${model.table}, no model file)`)}${flags === '' ? '' : ` (${flags})`}`,
     )
     out.line(
-      `  policy: ${model.policy ?? out.style.yellow('none: every action is denied (node strut make:policy)')}`,
+      `  policy: ${model.policy ?? out.style.yellow(noPolicyText(model.name, model.fallback))}`,
     )
     out.table(
       ['  Field', 'Type', 'Related'],
@@ -105,11 +115,34 @@ export function runAppModels(
   return { data: { models } }
 }
 
+/**
+ * Who gets in when a model has no policy file. `routes/resources.gen.ts` serves a model with the
+ * generated controller (fallback `ADMIN_ONLY`) unless `app/http/controllers/<model>.controller.ts`
+ * exists; that controller then decides with its own `fallbackPolicy()` (the `make:controller
+ * --resource` stub answers `ADMIN_ONLY` too; a controller without one fails the boot with
+ * `missing_policy`, so it never serves unguarded).
+ */
+function fallbackOf(root: string, model: string): 'admins' | 'controller' {
+  const own = join(root, 'app', 'http', 'controllers', `${kebabCase(model)}.controller.ts`)
+  return existsSync(own) ? 'controller' : 'admins'
+}
+
+function noPolicyText(model: string, fallback: 'admins' | 'controller' | null): string {
+  const write = `node strut make:policy ${model}`
+  return fallback === 'controller'
+    ? `none: its controller's fallbackPolicy() decides (admins only in the generated stub); ${write} to open it up`
+    : `none: admins only (the generated controller's fallback); everyone else is denied until ${write}`
+}
+
 /** One line of `node strut permissions`. */
 export interface AppPermissionRow {
   /** `manage-customers` (an ability) or `Customer.update` (a policy ability). */
   readonly permission: string
-  readonly kind: 'ability' | 'policy' | 'denied'
+  /**
+   * `fallback`: no policy file, so the controller's fallback applies (admins only for generated
+   * controllers); `denied`: kept for apps whose resources.json lists a model no controller serves.
+   */
+  readonly kind: 'ability' | 'policy' | 'fallback' | 'denied'
   /** Where it is defined, or why it is denied. */
   readonly source: string
   /** Routes that require it through `can:<ability>`. */
@@ -161,10 +194,14 @@ export async function appPermissions(app: Application): Promise<AppPermissionRow
     const target = { name: resource.model }
     const policy = await registry.discover(target)
     if (policy === undefined) {
+      const fallback = fallbackOf(app.basePath, resource.model)
       rows.push({
         permission: `${resource.model}.*`,
-        kind: 'denied',
-        source: `no policy: create app/policies/${kebabCase(resource.model)}.policy.ts`,
+        kind: 'fallback',
+        source:
+          fallback === 'admins'
+            ? `admins only (generated controller); others denied until app/policies/${kebabCase(resource.model)}.policy.ts`
+            : `its controller's fallbackPolicy(); others denied until app/policies/${kebabCase(resource.model)}.policy.ts`,
         routes: [],
       })
       continue
@@ -199,7 +236,7 @@ export async function runAppPermissions(
     ['Permission', 'Kind', 'Source', 'Routes'],
     rows.map((row) => [
       row.permission,
-      row.kind === 'denied' ? out.style.yellow(row.kind) : row.kind,
+      row.kind === 'denied' || row.kind === 'fallback' ? out.style.yellow(row.kind) : row.kind,
       row.source,
       row.routes.join(', '),
     ]),

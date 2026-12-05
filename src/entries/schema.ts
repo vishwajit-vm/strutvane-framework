@@ -31,6 +31,7 @@ export type {
   ForeignIdColumnBuilder,
   ForeignUuidColumnBuilder,
   SlugColumnBuilder,
+  StringColumnBuilder,
   UuidColumnBuilder,
 } from '../schema/blueprint.ts'
 export type {

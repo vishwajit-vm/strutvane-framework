@@ -9,15 +9,24 @@
  * CSRF check and `/_…` developer routes without auth: the security surface in one table.
  *
  * **`route:list` and `routes`:** `route:list` lists the routes of an app (`bootstrap/app.ts`).
- * The older `node strut routes` lists the CRUD routes a `strutvane.config.ts` project generates
- * from its models, without booting anything; both stay.
+ * In an app, `node strut routes` is the same listing (it printed an empty table, acceptance
+ * G-09); in an older `strutvane.config.ts` project it lists the CRUD routes generated from its
+ * models, without booting anything.
+ *
+ * **Paths a package answers from a request hook** (`@strutvane/auth`'s `/api/auth/*`, the log
+ * viewer) are not routes: the package answers them in `http.onRequest`, before routing, so the
+ * router can't list them. `route:list` names those hook handlers under the table, so the listing
+ * no longer looks complete when it isn't. Listing their paths needs the hook contract to carry
+ * them (an RFC amendment, planned for 0.4).
  *
  * @module
  */
+import { HTTP_HOOKS } from '../../../contracts/http-hooks.ts'
+import { HooksToken } from '../../../core/tokens.ts'
 import { referenceFor } from '../../../http/app/middleware.ts'
 import type { CompiledRoute } from '../../../routing/router.ts'
 import { actionLabel } from '../../../routing/router.ts'
-import type { AnyCommand } from '../../framework/command.ts'
+import type { AnyCommand, CommandContext } from '../../framework/command.ts'
 import {
   type AppCommandDeps,
   BOOT_FLAGS,
@@ -67,7 +76,7 @@ export function routeListCommand(deps: AppCommandDeps): AnyCommand {
     name: 'route:list',
     description: 'List every route of the app (--security: protections, opt-outs, warnings)',
     details:
-      'Projects with strutvane.config.ts also have node strut routes, which lists the CRUD routes generated from their models.',
+      'In an app, node strut routes prints the same list. Paths a package answers from a request hook (such as /api/auth/*) are not routes: the hooks are named under the table.',
     requiresProject: false,
     flags: {
       ...BOOT_FLAGS,
@@ -126,38 +135,67 @@ export function routeListCommand(deps: AppCommandDeps): AnyCommand {
         )
         return { data: { routes: rows, optOuts, warnings } }
       }
-      const { rows, total } = await withBootedApp(ctx, deps, (app) => {
-        const all = [...app.routes, ...app.fallbacks]
-        return {
-          total: all.length,
-          rows: all.filter(keep).map(
-            (route): RouteListRow => ({
-              method: route.methods.join('|'),
-              uri: route.uri,
-              name: route.name ?? null,
-              action: actionLabel(route.action),
-              middleware: app
-                .routeMiddleware(route)
-                // The same spelling routes are written with (throttle:60,1), as --security shows.
-                .references.map((reference) => referenceFor(reference.alias, reference.params)),
-              fallback: route.fallback === true,
-            }),
-          ),
-        }
-      })
-      out.table(
-        ['Method', 'URI', 'Name', 'Action', 'Middleware'],
-        rows.map((row) => [
-          row.method,
-          row.fallback ? `${row.uri} ${out.style.dim('(fallback)')}` : row.uri,
-          row.name ?? '',
-          row.action,
-          row.middleware.join(', '),
-        ]),
-      )
-      out.line()
-      out.line(`  Showing ${rows.length} of ${plural(total, 'route')}.`)
-      return { data: { routes: rows, total } }
+      return listAppRoutes(ctx, deps, keep)
     },
   })
+}
+
+/**
+ * The plain `route:list` table (also `node strut routes` in an app), followed by the request-hook
+ * handlers that may answer paths of their own before routing.
+ *
+ * @example
+ * await listAppRoutes(ctx, DEFAULT_APP_DEPS, () => true)
+ */
+export async function listAppRoutes(
+  ctx: Pick<CommandContext, 'cwd' | 'project' | 'out'> & {
+    readonly flags: { readonly 'force-debug'?: boolean | undefined }
+  },
+  deps: AppCommandDeps,
+  keep: (route: CompiledRoute) => boolean,
+): Promise<{
+  readonly data: {
+    readonly routes: readonly RouteListRow[]
+    readonly total: number
+    readonly requestHooks: readonly string[]
+  }
+}> {
+  const { out } = ctx
+  const { rows, total, requestHooks } = await withBootedApp(ctx, deps, (app) => {
+    const all = [...app.routes, ...app.fallbacks]
+    return {
+      total: all.length,
+      requestHooks: app.make(HooksToken).order(HTTP_HOOKS.request),
+      rows: all.filter(keep).map(
+        (route): RouteListRow => ({
+          method: route.methods.join('|'),
+          uri: route.uri,
+          name: route.name ?? null,
+          action: actionLabel(route.action),
+          middleware: app
+            .routeMiddleware(route)
+            // The same spelling routes are written with (throttle:60,1), as --security shows.
+            .references.map((reference) => referenceFor(reference.alias, reference.params)),
+          fallback: route.fallback === true,
+        }),
+      ),
+    }
+  })
+  out.table(
+    ['Method', 'URI', 'Name', 'Action', 'Middleware'],
+    rows.map((row) => [
+      row.method,
+      row.fallback ? `${row.uri} ${out.style.dim('(fallback)')}` : row.uri,
+      row.name ?? '',
+      row.action,
+      row.middleware.join(', '),
+    ]),
+  )
+  out.line()
+  out.line(`  Showing ${rows.length} of ${plural(total, 'route')}.`)
+  if (requestHooks.length > 0)
+    out.line(
+      `  Also answered before routing, by request hooks: ${requestHooks.join(', ')} (for example @strutvane/auth's sign-in endpoints). Their paths are not routes, so they are not listed; see each package's docs.`,
+    )
+  return { data: { routes: rows, total, requestHooks } }
 }

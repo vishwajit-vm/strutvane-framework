@@ -77,22 +77,28 @@ export function migrationStub(name: string): string {
 })
 `
   }
+  // The callbacks take no unused parameters, so the untouched file passes an app's strict
+  // typecheck (noUnusedParameters); the comments show where they go (acceptance F-23 class).
   if (intent.kind === 'alter') {
     return `${header}  up(schema) {
-    schema.table('${intent.table}', (t) => {
-      // Add, rename or drop columns here.
+    schema.table('${intent.table}', () => {
+      // Add, rename or drop columns here: (t) => { t.string('subtitle').nullable() }
     })
   },
   down(schema) {
-    schema.table('${intent.table}', (t) => {
-      // Undo exactly what up() did, in reverse order.
+    schema.table('${intent.table}', () => {
+      // Undo exactly what up() did, in reverse order: (t) => { t.dropColumn('subtitle') }
     })
   },
 })
 `
   }
-  return `${header}  up(schema) {},
-  down(schema) {},
+  return `${header}  up() {
+    // Change the schema here: up(schema) { schema.create('…', (t) => { … }) }
+  },
+  down() {
+    // Undo exactly what up() did.
+  },
 })
 `
 }
