@@ -1,5 +1,15 @@
 # @strutvane/framework
 
+## 0.3.1
+
+### Patch Changes
+
+- fdbd18a: `node strut dev` passes explicit `server.fs` and `server.cors` options to Vite, limited to what the UI needs: `fs.strict`, `fs.allow` set to the UI root and the `node_modules` folders, `fs.deny` with Vite's own defaults plus the app's data folders (see the README), and no CORS, since the UI and the API share one origin. A project's `vite.config.*` can still add to `fs.allow` and `fs.deny`.
+- fdbd18a: An `https://` `APP_URL` now makes the `XSRF-TOKEN` cookie `Secure` and turns on HSTS (in production), like the session cookie, also when no proxy is trusted. Applications read `TRUST_PROXY` (`config/app.ts` `trustProxy`) as the number of proxies in front of the app when `bootstrap/app.ts` does not call `trustProxies()` itself, and `node strut doctor` warns (`proxy-https`) about an `https://` `APP_URL` with no trusted proxy.
+- fdbd18a: New `node strut make:controller <Name>Controller`: a plain controller in `app/http/controllers/`, or with `--resource` (or `--model=<Model>`) a CRUD controller extending `ResourceController`. Its `prepareForStore` sets `owner_id` from the signed-in user when the table has that column, and it keeps the admin-only fallback until the model has a policy. Named after the model, `node strut migrate` registers it in `routes/resources.gen.ts` in place of the generated controller; the command that file and the owner policy refer to now exists.
+- fdbd18a: Responses for one user get `Cache-Control: no-store` by default: when an actor was resolved, the request carried `Authorization`, or the response sets a cookie (the `XSRF-TOKEN` cookie included). A `Cache-Control` the handler set is never replaced; `securityHeaders({ cacheControl })` changes the value (one a shared cache may store, such as `public`, applies to anonymous responses only) and `cacheControl: false` adds none.
+- fdbd18a: The Node server has slow-client and connection limits: request headers within 15 s, the whole request within 130 s (the upload deadline plus margin), at most 100 headers parsed and at most 1024 open connections. Set them with `serve(handler, { limits })`, `config/app.ts` `server`, or `SERVER_HEADERS_TIMEOUT_MS`, `SERVER_REQUEST_TIMEOUT_MS`, `SERVER_MAX_HEADERS` and `SERVER_MAX_CONNECTIONS` in `.env`; `0` turns a limit off, and a value that is not a whole number stops the start with `invalid_server_limit`.
+
 ## 0.3.0
 
 ### Minor Changes
