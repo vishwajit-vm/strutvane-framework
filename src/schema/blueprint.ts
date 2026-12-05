@@ -370,6 +370,28 @@ export class Blueprint {
   }
 
   /**
+   * A text column that holds up to 16 MiB on MySQL and MariaDB (`MEDIUMTEXT`; plain `TEXT` stops
+   * at 64 KiB there). The same `TEXT` as {@link Blueprint.text} on PostgreSQL and SQLite.
+   *
+   * @example
+   * t.mediumText('value') // cache values, serialized payloads
+   */
+  mediumText(name: string): ColumnBuilder<string> {
+    return this.#add({ name, kind: 'text', nullable: false, textSize: 'medium' })
+  }
+
+  /**
+   * A text column that holds up to 4 GiB on MySQL and MariaDB (`LONGTEXT`). The same `TEXT` as
+   * {@link Blueprint.text} on PostgreSQL and SQLite.
+   *
+   * @example
+   * t.longText('body')
+   */
+  longText(name: string): ColumnBuilder<string> {
+    return this.#add({ name, kind: 'text', nullable: false, textSize: 'long' })
+  }
+
+  /**
    * A unique, URL-safe slug. Strutvane-specific (Laravel needs a package for this): the CRUD API
    * fills it in from the `.from(…)` column and keeps it unique.
    */

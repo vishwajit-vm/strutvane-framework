@@ -12,7 +12,7 @@
 </div>
 
 > [!NOTE]
-> **Status: `0.1.0-next.0`, implemented and tested, but not yet released to npm.** It follows the [package spec](https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md), ADR-0003/0004/0007/0008/0009/0011, [RFC-0002](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0002-file-storage-and-uploads.md) (storage core) and [RFC-0003](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0003-errors-and-messages.md) (errors). The API may still change before `0.1.0`. Queue, cache, mail and MySQL are not implemented yet (see [What's deferred](#whats-deferred)).
+> **Status: `0.1.0-next.0`, implemented and tested, but not yet released to npm.** It follows the [package spec](https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md), ADR-0003/0004/0007/0008/0009/0011, [RFC-0002](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0002-file-storage-and-uploads.md) (storage core) and [RFC-0003](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0003-errors-and-messages.md) (errors). The API may still change before `0.1.0`. Parts of mail and notifications and MySQL in the v1 runtime are not implemented yet (see [What's deferred](#whats-deferred)).
 
 ## What it is
 
@@ -303,10 +303,85 @@ export default Application.configure({ basePath: dirname(import.meta.dirname) })
   }
   ```
 
-- **Facades** live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`; `Mail`, `Queue`, `Bus`, `Notification` and `Hash` say "coming in 0.3"). They resolve from the current app's container, so tests can swap them, and the `Route` facade never shadows the `Route` builder.
+- **Facades** live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`, `Queue`, `Bus`, `Mail`, `Notification`; `Hash` says "coming in 0.3"). They resolve from the current app's container, so tests can swap them, and the `Route` facade never shadows the `Route` builder.
 - **The database in requests.** Models work in controllers, route closures, middleware, listeners and commands with no setup, Laravel-style. When the app boots it hands the ORM `.strutvane/schema.json` and the tenancy switch (`config/tenancy.ts`), and binds `DatabaseConnectionToken`: the default connection from `config/database.ts` (`default`, `host`, `port`, `database`, `username`, `socket`, `sslmode`, `ssl_ca`) over `DB_*` in `.env`, with `DB_PASSWORD`/`DB_URL` read from the environment when it connects. It is **opened by the first query** (so `/up`, `route:list` and other work that never queries never needs the database, and a database that is down fails only the requests that use it) and closed by `app.shutdown()`. Every request and command resolves its own app's connection, even with two apps in one process. With tenancy on, the tenant an `http.onRequest` hook resolves (the auth package) scopes every model query of that request; a request without one can't read tenant tables (fail closed). With `APP_ENV=testing`, `database.test_database` replaces the database name. To use another connection (a test double, a replica), bind `DatabaseConnectionToken` in a provider's `register()` or on `app.container` before boot. On MySQL and MariaDB the app's connection compiles inserts without `RETURNING` (the row is read back by key), so one grammar fits every server version.
 - **Serving.** `node strut start` (and `dev`) boots `bootstrap/app.ts` before the port opens (`startApplication()`); a broken route or a weak key never starts serving. `--force-debug` starts anyway with `APP_DEBUG=true` in production (debug pages stay off), as the `debug_in_production` hint says. The Node adapter hands the app the socket peer and `waitUntil`, so deferred work runs after the response and a graceful stop waits for it.
-- **Commands.** `node strut list` (`help` is an alias) shows the app commands: `optimize`, `config:cache`, `route:cache`, `event:cache` (and their `:clear`), `event:list`, `route:list [--security]`, `cache:clear`, `cache:forget`, `key:rotate`, `env:encrypt`/`env:decrypt`, `down`/`up`, `log:tail`, `log:list`, `log:clear`, `session:flush`, `security:check [--audit]`, `storage:link [--force]`, `make:command`, `make:rule`, `make:observer`, plus the commands the app registers with `withCommands()`. A `BootError` is reported with its hint and exit code 3.
+- **Commands.** `node strut list` (`help` is an alias) shows the app commands: `optimize`, `config:cache`, `route:cache`, `event:cache` (and their `:clear`), `event:list`, `route:list [--security]`, `cache:clear`, `cache:forget`, `cache:table`, `cache:prune-stale`, `key:rotate`, `env:encrypt`/`env:decrypt`, `down`/`up`, `log:tail`, `log:list`, `log:clear`, `session:flush`, `security:check [--audit]`, `storage:link [--force]`, the `queue:*` commands (below), `mail:test <to> [--mailer]`, `notifications:table`, `notifications:prune`, the scheduler's `schedule:*` (below), `make:command`, `make:rule`, `make:observer`, plus the commands the app registers with `withCommands()`. A `BootError` is reported with its hint and exit code 3.
+
+### Queues (RFC-0006)
+
+Jobs live in `app/jobs/` and are found by name, never by file path; only plain JSON data travels, signed with a key derived from `APP_KEY`:
+
+```ts
+// app/jobs/send-welcome-email.ts
+import { defineJob } from '@strutvane/framework/queue'
+
+export const SendWelcomeEmail = defineJob({
+  name: 'send-welcome-email',
+  tries: 3,
+  backoff: [10, 60, 300],
+  timeout: 30,
+  unique: { key: (data) => data.userId, for: 600 },
+  async handle({ userId }: { userId: string }, ctx) {
+    // ctx.jobId (an idempotency key), ctx.attempt, ctx.signal (aborted on timeout), ctx.release(s), ctx.fail()
+  },
+})
+
+await SendWelcomeEmail.dispatch({ userId: user.id })
+await SendWelcomeEmail.with({ userId }).delay(60).onQueue('emails').afterCommit().dispatch()
+await Bus.chain([Resize.with({ id }), Publish.with({ id })]).onFailure(Notify.with({ id })).dispatch()
+```
+
+- **Drivers:** `database` (the default: `node strut queue:table && node strut migrate`), `sync` (runs at dispatch; the default under `APP_ENV=testing`), `memory`, and add-on drivers such as `@strutvane/redis` (`registerQueueDriver`). Choose with `QUEUE_CONNECTION` or `config/queue.ts` (`default`, `connections`, `failed`, `maxPayloadBytes`).
+- **Delivery is at-least-once.** A worker reserves a job for `retryAfter` seconds (90 by default) and acknowledges it when done. Every job `timeout` must be at most `retryAfter - 5`: the 5 s margin covers the work before the handler and the grace a timed-out handler gets. The worker renews the reservation just before the handler and before `failed()`, and when a reservation can't be renewed it leaves the job for its next delivery instead of running it. Two workers never reserve one job at the same time, and a crashed worker's job comes back by itself. A job that keeps crashing its worker is failed once its tries are used up.
+- **A job that finished never runs again.** The worker records each finished job id (succeeded or failed for good) in the `queue_completed` table before it acknowledges the job, and keeps the records for 7 days (`completed: { retentionDays }` in `config/queue.ts`). A later delivery of the same id (a crash between recording and acknowledging, or the same signed payload written back into the queue) is not run again: only its follow-ups (the next chain step, batch bookkeeping) are completed. A job that became available longer ago than the retention is moved to the failed jobs (`queue_job_expired`) instead of run; `queue:retry` can still run it.
+- **Payloads** must be plain data (no `Date`, class instances or functions), at most 64 KiB, with no secret-looking keys (`password`, `token`…): pass ids and load the rest in the handler. An edited, unsigned or unknown job is moved to the failed jobs without running.
+- **Tenancy:** the dispatching tenant is restored around the handler and its `failed()` hook, so tenant scopes and row-level security apply as in the request. Unique-job locks are per tenant.
+- **Timeouts:** JavaScript can't kill a promise, so on timeout `ctx.signal` is aborted and the handler gets a 5 s grace. One that stops is retried or failed as usual; one that doesn't is abandoned *still reserved* (no second attempt can start beside it), and `queue:work` exits with code 2 so its supervisor starts a clean process; the job comes back after `retryAfter`. The schema check before the handler and the `failed()` hook have the same deadline: a hook that never stops is given up on, the job is still recorded as failed, and the worker exits with code 2. The schema check and the hook run in the app scope and the job's tenant, like the handler. Pass `ctx.signal` to `fetch` and long loops. On the `sync` connection a timed-out attempt is final, and its `failed()` hook runs only once the handler has stopped.
+- **A worker survives a bad turn:** a database failover, an unreadable outbox or a failed-job store that can't be written is logged (`queue.worker.error`) and the worker backs off (up to a minute) and carries on. When a next chain step or batch update can't be written (`queue_chain_push_failed`, `queue_batch_update_failed`), the job that ran is not undone: after a database or driver error it comes back 10 s later to finish only those steps; after a permanent one (a job renamed in a later deploy) it is reported and acknowledged. A unique lock that can't be released runs out on its own. Errors kept in the failed jobs and the logs have secret-looking values redacted (`password=…`, URL credentials, `Bearer` tokens).
+- **Commands:** `queue:work [connection] [--queue=high,default] [--sleep] [--timeout] [--memory=512] [--max-jobs] [--max-time] [--stop-when-empty]` stops gracefully on SIGTERM/SIGINT (the running job finishes first) and when `queue:restart` writes a new marker; `queue:failed`, `queue:retry <id…|all>` (re-signed as a new job with an id derived from the failed one; a record that doesn't verify is reported and kept), `queue:forget <id>`, `queue:flush [--hours]`, `queue:clear`, `queue:prune-batches`, `queue:prune-outbox`.
+- **Batches:** `Bus.batch(rows.map((row) => ImportRow.with(row))).name('import').allowFailures().onSuccess(Done.with(x)).onFailure(Failed.with(x)).onFinish(Cleanup.with(x)).dispatch()` (Laravel's `then`/`catch`/`finally`: a builder with a `then` method would be a thenable) resolves to the batch id; `Bus.findBatch(id)` shows progress, and a job sees `await ctx.batch()` (`cancelled`…). Callbacks are jobs, never closures; each runs once even when a member is delivered twice, and they are pushed before the batch is marked finished, so a worker that stops in between doesn't lose them. Batch members follow `afterCommit` and `viaOutbox` like single dispatches; a rollback cancels the batch.
+- **The transactional outbox:** `Job.dispatch(data, { viaOutbox: true })` (or `Job.with(data).viaOutbox().dispatch()`) writes the job in your database transaction, so it exists exactly when your data committed; workers relay due rows to their queue when idle, and at least every 5 s while busy, routed by the signed job only (a row that doesn't verify goes to the failed jobs). A unique job's lock is given back when the transaction rolls back.
+- **Not yet:** class-based jobs (RFC-0006 §1.2) and `maxExceptions`.
+
+### Cache
+
+Laravel's cache, TypeScript-native. `config/cache.ts` names the stores; `Cache` (from `@strutvane/framework/facades`) is the default store and `Cache.store('file')` another one.
+
+```ts
+// config/cache.ts
+export default defineConfig((env) => ({
+  default: env.string('CACHE_STORE', 'file'),
+  stores: {
+    file: { driver: 'file' },                 // storage/framework/cache, every process on one machine
+    database: { driver: 'database' },         // the cache + cache_locks tables, every server
+    memory: { driver: 'memory', max_value_bytes: 65_536 },
+  },
+}))
+```
+
+```ts
+import { Cache } from '@strutvane/framework/facades'
+
+const stats = await Cache.remember('stats', 60, () => computeStats())   // ttl: seconds or a Date
+const feed = await Cache.flexible('feed', [5, 60], () => buildFeed())   // stale-while-revalidate
+await Cache.tags(['posts', `users:${user.id}`]).put('timeline', timeline, 300)
+await Cache.tags(['posts']).flush()                                     // every item tagged posts
+await Cache.lock('reports:monthly', 120).get(() => buildReport())      // one process at a time
+await Cache.increment('visits'); await Cache.add('welcome:42', true, 3600)
+```
+
+The whole Laravel API is there: `get` (with a fallback), `many`, `has`/`missing`, `put` (a ttl of 0 or less forgets), `putMany`, `add`, `forever`, `increment`/`decrement`, `pull`, `forget`, `ttl`, `flush`, `remember`/`rememberForever`, `flexible`, `tags()`, `lock()`/`restoreLock()` (`get`, `block(seconds)`, owner-only `release`, `forceRelease`), plus a `RateLimiter` (`attempt`, `hit`, `tooManyAttempts`, `remaining`, `availableIn`, `clear`).
+
+- **Tenant-safe by default.** Inside a tenant context (a request of a multi-tenant app, or `runWithTenant`) every key, tag and lock belongs to that tenant: `Cache.remember('dashboard', …)` is one entry per tenant, and a tenant's `Cache.flush()` empties only its own entries. `Cache.global()` is the explicit escape hatch for app-wide data (countries, feature flags); `Cache.forTenant(id)` names a tenant in jobs, commands and the scheduler (outside any request). Inside a request (with or without a tenant) or `runWithTenant`, it accepts only the active tenant and refuses any other id with `cache_tenant_conflict`, so a tenant id taken from a route parameter, header or body can't reach another tenant's cache, from a tenant's request or a central one. Trusted code that has already authorized the target tenant (a platform admin screen) opts in visibly with `Cache.forTenant(id, { crossTenant: true })`; never pass that because an id came from the request. `RateLimiter.forTenant()` follows the same rule. UUID tenant ids are lowercased (one namespace per tenant, as in the ORM). Malformed tenant ids, or an ORM tenant that differs from the request's, fail closed. Outside a tenant, `flush()` empties the whole store.
+- **JSON only.** Values are `null`, booleans, finite numbers, strings, arrays and plain objects (a `Date` is stored as its ISO string). Anything JSON would silently change (`undefined` in an array, functions, `BigInt`, `NaN`, `Map`, class instances, cycles) and prototype-pollution payloads (`__proto__`, `constructor.prototype`) are refused with `cache_value_not_serializable`; reading never revives classes or code, and a poisoned entry reads as a miss. Each store keeps values up to `max_value_bytes` (default 1 MiB, `cache_value_too_large`). Keys are 1 to 1024 bytes of well-formed text (a lone UTF-16 surrogate, half of an emoji, is refused with `cache_key_invalid`, as are such tags with `cache_tag_invalid`: stores hash keys as UTF-8, where every lone surrogate becomes the same replacement character); `__sv:` is reserved for the framework. `pull()` hands a value to one caller only: when several pull one key at once, the one whose delete removed the entry gets it and the others get their fallback, so it is safe for one-time tokens.
+- **Tags** use Laravel's versioned namespaces, so a flush invalidates every item stored under any set containing the tag, on every store, at once. Read an item with the same tags (any order) it was stored with. Invalidated items stay until they expire.
+- **Locks** have a random owner token and always a ttl (a crashed holder can't block forever); only the owner can release (`Cache.restoreLock(name, owner)` in another process). The memory, file and database stores have locks; a store without atomic locks refuses (`cache_locks_unsupported`) instead of emulating them.
+- **The database store:** `node strut cache:table && node strut migrate` creates `cache` and `cache_locks` (SQLite, PostgreSQL, MySQL, MariaDB). Keys are stored as SHA-256 digests (no case- or accent-folding collisions on MySQL), values as `MEDIUMTEXT` on MySQL/MariaDB, and `add`, `increment` and locks are atomic without table locks. Inside `transaction(…)` on the same connection, cache writes commit or roll back with it, so take locks before opening a transaction. Expiry uses each app server's clock: keep servers in sync (NTP). `cache:table` writes the default table names; edit the migration if you set `table`/`lock_table`. A database store keeps values up to 16 MiB. **The cache table has no row-level security:** every tenant's entries share one table, kept apart by a `scope` column and tenant-salted key digests that the store applies itself, not by a PostgreSQL RLS policy. Code holding the database connection (raw SQL, a reporting tool on the same role) can read every tenant's cached values. Keep highly sensitive per-tenant values (tokens, personal data) out of the database store, or use the file or Redis store for them; a database-enforced option is being decided.
+- **Expired entries don't pile up.** The file and database stores keep expired entries until they are removed, and keys can come from callers (rate limits carry the client address). So about one write in 100 (`put`, `add`, `increment`) also deletes up to 100 expired entries (`prune_odds` and `prune_limit` per store in `config/cache.ts`; `prune_odds: 0` turns it off), the database store never inside your transaction. The file store also deletes an expired file when it reads it. `cache:prune-stale` still removes everything expired, locks included: schedule it daily.
+- **Rate limits:** `RateLimiter.attempt()` counts first and then compares, so a burst of parallel requests can't slip past the limit; counters are global (a caller's limit holds in every tenant) unless `forTenant(id)` asks for a per-tenant quota.
+- **Package stores** (`@strutvane/redis`) get all of this: the repository works over any `CacheStore`, and uses a store's optional `forTenant()`, `acquireLock()`…, `pruneStale()` when it has them.
+- **Commands:** `cache:clear [--store=] [--tags=a,b] [--tenant=<id>]`, `cache:forget <key> [--store=] [--tenant=<id>]`, `cache:table [--force]`, `cache:prune-stale [--store=]` (schedule it daily for the file and database stores). Tags are per tenant: `--tags` without `--tenant` flushes the app-wide tags. `Cache.store(name).unscopedStore` is the raw store for **trusted maintenance code only** (framework commands, a package wrapping the store): it has no tenant scope, no key or value checks, and its `flush()` empties every tenant. Never use it in request handling or with a key or tenant id from user input.
 
 ### Storage
 
@@ -314,17 +389,132 @@ export default Application.configure({ basePath: dirname(import.meta.dirname) })
 
 Every disk with `visibility: 'public'` is **served by the app** under the path of its `url` (the skeleton's `public` disk: `APP_URL/storage`, so `GET /storage/avatars/7.png`); without a `url`, `public` is served at `/storage` and others at `/storage/<name>`. Only `GET`/`HEAD`, only files stored as public, keys validated like every storage key (no traversal, no hidden or metadata files, no directory listing), the stored content type with `nosniff` and a sandboxing CSP, active content (HTML, SVG, any `+xml`, scripts, however the type is spelled) as an `application/octet-stream` attachment, and an `ETag` with 304s. `node strut storage:link` links `public/storage` to the public disk for apps that serve `public/` with a web server or CDN (`links` in `config/filesystems.ts` overrides it); it never replaces a real folder and needs `--force` to re-point an existing link.
 
+### Mail
+
+Laravel's `Mail`, with no new dependency (the SMTP client uses Node's `net`/`tls`):
+
+```ts
+import { Mailable, type MailContent, type MailEnvelope } from '@strutvane/framework'
+import { Mail } from '@strutvane/framework/facades'
+
+export class WelcomeMail extends Mailable {
+  readonly #name: string
+  constructor(name: string) {
+    super()
+    this.#name = name
+  }
+  override envelope(): MailEnvelope {
+    return { subject: `Welcome, ${this.#name}` }
+  }
+  override content(): MailContent {
+    return { text: 'Hi {{ name }}', html: '<p>Hi {{ name }}</p>', with: { name: this.#name } }
+  }
+}
+
+await Mail.to({ email: 'ada@example.com', name: 'Ada' }).send(new WelcomeMail('Ada'))
+await Mail.mailer('smtp').raw('Disk almost full', { to: 'ops@example.com', subject: 'Alert' })
+```
+
+- **Config:** `config/mail.ts` (named mailers with `transport: 'smtp' | 'log' | 'array'`, `default`, `from`, `limits`), or, without the file, Laravel's keys: `MAIL_MAILER` (default `log`), `MAIL_URL`, `MAIL_SCHEME`, `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_ENCRYPTION` (`tls` = STARTTLS required, `ssl` = implicit TLS, `none`), `MAIL_TIMEOUT`, `MAIL_EHLO_DOMAIN`, `MAIL_TLS_CA`, `MAIL_ALLOW_PLAINTEXT`, `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME`, `MAIL_LOG_BODIES`. The config is checked at boot.
+- **Content:** `{{ name }}` / `{{ user.name }}` placeholders (HTML-escaped in `html`; no expressions, no prototype access, a missing value fails), or the `html` tag (`` html`<a href="${url}">${label}</a>` `` escapes what it interpolates). `Attachment.fromData()` / `Attachment.fromPath()`, with size limits.
+- **Security:** a CR or LF in any header (subject, names, filenames, custom headers) is refused, never stripped; addresses are strict bare `local@domain` (names come as `{ address, name }`); Bcc is never written to the headers. TLS is required for a remote SMTP host outside `local`/`testing` and whenever credentials are set (opt out explicitly with `MAIL_ALLOW_PLAINTEXT=true`), certificates are always verified (`MAIL_TLS_CA` for a private CA), credentials are never logged, every step has a timeout, and one refused recipient fails the whole send. The `log` mailer writes the subject, addresses and bodies only in `local`/`testing`.
+- **Errors:** `MailError` with `mail_invalid_message` (500) or `mail_transport_failed` (503), a `reason`, a developer `hint` and `retryable`; clients only see "Mail could not be sent".
+- **Tests:** `const mail = Mail.fake()` then `mail.assertSent(WelcomeMail, (sent) => sent.hasTo('ada@example.com'))`; messages are still built and validated.
+- **`node strut mail:test you@example.com [--mailer=smtp]`** sends a test mail and prints where it went (never the password).
+- **Queued mail:** `Mail.to(user).queue(mail)` hands the mailable to `MailQueueToken`. The framework queue doesn't bind it yet (a `Mailable` is a class instance, and the queue carries only plain JSON: a mailable registry is still to be designed), so without a provider's binding it fails with `mail_queue_not_configured`. To send mail from the queue today, use a queued notification with a `mail` channel, or send from a job. Add-on transports (SES, Postmark…) register with `app.make(MailDriverRegistryToken).extend('ses', factory)`.
+
+### Notifications
+
+Laravel's notifications: one notification, delivered over several channels (`mail`, `database` for the in-app bell, `broadcast`, and add-on channels), to models or to on-demand routes.
+
+```ts
+import { MailNotification, Notification, type NotificationData, notify } from '@strutvane/framework'
+
+export class InvoicePaid extends Notification<{ invoiceId: string; amount: string }> {
+  static override readonly type = 'invoice-paid' // stable: stored in the table, used by the queue
+  override via(): readonly string[] {
+    return ['mail', 'database']
+  }
+  override toMail(): MailNotification {
+    return new MailNotification()
+      .subject('Invoice paid')
+      .line(`We received ${this.data.amount}.`)
+      .action('View invoice', `https://app.example.com/invoices/${this.data.invoiceId}`)
+  }
+  override toDatabase(): NotificationData {
+    return { invoiceId: this.data.invoiceId, amount: this.data.amount }
+  }
+}
+
+await notify(user, new InvoicePaid({ invoiceId: 'inv_1', amount: '12.00' })) // user: a model
+await Notification.send([alice, bob], InvoicePaid.with(data)) // the facade (from /facades)
+await Notification.route('mail', 'ops@example.com').notify(alert) // on demand
+```
+
+`defineNotification({ type, via, toMail, toDatabase, … })` builds the same class from an object. `data` is plain JSON, checked when the notification is created (no `Date`, class instances, functions, `__proto__`; no secret-looking keys such as `password` or `token`; 16 KiB at most).
+
+- **Notifiables.** ORM models work as they are (their key is the table name and id, `{ type: 'users', id: '42' }`); other objects implement `notificationKey()` (a key is never guessed: two kinds of notifiable must never share an inbox), or use `notifiable({ type, id, routes })`. Routes come from `routeNotificationFor(channel)`, `routeNotificationForMail()`, or the object's `email`/`name`. `preferredLocale()` picks the language (else `.locale('hi')` on the notification, else the request's locale); mail texts come from the catalog (`notifications.mail.*`).
+- **Delivery.** Each notifiable gets one random id (UUID v4, also the `notifications` row id) shared by its channels. Channels are delivered independently: if one fails, the others still run and `send()` then throws `notification_delivery_failed` with every report (`error.reports`) and the causes. `shouldSend(notifiable, channel)` skips one channel. `static rateLimit = { max: 3, perSeconds: 3600 }` limits a type per notifiable (skipped as `rate_limited`, never thrown). `.afterCommit()` (or `static afterCommit`, or `after_commit` in `config/notifications.ts`) waits for the surrounding transaction and drops the send on rollback; the deferred send runs as the tenant and with the locale of the `notify()` call, not of whoever opened the transaction.
+- **Mail channel.** `toMail()` returns a `MailNotification` (subject, greeting, lines, one action button, salutation, `success()`/`error()`, mailer, from, reply-to, cc, bcc, attachments) or any `Mailable`; it goes through the mail manager, so every mail rule applies (no header injection, TLS). Values are HTML-escaped and the action URL must be `https:` (`http:` only in local/testing).
+- **Database channel and the bell.** `node strut notifications:table && node strut migrate` creates the `notifications` table (with `t.tenant()` and PostgreSQL row-level security when tenancy is on). `toDatabase()` is stored as JSON. Add the bell's API to `routes/api.ts`:
+
+  ```ts
+  export default defineRoutes([notificationRoutes()])
+  ```
+
+  `GET /api/notifications?status=unread&limit=20&cursor=…`, `GET /api/notifications/count`, `POST /api/notifications/{id}/read` (and `/unread`), `POST /api/notifications/read-all`, `DELETE /api/notifications/{id}`. Every route needs a signed-in user and only ever touches **that user's** notifications, in the request's tenant; another user's id, a missing one and a malformed one all answer the same 404. Lists are newest first with an opaque cursor; the unread count stops at 1,000 (`capped`). The routes carry their own `csrf` and `throttle:api`, so they stay protected even when a package mounts them outside the `api` group. `node strut notifications:prune [--days=90] [--read]` deletes old ones.
+
+  **UI contract:** the bell's `data` is JSON, and a UI renders every value as **text**, never as HTML. Only link keys (`url`, `link`, `href`, `action`, `redirect`, `src`, their plurals, and names ending in them such as `actionUrl` or `invoice_link`) may become an `href`; the `database` and `broadcast` channels accept them only as `https:` URLs (`http:` in local/testing), without credentials, or app paths like `/invoices/1`, and refuse anything else (`javascript:`, `data:`, `//host`) with `invalid_action_url`.
+- **Broadcast channel.** `toBroadcast()` returns `{ data, event? }` for a realtime add-on bound to `NotificationBroadcasterToken` (private channel `notifications.<type>.<id>`); without one the channel fails with `notification_broadcaster_not_configured`.
+- **Add-on channels:** `app.make(NotificationChannelRegistryToken).extend('slack', (context) => channel)` in `register()`; the channel reads its message with `channelMessage(notification, 'slack', notifiable, ctx)` (the notification's `toSlack()`).
+- **Queued notifications:** `static queue = { queue: 'notifications' }` makes `notify()` enqueue one plain-JSON job per notifiable and channel through `NotificationQueueToken`, which the app binds to its queue: each one is a `strutvane.notification.send` job on the class's connection and queue (`delaySeconds` delays it), pushed after the commit for `afterCommit` notifications (and, as for any job, when the queue connection sets `afterCommit: true`). A provider that binds its own `NotificationQueueToken` wins. The worker (`node strut queue:work`) calls `manager.deliverQueued(job)`, which rebuilds only registered types (`manager.register(InvoicePaid)`) and loads notifiables with `manager.resolveNotifiablesUsing('users', (id) => User.find(id))`. `notifyNow()` / `Notification.sendNow()` never queue.
+- **Tests:** `const fake = Notification.fake()` then `fake.assertSentTo(user, InvoicePaid, (n) => n.data.invoiceId === 'inv_1')`, `assertNotSentTo`, `assertSentOnDemand`, `assertSentTimes`, `assertCount`, `assertNothingSent`.
+- **Errors:** `NotificationError` with `notification_invalid` (500) or `notification_delivery_failed` (503), a `reason` and a developer `hint`; clients only see "Notification could not be sent".
+
+### Scheduler
+
+Laravel's task scheduling (`@strutvane/framework/schedule`). Declare tasks in `routes/console.ts` and register them in `bootstrap/app.ts`; one cron entry runs them all:
+
+```ts
+// routes/console.ts
+import { defineSchedule } from '@strutvane/framework/schedule'
+
+export default defineSchedule((schedule) => {
+  schedule.command('queue:prune-batches', ['--hours=48']).daily().onOneServer()
+  schedule.command('reports:send').weekdays().at('08:00').timezone('Asia/Kolkata').withoutOverlapping()
+  schedule.call('prune-temp', async ({ signal, log }) => { /* … */ }).everyFifteenMinutes()
+  schedule.exec('pg_dump', ['--file', 'storage/backup.sql']).dailyAt('2:00').timeout(600)
+})
+
+// bootstrap/app.ts
+import schedule from '../routes/console.ts'
+export default Application.configure({ basePath }).withConfig(config).withSchedule(schedule).create()
+```
+
+```text
+* * * * * cd /path/to/app && node strut schedule:run   # crontab: every minute
+```
+
+- **What runs.** `command(name, args)` starts `node strut name …args` in a child process (cwd = the app, **no shell**: arguments are an array, never interpreted); `exec(file, args)` runs any program the same way; `call(name, fn)` runs a function in-process, as the app (facades work), with `{ app, signal, log }`; `job(Job.with(data))` queues a job (anything with `dispatch()`, so the scheduler doesn't depend on the queue). Packages add tasks with `app.addSchedule((schedule) => …)` in a provider. On Windows, `exec()` needs a real executable: without a shell, Node refuses `.cmd`/`.bat` files such as `npm`, so run `node` with the script instead.
+- **When.** `cron('m h dom mon dow')` (five fields, names, `7` = Sunday, `@daily`-style aliases; seconds and Quartz syntax are refused with a hint) and Laravel's helpers: `everyMinute` … `everyThirtyMinutes`, `hourly`, `hourlyAt`, `everyTwoHours` …, `daily`, `dailyAt`, `at`, `twiceDaily`, `weekly`, `weeklyOn`, `monthly`, `monthlyOn`, `twiceMonthly`, `lastDayOfMonth`, `quarterly`, `yearly`, `yearlyOn`, `weekdays`, `weekends`, `mondays` … `sundays`, `days([…])`, `between`, `unlessBetween`. They compose: `.weekdays().at('8:00')` is `0 8 * * 1-5`. The resolution is one minute (no `everySecond`).
+- **Time zones and DST.** Each task reads its frequency in `.timezone()`, else `app.schedule_timezone`, else `app.timezone`, else UTC. On DST nights a fixed-time task (hour field restricted) runs **once**: a time skipped by spring-forward runs at the first minute after the jump, a time repeated by fall-back runs only the first time. Wildcard-hour tasks (`everyFifteenMinutes`, `hourly`) follow real time.
+- **Options.** `withoutOverlapping(minutes = 1440)` skips while the last run still holds its lock (the lock expires, so a crash never blocks a task forever); `onOneServer()` lets one server per minute run it; `when()`/`skip()`, `environments(…)`, `evenInMaintenanceMode()` (otherwise tasks skip while the app is `down`), `runInBackground()` (the next due task starts at once), `timeout(seconds)` (a child process and **everything it started** get SIGTERM, then SIGKILL: on POSIX the child leads its own process group, on Windows `taskkill /T /F` ends the tree; `call`/`job`: the signal aborts and the run counts as failed), `logOutput()`, `before`/`after`/`onSuccess`/`onFailure` hooks, `sendOutputTo`/`appendOutputTo` (inside the app only), `name()`, `description()`.
+- **Locks** live in the `schedule_locks` table: `node strut schedule:table && node strut migrate`. Taking one is atomic on SQLite, PostgreSQL, MySQL and MariaDB (insert if absent, else a compare-and-set takeover of an expired row, then the owner is read back). A task that asked for a lock and can't get one from the store fails with `schedule_locks_unavailable` instead of running unlocked. Bind `ScheduleLockStoreToken` for another store (Redis). Lock expiry uses each server's clock, so keep servers in sync (NTP) to well within a lock's lifetime. On SQLite, a lock step that meets "database is locked" (another process writing) retries for up to 5 s without blocking the event loop.
+- **Commands.** `schedule:run` (the cron entry; exits 1 when a task failed), `schedule:work` (ticks every minute in the foreground, for development and containers; SIGTERM lets running tasks finish, a second signal stops at once), `schedule:list [--timezone=…]` (each task's next run), `schedule:test [--name=…]` (run one now), `schedule:table`, `schedule:clear-locks` (after a crash; destructive guard).
+- **Logs.** Each run logs start, finish (duration, exit code), skips and failures through the app's logger (`module: schedule`). Child output is free text that log redaction (by field name) can't see, so by default only its size is logged (`outputBytes`); `.logOutput()` adds the last 4 KB (at `debug` after a success, with the error after a failure), and `sendOutputTo()` keeps all of it in a file. Hooks always get the tail in `outcome.output`.
+
 ### For package authors: extension points
 
 Add-ons (redis, search, health, log-viewer, social-login, import-export…) depend on the published framework as a peer and plug in only through these (integration map: tokens, hooks, domain events):
 
 - **`app.env(name)`** reads the merged environment (process env, `.env`, the `env` option) from the start of boot, so a provider can read a secret in `register()` without putting it in the config tree. `app.config(path)` also works in `register()`.
 - **`app.addMessages(...catalogs)`** registers a package's message catalogs (`defineMessages` from `/core`) in `register()` or `boot()`. They fill keys nobody else defines: an app's own catalog and the built-in messages always win.
-- **Cache drivers:** `app.make(CacheDriverRegistryToken).extend('redis', (store, { store: name, basePath, clock }) => cacheStore)` in `register()`; any `config/cache.ts` store may then use `{ driver: 'redis', ... }` (its whole entry is passed to the factory).
+- **Cache drivers:** `app.make(CacheDriverRegistryToken).extend('redis', (store, { store: name, basePath, clock }) => cacheStore)` in `register()`; any `config/cache.ts` store may then use `{ driver: 'redis', ... }` (its whole entry is passed to the factory). A store only has to implement `CacheStore`; `Cache` adds tenant scoping, JSON checks, tags and `flexible` on top. Optional capabilities it may add: `forTenant(id)` (`TenantScopableCacheStore`, so tenant flushes work), `acquireLock`/`releaseLock`/`forceReleaseLock`/`lockOwner` (`CacheLockStore`, each one atomic step, so `Cache.lock()` works) and `pruneStale()` (`PrunableCacheStore`). `test/cache/store-contract.test.ts` is the contract a store must pass.
 - **Shared stores:** bind `RateLimitStoreToken` (rate-limit counters) and `UsedSignatureStoreToken` (one-time signed URLs) to share them across servers; `MemoryCacheStore` and `MemoryUsedSignatureStore` are the defaults.
 - **Authorization:** `allows`, `authorize`, `hasAdminRole`, `Policy`, `AuthUser`, and `PolicyRegistryToken`, whose `registry.allows(Post, 'view', user, post)` / `authorize(...)` use the app's own policy (explicit or discovered in `app/policies`) and deny when there is none.
 - **Model events** (`@strutvane/framework/database`): `save()`, `delete()`, `forceDelete()` and `restore()` emit `post.created`, `post.updated` (`payload.changed`), `post.deleted` (`payload.soft`) and `post.restored` on the app's event bus **after commit** (dropped on rollback), with the tenant and actor; `modelEventName(Post, 'created')` gives the name. The payload is the model's `toJSON()` (no hidden or secret columns) plus `table`, `model` and `key`. Query-builder mass updates emit nothing, as in Eloquent. `afterCommit(fn)` / `connection.afterCommit(fn)` runs any work after the outermost commit.
 - **Installers:** `context.app.addProvider({ specifier: '@strutvane/health/provider', name: 'HealthServiceProvider' })` and `context.app.addConfig({ specifier: './health.ts', name: 'health' })` (and `remove*`) edit `bootstrap/providers.ts` and `config/index.ts` (`createAppPatcher` from `/devkit` outside an installer). Idempotent and reversible; a file in an unfamiliar shape is left alone and the lines to add are printed instead.
+- **Scheduled tasks:** `app.addSchedule((schedule) => schedule.command('billing:sync').hourly().onOneServer())` in `register()` or `boot()`; bind `ScheduleLockStoreToken` (from `/schedule`) to keep the scheduler's locks somewhere else than the `schedule_locks` table (the Redis add-on).
 - **Tests:** `testClient(app)` from `@strutvane/framework/testing` (`actingAs`, `withoutCsrf`, `getJson`…; its classes are exported as `AppTestClient` / `AppTestResponse`).
 
 ### Logging
@@ -414,7 +604,7 @@ Validation issues also carry `field`, the dotted path (`items.0.title`), next to
 
 | Item | Status |
 |---|---|
-| Queue, mail; database and Redis cache stores | Not implemented (coming in 0.3). The cache has `memory` and `file` stores today. |
+| Queued mailables, mail views, API mail drivers, a realtime broadcaster | Not implemented (coming in 0.3.x). Queues are in (see Queues); the cache is complete (memory, file and database stores; Redis through `@strutvane/redis`); mail sends now through `smtp`, `log` and `array`; notifications deliver through `mail`, `database` and (with an add-on) `broadcast`; queued notifications run on the queue (job `strutvane.notification.send`). Queued mailables (`Mail.queue()`) need a mailable registry first. |
 | MySQL in the v1 runtime | v1's `connectDatabase({ driver: 'mysql' })` throws `NotImplementedError`; migration-first apps use MySQL through the ORM (`DB_CONNECTION=mysql`). |
 | Azure Entra ID (passwordless) Postgres | `auth: { kind: 'azure-entra' }` is part of the config shape and throws `NotImplementedError` for now. |
 | Relation paths in filters (`customer.name`), sparse fieldsets, bulk, export, `PUT` | Rejected clearly (`relation_path_unsupported`, `unknown_parameter`) or not routed. |

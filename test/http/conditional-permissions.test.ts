@@ -39,7 +39,7 @@ const own: QueryFilter = { op: 'eq', field: 'ownerId', value: { $actor: 'id' } }
 /** Members: view and create anything; update, delete and restore only their own docs. */
 const ownership: PermissionProvider = {
   async can(actor, permission, resource): Promise<Decision> {
-    if (!actor || !actor.roles.includes('member')) return { allowed: false, reason: 'no-role' }
+    if (!actor?.roles.includes('member')) return { allowed: false, reason: 'no-role' }
     const action = String(permission).split('.')[1]
     if (action === 'viewAny' || action === 'view' || action === 'create')
       return { allowed: true, reason: 'ok' }
@@ -50,7 +50,7 @@ const ownership: PermissionProvider = {
       : { allowed: false, reason: 'not-owner' }
   },
   async filterFor(actor, permission): Promise<QueryFilter> {
-    if (!actor || !actor.roles.includes('member')) return { op: 'false' }
+    if (!actor?.roles.includes('member')) return { op: 'false' }
     const action = String(permission).split('.')[1]
     return action === 'viewAny' || action === 'view' ? { op: 'true' } : own
   },

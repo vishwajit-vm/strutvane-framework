@@ -31,6 +31,13 @@ import { isAppRoot } from '../../project/project.ts'
 export interface AppCommandDeps {
   /** Import the app at `root` (default: `loadApplication`, which imports `bootstrap/app.ts`). */
   readonly load: (root: string) => Promise<Application>
+  /**
+   * Long-running commands (`schedule:run`, `schedule:work`) call this when they are done: the
+   * real CLI makes sure the process ends with `code` even if a task left a timer or socket open
+   * (a `call()` task that ignored its timeout can't be cancelled). Tests that run commands
+   * in-process leave it out, so nothing ends the test runner.
+   */
+  readonly exitIfStillAlive?: (code: number) => void
 }
 
 /**
@@ -43,7 +50,20 @@ export interface AppCommandDeps {
 export const DEFAULT_APP_DEPS: AppCommandDeps = Object.freeze({
   load: async (root: string): Promise<Application> =>
     (await import('../../../foundation/load.ts')).loadApplication(root),
+  exitIfStillAlive,
 })
+
+/** How long the CLI gets to print and shut the app down before a lingering process is ended. */
+const LINGER_EXIT_MS = 10_000
+
+/**
+ * End the process with `code` if something still keeps it alive shortly after the command
+ * returned. The timer is `unref`'d: a process that can end by itself does (with the same exit
+ * code), and the timer never fires.
+ */
+function exitIfStillAlive(code: number): void {
+  setTimeout(() => process.exit(code), LINGER_EXIT_MS).unref()
+}
 
 /**
  * The `--force-debug` flag every command that boots the app accepts: boot even with

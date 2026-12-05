@@ -29,7 +29,8 @@ import type { Policy } from '../auth/gate.ts'
 import { PolicyRegistry, PolicyRegistryToken } from '../auth/policies.ts'
 import { CacheManagerToken } from '../cache/contract.ts'
 import { CacheDriverRegistry, CacheDriverRegistryToken } from '../cache/drivers.ts'
-import { createCacheManager } from '../cache/store.ts'
+import { CacheToken, ManagedCacheService } from '../cache/service.ts'
+import { cacheValueLimits, createCacheManager } from '../cache/store.ts'
 import type { AnyCommand } from '../console/framework/command.ts'
 import type { Actor } from '../contracts/actor.ts'
 import {
@@ -129,8 +130,14 @@ import { type LoggingConfigResult, resolveLoggingConfig } from '../logging/confi
 import { runWithLogContext } from '../logging/context.ts'
 import type { LogManager } from '../logging/manager.ts'
 import { LogManagerToken } from '../logging/token.ts'
+import { MailDriverRegistry, MailDriverRegistryToken } from '../mail/drivers.ts'
 import { checkMaintenance } from '../maintenance/maintenance.ts'
 import { applicationMessages, registerApplicationErrors } from '../messages.ts'
+import {
+  NotificationChannelRegistry,
+  NotificationChannelRegistryToken,
+} from '../notifications/channels.ts'
+import { bindQueue, QueueManagerToken } from '../queue/config.ts'
 import {
   defineRoutes,
   Route,
@@ -150,6 +157,7 @@ import {
 import type { ControllerClass } from '../routing/types.ts'
 import { UrlGenerator, UrlGeneratorToken } from '../routing/url.ts'
 import { type AppFilesystemsConfig, storageFromConfig } from '../runtime/storage-config.ts'
+import type { ScheduleDefinition } from '../schedule/schedule.ts'
 import type { AppMetadata } from '../schema/generate/metadata.ts'
 import { checkBootGuards } from '../security/boot-guards.ts'
 import { Encrypter, EncrypterToken } from '../security/encrypter.ts'
@@ -199,10 +207,13 @@ import { defaultDatabaseSettings } from './database-safety.ts'
 import { type EnvSource, loadEnvSource } from './env.ts'
 import { buildUnchecked } from './inject.ts'
 import { ListenerRegistry } from './listeners.ts'
+import { bindMail } from './mail.ts'
 import { spoofedMethod } from './method-spoofing.ts'
 import { NavigationRegistry } from './navigation.ts'
+import { bindNotifications } from './notifications.ts'
 import { PackageMessages } from './package-messages.ts'
 import { type AnyProvider, isProviderClass, type ServiceProvider } from './provider.ts'
+import { bindNotificationQueue } from './queued-notifications.ts'
 
 /**
  * A model class route model binding can use: `{post}` → `Post.resolveRouteBinding(value)`, a 404
@@ -271,6 +282,7 @@ interface Blueprint {
   readonly middleware: ((config: MiddlewareConfig) => void)[]
   readonly exceptions: ((config: ExceptionsConfig) => void)[]
   readonly commands: AnyCommand[]
+  readonly schedules: ScheduleDefinition[]
 }
 
 /**
@@ -292,6 +304,7 @@ export class ApplicationBuilder {
       middleware: [],
       exceptions: [],
       commands: [],
+      schedules: [],
     }
   }
 
@@ -358,6 +371,25 @@ export class ApplicationBuilder {
    */
   withCommands(commands: readonly AnyCommand[]): this {
     this.#blueprint.commands.push(...commands)
+    return this
+  }
+
+  /**
+   * The scheduled tasks (Laravel's `routes/console.php` schedule / `withSchedule`): the default
+   * export of `routes/console.ts`, made with `defineSchedule`. `node strut schedule:run` runs it.
+   *
+   * @example
+   * import schedule from '../routes/console.ts'
+   * Application.configure({ basePath }).withSchedule(schedule).create()
+   */
+  withSchedule(definition: ScheduleDefinition): this {
+    if (typeof definition !== 'function')
+      throw new BootError(
+        'invalid_schedule',
+        'withSchedule() needs a schedule definition.',
+        'Export defineSchedule((schedule) => { … }) from routes/console.ts and pass it: .withSchedule(schedule).',
+      )
+    this.#blueprint.schedules.push(definition)
     return this
   }
 
@@ -434,6 +466,7 @@ export class Application implements CoreApplication<object> {
     readonly group: string | undefined
   }[] = []
   readonly #commands = new Map<string, AnyCommand>()
+  readonly #schedules: ScheduleDefinition[] = []
   #config: ConfigRepository | undefined
   #state: BootedState | undefined
   #booting: Promise<void> | undefined
@@ -472,6 +505,7 @@ export class Application implements CoreApplication<object> {
     this.basePath = blueprint.basePath
     this.events = new ListenerRegistry(blueprint.basePath)
     for (const command of blueprint.commands) this.#commands.set(command.name, command)
+    this.#schedules.push(...blueprint.schedules)
     this.#core = createApp({
       config: {},
       providers: [
@@ -485,6 +519,8 @@ export class Application implements CoreApplication<object> {
       this.#packageMessages.over(createMessages()),
     )
     this.#core.container.value(CacheDriverRegistryToken, new CacheDriverRegistry())
+    this.#core.container.value(MailDriverRegistryToken, new MailDriverRegistry())
+    this.#core.container.value(NotificationChannelRegistryToken, new NotificationChannelRegistry())
     // Logging (ADR-0022): the log manager replaces core's stdout fallback as the app's Logger. It
     // is built on first use (the kernel resolves it at boot, after config/logging.ts is loaded),
     // a provider or a test may still rebind LoggerToken, and it is closed (drained, bounded) when
@@ -699,6 +735,31 @@ export class Application implements CoreApplication<object> {
    */
   addCommand(command: AnyCommand): void {
     this.#commands.set(command.name, command)
+  }
+
+  /**
+   * Every schedule definition: the app's (`withSchedule`) first, then packages' in the order
+   * their providers added them. `node strut schedule:*` builds the schedule from these.
+   */
+  get schedules(): readonly ScheduleDefinition[] {
+    return [...this.#schedules]
+  }
+
+  /**
+   * Add scheduled tasks from a package's provider (`register()` or `boot()`). They join the
+   * app's own tasks when a `schedule:*` command builds the schedule.
+   *
+   * @example
+   * app.addSchedule((schedule) => schedule.command('billing:sync').hourly().onOneServer())
+   */
+  addSchedule(definition: ScheduleDefinition): void {
+    if (typeof definition !== 'function')
+      throw new BootError(
+        'invalid_schedule',
+        'addSchedule() needs a schedule definition.',
+        'Pass a function: app.addSchedule((schedule) => { schedule.command(…).daily() }).',
+      )
+    this.#schedules.push(definition)
   }
 
   /**
@@ -954,7 +1015,31 @@ export class Application implements CoreApplication<object> {
       defaultSettings: () => defaultDatabaseSettings(defaultDatabase(), this.basePath, environment),
       ...databaseSafety,
     })
+    // The queue (RFC-0006): built now so a bad config/queue.ts stops boot; drivers, the failed
+    // store and the lock store open the database only on first use.
+    bindQueue(container, {
+      config: config.has('queue') ? config.get('queue') : undefined,
+      env: boot.env,
+      environment,
+      keys: keyring.deriveAll('queue'),
+      clock,
+      logger,
+      database: () => container.make(DatabaseConnectionToken),
+      scope: (work) => this.#scope(work),
+    })
+    container.make(QueueManagerToken)
     const appUrl = config.string('app.url', 'http://localhost')
+    bindMail(container, {
+      config,
+      env: boot.env,
+      environment,
+      basePath: this.basePath,
+      appUrl,
+    })
+    bindNotifications(container, { config, environment, tenantColumn: this.#tenantColumn })
+    // Queued notifications ride on the queue (job strutvane.notification.send), unless a provider
+    // bound its own NotificationQueueToken.
+    bindNotificationQueue(container)
     const sessionCookie = container.has(SessionCookieToken)
       ? container.make(SessionCookieToken)
       : sessionCookieName({
@@ -1067,10 +1152,32 @@ export class Application implements CoreApplication<object> {
       return createCacheManager({
         basePath: this.basePath,
         clock,
-        config: this.configRepository.has('cache') ? this.configRepository.get('cache') : undefined,
+        config: this.#cacheConfig(),
         drivers: drivers.factories,
+        // The `database` store uses the app's connection, looked up (and opened) on first use.
+        connection: () => {
+          if (!container.has(DatabaseConnectionToken))
+            throw new BootError(
+              'cache_database_unavailable',
+              'A database cache store was used, but this app has no database connection.',
+              'Configure config/database.ts and DB_* in .env, or use the file store (CACHE_STORE=file).',
+            )
+          return container.make(DatabaseConnectionToken)
+        },
       })
     })
+    // Repositories over whatever manager is bound (a package's included): tenant scoping, JSON
+    // checks, tags, locks and flexible for every store.
+    fill(
+      CacheToken,
+      () =>
+        new ManagedCacheService({
+          manager: () => container.make(CacheManagerToken),
+          clock,
+          logger: container.make(LoggerToken),
+          valueLimits: cacheValueLimits(this.#cacheConfig()),
+        }),
+    )
     fill(SessionStoreToken, () => new FileSessionStore(this.basePath))
     fill(IdempotencyStoreToken, () => new MemoryIdempotencyStore())
     fill(RateLimitStoreToken, () =>
@@ -1079,6 +1186,11 @@ export class Application implements CoreApplication<object> {
         : new MemoryCacheStore({ clock }),
     )
     fill(PolicyRegistryToken, () => new PolicyRegistry(this.basePath, container))
+  }
+
+  /** The `cache` config tree, or `undefined` without `config/cache.ts`. */
+  #cacheConfig(): unknown {
+    return this.configRepository.has('cache') ? this.configRepository.get('cache') : undefined
   }
 
   /**

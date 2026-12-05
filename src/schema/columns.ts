@@ -37,6 +37,14 @@ export type ColumnKind =
   | 'foreignId'
 
 /**
+ * The size class of a `text` column on MySQL and MariaDB (Laravel's `mediumText`/`longText`).
+ *
+ * @example
+ * const size: TextSize = 'medium'
+ */
+export type TextSize = 'medium' | 'long'
+
+/**
  * What happens to rows that point at a parent row when the parent is deleted.
  *
  * @example
@@ -108,6 +116,12 @@ export interface ColumnDef {
   readonly default?: DefaultValue
   /** Maximum characters for `string` / `slug`. */
   readonly length?: number
+  /**
+   * `text` only: how much MySQL and MariaDB must hold (`TEXT` stops at 64 KiB, `MEDIUMTEXT` at
+   * 16 MiB, `LONGTEXT` at 4 GiB). PostgreSQL and SQLite have one unlimited `TEXT`, so it changes
+   * nothing there. Absent means plain `TEXT`.
+   */
+  readonly textSize?: TextSize
   /** Total digits for `decimal`. */
   readonly precision?: number
   /** Digits after the decimal point for `decimal`. */

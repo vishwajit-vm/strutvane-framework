@@ -33,8 +33,9 @@ export default mergeConfig(
             exclude: [LOGGING],
             // Throwaway MySQL 8.4, MariaDB 11.4 and PostgreSQL 18 servers for the real-engine
             // suites (uniquely named containers, removed at the end; skipped with the reason when
-            // Docker is off).
-            globalSetup: ['test/helpers/db-servers.ts'],
+            // Docker is off). Throwaway Mailpit servers (plain, STARTTLS, implicit TLS) for the
+            // real-SMTP suites, under the same rules.
+            globalSetup: ['test/helpers/db-servers.ts', 'test/helpers/mail-server.ts'],
             sequence: { groupOrder: 0 },
           },
         },
