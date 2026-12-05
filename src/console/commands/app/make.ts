@@ -1,5 +1,6 @@
 /**
- * `node strut make:command`, `make:rule` and `make:observer`: app generators, like artisan's.
+ * `node strut make:command`, `make:rule`, `make:observer` and `make:controller`: app generators,
+ * like artisan's.
  *
  * They behave like every other `make:*` (devkit's staged writes): `--dry-run` writes nothing,
  * `--diff` shows the change, an existing file is never replaced without `--force`, and a second run
@@ -9,14 +10,21 @@
  *
  * @module
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { defineGenerator, type Generator, runGenerator } from '../../../devkit/index.ts'
 import { type AnyCommand, COMMAND_NAME, type CommandContext } from '../../framework/command.ts'
 import { EXIT } from '../../framework/exit-codes.ts'
 import { type Names, names } from '../../make/names.ts'
-import { commandStub, observerStub, ruleStub } from './stubs.ts'
+import {
+  type ControllerModel,
+  commandStub,
+  controllerStub,
+  observerStub,
+  resourceControllerStub,
+  ruleStub,
+} from './stubs.ts'
 import { appRoot, commandError, defineAppCommand } from './support.ts'
 
 const FileInput = z.object({ path: z.string(), content: z.string() })
@@ -64,7 +72,58 @@ async function writeAppFile(
 }
 
 /**
- * The `make:command`, `make:rule` and `make:observer` commands.
+ * The model's file name in `app/models/`: `<kebab>.ts` (what `make:migration` writes) or
+ * `<kebab>.model.ts`; `undefined` when neither exists.
+ *
+ * @example
+ * findModelFile('/srv/blog', names('Customer')) // 'customer.ts'
+ */
+function findModelFile(root: string, model: Names): string | undefined {
+  return [`${model.kebab}.ts`, `${model.kebab}.model.ts`].find((file) =>
+    existsSync(join(root, 'app', 'models', file)),
+  )
+}
+
+/**
+ * What a resource controller needs to know about its model: the file ({@link findModelFile},
+ * read as text, never run), how it is exported, its table (`Model('people', …)`, else the
+ * plural), and whether `.strutvane/schema.json` (written by `node strut migrate`) gives that
+ * table an `owner_id` column.
+ */
+function controllerModel(root: string, model: Names): ControllerModel {
+  const file = findModelFile(root, model)
+  if (file === undefined)
+    throw commandError(
+      'model_not_found',
+      `No model ${model.pascal} at app/models/${model.kebab}.ts.`,
+      `Create it first (node strut make:migration create_${model.snakePlural}_table, then node strut migrate), or name another with --model=<Model>.`,
+      EXIT.VALIDATION,
+    )
+  const source = readFileSync(join(root, 'app', 'models', file), 'utf8')
+  const defaultExport = new RegExp(`export\\s+default\\s+class\\s+${model.pascal}\\b`).test(source)
+  const table = /\bModel\(\s*['"]([A-Za-z0-9_]+)['"]/.exec(source)?.[1] ?? model.snakePlural
+  return {
+    names: model,
+    importPath: `../../models/${file}`,
+    defaultExport,
+    ownerColumn: hasColumn(root, table, 'owner_id'),
+  }
+}
+
+/** `true` when `.strutvane/schema.json` lists `column` on `table` (false when unreadable). */
+function hasColumn(root: string, table: string, column: string): boolean {
+  try {
+    const snapshot = JSON.parse(readFileSync(join(root, '.strutvane', 'schema.json'), 'utf8')) as {
+      tables?: Record<string, { columns?: readonly { name?: unknown }[] } | undefined>
+    }
+    return snapshot.tables?.[table]?.columns?.some((entry) => entry.name === column) === true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The `make:command`, `make:rule`, `make:observer` and `make:controller` commands.
  *
  * @example
  * appMakeCommands()
@@ -145,9 +204,7 @@ export function appMakeCommands(): readonly AnyCommand[] {
         const n = baseNames(ctx.args.name, 'Observer', 'Observer name')
         const model = names(ctx.flags.model ?? n.pascal, 'Model name')
         const root = appRoot(ctx)
-        const modelFile = [`${model.kebab}.ts`, `${model.kebab}.model.ts`].find((file) =>
-          existsSync(join(root, 'app', 'models', file)),
-        )
+        const modelFile = findModelFile(root, model)
         const path = `app/observers/${n.kebab}.observer.ts`
         const result = await writeAppFile(
           ctx,
@@ -156,6 +213,66 @@ export function appMakeCommands(): readonly AnyCommand[] {
           `attach ${n.pascal}Observer to ${model.pascal} in a provider's boot()`,
         )
         return { data: { ...result, model: model.pascal, modelFound: modelFile !== undefined } }
+      },
+    }),
+    defineAppCommand({
+      name: 'make:controller',
+      description: 'Create a controller in app/http/controllers',
+      requiresProject: false,
+      args: {
+        name: { required: true, description: 'The controller class name, e.g. CustomerController' },
+      },
+      flags: {
+        resource: {
+          type: 'boolean',
+          description: 'A CRUD controller for a model, extending ResourceController',
+        },
+        model: {
+          type: 'string',
+          valueName: '<Model>',
+          description: 'The model it serves (default: from the name); implies --resource',
+        },
+      },
+      examples: [
+        'node strut make:controller CustomerController --resource',
+        'node strut make:controller Billing --model=Invoice',
+        'node strut make:controller ReportController',
+      ],
+      async run(ctx) {
+        const n = baseNames(ctx.args.name, 'Controller', 'Controller name')
+        const path = `app/http/controllers/${n.kebab}.controller.ts`
+        const resource = ctx.flags.resource === true || ctx.flags.model !== undefined
+        if (!resource) {
+          const result = await writeAppFile(
+            ctx,
+            path,
+            controllerStub(n),
+            `point a route at it, e.g. Route.get('/${n.kebabPlural}', [${n.pascal}Controller, 'index'])`,
+          )
+          return { data: { ...result, resource: false } }
+        }
+        const model = names(ctx.flags.model ?? n.pascal, 'Model name')
+        const target = controllerModel(appRoot(ctx), model)
+        // `node strut migrate` uses app/http/controllers/<model>.controller.ts exporting
+        // <Model>Controller in place of the generated one; any other name is routed by hand.
+        const replacesGenerated = n.pascal === model.pascal
+        const result = await writeAppFile(
+          ctx,
+          path,
+          resourceControllerStub(n, target),
+          replacesGenerated
+            ? `run node strut migrate: routes/resources.gen.ts then uses ${n.pascal}Controller for ${model.pascal}`
+            : `route it in routes/api.ts: Route.apiResource('${model.kebabPlural}', ${n.pascal}Controller).middleware('auth')`,
+        )
+        return {
+          data: {
+            ...result,
+            resource: true,
+            model: model.pascal,
+            ownerColumn: target.ownerColumn,
+            replacesGenerated,
+          },
+        }
       },
     }),
   ]

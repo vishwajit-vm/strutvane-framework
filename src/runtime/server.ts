@@ -35,6 +35,12 @@ import {
 } from './dev-ui.ts'
 import { loadProject } from './project.ts'
 import { type RunningServer, type ServeOptions, serve } from './serve.ts'
+import {
+  configuredServerLimits,
+  resolveServerLimits,
+  ServerLimitError,
+  type ServerLimits,
+} from './server-limits.ts'
 
 /** Options for {@link startServer}. */
 export interface StartServerOptions {
@@ -92,7 +98,7 @@ export async function startServer(options: StartServerOptions): Promise<StartedS
   reportDevVite(devVite, options.root, logger)
   let dev: ViteDevServerLike | undefined
   const appConfig = loaded.config['app'] as
-    | { port?: number; publicUrl?: string; trustProxy?: TrustProxy }
+    | { port?: number; publicUrl?: string; trustProxy?: TrustProxy; server?: unknown }
     | undefined
   let server: RunningServer
   try {
@@ -102,6 +108,7 @@ export async function startServer(options: StartServerOptions): Promise<StartedS
       ...(options.hostname ? { hostname: options.hostname } : {}),
       ...(appConfig?.publicUrl ? { publicUrl: appConfig.publicUrl } : {}),
       ...(appConfig?.trustProxy !== undefined ? { trustProxy: appConfig.trustProxy } : {}),
+      limits: checkedServerLimits(appConfig?.server, (name) => process.env[name]),
       ...(viteReady
         ? viteHooks(options.root, viteReady, (started) => {
             dev = started
@@ -210,6 +217,7 @@ export async function startApplication(
   let server: RunningServer
   try {
     const hostname = options.hostname ?? configuredHost(app)
+    const limits = appServerLimits(app)
     server = await serve(
       (request, bindings) =>
         app.handle(request, {
@@ -219,6 +227,7 @@ export async function startApplication(
       {
         port: options.port ?? (Number.isInteger(configured) ? (configured as number) : 3000),
         ...(hostname === undefined ? {} : { hostname }),
+        limits,
         ...(viteReady
           ? viteHooks(options.root, viteReady, (started) => {
               dev = started
@@ -292,6 +301,49 @@ function reportDevVite(devVite: ProjectVite | undefined, root: string, logger: L
       configFile: devVite.configFile,
       hint: `install the project dependencies (${installCommand(detectPackageManager(root))})`,
     })
+}
+
+/**
+ * The server limits an application configured (`config('app.server')`, else the
+ * `SERVER_*` variables; `server-limits.ts`), checked before the port opens. A value that is not
+ * a whole number stops the start with `invalid_server_limit` naming the key, because a typo must
+ * never silently remove a limit.
+ *
+ * @example
+ * appServerLimits(app) // { maxConnections: 4096 } with SERVER_MAX_CONNECTIONS=4096
+ */
+export function appServerLimits(app: Pick<Application, 'configRepository' | 'env'>): ServerLimits {
+  const config = app.configRepository.has('app.server')
+    ? app.configRepository.get('app.server')
+    : undefined
+  return checkedServerLimits(config, (name) => app.env(name))
+}
+
+/**
+ * The configured server limits (`config.app.server`, else the `SERVER_*` variables), checked:
+ * one path for applications and `strutvane.config.ts` projects, so both stop the start with
+ * `BootError('invalid_server_limit')` and its hint (exit code 3 in the CLI) instead of a bare
+ * `ServerLimitError`.
+ *
+ * @example
+ * checkedServerLimits(undefined, (name) => process.env[name]) // {} when nothing is set
+ */
+export function checkedServerLimits(
+  config: unknown,
+  env: (name: string) => string | undefined,
+): ServerLimits {
+  try {
+    const limits = configuredServerLimits(config, env)
+    resolveServerLimits(limits)
+    return limits
+  } catch (error) {
+    if (!(error instanceof ServerLimitError)) throw error
+    throw new BootError(
+      'invalid_server_limit',
+      error.message,
+      'Set it in .env (SERVER_HEADERS_TIMEOUT_MS, SERVER_REQUEST_TIMEOUT_MS, SERVER_MAX_HEADERS, SERVER_MAX_CONNECTIONS) or config/app.ts server, as a whole number; 0 turns a limit off.',
+    )
+  }
 }
 
 /** A plain host name (`localhost`, `app.internal`): letters, digits, dots and hyphens. */

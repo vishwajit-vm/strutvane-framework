@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
 import { type CommandContextLike, commands } from '../../src/commands.ts'
+import { policyStub } from '../../src/console/make/migration-first.ts'
 import { configureOrm, registerSchema } from '../../src/database/index.ts'
 import { Application } from '../../src/foundation/application.ts'
 import type { AuthUser } from '../../src/foundation/registry.ts'
@@ -22,6 +23,7 @@ import { defineRoutes, type RouteEntry } from '../../src/routing/route.ts'
 import { importsGeneratedRoutes } from '../../src/runtime/resource-generation.ts'
 import { testClient } from '../../src/testing/app-client.ts'
 import { APP_KEY } from '../app/helpers.ts'
+import { strut } from '../commands/helpers.ts'
 
 const SRC = pathToFileURL(join(import.meta.dirname, '..', '..', 'src')).href
 const migration = (body: string): string => `import { migration } from '@strutvane/framework/schema'
@@ -49,7 +51,14 @@ const USERS = migration(`    schema.create('users', (t) => {
       t.string('name')
       t.string('email').unique()
     })`)
+const NOTES = migration(`    schema.create('notes', (t) => {
+      t.id()
+      t.string('title', 100)
+      t.integer('owner_id')
+      t.timestamps()
+    })`)
 const FILLABLE: Readonly<Record<string, string>> = {
+  notes: "['title']",
   users: "['name', 'email']",
   customers: "['name', 'email']",
   order_items: "['sku', 'quantity']",
@@ -325,6 +334,67 @@ describe('migrate generates the CRUD API (FW-4)', () => {
       .create()
     apps.push(withPolicy)
     ;(await testClient(withPolicy).actingAs(MEMBER).getJson('/api/customers')).assertStatus(200)
+  })
+
+  test('make:controller --resource replaces the generated controller and owns its rows', async () => {
+    const root = appFolder()
+    write(root, 'bootstrap/app.ts', 'export {}\n')
+    write(root, 'database/migrations/2026_01_03_000000_create_notes_table.ts', NOTES)
+    write(root, 'app/models/note.ts', model('Note', 'notes'))
+    await migrate(root)
+    // The text the generated file and the owner policy point at is a real command now.
+    expect(read(root, 'routes/resources.gen.ts')).toContain('node strut make:controller')
+    const made = await strut(['make:controller', 'NoteController', '--resource', '--json'], {
+      cwd: root,
+    })
+    expect(made.code).toBe(0)
+    expect(made.json().data).toMatchObject({ ownerColumn: true, replacesGenerated: true })
+    write(
+      root,
+      'app/policies/note.policy.ts',
+      policyStub('notes', 'owner').replace("from '@strutvane/framework'", `from '${SRC}/index.ts'`),
+    )
+    // Point the package name at this checkout, as an installed app would resolve it.
+    const controller = read(root, 'app/http/controllers/note.controller.ts')
+    write(
+      root,
+      'app/http/controllers/note.controller.ts',
+      controller.replace("from '@strutvane/framework'", `from '${SRC}/index.ts'`),
+    )
+    await migrate(root)
+    const generated = read(root, 'routes/resources.gen.ts')
+    expect(generated).toContain(
+      "import { NoteController } from '../app/http/controllers/note.controller.ts'",
+    )
+    expect(generated).not.toContain('resourceController(Note)')
+    write(
+      root,
+      'routes/resources.loaded.ts',
+      generated.replace("from '@strutvane/framework'", `from '${SRC}/index.ts'`),
+    )
+    const loaded = (await import(
+      pathToFileURL(join(root, 'routes', 'resources.loaded.ts')).href
+    )) as { default: readonly RouteEntry[] }
+    const app = Application.configure({
+      basePath: root,
+      env: { APP_ENV: 'testing', APP_KEY, ...ENV },
+    })
+      .withRouting({ api: defineRoutes([...loaded.default]) })
+      .create()
+    apps.push(app)
+    await app.boot()
+    const member = testClient(app).withoutCsrf().actingAs(MEMBER)
+    // The owner comes from the signed-in user; a client-sent owner_id is refused, never used.
+    ;(await member.postJson('/api/notes', { title: 'Mine' })).assertStatus(201)
+    expect((await member.postJson('/api/notes', { title: 'x', owner_id: 1 })).status).toBe(422)
+    const mine = await member.getJson('/api/notes')
+    mine.assertStatus(200)
+    expect(mine.json).toMatchObject({ data: [{ title: 'Mine', owner_id: Number(MEMBER.id) }] })
+    const other = { ...MEMBER, id: '3' } as AuthUser
+    expect(
+      ((await testClient(app).actingAs(other).getJson('/api/notes')).json as { data: unknown[] })
+        .data,
+    ).toEqual([])
   })
 })
 

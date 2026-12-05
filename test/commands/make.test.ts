@@ -143,3 +143,163 @@ describe('make:rule and make:observer', () => {
     expect(own).toEqual([])
   }, 120_000)
 })
+
+describe('make:controller', () => {
+  const MODEL = `import { Model } from '@strutvane/framework/database'
+
+export class Customer extends Model('customers', { fillable: ['name'] }) {}
+`
+  const snapshot = (columns: readonly string[]): string =>
+    JSON.stringify({
+      version: 1,
+      tables: { customers: { name: 'customers', columns: columns.map((name) => ({ name })) } },
+    })
+
+  it('writes a plain controller by default', async () => {
+    const base = appFolder()
+    const result = await strut(['make:controller', 'ReportController', '--json'], { cwd: base })
+    expect(result.code).toBe(0)
+    expect(result.json().data).toMatchObject({
+      path: 'app/http/controllers/report.controller.ts',
+      action: 'create',
+      resource: false,
+    })
+    const file = read(base, 'app/http/controllers/report.controller.ts')
+    expect(file).toContain('export class ReportController extends Controller {')
+  })
+
+  it('--resource extends ResourceController and sets the owner from the signed-in user', async () => {
+    const base = appFolder({
+      'app/models/customer.ts': MODEL,
+      '.strutvane/schema.json': snapshot(['id', 'name', 'owner_id']),
+    })
+    const result = await strut(['make:controller', 'CustomerController', '--resource', '--json'], {
+      cwd: base,
+    })
+    expect(result.code).toBe(0)
+    expect(result.json().data).toMatchObject({
+      path: 'app/http/controllers/customer.controller.ts',
+      resource: true,
+      model: 'Customer',
+      ownerColumn: true,
+      replacesGenerated: true,
+    })
+    const file = read(base, 'app/http/controllers/customer.controller.ts')
+    expect(file).toContain("import { Customer } from '../../models/customer.ts'")
+    expect(file).toContain(
+      'export class CustomerController extends ResourceController<typeof Customer> {',
+    )
+    expect(file).toContain('return { ...values, owner_id: Number(ctx.requireUser().id) }')
+    expect(file).toContain('hasAdminRole(user)')
+  })
+
+  it('without an owner_id column, prepareForStore keeps the values and says how', async () => {
+    const base = appFolder({
+      'app/models/customer.ts': MODEL.replace('export class', 'export default class'),
+      '.strutvane/schema.json': snapshot(['id', 'name']),
+    })
+    const result = await strut(['make:controller', 'Customer', '--resource', '--json'], {
+      cwd: base,
+    })
+    expect(result.json().data).toMatchObject({ ownerColumn: false })
+    const file = read(base, 'app/http/controllers/customer.controller.ts')
+    expect(file).toContain("import Customer from '../../models/customer.ts'")
+    expect(file).toContain('    return values\n')
+    expect(file).not.toContain('    return { ...values, owner_id')
+  })
+
+  it('finds a model kept as app/models/<name>.model.ts', async () => {
+    const base = appFolder({ 'app/models/customer.model.ts': MODEL })
+    const result = await strut(['make:controller', 'CustomerController', '--resource', '--json'], {
+      cwd: base,
+    })
+    expect(result.code).toBe(0)
+    expect(read(base, 'app/http/controllers/customer.controller.ts')).toContain(
+      "import { Customer } from '../../models/customer.model.ts'",
+    )
+  })
+
+  it('--model names another model: the controller is routed by hand', async () => {
+    const base = appFolder({ 'app/models/customer.ts': MODEL })
+    const result = await strut(['make:controller', 'Billing', '--model=Customer', '--json'], {
+      cwd: base,
+    })
+    expect(result.json().data).toMatchObject({
+      path: 'app/http/controllers/billing.controller.ts',
+      resource: true,
+      replacesGenerated: false,
+    })
+    expect(read(base, 'app/http/controllers/billing.controller.ts')).toContain(
+      "Route.apiResource('customers', BillingController)",
+    )
+  })
+
+  it('refuses a resource controller for a model that does not exist, and a bad name', async () => {
+    const base = appFolder()
+    const missing = await strut(['make:controller', 'Invoice', '--resource', '--json'], {
+      cwd: base,
+    })
+    expect(missing.code).toBe(3)
+    expect(missing.json().error?.code).toBe('model_not_found')
+    const bad = await strut(['make:controller', '../escape', '--json'], { cwd: base })
+    expect(bad.code).not.toBe(0)
+    expect(existsSync(join(base, 'app'))).toBe(false)
+  })
+
+  it('the generated controllers type-check under the framework strict settings', async () => {
+    const base = appFolder({
+      'app/models/customer.ts': MODEL,
+      '.strutvane/schema.json': snapshot(['id', 'name', 'owner_id']),
+    })
+    await strut(['make:controller', 'CustomerController', '--resource'], { cwd: base })
+    await strut(['make:controller', 'Billing', '--model=Customer'], { cwd: base })
+    await strut(['make:controller', 'Report'], { cwd: base })
+    writeFiles(base, {
+      // What `node strut migrate` generates for the table (.strutvane/types), trimmed.
+      'app/tables.d.ts': `interface CustomerRow { id: number; name: string; owner_id: number }
+declare module '@strutvane/framework/database' {
+  interface TableRegistry {
+    customers: {
+      row: CustomerRow
+      insert: { name: string; owner_id: number }
+      update: Partial<{ name: string; owner_id: number }>
+      json: object
+    }
+  }
+}
+export {}
+`,
+      'package.json': '{ "type": "module" }',
+      'tsconfig.json': JSON.stringify({
+        extends: join(ROOT, 'tsconfig.base.json').replaceAll('\\', '/'),
+        compilerOptions: {
+          noEmit: true,
+          isolatedDeclarations: false,
+          declaration: false,
+          declarationMap: false,
+          types: [],
+          typeRoots: [join(ROOT, 'node_modules', '@types').replaceAll('\\', '/')],
+          lib: ['ES2024', 'DOM'],
+          paths: {
+            '@strutvane/framework': [join(ROOT, 'src', 'index.ts')],
+            '@strutvane/framework/database': [join(ROOT, 'src', 'entries', 'database.ts')],
+            zod: [join(ROOT, 'node_modules', 'zod', 'index.d.cts')],
+          },
+        },
+        include: ['app/**/*.ts'],
+      }),
+    })
+    const tsc = join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc')
+    let output = ''
+    try {
+      execFileSync(process.execPath, [tsc, '-p', join(base, 'tsconfig.json')], {
+        encoding: 'utf8',
+        cwd: base,
+      })
+    } catch (error) {
+      output = String((error as { stdout?: unknown }).stdout ?? error)
+    }
+    const own = output.split('\n').filter((line) => line.startsWith('app/'))
+    expect(own).toEqual([])
+  }, 240_000)
+})

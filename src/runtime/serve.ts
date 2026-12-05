@@ -12,6 +12,10 @@
  *   choice. The request URL is built from the bind address (never from the `Host` header), or
  *   from `publicUrl` when configured; forwarded headers count only with `trustProxy`.
  *
+ * - **Slow clients can't hold sockets.** Request headers must arrive within 15 s and the whole
+ *   request within 130 s, at most 100 headers are parsed and at most 1024 connections are open
+ *   (`server-limits.ts`; every limit is configurable, `0` turns it off).
+ *
  * - **A dev UI on the same port.** `prepare(server)` runs before listening (Vite attaches its HMR
  *   websocket to the server there), and `fallback` gets the Node request and response for
  *   requests the app marked as unanswered UI requests (`node strut dev` passes Vite's middleware).
@@ -33,6 +37,7 @@ import {
   type TrustProxy,
 } from '../http/proxy.ts'
 import { UI_FALLTHROUGH_HEADER } from '../http/ui-paths.ts'
+import { resolveServerLimits, type ServerLimits } from './server-limits.ts'
 
 /** What the adapter passes to the handler next to the request (Hono's `c.env`). */
 export interface ServeBindings {
@@ -108,6 +113,12 @@ export interface ServeOptions {
    * entry (`'*'`, a malformed range) throws when `serve` is called.
    */
   readonly trustProxy?: TrustProxy
+  /**
+   * Slow-client and connection limits ({@link ServerLimits}): header and request timeouts, the
+   * most headers parsed and the most open connections. Missing values get the defaults
+   * (`DEFAULT_SERVER_LIMITS`); an invalid one throws a `ServerLimitError` when `serve` is called.
+   */
+  readonly limits?: ServerLimits
   /**
    * Runs once the Node server exists and before it listens: the place to attach things that need
    * the server itself, such as Vite's HMR websocket (`hmr: { server }`), which listens for
@@ -316,47 +327,58 @@ export function serve(handler: FetchHandler, options: ServeOptions): Promise<Run
   // use the loopback address instead; the client's `Host` header is still checked as before.
   const originHost = requestUrlHost(hostname, bindHost)
   const inFlight = new InFlight(options.timer ?? realTimer)
-  const server = createServer((req, res) => {
-    inFlight.add(res)
-    // Fires when the client disconnects before the response finished (or the server closes).
-    const controller = new AbortController()
-    res.once('close', () => {
-      if (!res.writableFinished) controller.abort()
-    })
-    // A write racing a disconnect errors the response; treat it as the disconnect it is.
-    res.on('error', () => controller.abort())
-    const peer = req.socket.remoteAddress
-    const bindOrigin = `http://${originHost}:${String(req.socket.localPort)}`
-    const client = forwardedClient(peer, nodeView(req, bindOrigin), proxies)
-    const origin = publicUrl
-      ? publicUrl.origin
-      : `${client.secure ? 'https' : 'http'}://${originHost}:${String(req.socket.localPort)}`
-    const bindings: ServeBindings = {
-      incoming: req,
-      clientAddress: client.ip,
-      ip: peer,
-      waitUntil: (work) => inFlight.track(work, options.onError),
-    }
-    const method = req.method ?? 'GET'
-    const body = method !== 'GET' && method !== 'HEAD' ? requestBody(req) : undefined
-    // A body the app never read (an early 413 or 401) is drained after the response, so the client
-    // receives that answer instead of a connection reset (bounded by MAX_DISCARD_BYTES).
-    res.once('finish', () => body?.abandon())
-    Promise.resolve()
-      .then(() => handler(toRequest(req, origin, controller.signal, body?.stream), bindings))
-      .then((response) => {
-        const fallback = options.fallback
-        if (fallback === undefined || !response.headers.has(UI_FALLTHROUGH_HEADER))
-          return send(res, response, method, controller.signal)
-        return handOver(fallback, req, res, () => send(res, response, method, controller.signal))
+  const limits = resolveServerLimits(options.limits)
+  const server = createServer(
+    {
+      headersTimeout: limits.headersTimeoutMs,
+      requestTimeout: limits.requestTimeoutMs,
+      connectionsCheckingInterval: limits.timeoutCheckIntervalMs,
+    },
+    (req, res) => {
+      inFlight.add(res)
+      // Fires when the client disconnects before the response finished (or the server closes).
+      const controller = new AbortController()
+      res.once('close', () => {
+        if (!res.writableFinished) controller.abort()
       })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) return // the client left; nothing to report to it
-        options.onError?.(error)
-        if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain' })
-        res.end()
-      })
-  })
+      // A write racing a disconnect errors the response; treat it as the disconnect it is.
+      res.on('error', () => controller.abort())
+      const peer = req.socket.remoteAddress
+      const bindOrigin = `http://${originHost}:${String(req.socket.localPort)}`
+      const client = forwardedClient(peer, nodeView(req, bindOrigin), proxies)
+      const origin = publicUrl
+        ? publicUrl.origin
+        : `${client.secure ? 'https' : 'http'}://${originHost}:${String(req.socket.localPort)}`
+      const bindings: ServeBindings = {
+        incoming: req,
+        clientAddress: client.ip,
+        ip: peer,
+        waitUntil: (work) => inFlight.track(work, options.onError),
+      }
+      const method = req.method ?? 'GET'
+      const body = method !== 'GET' && method !== 'HEAD' ? requestBody(req) : undefined
+      // A body the app never read (an early 413 or 401) is drained after the response, so the client
+      // receives that answer instead of a connection reset (bounded by MAX_DISCARD_BYTES).
+      res.once('finish', () => body?.abandon())
+      Promise.resolve()
+        .then(() => handler(toRequest(req, origin, controller.signal, body?.stream), bindings))
+        .then((response) => {
+          const fallback = options.fallback
+          if (fallback === undefined || !response.headers.has(UI_FALLTHROUGH_HEADER))
+            return send(res, response, method, controller.signal)
+          return handOver(fallback, req, res, () => send(res, response, method, controller.signal))
+        })
+        .catch((error: unknown) => {
+          if (controller.signal.aborted) return // the client left; nothing to report to it
+          options.onError?.(error)
+          if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain' })
+          res.end()
+        })
+    },
+  )
+  // `0` means "no limit" for both, exactly as Node reads them.
+  server.maxHeadersCount = limits.maxHeadersCount
+  if (limits.maxConnections > 0) server.maxConnections = limits.maxConnections
   return Promise.resolve()
     .then(() => options.prepare?.(server))
     .then(() => listen(server, options.port, hostname, bindHost, options.onError, inFlight))

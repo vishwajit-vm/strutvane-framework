@@ -28,6 +28,7 @@ const app = defineConfig((env) => ({
   env: env.oneOf('APP_ENV', APP_ENVIRONMENTS, 'production'),
   debug: env.boolean('APP_DEBUG', false),
   url: env.url('APP_URL', 'http://localhost'),
+  trustProxy: env.integer('TRUST_PROXY', 0),
   key: env.string('APP_KEY'),
   previous_keys: env.string('APP_PREVIOUS_KEYS', ''),
   per_page: env.integer('BLOG_PER_PAGE', 15),

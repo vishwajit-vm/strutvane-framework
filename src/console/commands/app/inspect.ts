@@ -245,6 +245,28 @@ function providerPackages(root: string, dependencies: readonly string[]): string
   })
 }
 
+/**
+ * An `https://` `APP_URL` with no trusted proxy (`TRUST_PROXY=0`, no `trustProxies()`): the usual
+ * sign of TLS ending at a proxy the app ignores. Cookies and HSTS follow `APP_URL` either way, but
+ * the app then sees every client as the proxy's address (one shared rate-limit bucket) and every
+ * request as plain HTTP. A warning, not a failure: an app may terminate TLS itself.
+ *
+ * @example
+ * httpsProxyCheck(app) // { id: 'proxy-https', status: 'warn', … } or undefined
+ */
+export function httpsProxyCheck(app: Application): AppDoctorCheck | undefined {
+  const url = app.configRepository.has('app.url') ? String(app.configRepository.get('app.url')) : ''
+  if (!url.toLowerCase().startsWith('https:')) return undefined
+  const { hops, ranges } = app.security.proxies
+  if (hops > 0 || ranges.length > 0) return undefined
+  return {
+    id: 'proxy-https',
+    status: 'warn',
+    message: `APP_URL is https (${url}) but no proxy is trusted (TRUST_PROXY=0)`,
+    hint: 'If TLS ends at a load balancer or reverse proxy, trust it (TRUST_PROXY=<number of proxies>, or middleware.trustProxies({ at: [...] }) in bootstrap/app.ts) so client addresses and the https scheme are read from it. Leave it if the app serves TLS itself.',
+  }
+}
+
 /** `@strutvane/social-login` → `socialLogin` (the import name the hint suggests). */
 function importName(name: string): string {
   return name
@@ -279,6 +301,8 @@ export async function appDoctorChecks(
       status: 'ok',
       message: `The app boots (${app.routes.length} routes checked)`,
     })
+    const proxy = httpsProxyCheck(app)
+    if (proxy !== undefined) checks.push(proxy)
   } catch (error) {
     checks.push(
       isBootError(error)
