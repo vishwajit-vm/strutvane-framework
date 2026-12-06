@@ -19,6 +19,7 @@ import {
   toProblem,
   ValidationError,
 } from '../core/index.ts'
+import { humanize, singularize } from '../core/inflection.ts'
 import {
   ReferenceViolationError,
   UniqueViolationError,
@@ -121,10 +122,11 @@ export function normalizeError(raw: unknown, where: 'query' | 'body' = 'query'):
  *
  * | ORM error | Problem |
  * |---|---|
- * | `UniqueViolationError` on known columns | 422 `validation_failed`, issue `unique` per column |
+ * | `UniqueViolationError` on one column | 422 `validation_failed`, issue `unique` on the column |
+ * | `UniqueViolationError` on several columns (a composite unique index) | 422, one issue `unique_combination` (path `[]`, `params.fields`) |
  * | `UniqueViolationError`, columns unknown | 409 `conflict` |
  * | `ReferenceViolationError` `missing` | 422, issue `not_found` on the foreign key (409 `conflict` when unnamed) |
- * | `ReferenceViolationError` `in_use` | 409 `record_in_use` |
+ * | `ReferenceViolationError` `in_use` | 409 `record_in_use`, `resource` = the table's singular label (`customer`) |
  * | `ValueViolationError` (CHECK, out of range, too long) | 422, issue `invalid` on the named columns (on the body when unnamed) |
  * | `ModelNotFoundError` | 404 `not_found` (never 403: it doesn't confirm the row exists) |
  * | `MassAssignmentError` | 422, issue `unknown_field` |
@@ -157,18 +159,58 @@ const REQUEST_SHAPED_USAGE: ReadonlySet<string> = new Set([
   'sort_too_long',
 ])
 
+/**
+ * A unique index over several columns (`unique(['product_id', 'tag_id'])`) refused the write: one
+ * issue for the combination, never one per column, because no column is unique on its own
+ * (acceptance H-04: "This Product id is already taken." and "This Tag id is already taken.").
+ *
+ * The issue is stable and documented: code `unique_combination`, path `[]` (the request as a
+ * whole), `params.fields` the columns in index order joined by `, ` (machine-readable), and
+ * `params.attributes` their labels ("Product and Tag") for the catalog message.
+ *
+ * @example
+ * uniqueCombinationIssue(['product_id', 'tag_id']) // { path: [], code: 'unique_combination', params: { fields: 'product_id, tag_id', attributes: 'Product and Tag' } }
+ */
+export function uniqueCombinationIssue(columns: readonly string[]): IssueInput {
+  const labels = columns.map((column) => humanize(column))
+  const attributes =
+    labels.length <= 2
+      ? labels.join(' and ')
+      : `${labels.slice(0, -1).join(', ')} and ${labels.at(-1) ?? ''}`
+  return {
+    path: [],
+    code: 'unique_combination',
+    params: { fields: columns.join(', '), attributes },
+  }
+}
+
+/**
+ * The singular label of a table, lower case, for `record_in_use` ("This customer is still
+ * referenced…", acceptance H-03): the same default the resource metadata gives a model
+ * (`humanize(singularize(table))`). A resource controller passes its own label instead, so a
+ * label overridden in the metadata is used there.
+ *
+ * @example
+ * singularLabelOf('order_items') // 'order item'
+ */
+export function singularLabelOf(table: string): string {
+  return humanize(singularize(table)).toLowerCase()
+}
+
 function ormProblem(error: unknown): StrutvaneError | undefined {
   const options = { cause: error }
-  if (error instanceof UniqueViolationError)
-    return error.columns.length === 0
-      ? new ConflictError('conflict', undefined, options)
-      : new ValidationError(
-          error.columns.map((column) => ({ path: [column], code: 'unique' })),
-          options,
-        )
+  if (error instanceof UniqueViolationError) {
+    if (error.columns.length === 0) return new ConflictError('conflict', undefined, options)
+    if (error.columns.length > 1)
+      return new ValidationError([uniqueCombinationIssue(error.columns)], options)
+    return new ValidationError(
+      error.columns.map((column) => ({ path: [column], code: 'unique' })),
+      options,
+    )
+  }
   if (error instanceof ReferenceViolationError) {
     if (error.kind === 'in_use')
-      return new ConflictError('record_in_use', { resource: error.table }, options)
+      return new ConflictError('record_in_use', { resource: singularLabelOf(error.table) }, options)
     return error.columns.length === 0
       ? new ConflictError('conflict', undefined, options)
       : new ValidationError(

@@ -94,8 +94,9 @@ import { schemaSnapshot } from '../schema/snapshot.ts'
 import { realRoot } from '../support/real-path.ts'
 import { firstAppEnv } from './app-env.ts'
 import { fillNewFactories } from './factory-generation.ts'
+import { addInverseRelations } from './inverse-relations.ts'
 import { migrationLockTimeoutMs, migrationReplayTimeoutMs } from './migrations.ts'
-import { fillNewModels } from './model-generation.ts'
+import { fillModelStubs } from './model-generation.ts'
 import { importDefault, loadDotEnv } from './project.ts'
 import {
   apiPrefixOf,
@@ -458,11 +459,25 @@ function reporter(ctx: CommandContextLike): (event: MigrationEvent) => void {
 
 /**
  * Give each new table's untouched model stub its `fillable` and `belongsTo` relations (issue #13),
- * before `.strutvane/resources.json` is derived from the models. Never touches an edited model.
+ * and each `belongsTo` its parent side (`hasMany`, or `belongsToMany` for a pure pivot; H-01),
+ * before `.strutvane/resources.json` is derived from the models. An edited model only ever gains
+ * a new method; nothing in it is rewritten (`inverse-relations.ts`).
  */
 function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void {
-  for (const file of fillNewModels(root, replay.state, readAppModels(root)))
-    ctx.out.info(`Filled ${file} from its migration (fillable and belongsTo relations)`)
+  const filled = fillModelStubs(root, replay.state, readAppModels(root))
+  for (const model of filled)
+    ctx.out.info(`Filled ${model.file} from its migration (fillable and belongsTo relations)`)
+  const inverse = addInverseRelations(root, replay.state, filled)
+  for (const added of inverse.added)
+    ctx.out.info(
+      `Added ${added.model}.${added.name}() to ${added.file} (${added.kind}), so ?include=${added.name} works`,
+    )
+  for (const skipped of inverse.skipped) {
+    if (skipped.already) continue
+    ctx.out.warn(
+      `Did not add ${skipped.name}() to ${skipped.file ?? `the ${skipped.table} model`}: ${skipped.reason}. To include it, add a one-line method under a free name, e.g. ${skipped.name}() { return ${skipped.call} }, then run node strut migrate.`,
+    )
+  }
   // After the models, so a seeder that runs in this migrate finds a factory with values.
   for (const file of fillNewFactories(root, replay.state))
     ctx.out.info(`Filled ${file} from its migration (fake values for each column a row needs)`)

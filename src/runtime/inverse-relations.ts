@@ -1,0 +1,495 @@
+/**
+ * `node strut migrate`: the **parent side** of each relation a new model gets (acceptance H-01,
+ * 2026-12-06; RFC-0009 "decided defaults" 2).
+ *
+ * When migrate fills a new table's model stub, every constrained foreign key gets a `belongsTo`
+ * (`model-generation.ts`). Until 0.4.1 the parent model got nothing, so `?include=orderItems` on
+ * orders answered 422 until someone wrote the method by hand. Now, for each `belongsTo` written
+ * into a new model, the referenced model also gets its one-line inverse, in the shape RFC-0009 §1
+ * allow-lists (a method without parameters whose body is one `return this.<kind>(…)`):
+ *
+ * - **a foreign key** (`order_items.order_id → orders.id`): `Order.orderItems()` returning
+ *   `this.hasMany(OrderItem, 'order_id')`;
+ * - **a pure pivot** (`product_tag`: two foreign keys and nothing else, `isPurePivot`): instead
+ *   of two `hasMany`, `Product.tags()` returning `this.belongsToMany(Tag, 'product_tag',
+ *   'product_id', 'tag_id')` and `Tag.products()` the other way round.
+ *
+ * **Names** come from the helpers the resource metadata already uses, so they are deterministic:
+ * `hasMany` is the child table in camelCase (`order_items` → `orderItems`; two keys to the same
+ * parent → `postsAsAuthor`, `postsAsEditor`), `belongsToMany` the other table in camelCase
+ * (`tags`, `products`). Rename the method freely afterwards: the file is yours, and the next
+ * `migrate` lists whatever name it has.
+ *
+ * **Never overwrite, never duplicate (fail safe).** The method is only *added*, at the end of the
+ * class body; nothing already in the file changes except one new `import` line. It is skipped,
+ * and the skip reported with the method to add by hand, when:
+ * - the model already declares the same relation under any name (reported as already there);
+ * - the class already has a member with that name, a column has it, or the ORM's model base does;
+ * - the related class name is already bound in the file to something else (another import, a
+ *   type-only import, a local declaration);
+ * - the file can't be parsed, or doesn't hold exactly one `class … extends Model('<table>', …)`;
+ * - the table has two models, a pivot links a table to itself, or a key doesn't point at `id`
+ *   (`belongsToMany` always pairs the pivot with the parents' `id`).
+ *
+ * **Once only:** the trigger is a model stub being filled, which happens once per new table. A
+ * method you delete later is never written back.
+ *
+ * The file is read as a syntax tree (`oxc-parser`, as everywhere migrate reads models) and edited
+ * as text at the offsets the tree gives. App code is never run.
+ *
+ * @module
+ */
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, posix } from 'node:path'
+import { parseSync } from 'oxc-parser'
+import { ModelBase } from '../database/orm/model.ts'
+import type { DeclaredRelation } from '../database/orm/relation-methods.ts'
+import type { SchemaState } from '../schema/columns.ts'
+import {
+  belongsToManyRelationName,
+  hasManyRelationName,
+  isPurePivot,
+} from '../schema/generate/metadata.ts'
+import { type AppModels, readAppModels } from '../schema/generate/model-options.ts'
+import {
+  type AstNode,
+  identifierName,
+  isAstNode,
+  stringLiteral,
+  unwrapAst,
+} from '../schema/generate/relation-ast.ts'
+import type { GeneratedModel } from './model-generation.ts'
+
+/** One inverse relation migrate wants to add to a parent model. */
+export interface PlannedInverse {
+  /** The table whose model gets the method. */
+  readonly table: string
+  readonly name: string
+  readonly kind: 'hasMany' | 'belongsToMany'
+  /** The related model's class (imported into the parent's file unless it is the same class). */
+  readonly related: string
+  /** The related model's file, relative to the project root. */
+  readonly relatedFile: string
+  /** The relation as the ORM resolves it, to spot one the model already declares. */
+  readonly relation: Omit<DeclaredRelation, 'name'>
+  /** The call the method returns: `this.hasMany(OrderItem, 'order_id')`. */
+  readonly call: string
+  /** One line saying what the method returns, written above it. */
+  readonly doc: string
+}
+
+/** A method that was added. */
+export interface AddedInverse {
+  readonly file: string
+  readonly model: string
+  readonly name: string
+  readonly kind: 'hasMany' | 'belongsToMany'
+  readonly call: string
+}
+
+/** A method that was not added, and why. `already` means the model declares it already. */
+export interface SkippedInverse {
+  readonly table: string
+  readonly file: string | undefined
+  readonly name: string
+  readonly call: string
+  readonly reason: string
+  readonly already: boolean
+}
+
+/** What {@link addInverseRelations} did. */
+export interface InverseOutcome {
+  readonly added: readonly AddedInverse[]
+  readonly skipped: readonly SkippedInverse[]
+}
+
+/** Plans that could not even be planned (a self pivot, a non-`id` key), with the reason. */
+interface Unplannable {
+  readonly table: string
+  readonly name: string
+  readonly call: string
+  readonly reason: string
+}
+
+/**
+ * The inverse relations the newly filled models call for (pure: no files are read or written).
+ *
+ * @example
+ * planInverseRelations(state, [orderItemModel]).map((plan) => `${plan.table}.${plan.name}`) // ['orders.orderItems', 'products.orderItems']
+ */
+export function planInverseRelations(
+  state: SchemaState,
+  filled: readonly GeneratedModel[],
+): { readonly planned: PlannedInverse[]; readonly unplannable: Unplannable[] } {
+  const planned: PlannedInverse[] = []
+  const unplannable: Unplannable[] = []
+  for (const child of filled) {
+    const table = state.tables.find((candidate) => candidate.name === child.table)
+    if (table === undefined) continue
+    if (isPurePivot(state, table)) {
+      pivotPlans(child, planned, unplannable)
+      continue
+    }
+    for (const relation of child.relations) {
+      const keys = table.columns.filter(
+        (column) => column.references?.table === relation.parentTable,
+      )
+      const name = hasManyRelationName(child.table, relation.column, keys.length > 1)
+      const localKey = relation.parentColumn === 'id' ? '' : `, '${relation.parentColumn}'`
+      planned.push({
+        table: relation.parentTable,
+        name,
+        kind: 'hasMany',
+        related: child.model,
+        relatedFile: child.file,
+        relation: {
+          kind: 'hasMany',
+          table: child.table,
+          foreignKey: relation.column,
+          ownerKey: relation.parentColumn,
+        },
+        call: `this.hasMany(${child.model}, '${relation.column}'${localKey})`,
+        doc: `The ${child.table} rows that point at this one (${child.table}.${relation.column} → ${relation.parentTable}.${relation.parentColumn}).`,
+      })
+    }
+  }
+  return { planned, unplannable }
+}
+
+/** `Product.tags()` and `Tag.products()` for the pure pivot `product_tag`. */
+function pivotPlans(
+  pivot: GeneratedModel,
+  planned: PlannedInverse[],
+  unplannable: Unplannable[],
+): void {
+  const [first, second] = pivot.relations
+  // Both parents need a model (the belongsTo was written) or there is nothing to point at.
+  if (first === undefined || second === undefined || pivot.relations.length !== 2) return
+  const sides = [
+    [first, second],
+    [second, first],
+  ] as const
+  for (const [own, other] of sides) {
+    const name = belongsToManyRelationName(other.parentTable)
+    const call = `this.belongsToMany(${other.model}, '${pivot.table}', '${own.column}', '${other.column}')`
+    if (own.parentTable === other.parentTable) {
+      unplannable.push({
+        table: own.parentTable,
+        name,
+        call,
+        reason: `${pivot.table} links ${own.parentTable} to itself, so which side is which is yours to name`,
+      })
+      continue
+    }
+    if (own.parentColumn !== 'id' || other.parentColumn !== 'id') {
+      unplannable.push({
+        table: own.parentTable,
+        name,
+        call,
+        reason: `a key of ${pivot.table} points at a column other than id, and belongsToMany pairs the pivot with id`,
+      })
+      continue
+    }
+    const relatedFile = otherModelFile(pivot, other.importFrom)
+    if (relatedFile === undefined) continue
+    planned.push({
+      table: own.parentTable,
+      name,
+      kind: 'belongsToMany',
+      related: other.model,
+      relatedFile,
+      relation: {
+        kind: 'belongsToMany',
+        table: other.parentTable,
+        foreignKey: own.column,
+        ownerKey: 'id',
+        pivot: { table: pivot.table, relatedKey: other.column },
+      },
+      call,
+      doc: `The ${other.parentTable} rows linked to this one through ${pivot.table}.`,
+    })
+  }
+}
+
+/** The other parent's file, from the pivot model's import of it (`./tag.ts` → `app/models/tag.ts`). */
+function otherModelFile(pivot: GeneratedModel, importFrom: string | undefined): string | undefined {
+  if (importFrom === undefined) return undefined
+  return posix.normalize(posix.join(posix.dirname(pivot.file), importFrom))
+}
+
+/**
+ * Add the inverse relations of the models `migrate` just filled to their parent models, and say
+ * what was added and what was skipped (see the module docs for every rule). Idempotent per run:
+ * a relation the model already declares is never added twice.
+ *
+ * @example
+ * const outcome = addInverseRelations(root, replay.state, fillModelStubs(root, replay.state, models))
+ * for (const added of outcome.added) out.info(`Added ${added.model}.${added.name}()`)
+ */
+export function addInverseRelations(
+  root: string,
+  state: SchemaState,
+  filled: readonly GeneratedModel[],
+): InverseOutcome {
+  const { planned, unplannable } = planInverseRelations(state, filled)
+  const added: AddedInverse[] = []
+  const skipped: SkippedInverse[] = unplannable.map((entry) => ({
+    ...entry,
+    file: undefined,
+    already: false,
+  }))
+  if (planned.length === 0) return { added, skipped }
+  // Read after the stubs were filled: a parent filled in this same run is seen as written.
+  let models: AppModels = readAppModels(root)
+  for (const plan of planned) {
+    const options = models.tables.get(plan.table)
+    const skip = (reason: string, already = false): void => {
+      skipped.push({
+        table: plan.table,
+        file: options?.file,
+        name: plan.name,
+        call: plan.call,
+        reason,
+        already,
+      })
+    }
+    if (options === undefined) {
+      skip(`${plan.table} has no model`)
+      continue
+    }
+    if (options.file.includes(',')) {
+      skip(
+        `${plan.table} has two models (${options.file}), so there is no single class to add it to`,
+      )
+      continue
+    }
+    const existing = (options.relations ?? []).find((relation) =>
+      sameInverse(relation, plan.relation),
+    )
+    if (existing !== undefined) {
+      skip(`${options.model}.${existing.name}() already declares it`, true)
+      continue
+    }
+    const columns = state.tables.find((table) => table.name === plan.table)?.columns ?? []
+    if (columns.some((column) => column.name === plan.name)) {
+      skip(`${plan.table} has a column named ${plan.name}`)
+      continue
+    }
+    if (plan.name in ModelBase.prototype || !/^[a-z][A-Za-z0-9]*$/.test(plan.name)) {
+      skip(`${plan.name} is not free to use as a relation name on a model`)
+      continue
+    }
+    const path = join(root, ...options.file.split('/'))
+    if (!existsSync(path)) {
+      skip(`${options.file} is missing`)
+      continue
+    }
+    const source = readFileSync(path, 'utf8')
+    const edited = insertRelationMethod(source, options.file, plan)
+    if ('reason' in edited) {
+      skip(edited.reason)
+      continue
+    }
+    writeFileSync(path, edited.content)
+    added.push({
+      file: options.file,
+      model: options.model,
+      name: plan.name,
+      kind: plan.kind,
+      call: plan.call,
+    })
+    // The next plan may target the same file: read the models again.
+    models = readAppModels(root)
+  }
+  return { added, skipped }
+}
+
+/** Does a declared relation say what the plan would add (kind, table, keys, pivot)? */
+function sameInverse(declared: DeclaredRelation, plan: Omit<DeclaredRelation, 'name'>): boolean {
+  return (
+    declared.kind === plan.kind &&
+    declared.table === plan.table &&
+    declared.foreignKey === plan.foreignKey &&
+    declared.ownerKey === plan.ownerKey &&
+    declared.pivot?.table === plan.pivot?.table &&
+    declared.pivot?.relatedKey === plan.pivot?.relatedKey
+  )
+}
+
+/**
+ * The model file with the relation method added at the end of the model's class body (and the
+ * related class imported when needed), or why it can't be added safely. Line endings follow the
+ * file.
+ *
+ * @example
+ * insertRelationMethod(source, 'app/models/order.ts', plan) // { content: '…  orderItems() {…}\n}\n' }
+ */
+export function insertRelationMethod(
+  source: string,
+  file: string,
+  plan: Pick<PlannedInverse, 'table' | 'name' | 'related' | 'relatedFile' | 'call' | 'doc'>,
+): { readonly content: string } | { readonly reason: string } {
+  const parsed = parseSync(file, source, { sourceType: 'module', lang: 'ts' })
+  if (parsed.errors.length > 0) return { reason: `${file} could not be parsed` }
+  const program = parsed.program as unknown as AstNode
+  const classes = modelClasses(program, plan.table)
+  const [target] = classes
+  if (target === undefined || classes.length !== 1)
+    return {
+      reason: `${file} does not hold exactly one class extending Model('${plan.table}', …)`,
+    }
+  const body = target.body
+  const members = Array.isArray(body['body']) ? body['body'].filter(isAstNode) : []
+  if (members.some((member) => memberName(member) === plan.name))
+    return { reason: `${target.name} already has a member named ${plan.name}` }
+  const specifier = importSpecifier(file, plan.relatedFile)
+  const binding = target.name === plan.related ? 'self' : bindingOf(program, plan.related)
+  if (binding !== 'self' && binding !== undefined && !sameModule(binding, specifier))
+    return { reason: `${plan.related} already means something else in ${file}` }
+  const eol = source.includes('\r\n') ? '\r\n' : '\n'
+  const method = [
+    `  /** ${plan.doc} */`,
+    `  ${plan.name}() {`,
+    `    return ${plan.call}`,
+    '  }',
+  ].join('\n')
+  const start = numberAt(body, 'start')
+  const end = numberAt(body, 'end')
+  const last = members.at(-1)
+  const edits: Edit[] = []
+  if (last === undefined) {
+    const inner = source.slice(start + 1, end - 1)
+    if (inner.trim() === '') edits.push({ from: start, to: end, text: `{\n${method}\n}` })
+    else
+      edits.push({
+        from: end - 1,
+        to: end - 1,
+        text: `${/\r?\n$/.test(inner) ? '' : '\n'}${method}\n`,
+      })
+  } else {
+    const at = numberAt(last, 'end')
+    edits.push({ from: at, to: at, text: `\n\n${method}` })
+  }
+  if (binding === undefined) edits.push(importEdit(program, plan.related, specifier))
+  // Apply from the end of the file backwards, so every offset the tree gave stays valid. Only the
+  // inserted text gets the file's line endings; nothing already there changes.
+  let content = source
+  for (const edit of [...edits].sort((a, b) => b.from - a.from))
+    content = `${content.slice(0, edit.from)}${edit.text.replace(/\n/g, eol)}${content.slice(edit.to)}`
+  return { content }
+}
+
+/** Replace `from`..`to` with `text` (an insertion when they are equal). */
+interface Edit {
+  readonly from: number
+  readonly to: number
+  readonly text: string
+}
+
+/** A `class X extends Model('<table>', …)` in the file. */
+interface ModelClass {
+  readonly name: string
+  readonly body: AstNode
+}
+
+function modelClasses(program: AstNode, table: string): ModelClass[] {
+  const found: ModelClass[] = []
+  const visit = (node: AstNode): void => {
+    if (
+      (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') &&
+      isAstNode(node['superClass']) &&
+      isAstNode(node['body'])
+    ) {
+      const superClass = unwrapAst(node['superClass'])
+      const args = Array.isArray(superClass['arguments']) ? superClass['arguments'] : []
+      const first = args[0]
+      const name = identifierName(node['id'])
+      if (
+        superClass.type === 'CallExpression' &&
+        identifierName(superClass['callee']) === 'Model' &&
+        isAstNode(first) &&
+        stringLiteral(first) === table &&
+        name !== undefined
+      )
+        found.push({ name, body: node['body'] })
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const item of value) if (isAstNode(item)) visit(item)
+      } else if (isAstNode(value)) visit(value)
+    }
+  }
+  visit(program)
+  return found
+}
+
+function memberName(member: AstNode): string | undefined {
+  const key = member['key']
+  if (!isAstNode(key)) return undefined
+  return identifierName(key) ?? stringLiteral(key)
+}
+
+function numberAt(node: AstNode, key: 'start' | 'end'): number {
+  const value = node[key]
+  return typeof value === 'number' ? value : 0
+}
+
+/** How a top-level name is bound: an import (with its source), something else, or nothing. */
+type Binding = { readonly from: string } | 'other'
+
+function bindingOf(program: AstNode, name: string): Binding | undefined {
+  const statements = Array.isArray(program['body']) ? program['body'].filter(isAstNode) : []
+  for (const statement of statements) {
+    if (statement.type === 'ImportDeclaration') {
+      const source = isAstNode(statement['source']) ? stringLiteral(statement['source']) : undefined
+      const specifiers = Array.isArray(statement['specifiers']) ? statement['specifiers'] : []
+      for (const specifier of specifiers) {
+        if (!isAstNode(specifier) || identifierName(specifier['local']) !== name) continue
+        // A type-only import has no value at runtime; a default or namespace import is not ours.
+        const typeOnly = statement['importKind'] === 'type' || specifier['importKind'] === 'type'
+        if (typeOnly || specifier.type !== 'ImportSpecifier' || source === undefined) return 'other'
+        if (identifierName(specifier['imported']) !== name) return 'other'
+        return { from: source }
+      }
+      continue
+    }
+    if (declares(statement, name)) return 'other'
+  }
+  return undefined
+}
+
+/** Does a top-level statement declare `name` (class, function, variable, enum…)? */
+function declares(statement: AstNode, name: string): boolean {
+  const declaration =
+    (statement.type === 'ExportNamedDeclaration' ||
+      statement.type === 'ExportDefaultDeclaration') &&
+    isAstNode(statement['declaration'])
+      ? statement['declaration']
+      : statement
+  if (identifierName(declaration['id']) === name) return true
+  const declarations = Array.isArray(declaration['declarations']) ? declaration['declarations'] : []
+  return declarations.some((entry) => isAstNode(entry) && identifierName(entry['id']) === name)
+}
+
+/** Does an existing import's source name the module we would import (any of `.ts`/`.js`/none)? */
+function sameModule(binding: Binding, specifier: string): boolean {
+  if (binding === 'other') return false
+  const strip = (path: string): string => path.replace(/\.(?:[cm]?[jt]s)$/, '')
+  return strip(posix.normalize(binding.from)) === strip(posix.normalize(specifier))
+}
+
+/** `./order-item.ts`, relative from one model file to another (the generated models' style). */
+function importSpecifier(fromFile: string, toFile: string): string {
+  const specifier = posix.relative(posix.dirname(fromFile), toFile)
+  return specifier.startsWith('.') ? specifier : `./${specifier}`
+}
+
+/** `import { X } from '…'` after the last import (or at the very top when there is none). */
+function importEdit(program: AstNode, name: string, specifier: string): Edit {
+  const line = `import { ${name} } from '${specifier}'`
+  const statements = Array.isArray(program['body']) ? program['body'].filter(isAstNode) : []
+  const last = statements.filter((statement) => statement.type === 'ImportDeclaration').at(-1)
+  if (last === undefined) return { from: 0, to: 0, text: `${line}\n` }
+  const at = numberAt(last, 'end')
+  return { from: at, to: at, text: `\n${line}` }
+}
