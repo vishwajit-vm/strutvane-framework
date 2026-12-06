@@ -114,6 +114,20 @@ export default defineSeeder({
 export type ClassPolicyTemplate = 'default' | 'owner' | 'readonly'
 
 /**
+ * The model a policy is for, when the caller knows it better than the table name does: the class
+ * and file come from the model's name (`ProductTag`, `product-tag`), and `tableDerived` says the
+ * table could not be read from the model file, so the policy's comment flags it as a guess.
+ *
+ * @example
+ * const names: PolicyModelNames = { model: 'ProductTag', file: 'product-tag' }
+ */
+export interface PolicyModelNames {
+  readonly model: string
+  readonly file: string
+  readonly tableDerived?: boolean
+}
+
+/**
  * A model's policy (`app/policies/post.policy.ts`, found by name), as a class with Laravel's
  * methods. Deny by default: a missing method refuses.
  *
@@ -130,16 +144,25 @@ export type ClassPolicyTemplate = 'default' | 'owner' | 'readonly'
  * @example
  * policyStub('invoices', 'owner') // export default class InvoicePolicy { … }
  */
-export function policyStub(table: string, template: ClassPolicyTemplate = 'default'): string {
-  const model = modelNameForTable(table)
-  const file = singularize(table).replace(/_/g, '-')
+export function policyStub(
+  table: string,
+  template: ClassPolicyTemplate = 'default',
+  names?: PolicyModelNames,
+): string {
+  const model = names?.model ?? modelNameForTable(table)
+  const file = names?.file ?? singularize(table).replace(/_/g, '-')
   const variable = model.charAt(0).toLowerCase() + model.slice(1)
+  // Acceptance H-05: `make:policy ProductTag` said `product_tags` for the table `product_tag`.
+  // The caller reads the real table from the model; when it can't, say where the name came from.
+  const tableName = names?.tableDerived
+    ? `${table}\` (a guess from the model name: check it against the table in app/models/${file}.ts)`
+    : `${table}\``
   if (template === 'owner')
     return `import { type AuthUser, hasAdminRole } from '@strutvane/framework'
 import type { ${model} } from '../models/${file}.ts'
 
 /**
- * Who may do what with \`${table}\`: admins everything, everyone else only their own rows. A row is
+ * Who may do what with \`${tableName}: admins everything, everyone else only their own rows. A row is
  * someone's when its integer \`owner_id\` column holds their user id. Set it in server code, never
  * from the request: for example in your controller's prepareForStore, return
  * { ...values, owner_id: Number(ctx.requireUser().id) }.
@@ -204,7 +227,7 @@ export default class ${model}Policy {
 import type { ${model} } from '../models/${file}.ts'
 
 /**
- * Who may do what with \`${table}\`.
+ * Who may do what with \`${tableName}.
 ${who}
  *
  * view() decides for one row and viewScope() says the same as list conditions the database runs

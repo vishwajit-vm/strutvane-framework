@@ -1,3 +1,9 @@
+# STOP 2026-12-06 ~21:45 IST (the lead: "stop now") — WIP, gate NOT run
+
+- Branch `fix/0.4.1-acceptance`: H-01 (migrate writes hasMany/belongsToMany parent relations), H-03 (record_in_use label) committed as WIP in e64fe72; uncommitted `make:policy` table name (H-05: make.ts, migration-first.ts + test) committed in the WIP commit after it.
+- Not done: H-04 (one issue for a duplicate pivot pair), H-08 (watcher doubled path), the 422 include_not_allowed fix hint, changeset, README, gate 3x, PR. H-06 stays open.
+- Next: finish the above, `STRUTVANE_TEST_DOCKER=off npm run ci` 3x, open the PR. Evidence: hub `packages/_work/_acceptance/ACCEPTANCE-2026-12-06-0.4.md`.
+
 # feat/relations-0.4: relations come from the model (RFC-0009, acceptance F-11)
 
 ## 2026-12-06 (account A, agent session): RFC-0009 accepted (hub PR #16 merged, decision #143); implemented as accepted
