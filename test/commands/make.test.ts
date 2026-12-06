@@ -7,6 +7,8 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { appTestStub } from '../../src/console/make/app-test-stubs.ts'
+import { names } from '../../src/console/make/names.ts'
 import { appFolder, cleanupFolders, ROOT, strut, writeFiles } from './helpers.ts'
 
 afterEach(cleanupFolders)
@@ -301,5 +303,161 @@ export {}
     }
     const own = output.split('\n').filter((line) => line.startsWith('app/'))
     expect(own).toEqual([])
+  }, 240_000)
+})
+
+describe('make:test in an app (F-24)', () => {
+  /** The skeleton's helper, trimmed: only its signature matters to the generated test. */
+  const HELPER = 'export async function migrateTestDatabase(): Promise<void> {}\n'
+  const POST = `import { Model } from '@strutvane/framework/database'
+
+export class Post extends Model('posts', { fillable: ['title'] }) {}
+`
+
+  it('writes a feature test that boots the app, like the skeleton (not the v1 template)', async () => {
+    const base = appFolder({ 'tests/support/test-database.ts': HELPER })
+    const result = await strut(['make:test', 'OrderTotalsTest', '--json'], { cwd: base })
+    expect(result.code, result.stdout + result.stderr).toBe(0)
+    expect(result.json().data).toMatchObject({
+      files: [{ path: 'tests/feature/order-totals.test.ts', action: 'create' }],
+      dryRun: false,
+    })
+    const file = read(base, 'tests/feature/order-totals.test.ts')
+    expect(file).toContain("import app from '../../bootstrap/app.ts'")
+    expect(file).toContain("import { migrateTestDatabase } from '../support/test-database.ts'")
+    expect(file).toContain('  await migrateTestDatabase()\n  await app.boot()')
+    expect(file).toContain('  await app.shutdown()')
+    expect(file).toContain("describe('Order totals', () => {")
+    expect(file).not.toContain('createTestApp')
+    expect(file).not.toContain('@strutvane/framework/testing')
+  })
+
+  it('--unit writes tests/unit/<name>.test.ts, which boots nothing', async () => {
+    const base = appFolder()
+    const result = await strut(['make:test', 'price-rounding', '--unit'], { cwd: base })
+    expect(result.code).toBe(0)
+    const file = read(base, 'tests/unit/price-rounding.test.ts')
+    expect(file).toContain("import { describe, expect, it } from 'vitest'")
+    expect(file).not.toContain('bootstrap/app.ts')
+    expect(file).not.toContain('createTestApp')
+    expect(result.stdout).toContain('Next: npm test')
+  })
+
+  it('without the test-database helper, the feature test says how to prepare the database', async () => {
+    const base = appFolder()
+    await strut(['make:test', 'Checkout'], { cwd: base })
+    const file = read(base, 'tests/feature/checkout.test.ts')
+    expect(file).toContain("import app from '../../bootstrap/app.ts'")
+    expect(file).not.toContain('migrateTestDatabase')
+    expect(file).toContain('tests/support/test-database.ts')
+  })
+
+  it('--model imports the app model; a missing model is refused', async () => {
+    const base = appFolder({ 'app/models/post.ts': POST })
+    const result = await strut(['make:test', 'Posts', '--model', 'Post', '--unit'], { cwd: base })
+    expect(result.code).toBe(0)
+    const file = read(base, 'tests/unit/posts.test.ts')
+    expect(file).toContain("import { Post } from '../../app/models/post.ts'")
+    expect(file).toContain("expect(Post.name).toBe('Post')")
+    const missing = await strut(['make:test', 'Ghosts', '--model', 'Ghost', '--json'], {
+      cwd: base,
+    })
+    expect(missing.code).toBe(3)
+    expect(missing.json().error?.code).toBe('model_not_found')
+    expect(existsSync(join(base, 'tests', 'feature', 'ghosts.test.ts'))).toBe(false)
+  })
+
+  it('refuses --e2e (no Playwright in an app), a bad name, and an existing file without --force', async () => {
+    const base = appFolder()
+    const e2e = await strut(['make:test', 'Login', '--e2e', '--json'], { cwd: base })
+    expect(e2e.code).toBe(2)
+    expect(e2e.json().error?.code).toBe('invalid_argument')
+    const bad = await strut(['make:test', '../escape', '--json'], { cwd: base })
+    expect(bad.code).not.toBe(0)
+    expect(existsSync(join(base, 'tests'))).toBe(false)
+    writeFiles(base, { 'tests/unit/slug.test.ts': '// mine\n' })
+    const refused = await strut(['make:test', 'Slug', '--unit', '--json'], { cwd: base })
+    expect(refused.code).toBe(4)
+    expect(refused.json().error?.code).toBe('file_exists')
+    expect(read(base, 'tests/unit/slug.test.ts')).toBe('// mine\n')
+    const again = await strut(['make:test', 'Slug', '--unit', '--force', '--json'], { cwd: base })
+    expect(again.code).toBe(0)
+    expect(read(base, 'tests/unit/slug.test.ts')).toContain("describe('Slug', () => {")
+  })
+
+  it('the generated tests type-check under the app tsconfig', async () => {
+    const base = appFolder({
+      'tests/support/test-database.ts': HELPER,
+      'app/models/post.ts': POST,
+    })
+    for (const argv of [
+      ['make:test', 'Orders'],
+      ['make:test', 'Rounding', '--unit'],
+      ['make:test', 'PostApi', '--model=Post'],
+      ['make:test', 'PostMath', '--unit', '--model=Post'],
+    ])
+      expect((await strut(argv, { cwd: base })).code, argv.join(' ')).toBe(0)
+    const slash = (path: string): string => path.replaceAll('\\', '/')
+    writeFiles(base, {
+      // A real app's bootstrap/app.ts, as far as the tests use it.
+      'bootstrap/app.ts': `import { Application } from '@strutvane/framework'
+
+export default Application.configure({ basePath: import.meta.dirname }).create()
+`,
+      // The variant written when the app has no test-database helper.
+      'tests/feature/no-helper.test.ts': appTestStub(names('NoHelper'), {
+        kind: 'feature',
+        testDatabaseHelper: false,
+      }),
+      'package.json': '{ "type": "module" }',
+      'tsconfig.json': JSON.stringify({
+        extends: slash(join(ROOT, 'tsconfig.base.json')),
+        compilerOptions: {
+          noEmit: true,
+          // What an app's tsconfig differs in: no library-only declaration settings.
+          isolatedDeclarations: false,
+          declaration: false,
+          declarationMap: false,
+          types: ['node'],
+          typeRoots: [slash(join(ROOT, 'node_modules', '@types'))],
+          lib: ['ES2024', 'DOM'],
+          paths: {
+            '@strutvane/framework': [slash(join(ROOT, 'src', 'index.ts'))],
+            '@strutvane/framework/database': [slash(join(ROOT, 'src', 'entries', 'database.ts'))],
+            vitest: [slash(join(ROOT, 'node_modules', 'vitest', 'dist', 'index.d.ts'))],
+            zod: [slash(join(ROOT, 'node_modules', 'zod', 'index.d.cts'))],
+          },
+        },
+        include: ['tests/**/*.ts'],
+      }),
+    })
+    const tsc = join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc')
+    let output = ''
+    try {
+      execFileSync(process.execPath, [tsc, '-p', join(base, 'tsconfig.json')], {
+        encoding: 'utf8',
+        cwd: base,
+      })
+    } catch (error) {
+      output = String((error as { stdout?: unknown }).stdout ?? error)
+    }
+    // Only the generated tests matter here: errors inside the framework source are its own gate.
+    const own = output.split('\n').filter((line) => slash(line).startsWith('tests/'))
+    expect(own).toEqual([])
+    // The five tests really were in the program (a tsconfig that matched nothing is silent too).
+    const listed = slash(
+      execFileSync(process.execPath, [tsc, '-p', join(base, 'tsconfig.json'), '--listFilesOnly'], {
+        encoding: 'utf8',
+        cwd: base,
+      }),
+    )
+    for (const file of [
+      'feature/orders',
+      'unit/rounding',
+      'feature/post-api',
+      'unit/post-math',
+      'feature/no-helper',
+    ])
+      expect(listed).toContain(`/tests/${file}.test.ts`)
   }, 240_000)
 })
