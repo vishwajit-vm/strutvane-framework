@@ -46,10 +46,13 @@ export type {
   FieldDescriptor,
   FieldTypeName,
   JsonSchema,
+  PivotCapabilities,
+  PivotDescriptor,
   RelationDescriptor,
   ResourceCapabilities,
   ResourceDescriptor,
   ResourceManifest,
+  ResourceRelationDescriptor,
 } from './manifest.ts'
 export { MANIFEST_PATH, MANIFEST_VERSION } from './manifest.ts'
 export type { Decision, PermissionProvider, ResourceRef } from './permission.ts'

@@ -10,9 +10,13 @@ import type {
   ListQuery,
   Permission,
   PermissionProvider,
+  PivotCapabilities,
+  PivotDescriptor,
   Problem,
   QueryFilter,
+  ResourceDescriptor,
   ResourceManifest,
+  ResourceRelationDescriptor,
   StandardSchemaV1,
 } from '../../src/contracts/index.ts'
 
@@ -141,5 +145,55 @@ describe('DomainEvent', () => {
 describe('ResourceManifest', () => {
   test('pins the manifest format version', () => {
     expectTypeOf<ResourceManifest['manifestVersion']>().toEqualTypeOf<1>()
+  })
+})
+
+describe('ResourceRelationDescriptor (RFC-0011)', () => {
+  const pivot: PivotDescriptor = {
+    path: 'product-tag',
+    foreignKey: 'product_id',
+    relatedKey: 'tag_id',
+    foreignKeyType: 'integer',
+    relatedKeyType: 'integer',
+    capabilities: { list: true, attach: false, detach: false },
+  }
+
+  test('is an optional, readonly member of a resource (older servers omit it)', () => {
+    expectTypeOf<ResourceDescriptor['relations']>().toEqualTypeOf<
+      readonly ResourceRelationDescriptor[] | undefined
+    >()
+  })
+
+  test('describes many-to-many only, always with its pivot', () => {
+    const tags: ResourceRelationDescriptor = {
+      name: 'tags',
+      kind: 'manyToMany',
+      label: 'Tags',
+      target: 'Tag',
+      titleField: 'name',
+      pivot,
+    }
+    // @ts-expect-error belongsTo is a field (FieldDescriptor.relation), not a resource relation
+    const wrongKind: ResourceRelationDescriptor = { ...tags, kind: 'belongsTo' }
+    // @ts-expect-error the pivot is what makes links listable and editable
+    const noPivot: ResourceRelationDescriptor = {
+      name: 'tags',
+      kind: 'manyToMany',
+      label: 'Tags',
+      target: 'Tag',
+      titleField: 'name',
+    }
+    void tags
+    void wrongKind
+    void noPivot
+  })
+
+  test('key types are the two a client can send, and every capability is named', () => {
+    // @ts-expect-error a key is sent as an integer or as text, nothing else
+    const json: PivotDescriptor = { ...pivot, relatedKeyType: 'json' }
+    // @ts-expect-error capabilities are exhaustive: a missing one is a compile error
+    const partial: PivotCapabilities = { list: true, attach: true }
+    void json
+    void partial
   })
 })

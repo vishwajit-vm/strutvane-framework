@@ -132,6 +132,63 @@ export interface ResourceCapabilities {
   readonly export: boolean
 }
 
+/**
+ * What the actor may do with the links of a many-to-many relation (RFC-0011). Like
+ * {@link ResourceCapabilities}, a per-resource hint that mirrors the API's own checks; the API
+ * still decides every request.
+ */
+export interface PivotCapabilities {
+  /** List the links: `GET /api/<pivot>?filter[<foreignKey>][eq]=<id>`. */
+  readonly list: boolean
+  /** Add a link: `POST /api/<pivot>` with both keys. Needs `update` on both linked records too. */
+  readonly attach: boolean
+  /** Remove a link: `DELETE /api/<pivot>/<pivot row id>`. Needs `update` on both linked records. */
+  readonly detach: boolean
+}
+
+/** The pure pivot resource that stores the links of a many-to-many relation (RFC-0011). */
+export interface PivotDescriptor {
+  /** API path segment of the pivot resource, e.g. `"product-tag"` (`/api/product-tag`). */
+  readonly path: string
+  /** Pivot field holding THIS record's id, e.g. `"product_id"`. */
+  readonly foreignKey: string
+  /** Pivot field holding the RELATED record's id, e.g. `"tag_id"`. */
+  readonly relatedKey: string
+  /**
+   * The JSON type the API expects for `foreignKey` when a link is added. Record ids travel as
+   * text in clients, and an integer key sent as `"12"` is refused (422).
+   */
+  readonly foreignKeyType: 'integer' | 'string'
+  /** The JSON type the API expects for `relatedKey`. */
+  readonly relatedKeyType: 'integer' | 'string'
+  readonly capabilities: PivotCapabilities
+}
+
+/**
+ * A relation of a resource that is not one of its fields (RFC-0011): many-to-many today. `kind`
+ * leaves room for more kinds; a client ignores an entry whose `kind` it doesn't know.
+ *
+ * @example
+ * const tags: ResourceRelationDescriptor = {
+ *   name: 'tags', kind: 'manyToMany', label: 'Tags', target: 'Tag', titleField: 'name',
+ *   pivot: { path: 'product-tag', foreignKey: 'product_id', relatedKey: 'tag_id',
+ *            foreignKeyType: 'integer', relatedKeyType: 'integer',
+ *            capabilities: { list: true, attach: true, detach: true } },
+ * }
+ */
+export interface ResourceRelationDescriptor {
+  /** The relation's name: the model method (`"tags"`), also its `?include=` name. */
+  readonly name: string
+  readonly kind: 'manyToMany'
+  /** Human label: the related resource's plural label, e.g. `"Tags"`. */
+  readonly label: string
+  /** The related resource's name, e.g. `"Tag"`. Always a resource in the same manifest. */
+  readonly target: string
+  /** The related resource's title field, e.g. `"name"`. */
+  readonly titleField: string
+  readonly pivot: PivotDescriptor
+}
+
 /** One resource (model) as exposed by the API. */
 export interface ResourceDescriptor {
   /** Model name, e.g. `"Invoice"`. */
@@ -148,6 +205,11 @@ export interface ResourceDescriptor {
   readonly softDeletes: boolean
   readonly tenantScoped: boolean
   readonly audited: boolean
+  /**
+   * Many-to-many relations whose links this actor may work with (RFC-0011). Optional and
+   * additive: older servers don't send it, so treat a missing value as `[]`.
+   */
+  readonly relations?: readonly ResourceRelationDescriptor[]
   /** Optional UI hints (icon name, sidebar group, default columns). */
   readonly ui?: {
     readonly icon?: string

@@ -1,3 +1,8 @@
+# STOP 2026-12-06 ~21:45 IST (the lead: "stop now") — WIP, gate NOT run (H-02)
+
+- Branch `feat/manifest-belongs-to-many`: additive manifest field for belongsToMany relations (contracts `manifest.ts`, `src/http/app/manifest-relations.ts`, `manifest.ts`), type tests, unit + ORM end-to-end tests (fixture from the 0.4 acceptance app). Design: hub draft RFC-0011, branch `rfc/manifest-belongs-to-many`.
+- Not done: finish/verify tests, changeset (patch or minor: new public contract type), README, gate 3x, PR. The ui part (`feat/belongs-to-many` in ui) has no commits yet.
+
 # feat/relations-0.4: relations come from the model (RFC-0009, acceptance F-11)
 
 ## 2026-12-06 (account A, agent session): RFC-0009 accepted (hub PR #16 merged, decision #143); implemented as accepted

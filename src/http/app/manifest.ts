@@ -21,7 +21,9 @@
  * A resource the actor can do nothing with is left out, so a guest learns nothing about which
  * resources and fields exist. Hidden and secret fields are never described. A pure pivot table
  * (`"pivot": true` with `sidebar.hidden` in `resources.json`, RFC-0009) is left out too: it has
- * an API, but no screen.
+ * an API, but no screen. Instead, the resources it links each list the relation under
+ * `relations`, with the pivot's API path, keys and per-actor link capabilities (RFC-0011,
+ * `manifest-relations.ts`).
  *
  * @module
  */
@@ -36,6 +38,7 @@ import {
   type ResourceCapabilities,
   type ResourceDescriptor,
   type ResourceManifest,
+  type ResourceRelationDescriptor,
 } from '../../contracts/index.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
 import type {
@@ -43,6 +46,7 @@ import type {
   FieldMetadata,
   ResourceMetadata as GeneratedResource,
 } from '../../schema/generate/metadata.ts'
+import { manyToManyOf, mayOnSomeRows, type RelationContext } from './manifest-relations.ts'
 import type { ResourceMetadata } from './resource-model.ts'
 
 /**
@@ -121,7 +125,12 @@ export async function buildAppManifest(options: AppManifestOptions): Promise<Res
   const modelOfTable = new Map(
     (options.metadata?.resources ?? []).map((resource) => [resource.table, resource.model]),
   )
-  const described: { readonly order: number; readonly descriptor: ResourceDescriptor }[] = []
+  const described: {
+    readonly order: number
+    readonly resource: ManifestResource
+    readonly full: GeneratedResource | undefined
+    readonly descriptor: ResourceDescriptor
+  }[] = []
   for (const resource of options.resources) {
     const full = generated.get(resource.metadata.table)
     // No screen for a pure pivot table (RFC-0009): the UI builds a sidebar entry for every
@@ -134,14 +143,38 @@ export async function buildAppManifest(options: AppManifestOptions): Promise<Res
     // A resource with no field to show can't be rendered, and the UI refuses a whole manifest
     // with one bad resource in it: leave it out instead of breaking every screen.
     if (descriptor === undefined) continue
-    described.push({ order: full?.sidebar.order ?? Number.MAX_SAFE_INTEGER, descriptor })
+    described.push({
+      order: full?.sidebar.order ?? Number.MAX_SAFE_INTEGER,
+      resource,
+      full,
+      descriptor,
+    })
   }
   described.sort((a, b) => a.order - b.order)
+  // Relations come second: one is described only when its target is in THIS actor's manifest,
+  // which is known once every resource has been decided (RFC-0011).
+  const context: RelationContext = {
+    user: options.user,
+    generated,
+    served: new Map(options.resources.map((resource) => [resource.metadata.table, resource])),
+    described: new Map(described.map((entry) => [entry.resource.metadata.table, entry.descriptor])),
+  }
+  const resources: ResourceDescriptor[] = []
+  for (const entry of described) {
+    const relations: ResourceRelationDescriptor[] = []
+    for (const relation of entry.full?.relations ?? []) {
+      const descriptor = await manyToManyOf(relation, entry.resource, context)
+      if (descriptor !== undefined) relations.push(descriptor)
+    }
+    // Only when there is one: an older UI never sees the member, and a newer one treats a
+    // missing member as none.
+    resources.push(relations.length > 0 ? { ...entry.descriptor, relations } : entry.descriptor)
+  }
   return {
     manifestVersion: MANIFEST_VERSION,
     app: options.app,
     generatedAt: options.now().toISOString(),
-    resources: described.map((entry) => entry.descriptor),
+    resources,
   }
 }
 
@@ -163,17 +196,9 @@ async function capabilitiesFor(
       export: false,
     }
   const list = await allows(policy, 'viewAny', user)
-  // A record ability can't be decided without the record. The button shows when the policy can
-  // allow it on some row: its before() allows it outright, or a signed-in user meets a policy
-  // that defines it. The API decides per row (and answers 403 or 404) either way.
-  const onSomeRows = (ability: string): boolean => {
-    if (!list) return false
-    const early = policy.before?.(user, ability)
-    if (early !== undefined) return early === true
-    return (
-      user !== null && typeof (policy as Readonly<Record<string, unknown>>)[ability] === 'function'
-    )
-  }
+  // A record ability can't be decided without the record: the button shows when the policy can
+  // allow it on some row the actor may list (`mayOnSomeRows`). The API decides per row.
+  const onSomeRows = (ability: string): boolean => list && mayOnSomeRows(policy, ability, user)
   return {
     list: has('index') && list,
     // Rows the user may list are rows they may open: the list is already filtered for them.
