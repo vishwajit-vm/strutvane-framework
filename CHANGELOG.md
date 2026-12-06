@@ -23,6 +23,7 @@
   **Upgrading:**
   - Run `node strut migrate` after upgrading, so `resources.json` carries the allow-list. Until then only relations already listed there that still match the model are includable (an app without `resources.json` has none).
   - Write relation methods as one-line returns to make them includable.
+  - 0.4 is a new release line (a 0.x minor may break the API). The framework's own `strutvane.compat` is now `^0.4.0`, and the 0.4 CLI refuses add-ons that still declare `^0.3.0` (exit 7, `incompatible_package`). Keep apps on `@strutvane/framework@^0.3` until `@strutvane/auth`, `@strutvane/ui` and your designs have 0.4 releases.
   - Pivot writes that relied on the pivot's policy alone now also need `update` on both parents.
   - A resource with a model no longer lists foreign-key relations the model doesn't declare (they could never be included).
 
