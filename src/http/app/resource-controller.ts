@@ -155,7 +155,7 @@ export abstract class ResourceController<
   async show(ctx: HttpContext): Promise<Response> {
     const record = await this.visible(ctx)
     await this.present(ctx, record)
-    return ctx.json({ data: record })
+    return ctx.json({ data: record }, 200, this.truncatedHeader(ctx))
   }
 
   /**
@@ -170,6 +170,7 @@ export abstract class ResourceController<
     const input = this.massAssignable(await request.validate(ctx))
     await this.assertReferencesVisible(input, ctx)
     const values = await this.prepareForStore({ ...input }, ctx)
+    await this.assertPivotParentsUpdatable(ctx, [values])
     await this.assertUnique(values, undefined)
     const record = await this.model.transaction(async () => {
       const created = (await this.withConflictHandling(() =>
@@ -196,13 +197,15 @@ export abstract class ResourceController<
     const input = this.massAssignable(await request.validate(ctx))
     await this.assertReferencesVisible(input, ctx)
     const values = await this.prepareForUpdate({ ...input }, record, ctx)
+    // A moved link changes the parents before and after: both need `update` (RFC-0009 §5).
+    await this.assertPivotParentsUpdatable(ctx, [this.pivotKeysOf(record), values])
     await this.assertUnique(values, record)
     await this.model.transaction(async () => {
       await this.withConflictHandling(() => record.updateFromValidated(values))
       await this.assertStillReachable(ctx, record, ['view', 'update'])
     })
     await this.present(ctx, record)
-    return ctx.json({ data: record })
+    return ctx.json({ data: record }, 200, this.truncatedHeader(ctx))
   }
 
   /**
@@ -214,6 +217,7 @@ export abstract class ResourceController<
   async destroy(ctx: HttpContext): Promise<Response> {
     const record = await this.visible(ctx)
     await authorize(await this.resolvedPolicy(), 'delete', ctx.user, record)
+    await this.assertPivotParentsUpdatable(ctx, [this.pivotKeysOf(record)])
     await record.delete()
     return ctx.noContent()
   }
@@ -235,7 +239,7 @@ export abstract class ResourceController<
       await record.restore?.()
     })
     await this.present(ctx, record)
-    return ctx.json({ data: record })
+    return ctx.json({ data: record }, 200, this.truncatedHeader(ctx))
   }
 
   /**
@@ -310,7 +314,89 @@ export abstract class ResourceController<
       await this.model.present(record, new URLSearchParams(), { readable, includes: new Map() })
       return
     }
-    await this.model.present(record, ctx.query, await this.readAccess(ctx, policy))
+    const shown = await this.model.present(record, ctx.query, await this.readAccess(ctx, policy))
+    if (shown !== undefined && shown.truncated.length > 0)
+      truncatedIncludes.set(ctx, shown.truncated)
+  }
+
+  /**
+   * The `Strutvane-Truncated-Includes` header when {@link present} cut a `belongsToMany` include
+   * at its per-parent cap (RFC-0009 §7, `maxIncludedPerParent`); no header otherwise.
+   *
+   * @example
+   * return ctx.json({ data: record }, 200, this.truncatedHeader(ctx))
+   */
+  protected truncatedHeader(ctx: HttpContext): Record<string, string> {
+    const names = truncatedIncludes.get(ctx)
+    return names === undefined ? {} : { [TRUNCATED_INCLUDES_HEADER]: names.join(',') }
+  }
+
+  /**
+   * A pure pivot's foreign keys as stored on `record` (RFC-0009 §5); `{}` for any other resource.
+   *
+   * @example
+   * this.pivotKeysOf(link) // { product_id: 3, tag_id: 9 }
+   */
+  protected pivotKeysOf(record: RecordOf<TModel>): Record<string, unknown> {
+    const meta = this.model.metadata()
+    if (meta.pivot !== true) return {}
+    const keys: Record<string, unknown> = {}
+    for (const field of meta.fields) {
+      if (field.references === undefined) continue
+      try {
+        keys[field.name] = record.routeKey(field.name)
+      } catch {
+        // Unreadable: leave it out, and the check below fails closed on the missing parent.
+        keys[field.name] = undefined
+      }
+    }
+    return keys
+  }
+
+  /**
+   * Writes to a **pure pivot** need `update` on both parent rows the link names (RFC-0009 §5): a
+   * link between a product and a tag shows up on both sides (`?include=tags` on the product,
+   * `?include=products` on the tag), and a pure pivot has no owning side. Each value set is the
+   * link's foreign keys at one moment (the body of a create; before and after an update; the
+   * stored row of a delete). A parent the caller may not update (or can't be found) answers 403
+   * and nothing is written. Each parent model's own policy decides, else the admins-only default.
+   * Not a pivot: nothing to check.
+   *
+   * @example
+   * await this.assertPivotParentsUpdatable(ctx, [values])
+   */
+  protected async assertPivotParentsUpdatable(
+    ctx: HttpContext,
+    links: readonly Readonly<Record<string, unknown>>[],
+  ): Promise<void> {
+    const meta = this.model.metadata()
+    if (meta.pivot !== true) return
+    const registry = currentApplication(this.constructor.name).container.make(PolicyRegistryToken)
+    const checked = new Set<string>()
+    for (const link of links) {
+      for (const field of meta.fields) {
+        if (field.references === undefined || !Object.hasOwn(link, field.name)) continue
+        const value = link[field.name]
+        const key = JSON.stringify([field.name, value])
+        if (checked.has(key)) continue
+        checked.add(key)
+        const target = this.model.reference?.(field.name)
+        const parent =
+          target === undefined || (typeof value !== 'string' && typeof value !== 'number')
+            ? null
+            : await target.model.resolveRouteBinding(String(value), target.key)
+        const policy =
+          target === undefined
+            ? ADMIN_ONLY
+            : ((await registry.discover(target.model)) ?? ADMIN_ONLY)
+        if (parent === null || !(await allows(policy, 'update', ctx.user, parent)))
+          throw new ForbiddenError({
+            cause: new PolicyDenial(
+              `${this.label()} links ${field.references} rows, and changing a link needs update on both linked rows; ${target?.model.name ?? field.references} ${String(value)} can't be updated by this user.`,
+            ),
+          })
+      }
+    }
   }
 
   /**
@@ -693,6 +779,15 @@ function withoutTotals(meta: Readonly<Record<string, unknown>>): Readonly<Record
   const { total: _pageTotal, ...pageRest } = page as Record<string, unknown>
   return { ...rest, page: pageRest }
 }
+
+/**
+ * The response header naming the `belongsToMany` includes of a single record that were cut at
+ * their per-parent cap (RFC-0009 §7). A list says the same in `meta.truncated`.
+ */
+export const TRUNCATED_INCLUDES_HEADER = 'Strutvane-Truncated-Includes'
+
+/** What {@link ResourceController.present} cut, per request (read by `truncatedHeader`). */
+const truncatedIncludes = new WeakMap<HttpContext, readonly string[]>()
 
 /** One generated controller class per model, so every route of a resource shares it. */
 const generatedControllers = new WeakMap<object, new () => ResourceController<never>>()

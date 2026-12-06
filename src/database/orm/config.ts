@@ -22,6 +22,13 @@ export interface OrmConfig {
    */
   readonly maxInValues: number
   /**
+   * The most related rows one parent shows in a `belongsToMany` include of a generated API
+   * (RFC-0009 §7). Rows come in related primary-key order; a cut is reported (`meta.truncated` on
+   * a list, the `Strutvane-Truncated-Includes` header on one record). Default: 100. The other
+   * include costs stay as they are: at most 5 includes per request, at most 100 parents a page.
+   */
+  readonly maxIncludedPerParent: number
+  /**
    * Multi-tenancy: the one canonical tenant column for the whole app (`tenant_id`, or `team_id`
    * for "teams"), or `false` for a single-tenant app (the default; `config/tenancy.ts`'s
    * `enabled` turns it on, CONSISTENCY #90). With tenancy on, every table either has that column
@@ -53,6 +60,7 @@ let config: OrmConfig = {
   preventLazyLoading: process.env['NODE_ENV'] !== 'production',
   maxPerPage: 100,
   maxInValues: 1000,
+  maxIncludedPerParent: 100,
   tenancy: false,
   onUnsafeTenancy: () => undefined,
 }
@@ -64,6 +72,11 @@ let config: OrmConfig = {
  * configureOrm({ maxPerPage: 500 })
  */
 export function configureOrm(changes: Partial<OrmConfig>): void {
+  const cap = changes.maxIncludedPerParent
+  if (cap !== undefined && (!Number.isSafeInteger(cap) || cap < 1))
+    throw new RangeError(
+      `configureOrm: maxIncludedPerParent must be a whole number of at least 1; got ${String(cap)}.`,
+    )
   config = { ...config, ...changes }
 }
 

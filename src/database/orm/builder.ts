@@ -878,6 +878,11 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     this.#joins.push(join)
   }
 
+  /** @internal Order by a prepared column (the pivot key, for a capped include). */
+  addOrder(order: OrderNode): void {
+    this.#orderBy.push(order)
+  }
+
   /** @internal Select an extra column alongside the model's own (the pivot key). */
   addSelect(item: SelectItem): void {
     this.#extraSelect.push(item)

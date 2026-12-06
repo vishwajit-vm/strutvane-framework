@@ -26,6 +26,7 @@ import type {
   Constraint,
   ResourceModel,
   ResourcePage,
+  ResourcePresentation,
   ResourceReadAccess,
   ResourceReference,
   RouteBindingOptions,
@@ -59,6 +60,12 @@ import {
 import { currentModelEvents, type ModelEventVerb, modelEventName } from './events.ts'
 import { uuidv7 } from './keys.ts'
 import type { Page } from './pagination.ts'
+import {
+  defaultBelongsToKey,
+  defaultHasManyKey,
+  defaultPivot,
+  relationShapeOf,
+} from './relation-methods.ts'
 import {
   type BelongsTo,
   type BelongsToMany,
@@ -142,6 +149,7 @@ const settingsCache = new WeakMap<object, ModelSettings>()
 /** `Post.on('archive')`, made once per model class and connection name. */
 const boundCache = new WeakMap<object, Map<string, typeof ModelBase>>()
 const relationCache = new WeakMap<object, Map<string, RelationContract>>()
+const relationNamesCache = new WeakMap<object, readonly string[]>()
 
 /**
  * The runtime class behind every model. App code never extends it directly; it extends
@@ -300,6 +308,36 @@ export class ModelBase {
     }
     cache.set(name, relation)
     return relation
+  }
+
+  /**
+   * The names of the model's methods in the relation shape (RFC-0009 §1b): no parameters, and a
+   * body of exactly one `return this.belongsTo(…)`, `this.hasMany(…)` or `this.belongsToMany(…)`
+   * whose arguments are plain names and string literals. Found **without running the methods and
+   * without reading identifiers**: any name may stand for the related class, so a build that
+   * renames `Tag` to `Tag$1` or `e` lists the same methods.
+   *
+   * This says what the code has in the relation shape. What a generated API may include is this
+   * list narrowed by the allow-list `node strut migrate` writes into `.strutvane/resources.json`.
+   * A method in another shape still works in code (`order.items().get()`).
+   *
+   * @example
+   * Order.relationNames() // ['customer', 'items']
+   */
+  static relationNames(): readonly string[] {
+    const cached = relationNamesCache.get(this)
+    if (cached !== undefined) return cached
+    const names: string[] = []
+    for (const name of new Set(ownMethodNames(this.prototype))) {
+      const method = findOwnMethod(this.prototype, name)
+      if (method === undefined || method.constructor.name !== 'Function') continue
+      // The shape only: calling a method in this shape can do nothing but build a relation.
+      if (relationShapeOf(Function.prototype.toString.call(method), name) !== undefined)
+        names.push(name)
+    }
+    const frozen = Object.freeze(names)
+    relationNamesCache.set(this, frozen)
+    return frozen
   }
 
   /**
@@ -523,7 +561,7 @@ export class ModelBase {
     record: object,
     query: URLSearchParams,
     access?: ResourceReadAccess,
-  ): Promise<void> {
+  ): Promise<ResourcePresentation> {
     if (!(record instanceof ModelBase))
       throw new OrmUsageError('not_a_model', 'present() needs a model instance.')
     return presentRecord(this, record, query, access)
@@ -859,7 +897,7 @@ export class ModelBase {
     return new BelongsToRelation(
       this,
       relatedRuntime,
-      foreignKey ?? `${singular(relatedRuntime.table)}_id`,
+      foreignKey ?? defaultBelongsToKey(relatedRuntime.table),
       ownerKey,
     )
   }
@@ -876,7 +914,7 @@ export class ModelBase {
     return new HasManyRelation(
       this,
       relatedRuntime,
-      foreignKey ?? `${singular(this.runtime().table)}_id`,
+      foreignKey ?? defaultHasManyKey(this.runtime().table),
       localKey,
     )
   }
@@ -895,15 +933,13 @@ export class ModelBase {
     relatedPivotKey?: string,
   ): unknown {
     const relatedRuntime = asModel(related, 'belongsToMany')
-    const own = singular(this.runtime().table)
-    const other = singular(relatedRuntime.table)
-    const pivot = pivotTable ?? [own, other].sort().join('_')
+    const defaults = defaultPivot(this.runtime().table, relatedRuntime.table)
     return new BelongsToManyRelation(
       this,
       relatedRuntime,
-      pivot,
-      foreignPivotKey ?? `${own}_id`,
-      relatedPivotKey ?? `${other}_id`,
+      pivotTable ?? defaults.table,
+      foreignPivotKey ?? defaults.foreignPivotKey,
+      relatedPivotKey ?? defaults.relatedPivotKey,
     )
   }
 
@@ -1327,13 +1363,19 @@ export interface ModelClass<TTable extends TableName, TOptions> {
   ): Promise<ModelInstance<TTable, TOptions> | null>
   isTaken(column: string, value: string | number, exceptKey?: string | number): Promise<boolean>
   includable(name: string): ResourceModel | undefined
-  present(record: object, query: URLSearchParams, access?: ResourceReadAccess): Promise<void>
+  present(
+    record: object,
+    query: URLSearchParams,
+    access?: ResourceReadAccess,
+  ): Promise<ResourcePresentation>
   transaction<TResult>(work: () => Promise<TResult>): Promise<TResult>
   reference(column: string): ResourceReference | undefined
   /** This model on the connection `name` (declared in `config/database.ts`): Laravel's `on()`. */
   on<TSelf extends AnyModelClass>(this: TSelf, name: string): TSelf
   /** The connection this model uses (its `connection` option, or the default one). */
   connection(): Connection
+  /** The names of its methods in the relation shape, found without running them (RFC-0009). */
+  relationNames(): readonly string[]
 }
 
 /**
@@ -1435,13 +1477,6 @@ function jsonValue(value: unknown): unknown {
   if (value instanceof ModelBase) return value.toJSON()
   if (Array.isArray(value)) return value.map(jsonValue)
   return value
-}
-
-/** Naive English singular, enough for default key names (`posts` → `post`, `categories` → `category`). */
-function singular(table: string): string {
-  if (table.endsWith('ies')) return `${table.slice(0, -3)}y`
-  if (table.endsWith('ses')) return table.slice(0, -2)
-  return table.endsWith('s') ? table.slice(0, -1) : table
 }
 
 function asModel(related: unknown, relation: string): ModelRuntime {

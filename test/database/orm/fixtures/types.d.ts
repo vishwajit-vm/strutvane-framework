@@ -243,6 +243,69 @@ export interface NewFolder {
   name: string
 }
 
+/** A row of the `products` table (the relations suite, acceptance F-11). */
+export interface Product {
+  id: number
+  name: string
+}
+
+/** What creating a product needs. */
+export interface NewProduct {
+  name: string
+}
+
+/** A row of the `order_items` table: an entity between orders and products (it has a quantity). */
+export interface OrderItem {
+  id: number
+  order_id: number
+  product_id: number
+  quantity: number
+}
+
+/** What creating an order item needs. */
+export interface NewOrderItem {
+  order_id: number
+  product_id: number
+  quantity?: number
+}
+
+/** A row of the `categories` table. */
+export interface Category {
+  id: number
+  name: string
+}
+
+/** What creating a category needs. */
+export interface NewCategory {
+  name: string
+}
+
+/** A row of the `category_product` pivot table (Laravel's default pivot name). */
+export interface CategoryProduct {
+  id: number
+  category_id: number
+  product_id: number
+}
+
+/** A row of the `product_tag` pivot table (acceptance F-11). */
+export interface ProductTag {
+  id: number
+  product_id: number
+  tag_id: number
+}
+
+/** What creating a product_tag row needs. */
+export interface NewProductTag {
+  product_id: number
+  tag_id: number
+}
+
+/** What creating a category_product row needs. */
+export interface NewCategoryProduct {
+  category_id: number
+  product_id: number
+}
+
 /** Every table, with its four shapes. */
 export interface Tables {
   users: { row: User; insert: NewUser; update: Partial<NewUser>; json: UserJson }
@@ -262,6 +325,21 @@ export interface Tables {
   orders: { row: Order; insert: NewOrder; update: Partial<NewOrder>; json: object }
   notes: { row: Note; insert: NewNote; update: Partial<NewNote>; json: object }
   folders: { row: Folder; insert: NewFolder; update: Partial<NewFolder>; json: object }
+  products: { row: Product; insert: NewProduct; update: Partial<NewProduct>; json: object }
+  order_items: { row: OrderItem; insert: NewOrderItem; update: Partial<NewOrderItem>; json: object }
+  categories: { row: Category; insert: NewCategory; update: Partial<NewCategory>; json: object }
+  category_product: {
+    row: CategoryProduct
+    insert: NewCategoryProduct
+    update: Partial<NewCategoryProduct>
+    json: object
+  }
+  product_tag: {
+    row: ProductTag
+    insert: NewProductTag
+    update: Partial<NewProductTag>
+    json: object
+  }
   team_projects: {
     row: TeamProject
     insert: NewTeamProject

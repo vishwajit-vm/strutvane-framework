@@ -64,12 +64,14 @@ export {
 } from './orm/events.ts'
 export { loadMany, Model, ModelBase, type ModelClass, type ModelInstance } from './orm/model.ts'
 export type { CursorPage, Page } from './orm/pagination.ts'
+export type { RelationKind } from './orm/relation-methods.ts'
 export type { BelongsTo, BelongsToMany, HasMany } from './orm/relations.ts'
 export {
   MAX_PAGE_DEPTH,
   type OrmResourceMetadata,
   type ResourceModelOptions,
 } from './orm/resource.ts'
+export type { RelationContract, RelationShape } from './orm/runtime.ts'
 export { currentTenant, runWithTenant } from './orm/tenancy.ts'
 export { runWithoutTenant, TenantScopeMissingError, unsafeRaw } from './orm/tenant-scope.ts'
 export type {

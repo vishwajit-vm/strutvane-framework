@@ -221,6 +221,8 @@ describe('readAppModels: model settings read without running app code', () => {
       fillable: ['name', 'email'],
       hidden: ['password', 'remember_token'],
       allowSensitive: [],
+      // No one-line relation methods: the model declares no relations (RFC-0009).
+      relations: [],
     })
     expect(tables.get('invoices')).toMatchObject({ model: 'Invoice', fillable: ['total'] })
     expect(tables.get('plains')?.fillable).toBeUndefined()

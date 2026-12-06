@@ -12,6 +12,10 @@ import { Connection } from '../../src/database/db/connection.ts'
 import { defaultConnection, runWithConnection } from '../../src/database/db/manager.ts'
 import { sqliteDriver } from '../../src/database/db/sqlite-driver.ts'
 import { configureOrm, ormConfig } from '../../src/database/orm/config.ts'
+import {
+  registerRelationAllowList,
+  relationAllowListVersion,
+} from '../../src/database/orm/relation-allow-list.ts'
 import { allTables, registerSchema } from '../../src/database/schema/registry.ts'
 import { Application } from '../../src/foundation/application.ts'
 import { loadConfig } from '../../src/foundation/config.ts'
@@ -20,6 +24,7 @@ import {
   configureTenancy,
   DatabaseConnectionToken,
   databaseEnv,
+  loadRelationAllowList,
   loadSchemaSnapshot,
 } from '../../src/foundation/database.ts'
 import { defineConfig } from '../../src/index.ts'
@@ -151,6 +156,78 @@ describe('loadSchemaSnapshot', () => {
     expect(() => loadSchemaSnapshot(root)).toThrow(
       expect.objectContaining({ code: 'invalid_schema_snapshot' }),
     )
+  })
+})
+
+describe('loadRelationAllowList (RFC-0009 §1)', () => {
+  afterEach(() => registerRelationAllowList(undefined))
+
+  /** A logger that keeps what it was told. */
+  function logger(): {
+    readonly info: string[]
+    readonly warn: string[]
+    readonly sink: { info(message: string): void; warn(message: string): void }
+  } {
+    const info: string[] = []
+    const warn: string[] = []
+    return { info, warn, sink: { info: (m) => info.push(m), warn: (m) => warn.push(m) } }
+  }
+
+  test('no resources.json: the allow-list a previous boot left is cleared (fail closed)', () => {
+    registerRelationAllowList([])
+    expect(relationAllowListVersion()).toBeDefined()
+    const log = logger()
+    expect(loadRelationAllowList(folder(), log.sink)).toBe(false)
+    expect(relationAllowListVersion()).toBeUndefined()
+    expect(log.info).toEqual([])
+  })
+
+  test.each([
+    ['not JSON', '{'],
+    ['another version', JSON.stringify({ version: 2, resources: [] })],
+    ['no resources array', JSON.stringify({ version: 1, resources: {} })],
+    ['not an object', 'null'],
+  ])('%s: not a boot error, and nothing is includable', (_, content) => {
+    registerRelationAllowList([])
+    const root = folder({ '.strutvane/resources.json': content })
+    expect(loadRelationAllowList(root, logger().sink)).toBe(false)
+    expect(relationAllowListVersion()).toBeUndefined()
+  })
+
+  test('registers the list and logs each skipped relation once, at info, with the reason', () => {
+    const root = folder({
+      '.strutvane/resources.json': JSON.stringify({
+        version: 1,
+        resources: [
+          {
+            table: 'products',
+            model: 'Product',
+            relations: [],
+            skippedRelations: [
+              { name: 'latestTags', reason: 'chained' },
+              { name: 'audited', reason: 'shape' },
+              // Malformed entries are ignored, never logged with made-up text.
+              { name: 'x', reason: 'because' },
+              { name: 7, reason: 'shape' },
+              'latest',
+            ],
+          },
+          { table: 'tags', relations: [], skippedRelations: [{ name: 'owner', reason: 'schema' }] },
+          { table: 'orders', relations: [], skippedRelations: 'chained' },
+          null,
+        ],
+      }),
+    })
+    const log = logger()
+    expect(loadRelationAllowList(root, log.sink)).toBe(true)
+    expect(relationAllowListVersion()).toBeDefined()
+    expect(log.info).toHaveLength(3)
+    expect(log.info[0]).toMatch(
+      /^Product\.latestTags\(\) is not includable through the generated API: /,
+    )
+    expect(log.info[1]).toMatch(/^Product\.audited\(\) is not includable/)
+    expect(log.info[2]).toMatch(/^A model\.owner\(\) is not includable/)
+    expect(log.warn).toEqual([])
   })
 })
 

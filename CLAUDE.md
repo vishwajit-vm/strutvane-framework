@@ -64,7 +64,7 @@ It is one repo of the **Strutvane** ecosystem. On branch `v2/consolidate` it als
 - TypeScript strict, ESM only, Node 24+ (Node 26 LTS is the target). No decorators or reflection.
 - Validation uses Standard Schema with Zod 4 as the default. Errors are RFC 9457 problem+json.
 - Tooling: npm, tsdown (build), Biome (lint/format), Vitest (tests), Playwright (UI e2e), Testcontainers (DB).
-- Code generation and AST work pin the TypeScript 6 compiler API (`@typescript/typescript6`), because TypeScript 7 has no compiler API.
+- Model files are read as a syntax tree with `oxc-parser` (already a runtime dependency): `fillable` and relation methods (`src/schema/generate/model-options.ts`, `relation-ast.ts`). The TypeScript compiler API is not a dependency (RFC-0009 §1a).
 - Releases: Changesets, npm trusted publishing (OIDC) with provenance. Core packages share a major release train.
 - **Docker is local-only and never committed** (ADR-0006). Never commit `.env`; keep `.env.example` complete and documented.
 - Windows, macOS and Linux are all first-class. Use no bash-only scripts.

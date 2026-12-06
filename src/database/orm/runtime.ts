@@ -11,6 +11,7 @@ import type { TableInfo } from '../schema/registry.ts'
 import type { SelectAst } from '../sql/ast.ts'
 import type { Cast } from './casts.ts'
 import type { ModelBase } from './model.ts'
+import type { DeclaredRelation } from './relation-methods.ts'
 
 /** Brands the static side of every model class (checked with `MODEL_BRAND in value`). */
 export const MODEL_BRAND: '~strutvane.model' = '~strutvane.model'
@@ -58,6 +59,8 @@ export interface ModelRuntime {
   connection(): Connection
   /** The relation named `name`, resolved safely (see `ModelBase.relation`). */
   relation(name: string): RelationContract
+  /** The names of its methods in the relation shape, found without running them (RFC-0009). */
+  relationNames(): readonly string[]
 }
 
 /**
@@ -71,6 +74,14 @@ export function isModelRuntime(value: unknown): value is ModelRuntime {
 }
 
 /**
+ * A relation's kind, related table and keys, without its name (the method name is the name).
+ *
+ * @example
+ * const shape: RelationShape = { kind: 'hasMany', table: 'order_items', foreignKey: 'order_id', ownerKey: 'id' }
+ */
+export type RelationShape = Omit<DeclaredRelation, 'name'>
+
+/**
  * What every relation can do for the builder.
  *
  * @example
@@ -80,6 +91,8 @@ export interface RelationContract {
   readonly '~strutvane.relation': true
   /** The model class on the other side of the relation. */
   relatedModel(): ModelRuntime
+  /** Its kind, related table and keys (RFC-0009: what resource metadata lists). */
+  describe(): RelationShape
   /** Load this relation for all `parents` with one query; return the loaded models (for nesting). */
   eagerLoad(
     parents: readonly ModelBase[],

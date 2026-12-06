@@ -35,6 +35,7 @@ import type {
   IncludeAccess,
   ResourceModel,
   ResourcePage,
+  ResourcePresentation,
   ResourceReadAccess,
   ResourceRecord,
   ResourceReference,
@@ -51,7 +52,9 @@ import type { SchemaSnapshot } from '../schema/snapshot.ts'
 import { Builder, type EagerTree, loadRelations } from './builder.ts'
 import { ormConfig } from './config.ts'
 import { CastError, OrmUsageError } from './errors.ts'
+import { capPerParent } from './include-cap.ts'
 import type { ModelBase } from './model.ts'
+import { relationAllowListVersion, verifiedRelations } from './relation-allow-list.ts'
 import { attribute, isModelRuntime, type ModelRuntime, setLoaded } from './runtime.ts'
 import type { AnyModelClass } from './types.ts'
 
@@ -97,7 +100,11 @@ const SINGLE_KEYS: ReadonlySet<string> = new Set([
 
 const cache = new WeakMap<
   object,
-  { readonly schema: SchemaSnapshot; readonly meta: OrmResourceMetadata }
+  {
+    readonly schema: SchemaSnapshot
+    readonly allowList: object | undefined
+    readonly meta: OrmResourceMetadata
+  }
 >()
 
 /**
@@ -112,7 +119,9 @@ export function resourceMetadataOf(model: ResourceSource): OrmResourceMetadata {
   // Throws the ORM's friendly errors first: no schema registered yet, or the table isn't in it.
   model.info()
   const cached = cache.get(model)
-  if (cached !== undefined && cached.schema === schema) return cached.meta
+  const allowList = relationAllowListVersion()
+  if (cached !== undefined && cached.schema === schema && cached.allowList === allowList)
+    return cached.meta
   const snapshot = schema as SchemaSnapshot
   const options: ModelOptions = {
     model: model.name,
@@ -120,13 +129,15 @@ export function resourceMetadataOf(model: ResourceSource): OrmResourceMetadata {
     fillable: model.options.fillable,
     hidden: model.options.hidden ?? [],
     allowSensitive: model.options.allowSensitive ?? [],
+    // RFC-0009: the allow-list from resources.json, narrowed to what the model still matches.
+    relations: verifiedRelations(model),
   }
   const meta = resourceMetadataForTable(
     { tables: Object.values(snapshot.tables) },
     model.table,
     options,
   )
-  cache.set(model, { schema: snapshot, meta })
+  cache.set(model, { schema: snapshot, allowList, meta })
   return meta
 }
 
@@ -176,7 +187,8 @@ export async function listForRequest(
   for (const constraint of constraints) applyConstraint(builder, constraint, 'and', meta.primaryKey)
 
   const total = page.withTotal ? await builder.clone().count() : undefined
-  if (includes.length > 0) builder.with(includeConstraints(model, includes, access))
+  const truncated = new Set<string>()
+  if (includes.length > 0) builder.with(includeConstraints(model, includes, access, truncated))
   const rows = await builder
     .limit(page.size + 1)
     .offset((page.number - 1) * page.size)
@@ -195,6 +207,8 @@ export async function listForRequest(
         hasMore,
         ...(total === undefined ? {} : { total }),
       },
+      // RFC-0009 §7: the belongsToMany includes some parent showed only part of.
+      ...(truncated.size === 0 ? {} : { truncated: [...truncated].sort() }),
     },
   }
 }
@@ -211,7 +225,7 @@ export async function presentRecord(
   record: ModelBase,
   query: URLSearchParams,
   access?: ResourceReadAccess,
-): Promise<void> {
+): Promise<ResourcePresentation> {
   const meta = readableMeta(resourceMetadataOf(model), access?.readable)
   const issues: IssueInput[] = []
   for (const key of new Set(query.keys())) {
@@ -224,10 +238,12 @@ export async function presentRecord(
   const fields = parseFields(meta, query.get('fields'), issues)
   if (issues.length > 0) throw new ValidationError(issues)
   // Not a lazy load in a loop: one record, its relations loaded in one query each.
-  if (includes.length > 0) await loadOnto(record, includeTree(model, includes, access))
+  const truncated = new Set<string>()
+  if (includes.length > 0) await loadOnto(record, includeTree(model, includes, access, truncated))
   await concealIncludes(model, [record], includes, access)
   const shown = fields ?? (access?.readable === undefined ? undefined : readableKeys(meta))
   if (shown !== undefined) record.setVisible([...shown, ...includes])
+  return { truncated: [...truncated].sort() }
 }
 
 /**
@@ -683,9 +699,10 @@ function includeConstraints(
   model: ResourceSource,
   includes: readonly string[],
   access: ResourceReadAccess | undefined,
+  truncated: Set<string>,
 ): Record<string, (query: Builder<AnyModelClass, ModelBase>) => void> {
   const constrained: Record<string, (query: Builder<AnyModelClass, ModelBase>) => void> = {}
-  for (const name of includes) constrained[name] = includeConstraint(model, name, access)
+  for (const name of includes) constrained[name] = includeConstraint(model, name, access, truncated)
   return constrained
 }
 
@@ -694,10 +711,11 @@ function includeTree(
   model: ResourceSource,
   includes: readonly string[],
   access: ResourceReadAccess | undefined,
+  truncated: Set<string>,
 ): EagerTree {
   const tree: EagerTree = new Map()
   for (const name of includes) {
-    const constrain = includeConstraint(model, name, access)
+    const constrain = includeConstraint(model, name, access, truncated)
     tree.set(name, {
       constrain: (query: never) => Reflect.apply(constrain, undefined, [query]),
       children: new Map(),
@@ -706,17 +724,28 @@ function includeTree(
   return tree
 }
 
+/**
+ * One include's constraint: the related policy's scope (when access was decided) and, for a
+ * `belongsToMany`, the per-parent cap of RFC-0009 §7 (`maxIncludedPerParent`). A cut adds the
+ * include's name to `truncated`, which the response reports.
+ */
 function includeConstraint(
   model: ResourceSource,
   name: string,
   access: ResourceReadAccess | undefined,
+  truncated: Set<string>,
 ): (query: Builder<AnyModelClass, ModelBase>) => void {
   const rule = access?.includes.get(name)
   const related = includableModel(model, name)
-  if (rule === undefined || related === undefined) return () => undefined
+  if (related === undefined) return () => undefined
   const key = related.info().primaryKey.name
+  const capped = resourceMetadataOf(model).relations.some(
+    (relation) => relation.name === name && relation.kind === 'belongsToMany',
+  )
+  const max = ormConfig().maxIncludedPerParent
   return (query) => {
-    for (const constraint of rule.constraints) applyConstraint(query, constraint, 'and', key)
+    for (const constraint of rule?.constraints ?? []) applyConstraint(query, constraint, 'and', key)
+    if (capped) capPerParent(query, { max, onCut: () => truncated.add(name) })
   }
 }
 
