@@ -450,6 +450,22 @@ export class ${name} extends Model('${table}', { fillable: [] }) {}
         notifications: { table: 'drop table; --' },
       }).size,
     ).toBe(0)
+    // The memory failed-job store has no table, so its `table` key names nothing.
+    expect([
+      ...configuredFrameworkTables({ queue: { failed: { driver: 'memory', table: 'x_failed' } } }),
+    ]).toEqual([])
+  })
+
+  test('a config file that throws stops migrate with its name, not a stack trace', async () => {
+    const root = oldProject({
+      'config/queue.ts': "throw new Error('QUEUE_SECRET is missing')\nexport default {}\n",
+    })
+    const error = await migrate(root).catch((caught: unknown) => caught)
+    expect(error).toMatchObject({ name: 'BootError', code: 'config_file_unreadable' })
+    expect((error as Error).message).toBe(
+      'config/queue.ts could not be read: QUEUE_SECRET is missing',
+    )
+    expect((error as { hint: string }).hint).toContain('Fix config/queue.ts')
   })
 
   test('at boot, the configured names flag the snapshot tables internal (an old schema.json)', () => {

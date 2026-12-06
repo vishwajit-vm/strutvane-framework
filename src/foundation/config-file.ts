@@ -13,6 +13,9 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Env, type EnvSource } from './env.ts'
 
+/** The config files read outside a booted app (a fixed set: never a name from input). */
+export type ReadableConfigFile = 'database' | 'queue' | 'cache' | 'notifications'
+
 /**
  * `<root>/config/<name>.ts` as the app would see it, or `undefined` without the file or when it
  * exports no object. Errors thrown by the file itself propagate (fail closed: a config the app
@@ -23,7 +26,7 @@ import { Env, type EnvSource } from './env.ts'
  */
 export async function readConfigFile(
   root: string,
-  name: string,
+  name: ReadableConfigFile,
   env: EnvSource,
 ): Promise<Readonly<Record<string, unknown>> | undefined> {
   const file = join(root, 'config', `${name}.ts`)

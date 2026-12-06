@@ -20,6 +20,7 @@
  *
  * @module
  */
+import { BootError } from './boot-error.ts'
 import { readConfigFile } from './config-file.ts'
 import type { EnvSource } from './env.ts'
 
@@ -52,7 +53,8 @@ export function configuredFrameworkTables(config: FrameworkModuleConfig): Readon
   // The database driver's jobs table, per connection (DatabaseQueueDriver reads `table`).
   for (const connection of Object.values(record(queue['connections'])))
     if (record(connection)['driver'] === 'database') add(record(connection)['table'])
-  add(record(queue['failed'])['table'])
+  // The failed-job store reads `table` unless it is the memory store.
+  if (record(queue['failed'])['driver'] !== 'memory') add(record(queue['failed'])['table'])
   add(queue['locksTable'])
   add(record(queue['batching'])['table'])
   add(record(queue['batching'])['jobsTable'])
@@ -81,11 +83,33 @@ export async function readConfiguredFrameworkTables(
   env: EnvSource,
 ): Promise<ReadonlySet<string>> {
   const [queue, cache, notifications] = await Promise.all([
-    readConfigFile(root, 'queue', env),
-    readConfigFile(root, 'cache', env),
-    readConfigFile(root, 'notifications', env),
+    readModuleConfig(root, 'queue', env),
+    readModuleConfig(root, 'cache', env),
+    readModuleConfig(root, 'notifications', env),
   ])
   return configuredFrameworkTables({ queue, cache, notifications })
+}
+
+/**
+ * One module's config file, or a `config_file_unreadable` boot error naming it: the schema
+ * commands stop (they can't tell which tables are the framework's) with the file and the reason,
+ * never a bare stack trace.
+ */
+async function readModuleConfig(
+  root: string,
+  name: 'queue' | 'cache' | 'notifications',
+  env: EnvSource,
+): Promise<Readonly<Record<string, unknown>> | undefined> {
+  try {
+    return await readConfigFile(root, name, env)
+  } catch (error) {
+    throw new BootError(
+      'config_file_unreadable',
+      `config/${name}.ts could not be read: ${error instanceof Error ? error.message : String(error)}`,
+      `Fix config/${name}.ts (the app reads it at boot too). node strut migrate, migrate:* and sync read it to find the table names set for the framework's modules.`,
+      { cause: error },
+    )
+  }
 }
 
 /** `value` when it is a plain object, else an empty one (so a missing section reads as unset). */
