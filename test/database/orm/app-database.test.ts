@@ -341,9 +341,12 @@ describe('the application connection on SQLite', () => {
     const app = application(root, env)
     const client = testClient(app).withoutCsrf()
     ;(await client.getJson('/up')).assertStatus(200)
-    // The first query is what fails, as a 500 for that request only, and the app keeps serving.
-    // (The log shows `connect ECONNREFUSED`; the response stays a plain 500 problem.)
-    expect((await client.getJson('/api/tags')).status).toBe(500)
+    // The first query is what fails, for that request only, and the app keeps serving. A database
+    // that can't be reached is a 503 the client may retry, not a 500 bug report (the log keeps
+    // `connect ECONNREFUSED`; the response stays a plain problem).
+    const refused = await client.getJson('/api/tags')
+    refused.assertProblem(503, 'service_unavailable')
+    expect(refused.text).not.toContain('ECONNREFUSED')
     ;(await client.getJson('/up')).assertStatus(200)
     await app.shutdown()
   })
