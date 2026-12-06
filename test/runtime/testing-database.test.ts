@@ -12,7 +12,7 @@
  * database is missing, or lands on the development database anyway, changes nothing and says
  * which key to set.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, inject, test } from 'vitest'
@@ -68,7 +68,9 @@ function write(root: string, rel: string, content: string): void {
 
 /** A migration-first app (a `strut.js` marks its root) with `.env` as given. */
 function app(dotenv: string): string {
-  const root = mkdtempSync(join(tmpdir(), 'sv-testing-db-'))
+  // The real path: on macOS os.tmpdir() is under /var, a link to /private/var, and the commands
+  // report the project's real path (`Database: sqlite:/private/var/…`).
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'sv-testing-db-')))
   dirs.push(root)
   write(root, 'strut.js', '// marks the app root\n')
   write(root, 'database/migrations/2026_01_01_000000_create_users_table.ts', USERS)
