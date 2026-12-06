@@ -26,7 +26,8 @@ describe('Model.relationNames()', () => {
     // A getter (`isPublished`) is not a relation.
     expect(Post.relationNames()).toEqual(['author', 'tags'])
     expect(User.relationNames()).toEqual(['posts'])
-    expect(Product.relationNames()).toEqual(['categories'])
+    // `latestTags()` chains `.orderBy()`: not the relation shape.
+    expect(Product.relationNames()).toEqual(['categories', 'tags'])
     expect(Category.relationNames()).toEqual(['products'])
   })
 

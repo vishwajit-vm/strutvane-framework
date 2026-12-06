@@ -51,6 +51,7 @@ import {
   useConnection,
 } from '../database/db/manager.ts'
 import { configureOrm } from '../database/orm/config.ts'
+import { SKIPPED_REASONS } from '../database/orm/relation-methods.ts'
 import { runWithoutTenant } from '../database/orm/tenant-scope.ts'
 import { registerSchema } from '../database/schema/registry.ts'
 import { ensureSeederLedger, recordSeeders, seedersThatRan } from '../database/seeding/ledger.ts'
@@ -234,7 +235,36 @@ export function syncArtifacts(
   // resources.json takes mass assignment from the models (read, never run); see model-options.ts.
   const models = readAppModels(root)
   for (const problem of models.problems) warn(problem)
-  return writeArtifacts(root, buildArtifacts(replay, {}, { models: models.tables }))
+  const artifacts = buildArtifacts(replay, {}, { models: models.tables })
+  for (const problem of schemaSkipped(artifacts.get('.strutvane/resources.json'))) warn(problem)
+  return writeArtifacts(root, artifacts)
+}
+
+/**
+ * One line per relation the model declares but the schema doesn't back (`skippedRelations` with
+ * the reason `schema`, RFC-0009 §3): the syntax tree can't see that, only the generated metadata
+ * can, so `migrate` says it here. The other reasons were already reported by `readAppModels`.
+ */
+function schemaSkipped(resourcesJson: string | undefined): string[] {
+  if (resourcesJson === undefined) return []
+  const parsed: unknown = JSON.parse(resourcesJson)
+  const resources = isRecord(parsed) ? parsed['resources'] : undefined
+  if (!Array.isArray(resources)) return []
+  const lines: string[] = []
+  for (const resource of resources) {
+    if (!isRecord(resource) || !Array.isArray(resource['skippedRelations'])) continue
+    const model = typeof resource['model'] === 'string' ? resource['model'] : resource['table']
+    for (const entry of resource['skippedRelations'])
+      if (isRecord(entry) && entry['reason'] === 'schema' && typeof entry['name'] === 'string')
+        lines.push(
+          `${String(model)}.${entry['name']}() is not in .strutvane/resources.json and can't be included: ${SKIPPED_REASONS.schema}.`,
+        )
+  }
+  return lines
+}
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /** Point the ORM at a replayed schema and the app's tenancy switch (`config/tenancy.ts`, #90). */

@@ -9,12 +9,16 @@ import { describe, expectTypeOf, test } from 'vitest'
 import {
   type BelongsTo,
   type Connection,
+  configureOrm,
   db,
   type HasMany,
   type JsonOf,
   Model,
   type Page,
+  type RelationKind,
+  type RelationShape,
 } from '../../../src/database/index.ts'
+import type { ResourcePresentation } from '../../../src/index.ts'
 import { Post, type PostMeta } from './fixtures/app/models/post.ts'
 import { Project } from './fixtures/app/models/project.ts'
 import type { Tag } from './fixtures/app/models/tag.ts'
@@ -163,6 +167,30 @@ async function namedConnections(): Promise<void> {
   Post.on('archive').where('titel', 'x')
 }
 
+/** RFC-0009: the relation introspection and the include cap are typed, and misuse fails. */
+async function relationIntrospection(): Promise<void> {
+  expectTypeOf(Post.relationNames()).toEqualTypeOf<readonly string[]>()
+  // @ts-expect-error: the list is read-only; the allow-list is never edited through it
+  Post.relationNames().push('sendInvoice')
+  const post = await Post.findOrFail(1)
+  const shape = post.tags().describe()
+  expectTypeOf(shape).toEqualTypeOf<RelationShape>()
+  expectTypeOf(shape.kind).toEqualTypeOf<RelationKind>()
+  expectTypeOf<RelationKind>().toEqualTypeOf<'belongsTo' | 'hasMany' | 'belongsToMany'>()
+  expectTypeOf(shape.pivot).toEqualTypeOf<
+    { readonly table: string; readonly relatedKey: string } | undefined
+  >()
+  // @ts-expect-error: hasOne is not an includable kind yet (RFC-0009 §7)
+  const hasOne: RelationKind = 'hasOne'
+  configureOrm({ maxIncludedPerParent: 50 })
+  // @ts-expect-error: the per-parent cap is a number
+  configureOrm({ maxIncludedPerParent: '50' })
+  const shown = await Post.present(post, new URLSearchParams('include=tags'))
+  expectTypeOf(shown).toEqualTypeOf<ResourcePresentation>()
+  expectTypeOf(shown.truncated).toEqualTypeOf<readonly string[]>()
+  void hasOne
+}
+
 describe('types', () => {
   test('the checks in this file compiled (tsc runs before vitest in npm test)', () => {
     expectTypeOf(columnsAndValues).toBeFunction()
@@ -172,5 +200,6 @@ describe('types', () => {
     expectTypeOf(relations).toBeFunction()
     expectTypeOf(serialization).toBeFunction()
     expectTypeOf(namedConnections).toBeFunction()
+    expectTypeOf(relationIntrospection).toBeFunction()
   })
 })

@@ -200,6 +200,7 @@ import {
   configureTenancy,
   DatabaseConnectionToken,
   databaseEnv,
+  loadRelationAllowList,
   loadSchemaSnapshot,
 } from './database.ts'
 import { DatabaseManagerToken } from './database-connections.ts'
@@ -1006,6 +1007,8 @@ export class Application implements CoreApplication<object> {
         notifications: config.has('notifications') ? config.get('notifications') : undefined,
       }),
     )
+    // RFC-0009: the relations `migrate` allow-listed; skipped ones are logged once, here.
+    loadRelationAllowList(this.basePath, logger)
     this.#tenantColumn = await configureTenancy(this.basePath, config)
     // Every connection checks its settings on first use and its runtime role when it opens
     // (CONSISTENCY #132): production refuses, elsewhere the log says what production would refuse.

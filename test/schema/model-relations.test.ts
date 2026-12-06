@@ -2,11 +2,11 @@
  * Relations come from the model (RFC-0009, acceptance F-11): the pieces under the HTTP suite
  * (`test/database/orm/relations-include.test.ts`).
  *
- * 1. `parseRelationMethod`: the one rule both sides use to decide that a method is a relation,
- *    from its text. Accepts the shapes source files, Node's type stripping, Vite's SSR runner and
- *    esbuild produce; refuses everything else (fail closed), and never throws (fuzzed).
- * 2. `readAppModels`: relation methods read from model files without running them, keys resolved
- *    with the ORM's own defaults; anything unreadable is reported and left out.
+ * 1. `relationShapeOf`: the runtime's identifier-agnostic shape check (RFC-0009 §1b). Accepts
+ *    what source files, Node's type stripping, Vite's SSR runner, esbuild and minifiers produce
+ *    (renamed classes included); refuses everything else (fail closed), never throws (fuzzed).
+ * 2. `readAppModels`: relation methods decided from the syntax tree (§1a), keys resolved with the
+ *    ORM's own defaults; relation-like methods in other shapes are skipped with the reason.
  * 3. `generateMetadata`: a resource with a model lists exactly its declared, schema-backed
  *    relations (never one to an internal table); without a model, names still come from foreign
  *    keys. Pure pivot tables are flagged and hidden from the sidebar.
@@ -22,8 +22,7 @@ import {
   defaultBelongsToKey,
   defaultHasManyKey,
   defaultPivot,
-  isFullyReadable,
-  parseRelationMethod,
+  relationShapeOf,
   relationSingular,
 } from '../../src/database/orm/relation-methods.ts'
 import { buildAppManifest, type ManifestResource } from '../../src/http/app/manifest.ts'
@@ -51,28 +50,21 @@ function project(files: Readonly<Record<string, string>>): string {
   return root
 }
 
-describe('parseRelationMethod: a relation is a one-line return this.<kind>(…)', () => {
+describe('relationShapeOf: the runtime shape check, identifier-agnostic (RFC-0009 §1b)', () => {
   test.each([
     ["items() { return this.hasMany(OrderItem, 'order_id') }", 'items', 'hasMany'],
-    [
-      'customer(): BelongsTo<typeof Customer> { return this.belongsTo(Customer) }',
-      'customer',
-      'belongsTo',
-    ],
-    [
-      'public tags() {\n    return this.belongsToMany(Tag, "post_tag");\n  }',
-      'tags',
-      'belongsToMany',
-    ],
-    ['override owner() { return this.belongsTo(User, `owner_id`,) }', 'owner', 'belongsTo'],
-    ['posts() { return this.hasMany<typeof Post>(Post) }', 'posts', 'hasMany'],
-    // Node's type stripping: the return type becomes spaces.
+    ['tags() {\n    return this.belongsToMany(Tag, "post_tag");\n  }', 'tags', 'belongsToMany'],
+    ['owner() { return this.belongsTo(User, `owner_id`,) }', 'owner', 'belongsTo'],
+    // Node's type stripping: the return type and modifiers become spaces.
     [
       "author()                     { return this.belongsTo(User, 'author_id') }",
       'author',
       'belongsTo',
     ],
-    // Vite's SSR runner and esbuild's CommonJS output rewrite imported names.
+    // Minifiers and bundlers rename the class; only the shape is checked.
+    ['tags(){return this.belongsToMany(e,"product_tag")}', 'tags', 'belongsToMany'],
+    ['tags(){return this.belongsToMany(Tag$1,"product_tag")}', 'tags', 'belongsToMany'],
+    ['items(){return this.hasMany(t)}', 'items', 'hasMany'],
     [
       'items() {\n\t\treturn this.hasMany((0,__vite_ssr_import_2__.OrderItem), "order_id");\n\t}',
       'items',
@@ -83,54 +75,13 @@ describe('parseRelationMethod: a relation is a one-line return this.<kind>(…)'
       'items',
       'hasMany',
     ],
+    ['customer(){return this.belongsTo(c,void 0,"uuid")}', 'customer', 'belongsTo'],
+    // Comments are tokens to skip, not a reason to refuse.
+    ['items() { /* lines */ return this.hasMany(OrderItem) // why\n }', 'items', 'hasMany'],
+    // A string method key (some compilers quote it).
+    ['"items"() { return this.hasMany(OrderItem) }', 'items', 'hasMany'],
   ])('accepts %j', (source, name, kind) => {
-    expect(parseRelationMethod(source)).toMatchObject({ name, kind })
-  })
-
-  test('reads the related class and the keys', () => {
-    expect(
-      parseRelationMethod(
-        "tags() { return this.belongsToMany(Tag, 'post_tag', 'post_id', 'tag_id') }",
-      ),
-    ).toEqual({
-      name: 'tags',
-      kind: 'belongsToMany',
-      args: [
-        { identifier: 'Tag' },
-        { literal: 'post_tag' },
-        { literal: 'post_id' },
-        { literal: 'tag_id' },
-      ],
-    })
-    expect(
-      parseRelationMethod('items() { return this.hasMany((0, mod.OrderItem)) }')?.args,
-    ).toEqual([{ identifier: 'OrderItem' }])
-    expect(parseRelationMethod('items() { return this.hasMany(OrderItem, KEY) }')?.args).toEqual([
-      { identifier: 'OrderItem' },
-      { identifier: 'KEY' },
-    ])
-    expect(
-      parseRelationMethod("items() { return this.hasMany(OrderItem, 'a' + 'b') }")?.args,
-    ).toEqual([{ identifier: 'OrderItem' }, { unreadable: true }])
-  })
-
-  test('arguments that would evaluate code are unreadable, and an unreadable method never runs', () => {
-    // A template with `${…}` and a chain on `this` both evaluate something (a getter could run
-    // app code), so neither is a plain key or model name.
-    for (const source of [
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: model source text, on purpose
-      'items() { return this.hasMany(OrderItem, `${this.key}`) }',
-      'items() { return this.hasMany(this.related, "order_id") }',
-      'items() { return this.hasMany(OrderItem, this.key) }',
-    ]) {
-      const declared = parseRelationMethod(source)
-      expect(declared?.args.some((arg) => 'unreadable' in arg)).toBe(true)
-      expect(declared === undefined ? true : isFullyReadable(declared)).toBe(false)
-    }
-    // A plain template literal is still a literal.
-    expect(
-      parseRelationMethod('items() { return this.hasMany(OrderItem, `order_id`) }')?.args,
-    ).toEqual([{ identifier: 'OrderItem' }, { literal: 'order_id' }])
+    expect(relationShapeOf(source, name)).toBe(kind)
   })
 
   test.each([
@@ -142,18 +93,31 @@ describe('parseRelationMethod: a relation is a one-line return this.<kind>(…)'
     ['an extra statement', 'items() { log(); return this.hasMany(OrderItem) }'],
     ['a chained call', 'items() { return this.hasMany(OrderItem).orderBy("id") }'],
     ['a call in the arguments', 'items() { return this.hasMany(pick(), "order_id") }'],
-    ['a comment in the body', 'items() { /* lines */ return this.hasMany(OrderItem) }'],
+    ['an expression in the arguments', "items() { return this.hasMany(OrderItem, 'a' + 'b') }"],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: model source text, on purpose
+    ['a template with ${}', 'items() { return this.hasMany(OrderItem, `${this.key}`) }'],
+    ['a name read from this', 'items() { return this.hasMany(this.related, "order_id") }'],
+    ['new', 'items() { return this.hasMany(new X()) }'],
+    ['typeof', 'items() { return this.hasMany(typeof X) }'],
+    ['void other than 0', 'items() { return this.hasMany(X, void f) }'],
+    ['an object literal', 'items() { return this.hasMany(X, {}) }'],
     ['not this', 'items() { return other.hasMany(OrderItem) }'],
     ['another method', 'items() { return this.query(OrderItem) }'],
     ['a plain function', 'function items() { return this.hasMany(OrderItem) }'],
     ['an arrow field', 'items = () => this.hasMany(OrderItem)'],
     ['a side effect', 'sendInvoice() { mail.send(this); return undefined }'],
+    ['an unterminated comment', 'items() { /* return this.hasMany(X) }'],
+    ['an unterminated string', 'items() { return this.hasMany(X, "a) }'],
     ['very long source', `items() { return this.hasMany(OrderItem, '${'x'.repeat(2_000)}') }`],
   ])('refuses %s', (_label, source) => {
-    expect(parseRelationMethod(source)).toBeUndefined()
+    expect(relationShapeOf(source, 'items')).toBeUndefined()
   })
 
-  test('never throws, and only accepts what it can explain (fuzzed)', () => {
+  test('the method name must match the property it is read from', () => {
+    expect(relationShapeOf('items() { return this.hasMany(X) }', 'lines')).toBeUndefined()
+  })
+
+  test('never throws, and only accepts the shape (fuzzed)', () => {
     const relationish = fc
       .array(
         fc.constantFrom(
@@ -176,20 +140,106 @@ describe('parseRelationMethod: a relation is a one-line return this.<kind>(…)'
           '/*',
           '*/',
           '\n',
+          'void',
+          '0',
+          '+',
+          '`',
+          '${',
         ),
         { maxLength: 30 },
       )
       .map((parts) => parts.join(''))
     fc.assert(
       fc.property(fc.oneof(fc.string({ maxLength: 300 }), relationish), (source) => {
-        const parsed = parseRelationMethod(source)
-        if (parsed === undefined) return
-        // Whatever it accepts names a method and calls one of the three relation kinds.
-        expect(source).toContain(parsed.name)
-        expect(source).toMatch(/this\s*\.\s*(belongsTo|hasMany|belongsToMany)/)
+        const kind = relationShapeOf(source, 'items')
+        if (kind === undefined) return
+        // Whatever it accepts has no operator and no template substitution, and names a kind.
+        expect(source).not.toMatch(/[+]|\$\{/)
+        expect(source).toContain(kind)
+        expect(source).toContain('this')
       }),
-      { numRuns: 2_000 },
+      { numRuns: 3_000 },
     )
+  })
+})
+
+describe('migrate decides relations from the syntax tree (RFC-0009 §1a)', () => {
+  test('comments, types, generics and line breaks do not matter; arguments are read from the tree', () => {
+    const root = project({
+      'app/models/tag.ts': `${IMPORT}export class Tag extends Model('tags', {}) {}\n`,
+      'app/models/post.ts': `${IMPORT}import * as models from './tag.ts'
+import { Tag } from './tag.ts'
+export class Post extends Model('posts', {}) {
+  /** Tags. */
+  tags(): BelongsToMany<typeof Tag> {
+    // the pivot is spelled out
+    return this.belongsToMany<typeof Tag>(
+      Tag, 'post_tag', /* parent */ 'post_id', \`tag_id\`,
+    )
+  }
+  aliased() { return this.belongsToMany(models.Tag, 'post_tag') }
+  cast() { return this.belongsToMany(Tag as never, 'post_tag') }
+}
+`,
+    })
+    const { tables, problems } = readAppModels(root)
+    expect(problems).toEqual([])
+    expect(tables.get('posts')?.relations?.map((relation) => relation.name)).toEqual([
+      'tags',
+      'aliased',
+      'cast',
+    ])
+    expect(tables.get('posts')?.relations?.[0]).toEqual({
+      name: 'tags',
+      kind: 'belongsToMany',
+      table: 'tags',
+      foreignKey: 'post_id',
+      ownerKey: 'id',
+      pivot: { table: 'post_tag', relatedKey: 'tag_id' },
+    })
+  })
+
+  test('relation-like methods in another shape are skipped, with the reason, and reported', () => {
+    const root = project({
+      'app/models/comment.ts': `${IMPORT}export class Comment extends Model('comments', {}) {}\n`,
+      'app/models/post.ts': `${IMPORT}import { Comment } from './comment.ts'
+const KEY = 'post_id'
+export class Post extends Model('posts', {}) {
+  comments() { return this.hasMany(Comment, 'post_id') }
+  latestComments() { return this.hasMany(Comment, 'post_id').orderBy('created_at', 'desc') }
+  viaQuery() { return this.hasMany(Comment).query }
+  audited() { log('x'); return this.hasMany(Comment) }
+  forKey(key: string) { return this.hasMany(Comment, key) }
+  async later() { return this.hasMany(Comment) }
+  get asGetter() { return this.hasMany(Comment) }
+  wrapped() { return wrap(this.hasMany(Comment)) }
+  byConstant() { return this.hasMany(Comment, KEY) }
+  templated() { return this.hasMany(Comment, \`\${KEY}\`) }
+  unknownClass() { return this.hasMany(Missing) }
+  static helper() { return this.hasMany(Comment) }
+  sendInvoice() { return undefined }
+}
+`,
+    })
+    const { tables, problems } = readAppModels(root)
+    const posts = tables.get('posts')
+    expect(posts?.relations?.map((relation) => relation.name)).toEqual(['comments'])
+    expect(posts?.skippedRelations).toEqual([
+      { name: 'latestComments', reason: 'chained' },
+      { name: 'viaQuery', reason: 'chained' },
+      { name: 'audited', reason: 'shape' },
+      { name: 'forKey', reason: 'shape' },
+      { name: 'later', reason: 'shape' },
+      { name: 'asGetter', reason: 'shape' },
+      { name: 'wrapped', reason: 'shape' },
+      { name: 'templated', reason: 'arguments' },
+      { name: 'byConstant', reason: 'arguments' },
+      { name: 'unknownClass', reason: 'arguments' },
+    ])
+    expect(problems).toHaveLength(10)
+    const chained = problems.find((problem) => problem.includes('Post.latestComments()'))
+    expect(chained).toContain('chained')
+    expect(chained).toContain("can't be included")
   })
 })
 
@@ -474,6 +524,18 @@ describe('generateMetadata: relations from the model, pivots without a screen', 
         pivot: { table: 'category_product', relatedKey: 'category_id' },
       },
     ])
+    // What the schema doesn't back is not includable, and said so (reason `schema`).
+    const skipped = (name: string) =>
+      metadata.resources.find((resource) => resource.table === name)?.skippedRelations
+    expect(skipped('orders')).toEqual([
+      { name: 'shop', reason: 'schema' },
+      { name: 'user', reason: 'schema' },
+    ])
+    expect(skipped('products')).toEqual([
+      { name: 'tags', reason: 'schema' },
+      { name: 'wrong', reason: 'schema' },
+    ])
+    expect(skipped('customers')).toBeUndefined()
     // A model that declares nothing lists nothing (the derived `orders` could never be included).
     expect(relations('customers')).toEqual([])
     // Without a model: names derived from foreign keys, as before.

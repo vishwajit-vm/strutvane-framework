@@ -29,6 +29,8 @@ import { pathToFileURL } from 'node:url'
 import { type Container, type Token, token } from '../core/container.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { configureOrm, ormConfig } from '../database/orm/config.ts'
+import { registerRelationAllowList } from '../database/orm/relation-allow-list.ts'
+import { SKIPPED_REASONS, type SkippedReason } from '../database/orm/relation-methods.ts'
 import { registerSchema } from '../database/schema/registry.ts'
 import { snapshotWithInternalTables } from '../schema/internal-tables.ts'
 import { parseSchemaSnapshot } from '../schema/snapshot.ts'
@@ -193,6 +195,65 @@ export function loadSchemaSnapshot(
     )
   }
   return true
+}
+
+/** The logger calls {@link loadRelationAllowList} needs. */
+export interface RelationAllowListLogger {
+  info(message: string): void
+  warn(message: string): void
+}
+
+/**
+ * Hand the ORM the relation allow-list from `.strutvane/resources.json` (RFC-0009 §1, written by
+ * `node strut migrate`), and log once each relation-like method that is not includable
+ * (`skippedRelations`: chained, other shapes, …). Without the file nothing is includable (fail
+ * closed), and the allow-list a previous boot registered is cleared. Drift found later (a model
+ * edited without `migrate`) is logged as a warning, once per relation. A malformed file is not a
+ * boot error: the manifest falls back the same way, and includes stay refused.
+ *
+ * @example
+ * loadRelationAllowList('/srv/shop', logger) // true when .strutvane/resources.json was read
+ */
+export function loadRelationAllowList(basePath: string, logger: RelationAllowListLogger): boolean {
+  const resources = readResources(basePath)
+  registerRelationAllowList(resources, { warn: (message) => logger.warn(message) })
+  if (resources === undefined) return false
+  for (const resource of resources) {
+    if (typeof resource !== 'object' || resource === null) continue
+    const model = Reflect.get(resource, 'model')
+    const skipped = Reflect.get(resource, 'skippedRelations')
+    if (!Array.isArray(skipped)) continue
+    for (const entry of skipped) {
+      const name =
+        typeof entry === 'object' && entry !== null ? Reflect.get(entry, 'name') : undefined
+      const reason =
+        typeof entry === 'object' && entry !== null ? Reflect.get(entry, 'reason') : undefined
+      if (
+        typeof name !== 'string' ||
+        typeof reason !== 'string' ||
+        !Object.hasOwn(SKIPPED_REASONS, reason)
+      )
+        continue
+      logger.info(
+        `${typeof model === 'string' ? model : 'A model'}.${name}() is not includable through the generated API: ${SKIPPED_REASONS[reason as SkippedReason]}.`,
+      )
+    }
+  }
+  return true
+}
+
+/** The `resources` array of `.strutvane/resources.json` (version 1), or `undefined`. */
+function readResources(basePath: string): readonly unknown[] | undefined {
+  const file = join(basePath, '.strutvane', 'resources.json')
+  if (!existsSync(file)) return undefined
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
+    if (typeof parsed !== 'object' || parsed === null) return undefined
+    const resources: unknown = Reflect.get(parsed, 'resources')
+    return Reflect.get(parsed, 'version') === 1 && Array.isArray(resources) ? resources : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**

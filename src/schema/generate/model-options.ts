@@ -25,9 +25,18 @@ import {
   defaultBelongsToKey,
   defaultHasManyKey,
   defaultPivot,
-  parseRelationMethod,
-  type RelationMethodSource,
+  SKIPPED_REASONS,
+  type SkippedRelation,
 } from '../../database/orm/relation-methods.ts'
+import {
+  type AstNode,
+  classifyMember,
+  identifierName,
+  isAstNode,
+  type RelationMethod,
+  stringLiteral,
+  unwrapAst,
+} from './relation-ast.ts'
 
 /**
  * One model's mass-assignment settings. `fillable: undefined` means the model declares none, so
@@ -48,6 +57,11 @@ export interface ModelOptions {
    * `undefined` when unknown (no model): the metadata then derives names from foreign keys.
    */
   readonly relations?: readonly DeclaredRelation[]
+  /**
+   * Relation-like methods left out of the allow-list, with the reason (RFC-0009 §3): written to
+   * `resources.json` as `skippedRelations`, logged once when the app boots.
+   */
+  readonly skippedRelations?: readonly SkippedRelation[]
 }
 
 /** The models found, by table, and every problem that made one fail closed. */
@@ -60,13 +74,9 @@ const MAX_FILES = 2_000
 const MAX_DEPTH = 8
 const KEYS = ['fillable', 'hidden', 'allowSensitive'] as const
 
-type Node = { readonly type: string } & Readonly<Record<string, unknown>>
-
-function isNode(value: unknown): value is Node {
-  return (
-    typeof value === 'object' && value !== null && typeof Reflect.get(value, 'type') === 'string'
-  )
-}
+type Node = AstNode
+const isNode = isAstNode
+const unwrap = unwrapAst
 
 /**
  * Read every model under `<root>/app/models` (recursively; symlinks are not followed). Two models
@@ -88,9 +98,11 @@ export function readAppModels(root: string): AppModels {
   }
   const tableOfClass = classTables(found, problems)
   for (const model of found) {
+    const { relations, skipped } = resolveRelations(model, tableOfClass, problems)
     const options: ModelOptions = {
       ...model.options,
-      relations: resolveRelations(model, tableOfClass, problems),
+      relations,
+      ...(skipped.length === 0 ? {} : { skippedRelations: skipped }),
     }
     const existing = tables.get(model.table)
     tables.set(model.table, existing === undefined ? options : stricter(existing, options))
@@ -101,8 +113,10 @@ export function readAppModels(root: string): AppModels {
 /** A `Model('<table>', …)` call found in a file, with its class's relation methods as written. */
 interface FoundModel {
   readonly table: string
-  readonly options: Omit<ModelOptions, 'relations'>
-  readonly methods: readonly RelationMethodSource[]
+  readonly options: Omit<ModelOptions, 'relations' | 'skippedRelations'>
+  readonly methods: readonly RelationMethod[]
+  /** Relation-like methods the syntax tree already refused (chained, other shapes). */
+  readonly skipped: readonly SkippedRelation[]
   /** The file's imports: local name → imported name (`import { Tag as T }`: T → Tag). */
   readonly imports: ReadonlyMap<string, string>
 }
@@ -133,15 +147,21 @@ function classTables(
 
 /**
  * The relation methods of one model, keys resolved exactly as the ORM resolves them (its own
- * defaults). One that can't be resolved from the text (an unknown class, a key that isn't a
- * string literal, too many arguments) is reported and left out: fail closed.
+ * defaults), plus the relation-like methods left out. One that can't be resolved from the tree
+ * (an unknown class, a key that isn't a string literal, too many arguments) is reported and left
+ * out: fail closed.
  */
 function resolveRelations(
   model: FoundModel,
   tableOfClass: ReadonlyMap<string, string>,
   problems: string[],
-): DeclaredRelation[] {
+): { readonly relations: DeclaredRelation[]; readonly skipped: SkippedRelation[] } {
   const relations: DeclaredRelation[] = []
+  const skipped: SkippedRelation[] = [...model.skipped]
+  for (const entry of model.skipped)
+    problems.push(
+      `${model.options.file}: ${model.options.model}.${entry.name}() is not in .strutvane/resources.json and can't be included: ${SKIPPED_REASONS[entry.reason]}.`,
+    )
   for (const method of model.methods) {
     const [target, ...rest] = method.args
     const className =
@@ -156,16 +176,17 @@ function resolveRelations(
       problems.push(
         `${model.options.file}: ${model.options.model}.${method.name}() could not be read (the first argument must be a model class in app/models, the others string literals), so it is not in .strutvane/resources.json and can't be included.`,
       )
+      skipped.push({ name: method.name, reason: 'arguments' })
       continue
     }
     relations.push(relationWithKeys(method, model.table, table, keys))
   }
-  return relations
+  return { relations, skipped }
 }
 
 /** The relation with the given keys, else the ORM's defaults (`belongsTo(User)` → `user_id`). */
 function relationWithKeys(
-  method: RelationMethodSource,
+  method: RelationMethod,
   ownTable: string,
   table: string,
   keys: readonly string[],
@@ -235,7 +256,7 @@ function modelsIn(label: string, source: string, problems: string[]): FoundModel
   const program = parsed.program as unknown as Node
   const imports = importsOf(program)
   // `class Order extends Model('orders', …) { items() { … } }`: the call node → the class's methods.
-  const methodsOfCall = new Map<Node, RelationMethodSource[]>()
+  const methodsOfCall = new Map<Node, ClassRelations>()
   const found: FoundModel[] = []
   const visit = (node: Node, owner: string | undefined): void => {
     const isClass = node.type === 'ClassDeclaration' || node.type === 'ClassExpression'
@@ -243,13 +264,19 @@ function modelsIn(label: string, source: string, problems: string[]): FoundModel
     const className = isClass ? identifierName(node['id']) : undefined
     if (isClass && isNode(node['superClass'])) {
       const superClass = unwrap(node['superClass'])
-      if (superClass.type === 'CallExpression')
-        methodsOfCall.set(superClass, relationMethods(source, node))
+      if (superClass.type === 'CallExpression') methodsOfCall.set(superClass, relationMethods(node))
     }
     if (node.type === 'CallExpression' && identifierName(node['callee']) === 'Model') {
       const model = modelCall(label, node, owner ?? 'model', problems)
-      if (model !== undefined)
-        found.push({ ...model, methods: methodsOfCall.get(node) ?? [], imports })
+      if (model !== undefined) {
+        const declared = methodsOfCall.get(node)
+        found.push({
+          ...model,
+          methods: declared?.methods ?? [],
+          skipped: declared?.skipped ?? [],
+          imports,
+        })
+      }
     }
     for (const value of Object.values(node)) {
       if (Array.isArray(value)) {
@@ -261,24 +288,28 @@ function modelsIn(label: string, source: string, problems: string[]): FoundModel
   return found
 }
 
+/** A class's relation methods and its relation-like methods that are not includable. */
+interface ClassRelations {
+  readonly methods: readonly RelationMethod[]
+  readonly skipped: readonly SkippedRelation[]
+}
+
 /**
- * The class's one-line relation methods, decided by the same text rule the running ORM applies
- * to `Function.prototype.toString()` (`parseRelationMethod`), so both sides list the same names.
+ * The class's relation methods, decided from the syntax tree (`classifyMember`, RFC-0009 §1a),
+ * and the relation-like methods it refused, with the reason.
  */
-function relationMethods(source: string, classNode: Node): RelationMethodSource[] {
+function relationMethods(classNode: Node): ClassRelations {
   const classBody = classNode['body']
   const members = isNode(classBody) ? classBody['body'] : undefined
-  const methods: RelationMethodSource[] = []
+  const methods: RelationMethod[] = []
+  const skipped: SkippedRelation[] = []
   for (const member of Array.isArray(members) ? members : []) {
-    if (!isNode(member) || member.type !== 'MethodDefinition') continue
-    if (member['kind'] !== 'method' || member['static'] === true || member['computed'] === true)
-      continue
-    const { start, end } = member
-    if (typeof start !== 'number' || typeof end !== 'number') continue
-    const parsed = parseRelationMethod(source.slice(start, end))
-    if (parsed !== undefined && parsed.name === identifierName(member['key'])) methods.push(parsed)
+    const found = classifyMember(member)
+    if (found === undefined) continue
+    if ('relation' in found) methods.push(found.relation)
+    else skipped.push(found.skipped)
   }
-  return methods
+  return { methods, skipped }
 }
 
 /** `import { Tag as T } from …`: T → Tag. Default and namespace imports are not mapped. */
@@ -303,7 +334,7 @@ function modelCall(
   call: Node,
   model: string,
   problems: string[],
-): { table: string; options: Omit<ModelOptions, 'relations'> } | undefined {
+): { table: string; options: Omit<ModelOptions, 'relations' | 'skippedRelations'> } | undefined {
   const args = Array.isArray(call['arguments']) ? call['arguments'].filter(isNode) : []
   const [tableArg, optionsArg] = args
   const table = tableArg !== undefined ? stringLiteral(tableArg) : undefined
@@ -363,44 +394,19 @@ function stricter(a: ModelOptions, b: ModelOptions): ModelOptions {
     hidden: [...new Set([...a.hidden, ...b.hidden])],
     allowSensitive: a.allowSensitive.filter((column) => b.allowSensitive.includes(column)),
     relations: (a.relations ?? []).filter((relation) => declaredByB.has(key(relation))),
+    ...mergedSkipped(a, b),
   }
 }
 
-/** Strip `( … )`, `as const`, `satisfies …`: they don't change the value. */
-function unwrap(node: Node): Node {
-  let current = node
-  while (
-    current.type === 'ParenthesizedExpression' ||
-    current.type === 'TSAsExpression' ||
-    current.type === 'TSSatisfiesExpression' ||
-    current.type === 'TSNonNullExpression'
-  ) {
-    const inner = current['expression']
-    if (!isNode(inner)) break
-    current = inner
-  }
-  return current
-}
-
-function identifierName(value: unknown): string | undefined {
-  if (!isNode(value) || value.type !== 'Identifier') return undefined
-  const name = value['name']
-  return typeof name === 'string' ? name : undefined
-}
-
-function stringLiteral(node: Node): string | undefined {
-  const inner = unwrap(node)
-  if (inner.type === 'Literal' && typeof inner['value'] === 'string') return inner['value']
-  if (inner.type === 'TemplateLiteral') {
-    const expressions = inner['expressions']
-    const quasis = inner['quasis']
-    if (Array.isArray(expressions) && expressions.length === 0 && Array.isArray(quasis)) {
-      const first = quasis[0]
-      const cooked = isNode(first) ? Reflect.get(Object(first['value']), 'cooked') : undefined
-      if (typeof cooked === 'string') return cooked
-    }
-  }
-  return undefined
+/** Skipped relations of two models for one table, each name once (first reason wins). */
+function mergedSkipped(
+  a: ModelOptions,
+  b: ModelOptions,
+): { readonly skippedRelations?: readonly SkippedRelation[] } {
+  const byName = new Map<string, SkippedRelation>()
+  for (const entry of [...(a.skippedRelations ?? []), ...(b.skippedRelations ?? [])])
+    if (!byName.has(entry.name)) byName.set(entry.name, entry)
+  return byName.size === 0 ? {} : { skippedRelations: [...byName.values()] }
 }
 
 function stringArray(node: Node): string[] | undefined {

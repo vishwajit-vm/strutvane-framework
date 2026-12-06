@@ -108,6 +108,10 @@ export interface ResourceMetadata {
   readonly internal?: boolean
   /** The table has `deleted_at`: deletes are soft, and `restore` brings a row back. */
   readonly softDeletes?: boolean
+  /**
+   * A pure pivot table (RFC-0009 §5): writes also need `update` on both rows a link names.
+   */
+  readonly pivot?: boolean
 }
 
 /**
@@ -130,6 +134,17 @@ export interface RouteBindingOptions {
 export interface ResourcePage<TRecord> {
   readonly data: readonly TRecord[]
   readonly meta: Readonly<Record<string, unknown>>
+}
+
+/**
+ * What presenting one record reported: the includes cut at their per-parent cap (RFC-0009 §7),
+ * which the controller names in the `Strutvane-Truncated-Includes` header.
+ *
+ * @example
+ * const shown: ResourcePresentation = { truncated: ['tags'] }
+ */
+export interface ResourcePresentation {
+  readonly truncated: readonly string[]
 }
 
 /**
@@ -236,8 +251,17 @@ export interface ResourceModel<TRecord extends ResourceRecord = ResourceRecord> 
    * policy (`viewAny`) before its rows are loaded; `undefined` when the name may not be included.
    */
   includable?(name: string): ResourceModel | undefined
-  /** Apply `?include=`, `?fields=` and the read `access` to one record (show, store, update, restore). */
-  present?(record: TRecord, query: URLSearchParams, access?: ResourceReadAccess): Promise<void>
+  /**
+   * Apply `?include=`, `?fields=` and the read `access` to one record (show, store, update,
+   * restore). May say which includes were cut at their per-parent cap (RFC-0009 §7).
+   */
+  present?(
+    record: TRecord,
+    query: URLSearchParams,
+    access?: ResourceReadAccess,
+    // `void` on purpose: an existing `present()` that returns `Promise<void>` stays valid.
+    // biome-ignore lint/suspicious/noConfusingVoidType: see the line above
+  ): Promise<ResourcePresentation | undefined | void>
 }
 
 /**

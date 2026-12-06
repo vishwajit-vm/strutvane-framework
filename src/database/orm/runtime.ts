@@ -59,7 +59,7 @@ export interface ModelRuntime {
   connection(): Connection
   /** The relation named `name`, resolved safely (see `ModelBase.relation`). */
   relation(name: string): RelationContract
-  /** The names of its one-line relation methods, read without running them (RFC-0009). */
+  /** The names of its methods in the relation shape, found without running them (RFC-0009). */
   relationNames(): readonly string[]
 }
 

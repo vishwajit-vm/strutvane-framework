@@ -204,8 +204,9 @@ export {
   Controller,
   ResourceController,
   resourceController,
+  TRUNCATED_INCLUDES_HEADER,
 } from './http/app/resource-controller.ts'
-export type { ResourceModel } from './http/app/resource-model.ts'
+export type { ResourceModel, ResourcePresentation } from './http/app/resource-model.ts'
 // The rate limiter's counter store: bind a shared store (Redis) here for limits across servers.
 export { RateLimitStoreToken } from './http/app/throttle.ts'
 // HTTP, OpenAPI and manifest

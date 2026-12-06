@@ -26,6 +26,7 @@ import type {
   Constraint,
   ResourceModel,
   ResourcePage,
+  ResourcePresentation,
   ResourceReadAccess,
   ResourceReference,
   RouteBindingOptions,
@@ -63,8 +64,7 @@ import {
   defaultBelongsToKey,
   defaultHasManyKey,
   defaultPivot,
-  isFullyReadable,
-  parseRelationMethod,
+  relationShapeOf,
 } from './relation-methods.ts'
 import {
   type BelongsTo,
@@ -311,11 +311,15 @@ export class ModelBase {
   }
 
   /**
-   * The names of the model's relation methods: methods whose whole body is one
-   * `return this.belongsTo(…)`, `this.hasMany(…)` or `this.belongsToMany(…)`. Read from each
-   * method's source text, **never by running it** (RFC-0009), so a name taken from a request
-   * (`?include=`) can only ever run a method that is a declared relation. A method in another
-   * shape still works in code (`order.items().get()`) but is not listed here.
+   * The names of the model's methods in the relation shape (RFC-0009 §1b): no parameters, and a
+   * body of exactly one `return this.belongsTo(…)`, `this.hasMany(…)` or `this.belongsToMany(…)`
+   * whose arguments are plain names and string literals. Found **without running the methods and
+   * without reading identifiers**: any name may stand for the related class, so a build that
+   * renames `Tag` to `Tag$1` or `e` lists the same methods.
+   *
+   * This says what the code has in the relation shape. What a generated API may include is this
+   * list narrowed by the allow-list `node strut migrate` writes into `.strutvane/resources.json`.
+   * A method in another shape still works in code (`order.items().get()`).
    *
    * @example
    * Order.relationNames() // ['customer', 'items']
@@ -327,9 +331,9 @@ export class ModelBase {
     for (const name of new Set(ownMethodNames(this.prototype))) {
       const method = findOwnMethod(this.prototype, name)
       if (method === undefined || method.constructor.name !== 'Function') continue
-      const declared = parseRelationMethod(Function.prototype.toString.call(method))
-      // Every argument must be a plain name or literal, so listing it never runs other code.
-      if (declared?.name === name && isFullyReadable(declared)) names.push(name)
+      // The shape only: calling a method in this shape can do nothing but build a relation.
+      if (relationShapeOf(Function.prototype.toString.call(method), name) !== undefined)
+        names.push(name)
     }
     const frozen = Object.freeze(names)
     relationNamesCache.set(this, frozen)
@@ -557,7 +561,7 @@ export class ModelBase {
     record: object,
     query: URLSearchParams,
     access?: ResourceReadAccess,
-  ): Promise<void> {
+  ): Promise<ResourcePresentation> {
     if (!(record instanceof ModelBase))
       throw new OrmUsageError('not_a_model', 'present() needs a model instance.')
     return presentRecord(this, record, query, access)
@@ -1359,14 +1363,18 @@ export interface ModelClass<TTable extends TableName, TOptions> {
   ): Promise<ModelInstance<TTable, TOptions> | null>
   isTaken(column: string, value: string | number, exceptKey?: string | number): Promise<boolean>
   includable(name: string): ResourceModel | undefined
-  present(record: object, query: URLSearchParams, access?: ResourceReadAccess): Promise<void>
+  present(
+    record: object,
+    query: URLSearchParams,
+    access?: ResourceReadAccess,
+  ): Promise<ResourcePresentation>
   transaction<TResult>(work: () => Promise<TResult>): Promise<TResult>
   reference(column: string): ResourceReference | undefined
   /** This model on the connection `name` (declared in `config/database.ts`): Laravel's `on()`. */
   on<TSelf extends AnyModelClass>(this: TSelf, name: string): TSelf
   /** The connection this model uses (its `connection` option, or the default one). */
   connection(): Connection
-  /** The names of its one-line relation methods, read without running them (RFC-0009). */
+  /** The names of its methods in the relation shape, found without running them (RFC-0009). */
   relationNames(): readonly string[]
 }
 

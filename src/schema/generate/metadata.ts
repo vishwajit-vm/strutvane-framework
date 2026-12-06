@@ -27,7 +27,7 @@ import {
   pascalCase,
   singularize,
 } from '../../core/inflection.ts'
-import type { DeclaredRelation } from '../../database/orm/relation-methods.ts'
+import type { DeclaredRelation, SkippedRelation } from '../../database/orm/relation-methods.ts'
 import {
   type ColumnDef,
   type ColumnKind,
@@ -201,6 +201,12 @@ export interface ResourceMetadata {
    * tenant column. It links rows of two other resources, so it gets an API but no screen.
    */
   readonly pivot?: true
+  /**
+   * Relation-like methods of the model that are not includable, with the reason (RFC-0009 §3):
+   * chained calls, other shapes, unreadable arguments, or keys the schema doesn't back. The app
+   * logs each one once at boot, so it never reads model source to explain them.
+   */
+  readonly skippedRelations?: readonly SkippedRelation[]
   /** The tenant column, when rows belong to one tenant (`t.tenant()`). */
   readonly tenant?: string
   /** Shared reference data every tenant may see (`{ global: true }`). */
@@ -310,6 +316,11 @@ function resourceFor(
   const has = (name: string): boolean => table.columns.some((column) => column.name === name)
   const tenant = tenantColumnOf(table)
   const pivot = isPurePivot(state, table)
+  const declared =
+    options?.relations === undefined
+      ? undefined
+      : declaredRelationsOf(state, table, options.relations)
+  const skipped = [...(options?.skippedRelations ?? []), ...(declared?.skipped ?? [])]
   return {
     table: table.name,
     model,
@@ -325,12 +336,10 @@ function resourceFor(
     defaultSort: has('created_at') ? '-created_at' : '-id',
     perPage: DEFAULT_PER_PAGE,
     fields: capSearchable(table.columns.map((column) => fieldFor(table, column, options))),
-    relations:
-      options?.relations === undefined
-        ? relationsOf(state, table)
-        : declaredRelationsOf(state, table, options.relations),
+    relations: declared?.relations ?? relationsOf(state, table),
     sidebar: { order: 0, hidden: pivot },
     ...(pivot ? { pivot: true } : {}),
+    ...(skipped.length === 0 ? {} : { skippedRelations: skipped }),
     ...(tenant === undefined ? {} : { tenant: tenant.name }),
     ...(table.global === true ? { global: true } : {}),
   }
@@ -516,31 +525,41 @@ function titleFieldOf(table: TableState): string {
 /**
  * The model's declared relations that the schema backs (RFC-0009): every key column exists, and
  * neither the related table nor the pivot is internal. Anything else is left out, so it can't be
- * included (fail closed).
+ * included (fail closed), and listed as skipped with the reason `schema`.
  */
 function declaredRelationsOf(
   state: SchemaState,
   table: TableState,
   declared: readonly DeclaredRelation[],
-): RelationMetadata[] {
+): { readonly relations: RelationMetadata[]; readonly skipped: SkippedRelation[] } {
   const find = (name: string): TableState | undefined =>
     state.tables.find((candidate) => candidate.name === name && !isInternal(candidate))
   const has = (owner: TableState | undefined, column: string): boolean =>
     owner?.columns.some((candidate) => candidate.name === column) === true
-  return declared.flatMap((relation): RelationMetadata[] => {
+  const skipped: SkippedRelation[] = []
+  const relations = declared.flatMap((relation): RelationMetadata[] => {
+    const listed = backed(relation)
+    if (listed === undefined) skipped.push({ name: relation.name, reason: 'schema' })
+    return listed === undefined ? [] : [listed]
+  })
+  return { relations, skipped }
+
+  function backed(relation: DeclaredRelation): RelationMetadata | undefined {
     const related = find(relation.table)
     const { name, kind, foreignKey, ownerKey } = relation
     const base = { name, kind, resource: relation.table, foreignKey, ownerKey }
-    if (kind === 'belongsTo') return has(table, foreignKey) && has(related, ownerKey) ? [base] : []
-    if (kind === 'hasMany') return has(related, foreignKey) && has(table, ownerKey) ? [base] : []
+    if (kind === 'belongsTo')
+      return has(table, foreignKey) && has(related, ownerKey) ? base : undefined
+    if (kind === 'hasMany')
+      return has(related, foreignKey) && has(table, ownerKey) ? base : undefined
     const pivot = relation.pivot === undefined ? undefined : find(relation.pivot.table)
     return relation.pivot !== undefined &&
       related !== undefined &&
       has(pivot, foreignKey) &&
       has(pivot, relation.pivot.relatedKey)
-      ? [{ ...base, pivot: { table: relation.pivot.table, relatedKey: relation.pivot.relatedKey } }]
-      : []
-  })
+      ? { ...base, pivot: { table: relation.pivot.table, relatedKey: relation.pivot.relatedKey } }
+      : undefined
+  }
 }
 
 /** Columns a pure pivot may have besides its two foreign keys. */

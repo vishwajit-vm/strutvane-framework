@@ -30,7 +30,10 @@ import { MANIFEST_PATH } from '../../../src/contracts/index.ts'
 import { configureOrm, registerSchema } from '../../../src/database/index.ts'
 import { Application } from '../../../src/foundation/application.ts'
 import type { AuthUser } from '../../../src/foundation/registry.ts'
-import { ResourceController } from '../../../src/http/app/resource-controller.ts'
+import {
+  ResourceController,
+  TRUNCATED_INCLUDES_HEADER,
+} from '../../../src/http/app/resource-controller.ts'
 import { defineRoutes, Route } from '../../../src/routing/route.ts'
 import type { AppMetadata } from '../../../src/schema/generate/metadata.ts'
 import { testClient } from '../../../src/testing/app-client.ts'
@@ -42,6 +45,8 @@ import { CategoryProduct } from './fixtures/shop/models/category-product.ts'
 import { Order, sideEffects } from './fixtures/shop/models/order.ts'
 import { OrderItem } from './fixtures/shop/models/order-item.ts'
 import { Product } from './fixtures/shop/models/product.ts'
+import { ProductTag } from './fixtures/shop/models/product-tag.ts'
+import { Tag } from './fixtures/shop/models/tag.ts'
 
 const migration = (
   table: string,
@@ -121,25 +126,60 @@ const MIGRATIONS: readonly (readonly [string, string])[] = [
       t.unique(['category_id', 'product_id'])`,
     ),
   ],
+  [
+    '2026_01_07_000000_create_tags_table.ts',
+    migration(
+      'tags',
+      `      t.id()
+      t.string('name', 50)`,
+    ),
+  ],
+  [
+    '2026_01_08_000000_create_product_tag_table.ts',
+    migration(
+      'product_tag',
+      `      t.id()
+      t.foreignId('product_id').constrained().cascadeOnDelete()
+      t.foreignId('tag_id').constrained().cascadeOnDelete()
+      t.unique(['product_id', 'tag_id'])`,
+    ),
+  ],
 ]
 
 const ADMIN_FIRST = `before(user) { return user !== null && Array.isArray(user.roles) && user.roles.includes('admin') ? true : undefined }`
-/** Members may list everything except categories; admins may do everything. */
+const EDITOR = `(user) => user !== null && Array.isArray(user.roles) && user.roles.includes('editor')`
+/**
+ * Members may list everything except categories; admins may do everything. Editors may update
+ * products, and tags except the one named "locked". Members and editors may both create, update
+ * and delete pivot rows by the pivot's own policy, so only the parents' `update` tells them apart
+ * (RFC-0009 §5).
+ */
 const POLICIES: Readonly<Record<string, string>> = {
   customer: `export default class CustomerPolicy { ${ADMIN_FIRST} }\n`,
   order: `export default class OrderPolicy { ${ADMIN_FIRST}\n  viewAny(user) { return user !== null }\n  view(user) { return user !== null } }\n`,
   'order-item': `export default class OrderItemPolicy { ${ADMIN_FIRST}\n  viewAny(user) { return user !== null }\n  view(user) { return user !== null } }\n`,
-  product: `export default class ProductPolicy { ${ADMIN_FIRST}\n  viewAny(user) { return user !== null }\n  view(user) { return user !== null } }\n`,
+  product: `const editor = ${EDITOR}\nexport default class ProductPolicy { ${ADMIN_FIRST}\n  viewAny(user) { return user !== null }\n  view(user) { return user !== null }\n  update(user) { return editor(user) } }\n`,
   category: `export default class CategoryPolicy { ${ADMIN_FIRST} }\n`,
   'category-product': `export default class CategoryProductPolicy { ${ADMIN_FIRST} }\n`,
+  tag: `const editor = ${EDITOR}\nexport default class TagPolicy { ${ADMIN_FIRST}\n  viewAny(user) { return user !== null }\n  view(user) { return user !== null }\n  update(user, tag) { return editor(user) && tag.name !== 'locked' } }\n`,
+  'product-tag': `export default class ProductTagPolicy { ${ADMIN_FIRST}\n  viewAny(user) { return user !== null }\n  view(user) { return user !== null }\n  create(user) { return user !== null }\n  update(user) { return user !== null }\n  delete(user) { return user !== null } }\n`,
 }
 
 /** The fixture models, copied as text into the app so `node strut migrate` reads them. */
-const MODEL_FILES = ['order', 'order-item', 'product', 'category', 'category-product'] as const
+const MODEL_FILES = [
+  'order',
+  'order-item',
+  'product',
+  'category',
+  'category-product',
+  'tag',
+  'product-tag',
+] as const
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures')
 
 const ADMIN: AuthUser = { id: '1', type: 'user', roles: ['admin'], attrs: {} } as AuthUser
 const MEMBER: AuthUser = { id: '2', type: 'user', roles: ['member'], attrs: {} } as AuthUser
+const EDITOR_USER: AuthUser = { id: '3', type: 'user', roles: ['editor'], attrs: {} } as AuthUser
 
 class CustomerController extends ResourceController<typeof Customer> {
   protected readonly model = Customer
@@ -158,6 +198,12 @@ class CategoryController extends ResourceController<typeof Category> {
 }
 class CategoryProductController extends ResourceController<typeof CategoryProduct> {
   protected readonly model = CategoryProduct
+}
+class TagController extends ResourceController<typeof Tag> {
+  protected readonly model = Tag
+}
+class ProductTagController extends ResourceController<typeof ProductTag> {
+  protected readonly model = ProductTag
 }
 
 const folders: string[] = []
@@ -195,7 +241,11 @@ function appFolder(): string {
   return root
 }
 
-async function migrate(root: string, env: Readonly<Record<string, string>>): Promise<void> {
+async function migrate(
+  root: string,
+  env: Readonly<Record<string, string>>,
+  warnings: string[] = [],
+): Promise<void> {
   const command = commands.find((candidate) => candidate.name === 'migrate')
   if (command === undefined) throw new Error('no migrate command')
   const ctx: CommandContextLike = {
@@ -207,7 +257,9 @@ async function migrate(root: string, env: Readonly<Record<string, string>>): Pro
       line: () => undefined,
       success: () => undefined,
       info: () => undefined,
-      warn: () => undefined,
+      warn: (message: string) => {
+        warnings.push(message)
+      },
       table: () => undefined,
     },
   }
@@ -226,6 +278,8 @@ function application(root: string, env: Readonly<Record<string, string>>): Appli
     Route.apiResource('category-product', CategoryProductController, {
       parameter: 'category_product',
     }),
+    Route.apiResource('tags', TagController),
+    Route.apiResource('product-tag', ProductTagController, { parameter: 'product_tag' }),
   ])
   const app = Application.configure({
     basePath: root,
@@ -278,7 +332,18 @@ describe.each(ENGINES)('relations come from the model on $name (F-11)', (engine)
       const root = appFolder()
       const { env, drop } = await engine.database()
       try {
-        await migrate(root, env)
+        const warnings: string[] = []
+        await migrate(root, env, warnings)
+        // migrate says why each relation-like method is not includable (RFC-0009 §7).
+        const skippedWarnings = warnings.filter((w) => w.includes("can't be included"))
+        expect(skippedWarnings).toHaveLength(3)
+        expect(skippedWarnings).toEqual(
+          expect.arrayContaining([
+            expect.stringMatching(/Order\.audited\(\) .*: its body is not exactly one/),
+            expect.stringMatching(/Product\.latestTags\(\) .*: a call is chained after/),
+            expect.stringMatching(/^Tag\.featured\(\) .*: the schema does not back it/),
+          ]),
+        )
 
         // 3. resources.json lists exactly the declared relations.
         const metadata = JSON.parse(
@@ -298,7 +363,23 @@ describe.each(ENGINES)('relations come from the model on $name (F-11)', (engine)
             ownerKey: 'id',
             pivot: { table: 'category_product', relatedKey: 'category_id' },
           },
+          {
+            name: 'tags',
+            kind: 'belongsToMany',
+            resource: 'tags',
+            foreignKey: 'product_id',
+            ownerKey: 'id',
+            pivot: { table: 'product_tag', relatedKey: 'tag_id' },
+          },
         ])
+        // F-11: no relation named after the pivot; the chained relation is skipped, with why.
+        expect(resource('products')?.relations.map((r) => r.name)).not.toContain('productTag')
+        expect(resource('products')?.skippedRelations).toEqual([
+          { name: 'latestTags', reason: 'chained' },
+        ])
+        expect(resource('orders')?.skippedRelations).toEqual([{ name: 'audited', reason: 'shape' }])
+        expect(resource('tags')?.skippedRelations).toEqual([{ name: 'featured', reason: 'schema' }])
+        expect(resource('product_tag')).toMatchObject({ pivot: true, sidebar: { hidden: true } })
         expect(resource('categories')?.relations.map((r) => r.name)).toEqual(['products'])
         // 4. The pure pivot is flagged and hidden; order_items (it has a quantity) is not.
         expect(resource('category_product')).toMatchObject({
@@ -396,6 +477,77 @@ describe.each(ENGINES)('relations come from the model on $name (F-11)', (engine)
         const paths = manifest.resources.map((r) => r.path)
         expect(paths).toEqual(expect.arrayContaining(['products', 'categories', 'order-items']))
         expect(paths).not.toContain('category-product')
+
+        // F-11 with the acceptance run's own names: ?include=tags through product_tag.
+        const sale = await admin.postJson('/api/tags', { name: 'sale' })
+        const locked = await admin.postJson('/api/tags', { name: 'locked' })
+        const editor = anonymous.actingAs(EDITOR_USER)
+        // 6. Pivot writes need update on both parents (RFC-0009 §5).
+        const link = (product: typeof widget, tag: typeof sale) => ({
+          product_id: idOf(product),
+          tag_id: idOf(tag),
+        })
+        const linkCount = async (): Promise<number> =>
+          ((await admin.getJson('/api/product-tag')).json as { data: unknown[] }).data.length
+        // The member passes the pivot's own policy but may not update the product: 403.
+        ;(await member.postJson('/api/product-tag', link(widget, sale))).assertStatus(403)
+        // The editor may update the product, but not the "locked" tag: 403, nothing written.
+        ;(await editor.postJson('/api/product-tag', link(widget, locked))).assertStatus(403)
+        expect(await linkCount()).toBe(0)
+        const saleLink = await editor.postJson('/api/product-tag', link(widget, sale))
+        saleLink.assertStatus(201)
+        const lockedLink = await admin.postJson('/api/product-tag', link(gadget, locked))
+        lockedLink.assertStatus(201)
+        // Moving a link onto (or away from) a parent the caller can't update: 403.
+        ;(
+          await editor.patchJson(`/api/product-tag/${idOf(saleLink)}`, { tag_id: idOf(locked) })
+        ).assertStatus(403)
+        ;(
+          await editor.patchJson(`/api/product-tag/${idOf(lockedLink)}`, { tag_id: idOf(sale) })
+        ).assertStatus(403)
+        ;(await editor.deleteJson(`/api/product-tag/${idOf(lockedLink)}`)).assertStatus(403)
+        ;(await member.deleteJson(`/api/product-tag/${idOf(saleLink)}`)).assertStatus(403)
+        expect(await linkCount()).toBe(2)
+        ;(await admin.postJson('/api/product-tag', link(widget, locked))).assertStatus(201)
+
+        const tagged = await admin.getJson(`/api/products/${idOf(widget)}?include=tags`)
+        tagged.assertStatus(200)
+        expect(
+          (tagged.json as { data: { tags: { name: string }[] } }).data.tags
+            .map((t) => t.name)
+            .sort(),
+        ).toEqual(['locked', 'sale'])
+        expect(tagged.headers.get(TRUNCATED_INCLUDES_HEADER)).toBeNull()
+        const fromTag = await admin.getJson(`/api/tags/${idOf(locked)}?include=products`)
+        expect(
+          (fromTag.json as { data: { products: { name: string }[] } }).data.products
+            .map((p) => p.name)
+            .sort(),
+        ).toEqual(['Gadget', 'Widget'])
+        for (const name of ['productTag', 'latestTags'])
+          (await admin.getJson(`/api/products?include=${name}`)).assertProblem(
+            422,
+            'validation_failed',
+          )
+        // The per-parent cap (RFC-0009 §7): a cut is reported, on one record and on a list.
+        configureOrm({ maxIncludedPerParent: 1 })
+        try {
+          const cut = await admin.getJson(`/api/products/${idOf(widget)}?include=tags`)
+          expect((cut.json as { data: { tags: unknown[] } }).data.tags).toHaveLength(1)
+          expect(cut.headers.get(TRUNCATED_INCLUDES_HEADER)).toBe('tags')
+          const cutList = await admin.getJson('/api/products?include=tags')
+          expect((cutList.json as { meta: { truncated?: string[] } }).meta.truncated).toEqual([
+            'tags',
+          ])
+        } finally {
+          configureOrm({ maxIncludedPerParent: 100 })
+        }
+        // 4. No screen for either pivot.
+        const manifestAfter = (await admin.getJson(MANIFEST_PATH)).json as ResourceManifest
+        expect(manifestAfter.resources.map((r) => r.path)).toEqual(
+          expect.arrayContaining(['products', 'tags']),
+        )
+        expect(manifestAfter.resources.map((r) => r.path)).not.toContain('product-tag')
 
         // 5. A request never runs a method that is not a one-line relation.
         sideEffects.length = 0

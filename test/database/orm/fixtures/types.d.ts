@@ -287,6 +287,19 @@ export interface CategoryProduct {
   product_id: number
 }
 
+/** A row of the `product_tag` pivot table (acceptance F-11). */
+export interface ProductTag {
+  id: number
+  product_id: number
+  tag_id: number
+}
+
+/** What creating a product_tag row needs. */
+export interface NewProductTag {
+  product_id: number
+  tag_id: number
+}
+
 /** What creating a category_product row needs. */
 export interface NewCategoryProduct {
   category_id: number
@@ -319,6 +332,12 @@ export interface Tables {
     row: CategoryProduct
     insert: NewCategoryProduct
     update: Partial<NewCategoryProduct>
+    json: object
+  }
+  product_tag: {
+    row: ProductTag
+    insert: NewProductTag
+    update: Partial<NewProductTag>
     json: object
   }
   team_projects: {
