@@ -76,7 +76,13 @@ export interface MailerConfig {
   readonly localDomain?: string | undefined
   readonly tlsCa?: string | undefined
   readonly allowPlaintext?: boolean | undefined
-  /** `log` only: include the subject, addresses and bodies (default: in local and testing). */
+  /**
+   * `log` only: also write the subject, the addresses (from, to, cc, bcc), the attachment file
+   * names and the text and HTML bodies. Unset (or `MAIL_LOG_BODIES` empty): on in the development
+   * environments (`local`, `development`, `testing`, `test`), off in every other one. `true` / `1`
+   * and `false` / `0` win in any environment, so `MAIL_LOG_BODIES=true` turns them on in
+   * production too.
+   */
   readonly bodies?: boolean | undefined
   /** `array` only: most mails kept (default 1,000). */
   readonly max?: number | undefined
