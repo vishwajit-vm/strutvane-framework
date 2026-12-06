@@ -7,6 +7,13 @@
  * tenant, and on PostgreSQL the migration also creates the RESTRICTIVE, forced row-level security
  * policy of ADR-0007.
  *
+ * The table is created `{ internal: true }`: framework bookkeeping, so it never gets a generated
+ * resource, sidebar entry or auto resource controller (the bell has its own routes, see `http.ts`).
+ * It is never `{ global: true }`: notifications belong to one person, not shared reference data.
+ * With tenancy on, `t.tenant()` scopes it (a tenant column and `global` are mutually exclusive);
+ * with tenancy off, `global` changes nothing, and leaving it out keeps the table fail-closed if the
+ * app turns tenancy on later (the ORM refuses a table with neither, instead of sharing its rows).
+ *
  * @module
  */
 
@@ -38,7 +45,8 @@ export function notificationsTableMigration(options: NotificationsTableOptions):
 
 /**
  * The notifications of the database channel and the in-app bell. Ids are random UUIDs (never
- * guessable); data is plain JSON written by toDatabase(); times are epoch milliseconds.
+ * guessable); data is plain JSON written by toDatabase(); times are epoch milliseconds. Internal:
+ * no automatic API or screen (the bell has its own routes).
  */
 export default migration({
   up(schema) {
@@ -52,7 +60,7 @@ ${tenant}      t.string('type', 128)
       t.bigInteger('created_at')
       t.index(['notifiable_type', 'notifiable_id', 'created_at'])
       t.index(['created_at'])
-    })
+    }, { internal: true })
   },
   down(schema) {
     schema.dropIfExists('${table}')
