@@ -27,16 +27,15 @@
  *
  * @module
  */
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { type Token, token } from '../core/container.ts'
 import { type DatabaseSettings, databaseEngineOf, databaseSettings } from '../database/config.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { DEFAULT_CONNECTION, isConnectionName } from '../database/db/manager.ts'
 import { BootError } from './boot-error.ts'
+import { readConfigFile } from './config-file.ts'
 import { invalidDatabaseConfig, openAppConnection } from './database-safety.ts'
-import { Env, type EnvSource } from './env.ts'
+import type { EnvSource } from './env.ts'
+import { withTestDatabase } from './test-database.ts'
 
 /**
  * One extra connection in `config/database.ts`. Every key is optional: what the declaration does
@@ -214,9 +213,7 @@ export function namedConnectionSettings(
     const raw = merged[key]?.trim()
     return raw === undefined || raw === '' ? undefined : raw
   }
-  const testDatabase = text(`${prefix}TEST_DATABASE`)
-  if (environment === 'testing' && testDatabase !== undefined)
-    merged[`${prefix}DATABASE`] = testDatabase
+  Object.assign(merged, withTestDatabase(merged, environment, { prefix }))
   const driverKey = `${prefix}DRIVER`
   const url = text(`${prefix}URL`)
   const driver = text(driverKey) ?? databaseEngineOf(name)
@@ -411,14 +408,21 @@ export const DatabaseManagerToken: Token<DatabaseManager> = token<DatabaseManage
  * declaredConnections(await readConnectionsFromConfig('/srv/app', process.env))
  */
 export async function readConnectionsFromConfig(root: string, env: EnvSource): Promise<unknown> {
-  const file = join(root, 'config', 'database.ts')
-  if (!existsSync(file)) return undefined
-  const module = (await import(pathToFileURL(file).href)) as { readonly default?: unknown }
-  const exported = module.default
-  const build = isRecord(exported) ? exported['build'] : undefined
-  const value: unknown =
-    typeof build === 'function' ? Reflect.apply(build, exported, [new Env(env)]) : exported
-  return isRecord(value) ? value['connections'] : undefined
+  return (await readDatabaseConfig(root, env))?.['connections']
+}
+
+/**
+ * `<root>/config/database.ts` read the way the app reads it (its `defineConfig` run with `env`),
+ * for the database commands. `undefined` without the file or when it exports no object.
+ *
+ * @example
+ * (await readDatabaseConfig('/srv/app', process.env))?.['test_database'] // 'database/testing.sqlite'
+ */
+export async function readDatabaseConfig(
+  root: string,
+  env: EnvSource,
+): Promise<Readonly<Record<string, unknown>> | undefined> {
+  return readConfigFile(root, 'database', env)
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

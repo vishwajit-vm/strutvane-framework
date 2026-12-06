@@ -65,6 +65,12 @@ export interface SecurityEnvironment {
   readonly keyring?: Keyring
   /** The session cookie, from the one source (CONSISTENCY #105). Default: from `APP_URL`'s scheme. */
   readonly sessionCookie?: SessionCookie
+  /**
+   * `config('app.trustProxy')` (`TRUST_PROXY` in .env): how many proxies run in front of the
+   * app. Used only when `withMiddleware` trusted no proxies itself (its `trustProxies()` wins);
+   * `0` or unset trusts none.
+   */
+  readonly configuredProxyHops?: number
 }
 
 /**
@@ -81,6 +87,12 @@ export interface ResolvedSecurity {
   readonly cors: ResolvedCors
   readonly headers: ResolvedHeaders
   readonly limits: BodyLimits
+  /**
+   * `APP_URL` is `https://…`: browsers reach the app over HTTPS even when TLS ends at a proxy the
+   * app does not trust, so the XSRF cookie is `Secure` and HSTS is sent (in production), like the
+   * session cookie. Optional only so hand-built settings in tests stay valid; `resolve()` sets it.
+   */
+  readonly httpsAppUrl?: boolean
 }
 
 /**
@@ -224,11 +236,16 @@ export class SecuritySettings {
         throw new SecuritySettingError([
           'trustProxies: a hop count and a list of proxy addresses were both given; use one or the other (the list is safer).',
         ])
+      const fromConfig =
+        this.#proxyList.length === 0 && where.configuredProxyHops !== undefined
+          ? where.configuredProxyHops
+          : undefined
       return resolveTrustProxy(
-        this.#proxyHops ?? {
-          at: this.#proxyList,
-          ...(this.#proxyHeaders !== undefined ? { headers: this.#proxyHeaders } : {}),
-        },
+        this.#proxyHops ??
+          fromConfig ?? {
+            at: this.#proxyList,
+            ...(this.#proxyHeaders !== undefined ? { headers: this.#proxyHeaders } : {}),
+          },
       )
     }, undefined)
     const hosts = collect<TrustedHosts | undefined>(
@@ -255,7 +272,15 @@ export class SecuritySettings {
         'Fix them where the app configures security (bootstrap/app.ts, withMiddleware). Each line says what is wrong and what is allowed.',
       )
     }
-    return Object.freeze({ csrf, proxies, hosts, cors, headers, limits: limits.limits })
+    return Object.freeze({
+      csrf,
+      proxies,
+      hosts,
+      cors,
+      headers,
+      limits: limits.limits,
+      httpsAppUrl: publicUrl?.protocol === 'https:',
+    })
   }
 }
 

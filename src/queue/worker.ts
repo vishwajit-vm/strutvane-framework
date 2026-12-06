@@ -17,13 +17,19 @@
  * clean one.
  *
  * **A worker never dies of one bad turn.** An error while reserving or processing (a database
- * failover, a failed-store write) is reported and the worker backs off and carries on.
+ * failover, a failed-store write) is reported and the worker backs off and carries on. The one
+ * exception is a missing queue table: that never heals by waiting, so `run()` rejects with
+ * `queue_tables_missing` and its fix (`queue:table`, then `migrate`) instead of looping.
+ *
+ * **`--max-time` holds while idle too** (Laravel checks it in the idle loop): the limit is checked
+ * at the top of every turn, and idle sleeps and error back-offs end when it is reached, so a
+ * supervisor can recycle an idle worker on time.
  *
  * @module
  */
 import type { Clock } from '../core/clock.ts'
 import { systemClock } from '../core/clock.ts'
-import { QueueError } from './errors.ts'
+import { isMissingTableError, missingQueueTables, QueueError } from './errors.ts'
 import { checkQueueName } from './job.ts'
 import { checkTimeoutFits, type QueueManager } from './manager.ts'
 
@@ -223,8 +229,12 @@ export class Worker {
       this.#manager.emit({ type: 'queue.worker.stopping', connection: this.#connection, reason })
       return { code, reason, processed }
     }
+    /** Milliseconds left before `--max-time`, or `Infinity` without one. */
+    const timeLeft = (): number =>
+      maxTime > 0 ? Math.max(0, maxTime - (this.#clock.now() - started)) : Number.POSITIVE_INFINITY
     for (;;) {
       if (this.#stopRequested) return finish('stopped', WORKER_EXIT.ok)
+      if (timeLeft() === 0) return finish('max-time', WORKER_EXIT.ok)
       const restartAt = await this.#readRestart()
       if (restartAt !== undefined && restartAt !== restartBaseline)
         return finish('restart', WORKER_EXIT.ok)
@@ -233,12 +243,21 @@ export class Worker {
         result = await this.#manager.processNext(this.#connection, this.#queues, processOptions)
         failures = 0
       } catch (error) {
+        // A missing table is a setup step not done yet, not a bad turn: retrying can't fix it.
+        if (isMissingTableError(error)) {
+          this.#manager.emit({
+            type: 'queue.worker.stopping',
+            connection: this.#connection,
+            reason: 'tables-missing',
+          })
+          throw missingQueueTables(this.#connection, error)
+        }
         // A bad turn (database failover, a failed-store write that failed) never kills the
         // worker: report it, back off (longer each time, up to a minute) and carry on.
         failures++
         this.#manager.reportWorkerError(this.#connection, error)
         await this.#sleep(
-          Math.min(60_000, Math.max(1000, sleepMs) * 2 ** Math.min(failures - 1, 6)),
+          Math.min(timeLeft(), 60_000, Math.max(1000, sleepMs) * 2 ** Math.min(failures - 1, 6)),
         )
         continue
       }
@@ -255,7 +274,7 @@ export class Worker {
             reason: this.#queues.join(','),
           })
         idle = true
-        await this.#sleep(sleepMs)
+        await this.#sleep(Math.min(sleepMs, timeLeft()))
         continue
       }
       idle = false
@@ -266,8 +285,7 @@ export class Worker {
         return finish('timed-out', WORKER_EXIT.timedOut)
       if (readMemory() > memoryLimit) return finish('memory', WORKER_EXIT.memory)
       if (maxJobs > 0 && processed >= maxJobs) return finish('max-jobs', WORKER_EXIT.ok)
-      if (maxTime > 0 && this.#clock.now() - started >= maxTime)
-        return finish('max-time', WORKER_EXIT.ok)
+      if (timeLeft() === 0) return finish('max-time', WORKER_EXIT.ok)
       // Busy queues are never empty: relay the outbox on a timer too, so its rows don't starve.
       if (this.#clock.now() - lastRelay >= relayEveryMs) {
         lastRelay = this.#clock.now()

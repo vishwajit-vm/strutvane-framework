@@ -347,6 +347,26 @@ describe.each(ENGINES)('the generated CRUD API over ORM models on $name', (engin
           )
         ).json as typeof page
         expect(inList.data).toHaveLength(4)
+        // A comma is part of the value, never a separator: "active,inactive" is one value, and
+        // not one of the enum's, so the request is refused rather than read as two statuses.
+        const commaList = await admin.getJson('/api/customers?filter[status][in]=active,inactive')
+        commaList.assertProblem(422, 'validation_failed')
+        expect(commaList.text).toContain('invalid_filter_value')
+        // The documented shorthand filter[field]=value means eq (acceptance F-16: it was 422
+        // unknown_parameter), with the same allow-lists as the operator form.
+        const shorthand = (await admin.getJson('/api/customers?filter[status]=active&sort=-name'))
+          .json as typeof page
+        expect(shorthand.data.map((row) => row.name)).toEqual(['Delta', 'Crane', 'Acme'])
+        for (const query of [
+          'filter[api_token]=x',
+          'filter[name.x]=y',
+          'filter[status]=active&filter[status]=inactive',
+          'filter[credit_limit]=abc',
+        ]) {
+          const refused = await admin.getJson(`/api/customers?${query}`)
+          refused.assertProblem(422, 'validation_failed')
+          assertNoSqlLeak(refused.text)
+        }
 
         // Names are checked before SQL: hidden, unknown, injected or too deep are all 422.
         for (const query of [

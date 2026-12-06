@@ -16,7 +16,7 @@
  *
  * @module
  */
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
@@ -138,8 +138,113 @@ export async function resolveProjectVite(root: string): Promise<ProjectVite> {
 }
 
 /**
+ * Vite's own `server.fs.deny` defaults (Vite 8). Setting `deny` replaces Vite's list instead of
+ * adding to it, so the list is repeated here; it is a superset of what older Vite versions deny.
+ */
+export const VITE_DEFAULT_FS_DENY: readonly string[] = Object.freeze([
+  '.env',
+  '.env.*',
+  '*.{crt,pem,key,p12,pfx,cer,der}',
+  '.npmrc',
+  '.yarnrc.yml',
+  '**/.git/**',
+])
+
+/**
+ * App folders the dev server never serves, relative to the project root: the database files,
+ * storage (uploads, logs, cache, sessions), configuration, and the setup logs. They are denied by
+ * absolute path, so a `database/` folder inside the UI's own sources is unaffected.
+ */
+export const DEV_UI_PRIVATE_DIRS: readonly string[] = Object.freeze([
+  'database',
+  'storage',
+  'config',
+  '.strutvane/local',
+])
+
+/** File names the dev server never serves, wherever they are (SQLite files and their journals). */
+export const DEV_UI_PRIVATE_FILES: readonly string[] = Object.freeze(['*.sqlite*'])
+
+/**
+ * The `server` options `node strut dev` gives Vite: middleware mode with HMR on the app's own
+ * server, and file serving limited to what the UI needs.
+ *
+ * **Why:** without `server.fs.allow`, Vite allows its "workspace root", which for a generated app
+ * is the project root, so any file in the project (the SQLite database, storage, config) could be
+ * fetched through `/@fs/…` from the dev server. Here:
+ *
+ * - `fs.strict: true` and `fs.allow`: the UI root and the `node_modules` folders Node would
+ *   resolve the UI's packages from (the project's and its parents', for workspaces). Vite adds its
+ *   own client folder by itself.
+ * - `fs.deny`: Vite's defaults, SQLite files anywhere, and {@link DEV_UI_PRIVATE_DIRS} by
+ *   absolute path (and by real path when the project is reached through a link), so they stay
+ *   private even when the UI root is the project root.
+ * - `cors: false`: the UI and the API share one origin, so the dev server needs no CORS at all
+ *   (Vite's default answers other `localhost` origins).
+ *
+ * A project's own `vite.config.*` can still add to `fs.allow` and `fs.deny` (Vite concatenates
+ * lists from the config file and these options), but not turn `strict` or CORS back on.
+ *
+ * @example
+ * devUiServerOptions('/srv/blog', '/srv/blog/resources/ui', httpServer)
+ * // { middlewareMode: true, hmr: { server }, cors: false, fs: { strict: true, allow: [...], deny: [...] } }
+ */
+export function devUiServerOptions(
+  root: string,
+  uiRoot: string,
+  server: Server,
+): Record<string, unknown> {
+  const roots = new Set([resolve(root)])
+  try {
+    roots.add(realpathSync.native(root))
+  } catch {
+    // A root that can't be resolved has no second spelling to deny.
+  }
+  const privateDirs = [...roots].flatMap((base) =>
+    DEV_UI_PRIVATE_DIRS.map((dir) => `${globEscape(toSlashes(base))}/${dir}/**`),
+  )
+  return {
+    middlewareMode: true,
+    hmr: { server },
+    cors: false,
+    fs: {
+      strict: true,
+      allow: [uiRoot, ...nodeModulesDirs(root)],
+      deny: [...VITE_DEFAULT_FS_DENY, ...DEV_UI_PRIVATE_FILES, ...privateDirs],
+    },
+  }
+}
+
+/** Every existing `node_modules` folder from `root` up to the filesystem root (Node's lookup). */
+function nodeModulesDirs(root: string): string[] {
+  const found: string[] = []
+  let dir = resolve(root)
+  for (;;) {
+    const candidate = join(dir, 'node_modules')
+    if (existsSync(candidate)) found.push(candidate)
+    const parent = dirname(dir)
+    if (parent === dir) return found
+    dir = parent
+  }
+}
+
+const toSlashes = (path: string): string => path.replace(/\\/g, '/')
+
+/**
+ * Escape glob characters in a literal path, so a folder named `app (1)` or `[old]` matches
+ * itself and nothing else in Vite's deny patterns.
+ *
+ * @example
+ * globEscape('C:/Users/me/app (1)') // 'C:/Users/me/app \\(1\\)'
+ */
+export function globEscape(path: string): string {
+  return path.replace(/[*?[\]{}()!+@|^$]/g, '\\$&')
+}
+
+/**
  * Start Vite in middleware mode on `server`: HMR over the same port (`hmr.server`), the SPA
- * HTML fallback (`appType: 'spa'`), and the project's config file.
+ * HTML fallback (`appType: 'spa'`), the project's config file, and the file-serving limits of
+ * {@link devUiServerOptions}.
  *
  * Vite resolves a relative `root` (`root: 'web'` in the generated config) against the working
  * directory; it is resolved against the project root here instead, so the result does not depend
@@ -161,7 +266,7 @@ export async function startDevUi(options: {
     mode: 'development',
     appType: 'spa',
     clearScreen: false,
-    server: { middlewareMode: true, hmr: { server: options.server } },
+    server: devUiServerOptions(options.root, uiRoot, options.server),
   })
   if (typeof dev?.middlewares !== 'function' || typeof dev.close !== 'function')
     throw new Error('vite.createServer() returned no middlewares: unsupported Vite version')

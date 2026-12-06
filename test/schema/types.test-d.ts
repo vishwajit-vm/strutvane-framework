@@ -12,6 +12,7 @@ import type {
   ColumnBuilder,
   ForeignIdColumnBuilder,
   SlugColumnBuilder,
+  StringColumnBuilder,
 } from '../../src/schema/blueprint.ts'
 import type {
   NewPost,
@@ -35,7 +36,7 @@ describe('migration builder types', () => {
       author: t.foreignId('author_id'),
     })
     type Shapes = ReturnType<typeof shapes>
-    expectTypeOf<Shapes['title']>().toEqualTypeOf<ColumnBuilder<string>>()
+    expectTypeOf<Shapes['title']>().toEqualTypeOf<StringColumnBuilder>()
     expectTypeOf<Shapes['status']>().toEqualTypeOf<ColumnBuilder<'draft' | 'published'>>()
     expectTypeOf<Shapes['price']>().toEqualTypeOf<ColumnBuilder<number | string>>()
     expectTypeOf<Shapes['featured']>().toEqualTypeOf<ColumnBuilder<boolean>>()
@@ -53,6 +54,8 @@ describe('migration builder types', () => {
       t.string('subtitle').nullable().default(null)
       t.json('meta').nullable().default(null)
       t.uuid('id').primary()
+      // A key the app sets itself: cache keys, queued job ids (acceptance G-06).
+      t.string('key', 255).primary()
       t.tenant()
       t.tenant('team_id')
       t.foreignUuid('project_id').constrained('projects').cascadeOnDelete()
@@ -80,8 +83,10 @@ describe('migration builder types', () => {
       t.json('meta').default({})
       // @ts-expect-error cascadeOnDelete is a foreign key modifier
       t.string('name').cascadeOnDelete()
-      // @ts-expect-error only UUID columns can be a UUID primary key
-      t.string('code').primary()
+      // @ts-expect-error only UUID and string columns can be a primary key (t.id() is the integer one)
+      t.integer('code').primary()
+      // @ts-expect-error a text column can't be a primary key
+      t.text('code').primary()
       // @ts-expect-error a plain UUID is not a foreign key; use foreignUuid
       t.uuid('project_id').constrained('projects')
       // @ts-expect-error a UUID foreign key holds text, not a number

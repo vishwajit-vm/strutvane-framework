@@ -3,10 +3,11 @@
  *
  * - `log` (Laravel's `log` mailer, the default in a new app): one `info` record per mail through
  *   the app's logger. A summary (message id, sizes, recipient count, attachment types) is always
- *   there; **the subject, addresses, attachment names and bodies only when `bodies` is on**, which
- *   defaults to the development environments (`local`, `testing`). A developer then sees the
- *   password-reset link in the log,
- *   while production logs never hold personal data or secret links by default. The logger's own
+ *   there; **the subject, addresses, attachment names and bodies only when `bodies` is on**. The
+ *   mail config decides it: `MAIL_LOG_BODIES` (or the mailer's `bodies`) when set, else on in the
+ *   development environments (`local`, `development`, `testing`, `test`) and off in every other
+ *   one. A developer then sees the password-reset link in the log, while production logs hold no
+ *   personal data or secret links unless the app sets `MAIL_LOG_BODIES=true`. The logger's own
  *   redaction applies on top.
  * - `array`: keeps sent mails in memory (bounded; the oldest is dropped), for tests and
  *   `Mail.fake()`.
@@ -23,7 +24,7 @@ import type { MailTransport, OutgoingMail, TransportResult } from './contract.ts
  * new LogTransport(logger, { bodies: true })
  */
 export interface LogTransportOptions {
-  /** Include recipients, text and HTML in the record. */
+  /** Also write the subject, from/to/cc/bcc, attachment file names, text and HTML. */
   readonly bodies: boolean
 }
 

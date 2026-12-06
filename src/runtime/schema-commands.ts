@@ -20,6 +20,14 @@
  * extra connection declared in `config/database.ts` (its `DB_<NAME>_*` keys; CONSISTENCY #132),
  * which keeps its own `migrations` table. Without it, the default `DB_*` connection.
  *
+ * Under `APP_ENV=testing` (the CLI's resolved value: the process environment first, then `.env`)
+ * every command works on the connection's test database, through the same switch as the app
+ * (`foundation/test-database.ts`). Without a separate one, the destructive commands
+ * (`migrate:rollback`, `migrate:reset`, `migrate:refresh`, `migrate:fresh`) refuse with
+ * `test_database_required` and change nothing; so does every command when a test database is set
+ * but not reached (a `DB_URL`/`DB_MIGRATION_URL` wins, or it is the same database). With none set
+ * at all, `migrate`, `migrate:status` and `db:seed` warn and use the database the app uses.
+ *
  * The v1 (`defineModel`) commands still run for v1 projects: {@link isMigrationFirst} decides.
  *
  * @module
@@ -49,11 +57,22 @@ import { ensureSeederLedger, recordSeeders, seedersThatRan } from '../database/s
 import { runSeeders, seederNameForFile, seedPending } from '../database/seeding/run.ts'
 import type { SeederLike } from '../database/seeding/seeder.ts'
 import { assertTenantId } from '../database/types.ts'
+import { isBootError } from '../foundation/boot-error.ts'
 import {
+  connectionEnvPrefix,
   declaredConnections,
   namedConnectionSettings,
   readConnectionsFromConfig,
+  readDatabaseConfig,
 } from '../foundation/database-connections.ts'
+import { readConfiguredFrameworkTables } from '../foundation/framework-tables.ts'
+import {
+  assertSeparateTestDatabase,
+  TESTING_APP_ENV,
+  testDatabaseOf,
+  testDatabaseProblem,
+  withTestDatabase,
+} from '../foundation/test-database.ts'
 import { introspect, schemaDrift } from '../migrations/introspect.ts'
 import {
   fresh,
@@ -65,13 +84,15 @@ import {
   rollback,
 } from '../migrations/runner.ts'
 import { replayInSandbox } from '../migrations/sandbox.ts'
-import { EMPTY_SCHEMA } from '../schema/columns.ts'
+import { EMPTY_SCHEMA, type SchemaState } from '../schema/columns.ts'
 import { buildArtifacts, writeArtifacts } from '../schema/generate/artifacts.ts'
 import { readAppModels } from '../schema/generate/model-options.ts'
+import { withInternalTables } from '../schema/internal-tables.ts'
 import type { Replay } from '../schema/replay.ts'
 import { schemaSnapshot } from '../schema/snapshot.ts'
 import { realRoot } from '../support/real-path.ts'
 import { firstAppEnv } from './app-env.ts'
+import { fillNewFactories } from './factory-generation.ts'
 import { migrationLockTimeoutMs, migrationReplayTimeoutMs } from './migrations.ts'
 import { fillNewModels } from './model-generation.ts'
 import { importDefault, loadDotEnv } from './project.ts'
@@ -187,6 +208,18 @@ export async function replayProject(root: string, timeoutMs?: number): Promise<R
   return replayInSandbox(dir, timeoutMs === undefined ? {} : { timeoutMs })
 }
 
+/**
+ * {@link replayProject} for the commands that regenerate from the replay (`migrate`, `migrate:*`,
+ * `sync`): the table names the app configured for the framework's modules (`config/queue.ts`,
+ * `config/cache.ts`, `config/notifications.ts`) are flagged internal, so a migration generated
+ * before the `{ internal: true }` flag existed still yields no resource, model or factory.
+ */
+async function replayForGeneration(ctx: CommandContextLike, root: string): Promise<Replay> {
+  const replay = await replayProject(root, replayTimeout(ctx))
+  const configured = await readConfiguredFrameworkTables(root, commandEnv(ctx))
+  return { ...replay, state: withInternalTables(replay.state, configured) }
+}
+
 /** The replay timeout a command runs with: `--replay-timeout`, `DB_MIGRATION_REPLAY_TIMEOUT` or 10 s. */
 function replayTimeout(ctx: CommandContextLike): number {
   return migrationReplayTimeoutMs(commandEnv(ctx), ctx.flags['replay-timeout'])
@@ -219,10 +252,11 @@ async function prepareOrm(root: string, replay: Replay): Promise<void> {
 async function withMigrationConnection<T>(
   root: string,
   ctx: CommandContextLike,
+  command: string,
   work: (connection: Connection) => Promise<T>,
 ): Promise<T> {
   const env = commandEnv(ctx)
-  const { name, settings } = await commandDatabase(ctx, root)
+  const { name, settings } = await commandDatabase(ctx, root, command)
   ctx.out.info(`Database: ${describeDatabase(settings)}${name === undefined ? '' : ` (${name})`}`)
   const connection = await openDatabase(settings, {
     forMigrations: { lockTimeoutMs: migrationLockTimeoutMs(env) },
@@ -246,21 +280,80 @@ async function withMigrationConnection<T>(
 async function commandDatabase(
   ctx: CommandContextLike,
   root: string,
+  command: string,
 ): Promise<{ readonly name?: string; readonly settings: DatabaseSettings }> {
   const found = await runtimeDatabase(ctx, root)
-  return { ...found, settings: migrationSettings(found.settings) }
+  // APP_ENV=testing without a test database of its own. A destructive command changes nothing.
+  // A test database that is set but not reached (the same one, or a URL that wins) refuses every
+  // command: the developer asked for that database. Only when none is set at all do migrate,
+  // migrate:status and db:seed go on with the database the app itself uses (a CI job may have only
+  // DB_DATABASE), and say so: never silently.
+  if (found.testing !== undefined) {
+    const check = { command, used: found.settings, ...found.testing }
+    if (DESTRUCTIVE.has(command) || check.testDatabase !== undefined)
+      assertSeparateTestDatabase(check)
+    else {
+      const problem = testDatabaseProblem(check)
+      if (problem !== undefined) ctx.out.warn(problem.describe())
+    }
+  }
+  return {
+    ...(found.name === undefined ? {} : { name: found.name }),
+    settings: migrationSettings(found.settings),
+  }
 }
 
-/** The runtime settings of the connection `--database` names (the default one without it). */
+/** The commands that refuse to run under `APP_ENV=testing` without a separate test database. */
+const DESTRUCTIVE: ReadonlySet<string> = new Set([
+  'migrate:rollback',
+  'migrate:reset',
+  'migrate:refresh',
+  'migrate:fresh',
+])
+
+/** What the test-database check needs about a connection (see `test-database.ts`). */
+interface TestingTarget {
+  readonly prefix: string
+  readonly testDatabase: string | undefined
+  readonly development: DatabaseSettings
+}
+
+/**
+ * The runtime settings of the connection `--database` names (the default one without it), read
+ * as the app reads them: under `APP_ENV=testing` with its test database (`test_database` in
+ * `config/database.ts`, else `DB_TEST_DATABASE` / `DB_<NAME>_TEST_DATABASE`), and then with
+ * `testing` set, so the caller can check that it really is another database.
+ */
 async function runtimeDatabase(
   ctx: CommandContextLike,
   root: string,
-): Promise<{ readonly name?: string; readonly settings: DatabaseSettings }> {
+): Promise<{
+  readonly name?: string
+  readonly settings: DatabaseSettings
+  readonly testing?: TestingTarget
+}> {
   const env = commandEnv(ctx)
   const environment = firstAppEnv(ctx.appEnv, env['APP_ENV']) ?? 'production'
+  const testing = environment === TESTING_APP_ENV
   const name = str(ctx.flags['database'])
-  if (name === undefined || name === DEFAULT_CONNECTION)
-    return { settings: databaseSettings(env, root, { environment }) }
+  if (name === undefined || name === DEFAULT_CONNECTION) {
+    const development = databaseSettings(env, root, { environment })
+    if (!testing) return { settings: development }
+    // config/database.ts is read only here, under testing: its `test_database` wins, as in the app.
+    const config = await readDatabaseConfig(root, env)
+    const configured = config?.['test_database']
+    const testDatabase = testDatabaseOf(
+      env,
+      'DB_',
+      typeof configured === 'string' ? configured : undefined,
+    )
+    return {
+      settings: databaseSettings(withTestDatabase(env, environment, { testDatabase }), root, {
+        environment,
+      }),
+      testing: { prefix: 'DB_', testDatabase, development },
+    }
+  }
   if (!isConnectionName(name))
     throw new ValidationError([
       {
@@ -283,7 +376,28 @@ async function runtimeDatabase(
             : `config/database.ts declares no connection called ${name}. Declared: ${[...declared.keys()].join(', ')}.`,
       },
     ])
-  return { name, settings: namedConnectionSettings(name, declaration, env, root, environment) }
+  const settings = namedConnectionSettings(name, declaration, env, root, environment)
+  if (!testing) return { name, settings }
+  const prefix = connectionEnvPrefix(name)
+  const { test_database: declaredTest, ...withoutTest } = declaration
+  const testDatabase = testDatabaseOf(env, prefix, declaredTest)
+  // The same connection without any test database: what it would reach in development. A
+  // connection configured only for tests (no DB_<NAME>_DATABASE) has no development database to
+  // reach, so there is nothing to protect: only then may this fail.
+  let development: DatabaseSettings
+  try {
+    development = namedConnectionSettings(
+      name,
+      withoutTest,
+      { ...env, [`${prefix}TEST_DATABASE`]: undefined },
+      root,
+      environment,
+    )
+  } catch (error) {
+    if (isBootError(error) && error.code === 'database_not_configured') return { name, settings }
+    throw error
+  }
+  return { name, settings, testing: { prefix, testDatabase, development } }
 }
 
 function reporter(ctx: CommandContextLike): (event: MigrationEvent) => void {
@@ -319,6 +433,9 @@ function reporter(ctx: CommandContextLike): (event: MigrationEvent) => void {
 function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void {
   for (const file of fillNewModels(root, replay.state, readAppModels(root)))
     ctx.out.info(`Filled ${file} from its migration (fillable and belongsTo relations)`)
+  // After the models, so a seeder that runs in this migrate finds a factory with values.
+  for (const file of fillNewFactories(root, replay.state))
+    ctx.out.info(`Filled ${file} from its migration (fake values for each column a row needs)`)
 }
 
 /** After a schema change: regenerate `.strutvane/` and compare the database with the replay. */
@@ -332,8 +449,33 @@ async function afterChange(
   for (const file of syncArtifacts(root, replay, (message) => ctx.out.warn(message)))
     ctx.out.info(`Updated ${file}`)
   await announceResources(ctx, root, replay)
-  const drift = schemaDrift(replay.state, await introspect(connection), connection.grammar.dialect)
+  const applied = appliedState(
+    replay,
+    new Set((await migrationStatus(connection, replay)).ran.map((row) => row.migration)),
+  )
+  const drift = schemaDrift(applied, await introspect(connection), connection.grammar.dialect)
   for (const line of drift) ctx.out.warn(`Schema drift: ${line}`)
+}
+
+/**
+ * The schema the database should have now: what the migrations that ran build, not every file's.
+ * Comparing with the full replay after `migrate:rollback` reported the rolled-back columns as
+ * drift ("in the migrations but not in the database", acceptance F-13), though the database was
+ * exactly right. When a pending migration sits between ran ones (`migrate:status` shows it), it
+ * falls back to the full replay, as before.
+ *
+ * @example
+ * appliedState(replay, new Set(['2026_01_01_000000_create_posts_table'])).tables.length // 1
+ */
+export function appliedState(replay: Replay, ran: ReadonlySet<string>): SchemaState {
+  let last = -1
+  replay.migrations.forEach((step, index) => {
+    if (ran.has(step.name)) last = index
+  })
+  if (last === -1) return EMPTY_SCHEMA
+  for (let index = 0; index < last; index++)
+    if (!ran.has(replay.migrations[index]?.name ?? '')) return replay.state
+  return replay.migrations[last]?.after ?? replay.state
 }
 
 /**
@@ -397,12 +539,18 @@ async function seedWith(
     connection,
     env: options.appEnv,
     names,
+    onSkip: (name, reason) => ctx.out.info(skippedLine(name, reason)),
     ...(options.tenantId !== undefined
       ? { tenantId: options.tenantId }
       : { record: (done: readonly string[]) => recordSeeders(connection, done, new Date()) }),
   })
   for (const name of ran) ctx.out.success(`Seeded ${name}`)
   return ran
+}
+
+/** `Skipped PostSeeder (posts already has rows)`: a seeder that called `skip()`. */
+function skippedLine(name: string, reason: string | undefined): string {
+  return `Skipped ${name}${reason === undefined || reason === '' ? '' : ` (${reason})`}`
 }
 
 /** Every `database/seeders/*.seeder.ts`, by name and by identity (anonymous ones named by file). */
@@ -458,6 +606,8 @@ async function seedNewInDevelopment(
     (done) => recordSeeders(connection, done, new Date()),
   )
   for (const name of result.ran) ctx.out.success(`Seeded ${name} (new; it won't run again)`)
+  for (const { name, reason } of result.skipped)
+    ctx.out.info(`${skippedLine(name, reason)}; migrate offers it again next time`)
   for (const { name, error } of result.failed)
     ctx.out.warn(
       `${name} failed and was rolled back: ${error instanceof Error ? error.message : String(error)} Fix it (often its factory), then run node strut migrate again or node strut db:seed --class ${name}.`,
@@ -472,8 +622,8 @@ export async function migrateV2(
   const { root, appEnv } = project(ctx)
   const pretend = ctx.flags['pretend'] === true
   if (!pretend) requireForce(ctx, appEnv, 'migrate')
-  const replay = await replayProject(root, replayTimeout(ctx))
-  return withMigrationConnection(root, ctx, async (connection) => {
+  const replay = await replayForGeneration(ctx, root)
+  return withMigrationConnection(root, ctx, 'migrate', async (connection) => {
     const result = await migrate(connection, replay, {
       ...(ctx.flags['step'] === true ? { step: true } : {}),
       ...(pretend ? { pretend: true } : {}),
@@ -507,7 +657,7 @@ export async function statusV2(
 ): Promise<{ readonly exitCode?: number; readonly data?: unknown }> {
   const { root } = project(ctx)
   const replay = await replayProject(root, replayTimeout(ctx))
-  return withMigrationConnection(root, ctx, async (connection) => {
+  return withMigrationConnection(root, ctx, 'migrate:status', async (connection) => {
     const status = await migrationStatus(connection, replay)
     ctx.out.table(
       ['Migration', 'Status'],
@@ -531,8 +681,8 @@ async function maintenance(
   if (!pretend) requireForce(ctx, appEnv, command)
   const step = countFlag('step', ctx.flags['step'])
   const batch = countFlag('batch', ctx.flags['batch'])
-  const replay = await replayProject(root, replayTimeout(ctx))
-  return withMigrationConnection(root, ctx, async (connection) => {
+  const replay = await replayForGeneration(ctx, root)
+  return withMigrationConnection(root, ctx, command, async (connection) => {
     const common = {
       onEvent: reporter(ctx),
       ...(ctx.flags['isolated'] === true ? { isolated: true } : {}),
@@ -584,7 +734,7 @@ export async function seedV2(
   requireForce(ctx, appEnv, 'db:seed')
   const className = str(ctx.flags['class'])
   const replay = await replayProject(root, replayTimeout(ctx))
-  const { name, settings } = await commandDatabase(ctx, root)
+  const { name, settings } = await commandDatabase(ctx, root, 'db:seed')
   const connection = await openDatabase(settings)
   // A seeded model that declares this connection (`connection: 'reports'`) finds it by name too.
   if (name !== undefined) useConnection(connection, name)
@@ -701,7 +851,7 @@ export const schemaCommands: readonly ContributedCommand[] = Object.freeze([
     flags: { 'replay-timeout': replayTimeoutFlag },
     async run(ctx) {
       const { root } = project(ctx)
-      const replay = await replayProject(root, replayTimeout(ctx))
+      const replay = await replayForGeneration(ctx, root)
       fillModels(ctx, root, replay)
       const written = syncArtifacts(root, replay, (message) => ctx.out.warn(message))
       if (written.length === 0) ctx.out.success('.strutvane/ is up to date.')

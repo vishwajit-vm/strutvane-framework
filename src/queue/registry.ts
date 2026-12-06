@@ -9,6 +9,15 @@ import { QueueError } from './errors.ts'
 import { isJob, type RegisteredJob } from './job.ts'
 
 /**
+ * How a job gets registered, for the `queue_job_unknown` hint: the two ways that exist. Workers
+ * (`queue:work`, `queue:retry`) import every file under `app/jobs/` (`discoverJobs`); a package or
+ * a job kept elsewhere is registered on the queue manager in a provider's `boot()`, because the
+ * manager is bound after every provider's `register()` has run.
+ */
+const REGISTER_HINT =
+  "Export the job (defineJob) from a file under app/jobs/, or register it in a provider's boot(): app.make(QueueManagerToken).jobs.register(Job), with QueueManagerToken from @strutvane/framework/queue."
+
+/**
  * Jobs by name.
  *
  * @example
@@ -71,9 +80,7 @@ export class JobRegistry {
     throw new QueueError(
       'queue_job_unknown',
       `No job called "${name}" is registered in this process.`,
-      guess === undefined
-        ? 'Put the job in app/jobs (exported), or register it in a provider with app.jobs.register(Job).'
-        : `Did you mean "${guess}"? Otherwise put the job in app/jobs or register it in a provider.`,
+      guess === undefined ? REGISTER_HINT : `Did you mean "${guess}"? If not: ${REGISTER_HINT}`,
     )
   }
 

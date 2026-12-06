@@ -42,6 +42,15 @@ export interface SeedContext {
   readonly faker: Faker
   /** Run other seeders, in order; each runs once per `db:seed` however often it is called. */
   call(seeders: SeederLike | readonly SeederLike[]): Promise<void>
+  /**
+   * Say that this seeder did nothing on purpose (for example: its table already has rows), then
+   * `return`. A skipped seeder is reported as skipped, not "Seeded", and is not remembered in the
+   * `seeders` table, so `node strut migrate` offers it again next time (acceptance G-11).
+   *
+   * @example
+   * if (await Post.query().exists()) return skip('posts already has rows')
+   */
+  skip(reason?: string): void
 }
 
 /** A seeder as the runner sees it (both v1 and migration-first seeders have this shape). */

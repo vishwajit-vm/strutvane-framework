@@ -14,8 +14,8 @@
  * **Where the settings come from.** `config/database.ts` (`default`, `host`, `port`, `database`,
  * `username`, `socket`, `sslmode`, `ssl_ca`) wins over `.env`, like every other config value; the
  * password and `DB_URL` are read from the environment when the connection opens, so they never sit
- * in the config tree (or a config cache). With `APP_ENV=testing` and `database.test_database` set,
- * that database is used, so `npm test` never touches local data.
+ * in the config tree (or a config cache). With `APP_ENV=testing` and `database.test_database` (or
+ * `DB_TEST_DATABASE`) set, that database is used, so `npm test` never touches local data.
  *
  * **Extra connections** (`database.connections`, CONSISTENCY #132) are bound the same way, through
  * the `DatabaseManager` (`database-connections.ts`): each is checked and opened on its first use,
@@ -30,6 +30,7 @@ import { type Container, type Token, token } from '../core/container.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { configureOrm, ormConfig } from '../database/orm/config.ts'
 import { registerSchema } from '../database/schema/registry.ts'
+import { snapshotWithInternalTables } from '../schema/internal-tables.ts'
 import { parseSchemaSnapshot } from '../schema/snapshot.ts'
 import { BootError } from './boot-error.ts'
 import type { ConfigRepository } from './config.ts'
@@ -40,6 +41,7 @@ import {
 } from './database-connections.ts'
 import { defaultDatabaseSettings, openAppConnection } from './database-safety.ts'
 import type { EnvSource } from './env.ts'
+import { withTestDatabase } from './test-database.ts'
 
 /**
  * The application's default ORM connection (models, `transaction()`). Bound when the app boots,
@@ -68,7 +70,7 @@ const CONFIG_KEYS: readonly (readonly [string, string])[] = [
 
 /**
  * The `DB_*` values the app connects with: `.env` first, then `config/database.ts` over it, then
- * the test database when `APP_ENV=testing`.
+ * the test database when `APP_ENV=testing` (`database.test_database`, else `DB_TEST_DATABASE`).
  *
  * @example
  * databaseEnv(config, { DB_CONNECTION: 'sqlite' }, 'local')['DB_CONNECTION'] // 'sqlite'
@@ -83,9 +85,11 @@ export function databaseEnv(
     const value = configValue(config, `database.${key}`)
     if (value !== undefined) merged[name] = value
   }
-  const testDatabase = configValue(config, 'database.test_database')
-  if (environment === 'testing' && testDatabase !== undefined) merged['DB_DATABASE'] = testDatabase
-  return merged
+  // config/database.ts `test_database` first, then DB_TEST_DATABASE: the same switch the
+  // database commands use (test-database.ts), so the app and `node strut migrate` agree.
+  return withTestDatabase(merged, environment, {
+    testDatabase: configValue(config, 'database.test_database'),
+  })
 }
 
 /** A config value as text (numbers too: a port), or undefined when unset or empty. */
@@ -163,16 +167,24 @@ export function bindDatabaseManager(
  * Hand the ORM the app's schema snapshot (`.strutvane/schema.json`), when the app has one. A
  * malformed file stops the boot with the fix, instead of failing on the first query.
  *
+ * `internalTables` (the table names the app configured for the framework's modules, see
+ * `configuredFrameworkTables`) are flagged internal in the registered schema, so a snapshot
+ * written from a migration without the `{ internal: true }` flag still never yields an auto
+ * resource for them.
+ *
  * @example
  * loadSchemaSnapshot('/srv/blog') // true when .strutvane/schema.json exists
  */
-export function loadSchemaSnapshot(basePath: string): boolean {
+export function loadSchemaSnapshot(
+  basePath: string,
+  internalTables: ReadonlySet<string> = new Set(),
+): boolean {
   const file = join(basePath, '.strutvane', 'schema.json')
   if (!existsSync(file)) return false
   let parsed: unknown
   try {
     parsed = JSON.parse(readFileSync(file, 'utf8'))
-    registerSchema(parseSchemaSnapshot(parsed))
+    registerSchema(snapshotWithInternalTables(parseSchemaSnapshot(parsed), internalTables))
   } catch (error) {
     throw new BootError(
       'invalid_schema_snapshot',

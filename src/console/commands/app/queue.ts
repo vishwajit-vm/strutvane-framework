@@ -22,7 +22,7 @@ import { CacheManagerToken } from '../../../cache/contract.ts'
 import type { Application } from '../../../foundation/application.ts'
 import { QueueManagerToken } from '../../../queue/config.ts'
 import { discoverJobs } from '../../../queue/discover.ts'
-import { isQueueError } from '../../../queue/errors.ts'
+import { isMissingTableError, isQueueError, missingQueueTables } from '../../../queue/errors.ts'
 import type { QueueManager } from '../../../queue/manager.ts'
 import { queueTablesMigration } from '../../../queue/tables.ts'
 import { WORKER_EXIT, Worker, type WorkerOptions } from '../../../queue/worker.ts'
@@ -105,13 +105,21 @@ function wholeNumber(value: string | undefined, flag: string): number | undefine
   return Number(value)
 }
 
-/** Turn a queue error into a CLI failure with its code and hint. */
+/**
+ * Turn a queue error into a CLI failure with its code and hint. A database without the queue
+ * tables (a fresh app before `queue:table`) is one too: it names the two commands that fix it,
+ * instead of the CLI's "unexpected error, report the bug" (acceptance G-03).
+ */
 async function friendly<TResult>(work: () => Promise<TResult>): Promise<TResult> {
   try {
     return await work()
   } catch (error) {
-    if (isQueueError(error))
-      throw commandError(error.code, error.message, error.hint, EXIT.VALIDATION)
+    const queueError =
+      isMissingTableError(error) && !isQueueError(error)
+        ? missingQueueTables(undefined, error)
+        : error
+    if (isQueueError(queueError))
+      throw commandError(queueError.code, queueError.message, queueError.hint, EXIT.VALIDATION)
     throw error
   }
 }
@@ -133,6 +141,11 @@ const WORK_FLAGS = {
   'max-time': { type: 'string', valueName: '<s>', description: 'Stop after s seconds' },
   rest: { type: 'string', valueName: '<s>', description: 'Seconds to rest between jobs' },
   'stop-when-empty': { type: 'boolean', description: 'Stop once every queue is empty' },
+  once: {
+    type: 'boolean',
+    description:
+      'Process the next job, if there is one, then stop (--max-jobs=1 --stop-when-empty)',
+  },
 } as const
 
 /**
@@ -182,12 +195,22 @@ export function queueCommands(deps: QueueCommandDeps): readonly AnyCommand[] {
       examples: [
         'node strut queue:work',
         'node strut queue:work database --queue=high,default --max-time=3600',
+        'node strut queue:work --once',
       ],
       async run(ctx) {
         return withBootedApp(ctx, deps, (app) =>
           friendly(async () => {
             const manager = managerOf(app)
             const files = await discoverJobs(app.basePath, manager.jobs)
+            // Laravel's --once: one job if one is waiting, then exit (never waits for one).
+            const once = ctx.flags.once === true
+            if (once && ctx.flags['max-jobs'] !== undefined)
+              throw commandError(
+                'invalid_flag',
+                '--once already means --max-jobs=1; pass one of them.',
+                'Use --once for a single job, or --max-jobs=<n> --stop-when-empty for n jobs.',
+                EXIT.USAGE,
+              )
             const options: WorkerOptions = {
               ...(ctx.args.connection === undefined ? {} : { connection: ctx.args.connection }),
               ...(ctx.flags.queue === undefined
@@ -196,10 +219,10 @@ export function queueCommands(deps: QueueCommandDeps): readonly AnyCommand[] {
               ...numeric('sleep', wholeNumber(ctx.flags.sleep, 'sleep')),
               ...numeric('timeout', wholeNumber(ctx.flags.timeout, 'timeout')),
               ...numeric('memory', wholeNumber(ctx.flags.memory, 'memory')),
-              ...numeric('maxJobs', wholeNumber(ctx.flags['max-jobs'], 'max-jobs')),
+              ...numeric('maxJobs', once ? 1 : wholeNumber(ctx.flags['max-jobs'], 'max-jobs')),
               ...numeric('maxTime', wholeNumber(ctx.flags['max-time'], 'max-time')),
               ...numeric('rest', wholeNumber(ctx.flags.rest, 'rest')),
-              stopWhenEmpty: ctx.flags['stop-when-empty'] === true,
+              stopWhenEmpty: once || ctx.flags['stop-when-empty'] === true,
               restartSignal: async () => {
                 if (!app.container.has(CacheManagerToken)) return undefined
                 const at = await app.make(CacheManagerToken).store().get(QUEUE_RESTART_KEY)
@@ -268,7 +291,9 @@ export function queueCommands(deps: QueueCommandDeps): readonly AnyCommand[] {
       requiresProject: false,
       flags: { ...BOOT_FLAGS },
       async run(ctx) {
-        const records = await withBootedApp(ctx, deps, (app) => managerOf(app).failed.all())
+        const records = await withBootedApp(ctx, deps, (app) =>
+          friendly(() => managerOf(app).failed.all()),
+        )
         if (records.length === 0) ctx.out.line('  No failed jobs.')
         else
           ctx.out.table(
@@ -346,7 +371,7 @@ export function queueCommands(deps: QueueCommandDeps): readonly AnyCommand[] {
       flags: { ...BOOT_FLAGS },
       async run(ctx) {
         const removed = await withBootedApp(ctx, deps, (app) =>
-          managerOf(app).failed.forget(ctx.args.id),
+          friendly(() => managerOf(app).failed.forget(ctx.args.id)),
         )
         if (removed) ctx.out.success(`Deleted failed job ${ctx.args.id}.`)
         else ctx.out.warn(`No failed job ${ctx.args.id}.`)
@@ -370,8 +395,10 @@ export function queueCommands(deps: QueueCommandDeps): readonly AnyCommand[] {
         ctx.guardDestructive()
         const hours = wholeNumber(ctx.flags.hours, 'hours')
         const count = await withBootedApp(ctx, deps, (app) =>
-          managerOf(app).failed.flush(
-            hours === undefined ? undefined : Date.now() - hours * 3_600_000,
+          friendly(() =>
+            managerOf(app).failed.flush(
+              hours === undefined ? undefined : Date.now() - hours * 3_600_000,
+            ),
           ),
         )
         ctx.out.success(`Deleted ${count} failed job(s).`)

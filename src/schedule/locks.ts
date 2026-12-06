@@ -260,7 +260,10 @@ export async function createScheduleLocksTable(
 }
 
 /**
- * The migration `schedule:table` writes: the same table through the schema builder.
+ * The migration `schedule:table` writes: the same table through the schema builder, created
+ * `{ internal: true, global: true }` like the cache tables. Internal, so it never gets a generated
+ * resource or screen; global, because one lock table serves the whole app (task keys are not
+ * tenant data), so a multi-tenant app's ORM guard doesn't refuse the scheduler's SQL.
  *
  * @example
  * writeFileSync(path, scheduleLocksMigration())
@@ -270,7 +273,8 @@ export function scheduleLocksMigration(table: string = SCHEDULE_LOCKS_TABLE): st
 
 /**
  * The scheduler's locks (withoutOverlapping, onOneServer). Expiry times are epoch milliseconds,
- * so a crashed run never blocks a task forever.
+ * so a crashed run never blocks a task forever. Internal (no automatic API or screen) and global
+ * (one table for the whole app: schedules are not tenant data).
  */
 export default migration({
   up(schema) {
@@ -278,7 +282,7 @@ export default migration({
       t.string('key', ${MAX_LOCK_KEY}).primary()
       t.string('owner', 64)
       t.bigInteger('expires_at')
-    })
+    }, { internal: true, global: true })
   },
   down(schema) {
     schema.dropIfExists('${table}')

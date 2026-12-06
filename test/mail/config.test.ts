@@ -95,6 +95,24 @@ describe('mail config', () => {
     expect(forced.mailers.get('log')?.bodies).toBe(true)
   })
 
+  it('MAIL_LOG_BODIES: unset or empty follows the environment, true/false (or 1/0) always win', () => {
+    // What README and the TSDoc say: on by default in the development environments (local,
+    // development, testing, test), off in every other one; the key overrides that both ways.
+    const bodies = (env: Record<string, string>, environment: string): boolean | undefined =>
+      resolveMailConfig(mailConfigFromEnv(env), { ...context, environment }).mailers.get('log')
+        ?.bodies
+    for (const environment of ['local', 'development', 'testing', 'test'])
+      expect(bodies({}, environment), environment).toBe(true)
+    for (const environment of ['production', 'staging', 'preview'])
+      expect(bodies({}, environment), environment).toBe(false)
+    expect(bodies({ MAIL_LOG_BODIES: '' }, 'production')).toBe(false)
+    expect(bodies({ MAIL_LOG_BODIES: '' }, 'local')).toBe(true)
+    expect(bodies({ MAIL_LOG_BODIES: 'false' }, 'local')).toBe(false)
+    expect(bodies({ MAIL_LOG_BODIES: '0' }, 'local')).toBe(false)
+    expect(bodies({ MAIL_LOG_BODIES: '1' }, 'staging')).toBe(true)
+    expect(() => bodies({ MAIL_LOG_BODIES: 'yes' }, 'local')).toThrow(/must be true or false/)
+  })
+
   it('accepts a config file shape with limits, array max and no From', () => {
     const resolved = resolveMailConfig(
       { mailers: { tests: { transport: 'array', max: 5 } }, limits: { attachments: 3 } },

@@ -1,5 +1,57 @@
 # @strutvane/framework
 
+## 0.3.4
+
+### Patch Changes
+
+- 3f5843e: Follow-ups from the 0.3 acceptance run and docs review:
+  
+  - `node strut make:test <Name>` in an app writes a test like the skeleton's: `tests/feature/<name>.test.ts` boots the app in-process and sends requests to `app.handle()` (migrating the test database first when the app has `tests/support/test-database.ts`), and `--unit` writes `tests/unit/<name>.test.ts`, which boots nothing. It used to write the old `createTestApp({ resources: [] })` template. A trailing `Test` word is dropped from the name (`OrderTotalsTest`, `order-totals-test`; `Latest` stays `latest`), `--model=<Model>` imports the app's model, an existing file is kept unless `--force`, and `--e2e` is refused in an app (it has no Playwright set up). The generated files type-check under the app's strict tsconfig.
+  - The list-query docs now say what the parser does: a multi-value filter repeats the key (`filter[status][in]=draft&filter[status][in]=sent`); a comma is part of the value, never a separator.
+  - The `queue_job_unknown` hint names the two real ways to register a job: export it from a file under `app/jobs/`, or call `app.make(QueueManagerToken).jobs.register(Job)` in a provider's `boot()`. It used to name `app.jobs.register`, which doesn't exist.
+  - The `MAIL_LOG_BODIES` docs match the code: unset or empty, the `log` mailer writes the subject, addresses, attachment names and bodies in the development environments (`local`, `development`, `testing`, `test`) and not in any other; `true`/`1` or `false`/`0` win in any environment.
+  - Configured framework table names are treated as internal: the table names set in `config/queue.ts`, `config/cache.ts` (a `database` store) and `config/notifications.ts` get no generated resource, sidebar entry or route, also when their migration was generated before the `{ internal: true }` flag existed. `migrate`, `migrate:*` and `sync` now read (run) those three config files as the app does, so a config file that throws stops them with `config_file_unreadable` naming the file; the app applies the same names at boot.
+
+## 0.3.3
+
+### Patch Changes
+
+- 514d2a4: Fix: `APP_ENV=testing node strut migrate` (and `migrate:status`, `migrate:rollback`, `migrate:reset`, `migrate:refresh`, `migrate:fresh`, `db:seed`) now work on the test database. The commands built the default connection straight from `DB_*` and never applied `DB_TEST_DATABASE`, so they changed the development database even though `APP_ENV` was resolved correctly (process environment first, then `.env`).
+  
+  - One switch for the app and the commands (`foundation/test-database.ts`): under `APP_ENV=testing` the database is `test_database` from `config/database.ts`, else `DB_TEST_DATABASE` (`DB_<NAME>_TEST_DATABASE` for an extra connection). The app now also falls back to `DB_TEST_DATABASE` when `config/database.ts` sets no `test_database`.
+  - Fail closed, with `test_database_required` and the key to set:
+    - a test database that is set but not reached (the same database as `DB_DATABASE`, however the path or name is spelled, or a `DB_URL` / `DB_MIGRATION_URL` that names its own database and wins) refuses every database command;
+    - with no test database at all, `migrate:fresh`, `migrate:reset`, `migrate:refresh` and `migrate:rollback` refuse, while `migrate`, `migrate:status` and `db:seed` warn and use the database the app itself would use.
+- 32778f3: Framework bookkeeping tables are treated as internal: the migrations written by `queue:table`, `notifications:table` and `schedule:table` now create their tables with `{ internal: true }` (`schedule_locks` also `{ global: true }`, like the cache tables), and the default names `notifications`, `schedule_locks`, `queue_locks`, `queue_outbox`, `queue_completed` and `job_batch_jobs` join `INTERNAL_TABLES`. Like `jobs` and `cache`, they get no generated resource, sidebar entry or auto resource controller, also when renamed in config.
+- e02d138: A busy or briefly unreachable database now answers 503 `service_unavailable` with `Retry-After: 2` instead of a bare 500 `internal_error`. This covers an exhausted pool (node-postgres "timeout exceeded when trying to connect"), connect, statement, lock and query read timeouts, lost or refused connections, server shutdowns, too many connections, and deadlocks or serialization failures, on PostgreSQL, MySQL/MariaDB and SQLite (busy/locked). Before, a CRUD `DELETE` on a starved machine answered 500. That told clients the app was broken when retrying the same request would have worked. The driver's message still goes only to the server log. Bugs and configuration mistakes (syntax, permissions, an unknown host, a protocol violation) stay 500.
+
+## 0.3.2
+
+### Patch Changes
+
+- Fixes from the 0.3 acceptance run:
+  
+  - `queue:work`, `queue:failed`, `queue:forget` and `queue:flush` on an app without the queue tables stop with exit code 3 and `queue_tables_missing`, with the hint `node strut queue:table, then node strut migrate`, instead of an internal error.
+  - `queue:work --max-time` also stops a worker that is waiting for jobs, and `queue:work --once` processes the next job, if there is one, then stops.
+  - Generated files type-check under an app's strict tsconfig: `t.string('id', 64).primary()` (used by the `queue:table` migration) is typed, the factory stub has no unused parameters, and the `make:migration` alter and blank stubs have no unused ones either.
+  - New factories are filled from their migration while they are still the untouched stub (fake values for each column a row needs), so the seeders `make:migration --seeder` writes work on the first `migrate`.
+  - Seeders get `skip(reason)`: a skipped seeder is reported as `Skipped …`, never as seeded, and is not recorded, so `migrate` offers it again. The `--seeder` stub uses it.
+  - `models` and `permissions` say that a table without a policy serves admins only (the generated controller's fallback).
+  - `routes` in an app is the `route:list` listing, and `route:list` names the request hooks that answer paths before routing.
+  - No false schema drift warning after `migrate:rollback`.
+  - `filter[field]=value` in the generated CRUD API means `filter[field][eq]=value`, as documented.
+  - `make:resource` in an app points to `make:controller <Name>Controller --resource`.
+
+## 0.3.1
+
+### Patch Changes
+
+- fdbd18a: `node strut dev` passes explicit `server.fs` and `server.cors` options to Vite, limited to what the UI needs: `fs.strict`, `fs.allow` set to the UI root and the `node_modules` folders, `fs.deny` with Vite's own defaults plus the app's data folders (see the README), and no CORS, since the UI and the API share one origin. A project's `vite.config.*` can still add to `fs.allow` and `fs.deny`.
+- fdbd18a: An `https://` `APP_URL` now makes the `XSRF-TOKEN` cookie `Secure` and turns on HSTS (in production), like the session cookie, also when no proxy is trusted. Applications read `TRUST_PROXY` (`config/app.ts` `trustProxy`) as the number of proxies in front of the app when `bootstrap/app.ts` does not call `trustProxies()` itself, and `node strut doctor` warns (`proxy-https`) about an `https://` `APP_URL` with no trusted proxy.
+- fdbd18a: New `node strut make:controller <Name>Controller`: a plain controller in `app/http/controllers/`, or with `--resource` (or `--model=<Model>`) a CRUD controller extending `ResourceController`. Its `prepareForStore` sets `owner_id` from the signed-in user when the table has that column, and it keeps the admin-only fallback until the model has a policy. Named after the model, `node strut migrate` registers it in `routes/resources.gen.ts` in place of the generated controller; the command that file and the owner policy refer to now exists.
+- fdbd18a: Responses for one user get `Cache-Control: no-store` by default: when an actor was resolved, the request carried `Authorization`, or the response sets a cookie (the `XSRF-TOKEN` cookie included). A `Cache-Control` the handler set is never replaced; `securityHeaders({ cacheControl })` changes the value (one a shared cache may store, such as `public`, applies to anonymous responses only) and `cacheControl: false` adds none.
+- fdbd18a: The Node server has slow-client and connection limits: request headers within 15 s, the whole request within 130 s (the upload deadline plus margin), at most 100 headers parsed and at most 1024 open connections. Set them with `serve(handler, { limits })`, `config/app.ts` `server`, or `SERVER_HEADERS_TIMEOUT_MS`, `SERVER_REQUEST_TIMEOUT_MS`, `SERVER_MAX_HEADERS` and `SERVER_MAX_CONNECTIONS` in `.env`; `0` turns a limit off, and a value that is not a whole number stops the start with `invalid_server_limit`.
+
 ## 0.3.0
 
 ### Minor Changes
