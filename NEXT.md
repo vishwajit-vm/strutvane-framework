@@ -1,47 +1,38 @@
-# 0.3.2 patch: fixes from the 0.3 acceptance run (2026-12-05)
+# 0.3.4 patch: follow-ups from the 0.3 acceptance run and the 0.3.x docs review (2026-12-06)
 
-Worktree `C:\personal_projects\strutvane\packages\_work\fw-032`, branch `fix/0.3.2-acceptance`, on
-top of `origin/main` 0.3.1. Source: `packages/_work/_acceptance/ACCEPTANCE-2026-12-05-0.3.md` (hub
-workspace). Patch changeset only; `changeset version` run (0.3.2). G-01 left alone (PR #18).
+Worktree `C:\personal_projects\strutvane\packages\_work\fw-034`, branch `fix/0.3.4-followups`, on
+top of `origin/main` b8e781d (0.3.3 + the notification test fix). One patch changeset
+(`.changeset/followups-0-3-4.md`); `changeset version` NOT run. 0.3.3 is staged and waits for the
+lead, so this PR is not merged.
 
-## Done (each with a test that fails without its fix)
-- **G-03** `queue:work` / `queue:failed` (and `queue:forget`, `queue:flush`) on an app with no
-  queue tables: exit 3, `queue_tables_missing`, hint `node strut queue:table, then node strut
-  migrate` (`src/queue/errors.ts` `isMissingTableError`/`missingQueueTables`, `worker.ts`,
-  `console/commands/app/queue.ts`). Tests: `test/commands/queue.test.ts`, `test/queue/robustness.test.ts`.
-- **G-04** `--max-time` stops an idle worker too (the sleep and the error back-off are capped by
-  the time left). Tests: same files.
-- **G-05** `queue:work --once` (= `--max-jobs=1 --stop-when-empty`; with `--max-jobs` a usage error).
-- **G-06 / F-23** every generated file type-checks: `t.string(…).primary()` (`StringColumnBuilder`),
-  the factory stub has no unused parameters, the alter/blank migration stubs have no unused
-  `t`/`schema`. Test: `test/runtime/generated-files-typecheck.test.ts` (real `tsc`), `test/schema/types.test-d.ts`.
-- **G-08** `models` / `permissions` say a table without a policy serves admins only (the generated
-  controller's fallback), or the own controller's. Test: `test/commands/app-inspect.test.ts`.
-- **G-09** `routes` in an app is the `route:list` listing; `route:list` names the
-  `http.onRequest` hooks that answer paths before routing. Test: `test/commands/route-list-hooks.test.ts`.
-- **G-11** `skip(reason)` in `SeedContext`; a skipped seeder is reported `Skipped …`, never
-  recorded; the `--seeder` stub uses it. New factories are filled from the migration
-  (`src/runtime/factory-generation.ts`), so the first migrate seeds. Tests:
-  `test/runtime/dev-seeding.test.ts`, `test/runtime/factory-generation.test.ts`.
-- **F-13** no false drift after `migrate:rollback`: drift compares with the schema of the
-  migrations that ran (`appliedState`). Tests: `test/runtime/applied-state.test.ts`, `dev-seeding.test.ts`.
-- **F-16** `filter[field]=value` means `eq`. Test: `test/database/orm/resource-crud.test.ts`.
-- **F-24 (part)** `make:resource` in an app points to `make:controller X --resource`. Test:
-  `test/console/make-migration-first.test.ts`.
+## Done (each with a test that fails without its fix, or pins documented behaviour)
+- **F-24 `make:test` in an app**: skeleton-style `tests/feature/<name>.test.ts` (boots the app,
+  `app.handle()`, `migrateTestDatabase()` when `tests/support/test-database.ts` exists) or
+  `--unit` `tests/unit/<name>.test.ts`; `--model`, `--force`, `--e2e` refused in an app. v1
+  projects keep `templates.ts`. Code: `src/console/make/app-test-stubs.ts`,
+  `src/console/commands/make.ts` (`makeAppTest`). Test: `test/commands/make.test.ts` (real tsc).
+- **list-query comment**: `src/contracts/list-query.ts` shows the repeated-key form. Tests pin
+  both parsers (`test/http/wiring.test.ts`, `test/database/orm/resource-crud.test.ts`); they pass
+  before and after (doc fix).
+- **`queue_job_unknown` hint**: names `app/jobs/` and `app.make(QueueManagerToken).jobs.register(Job)`
+  in a provider's `boot()` (`src/queue/registry.ts`). Test: `test/commands/queue.test.ts`.
+- **`MAIL_LOG_BODIES` docs**: comments and README match `resolveMailConfig` (development
+  environments `local`/`development`/`testing`/`test` by default; the key wins both ways). No
+  behaviour change, the code does not write bodies by default outside development. Test:
+  `test/mail/config.test.ts`.
+- **Configured framework table names are internal**: `src/foundation/framework-tables.ts`
+  (`configuredFrameworkTables`, `readConfiguredFrameworkTables`), `src/foundation/config-file.ts`
+  (shared `config/<name>.ts` reader; `readDatabaseConfig` uses it), `withInternalTables` /
+  `snapshotWithInternalTables` in `src/schema/internal-tables.ts`; applied by `migrate`,
+  `migrate:*`, `sync` (`replayForGeneration` in `src/runtime/schema-commands.ts`) and at boot
+  (`loadSchemaSnapshot(basePath, names)` from `Application#bootKernel`). The scheduler lock table
+  has no setting, so there is nothing to read for it. Test: `test/schema/framework-tables.test.ts`
+  (end to end on SQLite with old-style migrations).
 
-## Deferred to 0.4
-- **G-09 rest:** listing `/api/auth/*` itself needs the hook to declare its paths (an RFC
-  amendment to the `http.onRequest` contract, then an auth change).
-- **F-24 rest:** `make:test` still writes the v1 template (`createTestApp({ resources: [] })`),
-  tied up with F-25 (`npm test` in a new app).
-- **Filter docs:** `crud-search.md` (docs site) also describes a comma `in` list and
-  `filter[trashed]=with|only`; neither is implemented. Fix the docs or implement them in 0.4.
-
-## Follow-ups (other repos, not changed here)
-- **skeleton (G-03 default, G-07):** ship the queue tables by default like Laravel's jobs
-  migration (RFC-0006 allows it): add `database/migrations/0001_01_01_000002_create_queue_tables.ts`
-  with `queueTablesMigration()`'s output, and set `QUEUE_CONNECTION=database` with a current comment
-  in `.env.example` (fixes G-07's stale text). Then a fresh app's `queue:work` works at once.
+## Behaviour note
+- At boot, an app whose `routes/resources.gen.ts` (written by an older version) still routes a
+  ResourceController to a configured framework table now stops with `internal_table_exposed`, as
+  it already did for the default names. `node strut migrate` regenerates the file without it.
 
 ## Gate
 See the PR description for the 3 runs.
