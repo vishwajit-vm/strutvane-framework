@@ -1,5 +1,18 @@
 # @strutvane/framework
 
+## 0.3.3
+
+### Patch Changes
+
+- 514d2a4: Fix: `APP_ENV=testing node strut migrate` (and `migrate:status`, `migrate:rollback`, `migrate:reset`, `migrate:refresh`, `migrate:fresh`, `db:seed`) now work on the test database. The commands built the default connection straight from `DB_*` and never applied `DB_TEST_DATABASE`, so they changed the development database even though `APP_ENV` was resolved correctly (process environment first, then `.env`).
+  
+  - One switch for the app and the commands (`foundation/test-database.ts`): under `APP_ENV=testing` the database is `test_database` from `config/database.ts`, else `DB_TEST_DATABASE` (`DB_<NAME>_TEST_DATABASE` for an extra connection). The app now also falls back to `DB_TEST_DATABASE` when `config/database.ts` sets no `test_database`.
+  - Fail closed, with `test_database_required` and the key to set:
+    - a test database that is set but not reached (the same database as `DB_DATABASE`, however the path or name is spelled, or a `DB_URL` / `DB_MIGRATION_URL` that names its own database and wins) refuses every database command;
+    - with no test database at all, `migrate:fresh`, `migrate:reset`, `migrate:refresh` and `migrate:rollback` refuse, while `migrate`, `migrate:status` and `db:seed` warn and use the database the app itself would use.
+- 32778f3: Framework bookkeeping tables are treated as internal: the migrations written by `queue:table`, `notifications:table` and `schedule:table` now create their tables with `{ internal: true }` (`schedule_locks` also `{ global: true }`, like the cache tables), and the default names `notifications`, `schedule_locks`, `queue_locks`, `queue_outbox`, `queue_completed` and `job_batch_jobs` join `INTERNAL_TABLES`. Like `jobs` and `cache`, they get no generated resource, sidebar entry or auto resource controller, also when renamed in config.
+- e02d138: A busy or briefly unreachable database now answers 503 `service_unavailable` with `Retry-After: 2` instead of a bare 500 `internal_error`. This covers an exhausted pool (node-postgres "timeout exceeded when trying to connect"), connect, statement, lock and query read timeouts, lost or refused connections, server shutdowns, too many connections, and deadlocks or serialization failures, on PostgreSQL, MySQL/MariaDB and SQLite (busy/locked). Before, a CRUD `DELETE` on a starved machine answered 500. That told clients the app was broken when retrying the same request would have worked. The driver's message still goes only to the server log. Bugs and configuration mistakes (syntax, permissions, an unknown host, a protocol violation) stay 500.
+
 ## 0.3.2
 
 ### Patch Changes

@@ -317,9 +317,11 @@ export default migration({
 })
 `,
     )
-    const migrated = await command('migrate', root, 'testing')
+    // Outside development (no seeding), and not testing: under testing a destructive command
+    // needs a separate DB_TEST_DATABASE (see testing-database.test.ts).
+    const migrated = await command('migrate', root, 'staging')
     expect(migrated.lines.join('\n')).not.toContain('Schema drift')
-    const rolledBack = await command('migrate:rollback', root, 'testing', { step: '1' })
+    const rolledBack = await command('migrate:rollback', root, 'staging', { step: '1' })
     expect(rolledBack.lines.join('\n')).not.toContain('Schema drift')
     // A real difference is still reported: a column added by hand, outside the migrations.
     const connection = await openDatabase(databaseSettings(SQLITE, root))
@@ -330,7 +332,7 @@ export default migration({
     } finally {
       await connection.close()
     }
-    const after = await command('migrate', relocate(root), 'testing')
+    const after = await command('migrate', relocate(root), 'staging')
     expect(after.lines.some((line) => line.startsWith('warn Schema drift'))).toBe(true)
   })
 
