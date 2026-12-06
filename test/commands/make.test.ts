@@ -343,6 +343,23 @@ export class Post extends Model('posts', { fillable: ['title'] }) {}
     expect(result.stdout).toContain('Next: npm test')
   })
 
+  it('drops only a whole trailing "Test" word from the name', async () => {
+    const base = appFolder()
+    for (const [name, file] of [
+      ['OrderTotalsTest', 'order-totals'],
+      ['order-totals-test', 'order-totals'],
+      ['order_totals_test', 'order-totals'],
+      ['Latest', 'latest'],
+      ['Contest', 'contest'],
+      ['fastest', 'fastest'],
+      ['Test', 'test'],
+    ] as const) {
+      const result = await strut(['make:test', name, '--unit', '--json'], { cwd: base })
+      expect(result.code, name).toBe(0)
+      expect(existsSync(join(base, 'tests', 'unit', `${file}.test.ts`)), name).toBe(true)
+    }
+  })
+
   it('without the test-database helper, the feature test says how to prepare the database', async () => {
     const base = appFolder()
     await strut(['make:test', 'Checkout'], { cwd: base })

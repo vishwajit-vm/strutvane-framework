@@ -386,6 +386,12 @@ function requireV2Model(root: string, n: Names): void {
 }
 
 /**
+ * A trailing "Test" word: `OrderTotalsTest`, `order-totals-test`, `order_totals_test`. Only a whole
+ * word, so `Latest`, `Contest` and `fastest` keep their letters.
+ */
+const TEST_SUFFIX = /(?:(?<=[a-z0-9])Test|[-_ ][Tt]est)$/
+
+/**
  * `make:test` in an app: a skeleton-style test in `tests/feature/` or `tests/unit/` (see
  * `app-test-stubs.ts`). `make:test OrderTotalsTest` and `make:test OrderTotals` both mean
  * `order-totals.test.ts`, like `make:seeder`'s suffix.
@@ -406,7 +412,7 @@ async function makeAppTest(
         'An app has no Playwright set up, so make:test has no --e2e here. Write the feature test (no flag) or a unit test (--unit).',
       command: ctx.command,
     })
-  const n = names(input.name.replace(/[-_ ]?test$/i, '') || input.name, 'Test name')
+  const n = names(input.name.replace(TEST_SUFFIX, '') || input.name, 'Test name')
   let model: AppTestModel | undefined
   if (input.model !== undefined) {
     const m = modelNames(input.model)
