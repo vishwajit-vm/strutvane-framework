@@ -2,9 +2,11 @@
  * How a client asks for a page of records, and what it gets back.
  *
  * On the wire (REST) this becomes query parameters such as
- * `?filter[status][in]=draft,sent&sort=-dueDate&page[size]=25&page[cursor]=…`. Parsing and
- * serialising that format is the framework's job; this module defines the parsed, typed shape
- * both sides agree on.
+ * `?filter[status][in]=draft&filter[status][in]=sent&sort=-dueDate&page[size]=25&page[cursor]=…`.
+ * A multi-value operator (`in`, `nin`, `between`) repeats the key, one value each; a comma is
+ * part of the value, never a separator, so values that contain commas are never mis-split.
+ * Parsing and serialising that format is the framework's job; this module defines the parsed,
+ * typed shape both sides agree on.
  *
  * @module
  */

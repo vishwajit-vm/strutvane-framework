@@ -88,6 +88,19 @@ describe('list query protocol', () => {
     expect(serializeListParams({ page: { number: 2 } })).toBe('page%5Bnumber%5D=2')
   })
 
+  it('a multi-value operator repeats the key; a comma is part of the value, never a separator', () => {
+    // The documented form (src/contracts/list-query.ts, README): one key per value.
+    expect(parse('filter[number][in]=A-1&filter[number][in]=A-2')).toMatchObject({
+      ok: true,
+      query: { filter: { op: 'in', field: 'number', values: ['A-1', 'A-2'] } },
+    })
+    // `in=A-1,A-2` is ONE value, so a value that contains a comma is never mis-split.
+    expect(parse('filter[number][in]=A-1,A-2')).toMatchObject({
+      ok: true,
+      query: { filter: { op: 'in', field: 'number', values: ['A-1,A-2'] } },
+    })
+  })
+
   it('reports every kind of invalid parameter', () => {
     const codes = (qs: string) => {
       const r = parse(qs)

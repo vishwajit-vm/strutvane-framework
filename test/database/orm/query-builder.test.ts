@@ -156,8 +156,9 @@ function suite(engine: Engine): void {
   })
 
   test('in-lists are capped (default 1,000, configurable) with a friendly error before any SQL', async () => {
-    // filter[id][in]=1,2,…,100000 became one statement with 100,000 placeholders: over SQLite's
-    // and PostgreSQL's parameter limits (a 500) and heavy for MySQL. The cap is checked first.
+    // filter[id][in]=1&filter[id][in]=2&…&filter[id][in]=100000 became one statement with
+    // 100,000 placeholders: over SQLite's and PostgreSQL's parameter limits (a 500) and heavy for
+    // MySQL. The cap is checked first.
     const many = Array.from({ length: 1001 }, (_, index) => index + 1)
     for (const attempt of [
       () => Post.query().whereIn('id', many),
