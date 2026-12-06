@@ -347,6 +347,11 @@ describe.each(ENGINES)('the generated CRUD API over ORM models on $name', (engin
           )
         ).json as typeof page
         expect(inList.data).toHaveLength(4)
+        // A comma is part of the value, never a separator: "active,inactive" is one value, and
+        // not one of the enum's, so the request is refused rather than read as two statuses.
+        const commaList = await admin.getJson('/api/customers?filter[status][in]=active,inactive')
+        commaList.assertProblem(422, 'validation_failed')
+        expect(commaList.text).toContain('invalid_filter_value')
         // The documented shorthand filter[field]=value means eq (acceptance F-16: it was 422
         // unknown_parameter), with the same allow-lists as the operator form.
         const shorthand = (await admin.getJson('/api/customers?filter[status]=active&sort=-name'))

@@ -7,14 +7,24 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Bus, Queue } from '../../src/facades/queue.ts'
+import { Application } from '../../src/foundation/application.ts'
 import { defineConfig } from '../../src/foundation/config.ts'
 import { DatabaseConnectionToken } from '../../src/foundation/database.ts'
+import { ServiceProvider } from '../../src/foundation/provider.ts'
 import { QueueManagerToken, registerQueueDriver } from '../../src/queue/config.ts'
 import { MemoryQueueDriver } from '../../src/queue/drivers/memory.ts'
 import { defineJob } from '../../src/queue/job.ts'
 import { DatabaseFailedJobStore } from '../../src/queue/stores.ts'
 import { createQueueTables } from '../../src/queue/tables.ts'
-import { appFolder, buildApp, cleanupFolders, sourceUrl, strut, testConfig } from './helpers.ts'
+import {
+  appFolder,
+  buildApp,
+  cleanupFolders,
+  sourceUrl,
+  strut,
+  testConfig,
+  testEnv,
+} from './helpers.ts'
 
 afterEach(cleanupFolders)
 
@@ -137,6 +147,38 @@ describe('the queue in an app', () => {
       expect(Queue.manager()).toBe(app.make(QueueManagerToken))
     })
     expect(ran).toBe(1)
+    await app.shutdown()
+  })
+
+  it('an unknown job names the two real ways to register one, and the provider way works', async () => {
+    // 0.3.0-0.3.3 said "register it in a provider with app.jobs.register(Job)": there is no
+    // app.jobs. A job is found in app/jobs, or registered on the queue manager in boot() (the
+    // manager is bound after every provider's register()).
+    const Report = defineJob({ name: 'build-report', async handle(_data: unknown) {} })
+    class ReportsProvider extends ServiceProvider {
+      override boot(app: Application): void {
+        app.make(QueueManagerToken).jobs.register(Report)
+      }
+    }
+    const app = Application.configure({ basePath: appFolder(), env: testEnv })
+      .withConfig(testConfig)
+      .withProviders([ReportsProvider])
+      .create()
+    await app.boot()
+    const jobs = app.make(QueueManagerToken).jobs
+    expect(jobs.require('build-report')).toBe(Report)
+    let error: unknown
+    try {
+      jobs.require('send-invoices')
+    } catch (caught) {
+      error = caught
+    }
+    expect(error).toMatchObject({ code: 'queue_job_unknown' })
+    const hint = (error as { hint: string }).hint
+    expect(hint).not.toContain('app.jobs')
+    expect(hint).toContain('app/jobs')
+    expect(hint).toContain("a provider's boot(): app.make(QueueManagerToken).jobs.register(Job)")
+    expect(hint).toContain('@strutvane/framework/queue')
     await app.shutdown()
   })
 })

@@ -30,6 +30,7 @@ import { type Container, type Token, token } from '../core/container.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { configureOrm, ormConfig } from '../database/orm/config.ts'
 import { registerSchema } from '../database/schema/registry.ts'
+import { snapshotWithInternalTables } from '../schema/internal-tables.ts'
 import { parseSchemaSnapshot } from '../schema/snapshot.ts'
 import { BootError } from './boot-error.ts'
 import type { ConfigRepository } from './config.ts'
@@ -166,16 +167,24 @@ export function bindDatabaseManager(
  * Hand the ORM the app's schema snapshot (`.strutvane/schema.json`), when the app has one. A
  * malformed file stops the boot with the fix, instead of failing on the first query.
  *
+ * `internalTables` (the table names the app configured for the framework's modules, see
+ * `configuredFrameworkTables`) are flagged internal in the registered schema, so a snapshot
+ * written from a migration without the `{ internal: true }` flag still never yields an auto
+ * resource for them.
+ *
  * @example
  * loadSchemaSnapshot('/srv/blog') // true when .strutvane/schema.json exists
  */
-export function loadSchemaSnapshot(basePath: string): boolean {
+export function loadSchemaSnapshot(
+  basePath: string,
+  internalTables: ReadonlySet<string> = new Set(),
+): boolean {
   const file = join(basePath, '.strutvane', 'schema.json')
   if (!existsSync(file)) return false
   let parsed: unknown
   try {
     parsed = JSON.parse(readFileSync(file, 'utf8'))
-    registerSchema(parseSchemaSnapshot(parsed))
+    registerSchema(snapshotWithInternalTables(parseSchemaSnapshot(parsed), internalTables))
   } catch (error) {
     throw new BootError(
       'invalid_schema_snapshot',

@@ -65,6 +65,7 @@ import {
   readConnectionsFromConfig,
   readDatabaseConfig,
 } from '../foundation/database-connections.ts'
+import { readConfiguredFrameworkTables } from '../foundation/framework-tables.ts'
 import {
   assertSeparateTestDatabase,
   TESTING_APP_ENV,
@@ -86,6 +87,7 @@ import { replayInSandbox } from '../migrations/sandbox.ts'
 import { EMPTY_SCHEMA, type SchemaState } from '../schema/columns.ts'
 import { buildArtifacts, writeArtifacts } from '../schema/generate/artifacts.ts'
 import { readAppModels } from '../schema/generate/model-options.ts'
+import { withInternalTables } from '../schema/internal-tables.ts'
 import type { Replay } from '../schema/replay.ts'
 import { schemaSnapshot } from '../schema/snapshot.ts'
 import { realRoot } from '../support/real-path.ts'
@@ -204,6 +206,18 @@ export async function replayProject(root: string, timeoutMs?: number): Promise<R
   const dir = join(root, MIGRATIONS_DIR)
   if (!existsSync(dir)) return { migrations: [], state: EMPTY_SCHEMA }
   return replayInSandbox(dir, timeoutMs === undefined ? {} : { timeoutMs })
+}
+
+/**
+ * {@link replayProject} for the commands that regenerate from the replay (`migrate`, `migrate:*`,
+ * `sync`): the table names the app configured for the framework's modules (`config/queue.ts`,
+ * `config/cache.ts`, `config/notifications.ts`) are flagged internal, so a migration generated
+ * before the `{ internal: true }` flag existed still yields no resource, model or factory.
+ */
+async function replayForGeneration(ctx: CommandContextLike, root: string): Promise<Replay> {
+  const replay = await replayProject(root, replayTimeout(ctx))
+  const configured = await readConfiguredFrameworkTables(root, commandEnv(ctx))
+  return { ...replay, state: withInternalTables(replay.state, configured) }
 }
 
 /** The replay timeout a command runs with: `--replay-timeout`, `DB_MIGRATION_REPLAY_TIMEOUT` or 10 s. */
@@ -608,7 +622,7 @@ export async function migrateV2(
   const { root, appEnv } = project(ctx)
   const pretend = ctx.flags['pretend'] === true
   if (!pretend) requireForce(ctx, appEnv, 'migrate')
-  const replay = await replayProject(root, replayTimeout(ctx))
+  const replay = await replayForGeneration(ctx, root)
   return withMigrationConnection(root, ctx, 'migrate', async (connection) => {
     const result = await migrate(connection, replay, {
       ...(ctx.flags['step'] === true ? { step: true } : {}),
@@ -667,7 +681,7 @@ async function maintenance(
   if (!pretend) requireForce(ctx, appEnv, command)
   const step = countFlag('step', ctx.flags['step'])
   const batch = countFlag('batch', ctx.flags['batch'])
-  const replay = await replayProject(root, replayTimeout(ctx))
+  const replay = await replayForGeneration(ctx, root)
   return withMigrationConnection(root, ctx, command, async (connection) => {
     const common = {
       onEvent: reporter(ctx),
@@ -837,7 +851,7 @@ export const schemaCommands: readonly ContributedCommand[] = Object.freeze([
     flags: { 'replay-timeout': replayTimeoutFlag },
     async run(ctx) {
       const { root } = project(ctx)
-      const replay = await replayProject(root, replayTimeout(ctx))
+      const replay = await replayForGeneration(ctx, root)
       fillModels(ctx, root, replay)
       const written = syncArtifacts(root, replay, (message) => ctx.out.warn(message))
       if (written.length === 0) ctx.out.success('.strutvane/ is up to date.')

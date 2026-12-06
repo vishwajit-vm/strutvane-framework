@@ -12,6 +12,13 @@ import type { GeneratedFile } from '../../devkit/index.ts'
 import { type AnyCommand, type CommandContext, defineCommand } from '../framework/command.ts'
 import { CliError, usageError } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
+import {
+  type AppTestModel,
+  appTestGenerator,
+  appTestPath,
+  appTestStub,
+  TEST_DATABASE_HELPER,
+} from '../make/app-test-stubs.ts'
 import { applyGenerator } from '../make/apply.ts'
 import {
   type FieldSpec,
@@ -378,6 +385,54 @@ function requireV2Model(root: string, n: Names): void {
     })
 }
 
+/**
+ * A trailing "Test" word: `OrderTotalsTest`, `order-totals-test`, `order_totals_test`. Only a whole
+ * word, so `Latest`, `Contest` and `fastest` keep their letters.
+ */
+const TEST_SUFFIX = /(?:(?<=[a-z0-9])Test|[-_ ][Tt]est)$/
+
+/**
+ * `make:test` in an app: a skeleton-style test in `tests/feature/` or `tests/unit/` (see
+ * `app-test-stubs.ts`). `make:test OrderTotalsTest` and `make:test OrderTotals` both mean
+ * `order-totals.test.ts`, like `make:seeder`'s suffix.
+ */
+async function makeAppTest(
+  ctx: CommandContext,
+  root: string,
+  input: {
+    readonly name: string
+    readonly unit: boolean
+    readonly e2e: boolean
+    readonly model: string | undefined
+  },
+): Promise<Awaited<ReturnType<typeof applyGenerator>>> {
+  if (input.e2e)
+    throw usageError('invalid_argument', {
+      detail:
+        'An app has no Playwright set up, so make:test has no --e2e here. Write the feature test (no flag) or a unit test (--unit).',
+      command: ctx.command,
+    })
+  const n = names(input.name.replace(TEST_SUFFIX, '') || input.name, 'Test name')
+  let model: AppTestModel | undefined
+  if (input.model !== undefined) {
+    const m = modelNames(input.model)
+    requireV2Model(root, m)
+    const source = readFileSync(join(root, 'app', 'models', `${m.kebab}.ts`), 'utf8')
+    model = {
+      names: m,
+      file: `${m.kebab}.ts`,
+      defaultExport: new RegExp(`export\\s+default\\s+class\\s+${m.pascal}\\b`).test(source),
+    }
+  }
+  const kind = input.unit ? 'unit' : 'feature'
+  const content = appTestStub(n, {
+    kind,
+    model,
+    testDatabaseHelper: existsSync(join(root, TEST_DATABASE_HELPER)),
+  })
+  return applyGenerator(ctx, appTestGenerator, { path: appTestPath(n, kind), content }, 'npm test')
+}
+
 /** Add the seeder to database.seeder.ts (or say how), like make:migration --seeder. */
 function planV2Registration(
   read: (path: string) => string | undefined,
@@ -735,10 +790,26 @@ export const makeTestCommand: AnyCommand = defineCommand({
     e2e: { type: 'boolean', description: 'A Playwright end-to-end test (tests/e2e/)' },
     model: { type: 'string', valueName: '<Model>', description: 'Import this model in the test' },
   },
-  examples: ['node strut make:test invoice-totals --unit --model Invoice'],
+  details:
+    'In an app (bootstrap/app.ts): tests/feature/<name>.test.ts boots the app in-process and sends requests to app.handle(), like the skeleton\'s tests (it migrates the test database first when tests/support/test-database.ts exists); --unit writes tests/unit/<name>.test.ts, which boots nothing. A trailing "Test" is dropped from the name (OrderTotalsTest → order-totals.test.ts). --e2e is for strutvane.config.ts projects only.',
+  examples: [
+    'node strut make:test OrderTotalsTest',
+    'node strut make:test PriceRounding --unit',
+    'node strut make:test PostApi --model=Post',
+  ],
   async run(ctx) {
     if (ctx.flags.unit === true && ctx.flags.e2e === true) {
       throw usageError('invalid_argument', { detail: 'Choose one of --unit and --e2e.' })
+    }
+    const projectRoot = ctx.requireProject().root
+    if (isMigrationFirstProject(projectRoot)) {
+      const data = await makeAppTest(ctx, projectRoot, {
+        name: ctx.args.name,
+        unit: ctx.flags.unit === true,
+        e2e: ctx.flags.e2e === true,
+        model: ctx.flags.model,
+      })
+      return { data }
     }
     const kind = ctx.flags.unit === true ? 'unit' : ctx.flags.e2e === true ? 'e2e' : 'feature'
     const n = names(ctx.args.name, 'Test name')

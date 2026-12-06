@@ -27,16 +27,14 @@
  *
  * @module
  */
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { type Token, token } from '../core/container.ts'
 import { type DatabaseSettings, databaseEngineOf, databaseSettings } from '../database/config.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { DEFAULT_CONNECTION, isConnectionName } from '../database/db/manager.ts'
 import { BootError } from './boot-error.ts'
+import { readConfigFile } from './config-file.ts'
 import { invalidDatabaseConfig, openAppConnection } from './database-safety.ts'
-import { Env, type EnvSource } from './env.ts'
+import type { EnvSource } from './env.ts'
 import { withTestDatabase } from './test-database.ts'
 
 /**
@@ -424,14 +422,7 @@ export async function readDatabaseConfig(
   root: string,
   env: EnvSource,
 ): Promise<Readonly<Record<string, unknown>> | undefined> {
-  const file = join(root, 'config', 'database.ts')
-  if (!existsSync(file)) return undefined
-  const module = (await import(pathToFileURL(file).href)) as { readonly default?: unknown }
-  const exported = module.default
-  const build = isRecord(exported) ? exported['build'] : undefined
-  const value: unknown =
-    typeof build === 'function' ? Reflect.apply(build, exported, [new Env(env)]) : exported
-  return isRecord(value) ? value : undefined
+  return readConfigFile(root, 'database', env)
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
