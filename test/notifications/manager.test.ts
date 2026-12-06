@@ -80,7 +80,9 @@ describe('sending', () => {
     // Logs name the delivery, never the data or the address.
     const logged = JSON.stringify(logger.entries)
     expect(logged).toContain('invoice-paid')
-    expect(logged).not.toContain('ada@example.com')
+    // Not a plain substring check: the logged Message-ID is `<random-uuid@example.com>`, and a
+    // UUID ending in hex "…ada" made `ada@example.com` appear in about 1 run in 4,000.
+    expect(logged).not.toMatch(/(^|[^0-9a-f-])ada@example\.com/)
     expect(logged).not.toContain('12.00')
   })
 
