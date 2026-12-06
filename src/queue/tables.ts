@@ -155,7 +155,9 @@ async function createIndex(
 }
 
 /**
- * The migration `queue:table` writes: the same tables through the schema builder.
+ * The migration `queue:table` writes: the same tables through the schema builder, each created
+ * `{ internal: true }` (framework bookkeeping: no generated resource, sidebar entry or auto
+ * resource controller, whatever the table is called in `config/queue.ts`).
  *
  * @example
  * writeFileSync(path, queueTablesMigration())
@@ -165,7 +167,8 @@ export function queueTablesMigration(tables: QueueTables = DEFAULT_QUEUE_TABLES)
 
 /**
  * The queue's tables (RFC-0006): waiting jobs, failed jobs, unique-job locks, batches, the
- * transactional outbox and the completed-job ledger. Times are epoch milliseconds.
+ * transactional outbox and the completed-job ledger. Times are epoch milliseconds. Internal:
+ * no automatic API or screen.
  */
 export default migration({
   up(schema) {
@@ -179,7 +182,7 @@ export default migration({
       t.string('reservation', 64).nullable()
       t.bigInteger('created_at')
       t.index(['queue', 'available_at'])
-    })
+    }, { internal: true })
     schema.create('${tables.failed}', (t) => {
       t.string('id', 64).primary()
       t.string('connection', 64)
@@ -188,12 +191,12 @@ export default migration({
       t.text('payload')
       t.text('exception')
       t.bigInteger('failed_at')
-    })
+    }, { internal: true })
     schema.create('${tables.locks}', (t) => {
       t.string('key', 255).primary()
       t.string('owner', 64)
       t.bigInteger('expires_at')
-    })
+    }, { internal: true })
     schema.create('${tables.batches}', (t) => {
       t.string('id', 64).primary()
       t.string('name', 255)
@@ -204,13 +207,13 @@ export default migration({
       t.bigInteger('cancelled_at').nullable()
       t.bigInteger('finished_at').nullable()
       t.bigInteger('caught_at').nullable()
-    })
+    }, { internal: true })
     schema.create('${tables.batchJobs}', (t) => {
       t.string('batch_id', 64)
       t.string('job_id', 64)
       t.string('state', 16)
       t.unique(['batch_id', 'job_id'])
-    })
+    }, { internal: true })
     schema.create('${tables.outbox}', (t) => {
       t.string('id', 64).primary()
       t.string('connection', 64)
@@ -222,7 +225,7 @@ export default migration({
       t.string('claim', 64).nullable()
       t.bigInteger('dispatched_at').nullable()
       t.index(['dispatched_at', 'available_at'])
-    })
+    }, { internal: true })
     schema.create('${tables.completed}', (t) => {
       t.string('connection', 64)
       t.string('id', 64)
@@ -230,7 +233,7 @@ export default migration({
       t.bigInteger('completed_at')
       t.unique(['connection', 'id'])
       t.index(['completed_at'])
-    })
+    }, { internal: true })
   },
   down(schema) {
     schema.dropIfExists('${tables.completed}')
