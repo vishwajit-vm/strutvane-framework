@@ -171,6 +171,7 @@ export abstract class ResourceController<
     await this.assertReferencesVisible(input, ctx)
     const values = await this.prepareForStore({ ...input }, ctx)
     await this.assertPivotParentsUpdatable(ctx, [values])
+    await this.assertLinkIsNew(values, undefined)
     await this.assertUnique(values, undefined)
     const record = await this.model.transaction(async () => {
       const created = (await this.withConflictHandling(() =>
@@ -199,6 +200,7 @@ export abstract class ResourceController<
     const values = await this.prepareForUpdate({ ...input }, record, ctx)
     // A moved link changes the parents before and after: both need `update` (RFC-0009 §5).
     await this.assertPivotParentsUpdatable(ctx, [this.pivotKeysOf(record), values])
+    await this.assertLinkIsNew(values, record)
     await this.assertUnique(values, record)
     await this.model.transaction(async () => {
       await this.withConflictHandling(() => record.updateFromValidated(values))
@@ -397,6 +399,53 @@ export abstract class ResourceController<
           })
       }
     }
+  }
+
+  /**
+   * A **pure pivot** stores each link once (RFC-0011): a create, or an update that moves a link,
+   * onto a pair of ids that is already linked answers 422 `validation_failed` with a `unique`
+   * issue on each key, exactly what a unique index on both keys answers (the ORM's
+   * `UniqueViolationError`), so a client sees one shape with or without the index. RFC-0009's
+   * pure-pivot detection doesn't require that index, so the controller checks; where the index
+   * exists it still settles a race between two requests. The lookup runs tenant-scoped like
+   * every query, and only after the caller has passed the pivot's policy and `update` on both
+   * parents, so it tells them nothing about records they can't change. Not a pivot, or a key that
+   * isn't a plain id: nothing to check (validation already decided).
+   *
+   * @example
+   * await this.assertLinkIsNew(values, undefined) // store
+   */
+  protected async assertLinkIsNew(
+    values: Readonly<Record<string, unknown>>,
+    current: RecordOf<TModel> | undefined,
+  ): Promise<void> {
+    const meta = this.model.metadata()
+    if (meta.pivot !== true) return
+    const keys = meta.fields.filter((field) => field.references !== undefined)
+    // An update that sends neither key leaves the link where it is.
+    if (current !== undefined && !keys.some((key) => Object.hasOwn(values, key.name))) return
+    const link = current === undefined ? values : { ...this.pivotKeysOf(current), ...values }
+    const constraints: Constraint[] = []
+    for (const key of keys) {
+      const value = link[key.name]
+      if (typeof value !== 'string' && typeof value !== 'number') return
+      constraints.push({ column: key.name, equals: value })
+    }
+    // Two rows at most: the current one (an update) and the clash.
+    const page = await this.model.paginate(new URLSearchParams({ 'page[size]': '2' }), constraints)
+    const self = current === undefined ? undefined : String(current.routeKey(meta.primaryKey))
+    const clash = (page.data as readonly RecordOf<TModel>[]).some(
+      (row) => self === undefined || String(row.routeKey(meta.primaryKey)) !== self,
+    )
+    if (clash)
+      throw new ValidationError(
+        keys.map((key) => ({ path: [key.name], code: 'unique' })),
+        {
+          cause: new Error(
+            `${this.label()} already links these rows (${keys.map((key) => `${key.name}=${String(link[key.name])}`).join(', ')}); remove the existing link or pick another record.`,
+          ),
+        },
+      )
   }
 
   /**

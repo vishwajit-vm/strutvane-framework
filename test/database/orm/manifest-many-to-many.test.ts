@@ -11,7 +11,8 @@
  *    not do answers 403, and what it offers an editor works;
  * 3. the requests the admin UI makes work as described: list links by the owner's key, read the
  *    related titles, attach with both keys, detach by the pivot row's id;
- * 4. a relation whose target the actor may not see (categories, admins only) is not described.
+ * 4. a relation whose target the actor may not see (categories, admins only) is not described;
+ * 5. a duplicate link is refused alike (422, `unique` on both keys) with or without a unique index.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -62,10 +63,11 @@ const MIGRATIONS: readonly (readonly [string, string])[] = [
     '2026_01_03_000000_create_category_product_table.ts',
     table(
       'category_product',
+      // No unique index on purpose: pure-pivot detection doesn't need one, and the controller
+      // must still refuse a duplicate link (RFC-0011).
       `      t.id()
       t.foreignId('category_id').constrained().cascadeOnDelete()
-      t.foreignId('product_id').constrained().cascadeOnDelete()
-      t.unique(['category_id', 'product_id'])`,
+      t.foreignId('product_id').constrained().cascadeOnDelete()`,
     ),
   ],
   [
@@ -266,8 +268,7 @@ describe.each(ENGINES)('many-to-many relations in the manifest on $name (H-02)',
             path: 'product-tag',
             foreignKey: 'product_id',
             relatedKey: 'tag_id',
-            foreignKeyType: 'integer',
-            relatedKeyType: 'integer',
+            maxPerPage: 100,
             capabilities: { list: true, attach: true, detach: true },
           },
         })
@@ -292,12 +293,20 @@ describe.each(ENGINES)('many-to-many relations in the manifest on $name (H-02)',
         const red = await admin.postJson('/api/tags', { name: 'red' })
         const blue = await admin.postJson('/api/tags', { name: 'blue' })
         const locked = await admin.postJson('/api/tags', { name: 'locked' })
-        // Ids travel as text in the UI; it sends each key as the manifest's key type says.
+        // Ids travel as text in the UI. It sends each key in the JSON type of the linked
+        // resource's own primary-key field, which the manifest already describes (`id`, an
+        // integer schema), so RFC-0011 adds no key type of its own.
+        for (const name of ['Product', 'Tag']) {
+          const id = asAdmin.resources
+            .find((resource) => resource.name === name)
+            ?.fields.find((field) => field.name === 'id')
+          expect(id).toMatchObject({ type: 'id', schema: { type: 'integer' } })
+        }
         const link = (tag: typeof red) => ({
           product_id: Number(idOf(widget)),
           tag_id: Number(idOf(tag)),
         })
-        // Sent as text, an integer key is refused: why the manifest carries the key types.
+        // Sent as text, an integer key is refused: the UI must convert it.
         ;(
           await admin.postJson('/api/product-tag', { product_id: idOf(widget), tag_id: idOf(red) })
         ).assertProblem(422, 'validation_failed')
@@ -350,7 +359,44 @@ describe.each(ENGINES)('many-to-many relations in the manifest on $name (H-02)',
         )
         expect(rowsOf(after).map((row) => String(row['tag_id']))).toEqual([idOf(blue)])
 
-        // 4. A guest can't see products at all: nothing is described.
+        // 5. Each link is stored once: product_tag has a unique index on both keys and
+        // category_product has none, and both answer a duplicate alike: 422 with a `unique`
+        // issue on each key.
+        ;(await editor.postJson('/api/product-tag', link(blue))).assertProblem(
+          422,
+          'validation_failed',
+        )
+        const shoes = await admin.postJson('/api/categories', { name: 'Shoes' })
+        shoes.assertStatus(201)
+        const inShoes = { category_id: Number(idOf(shoes)), product_id: Number(idOf(widget)) }
+        const first = await admin.postJson('/api/category-product', inShoes)
+        first.assertStatus(201)
+        const duplicate = await admin.postJson('/api/category-product', inShoes)
+        duplicate.assertProblem(422, 'validation_failed')
+        expect(
+          (duplicate.json as { issues: { path: string[]; code: string }[] }).issues.map(
+            (issue) => `${issue.path.join('.')}:${issue.code}`,
+          ),
+        ).toEqual(['category_id:unique', 'product_id:unique'])
+        // Moving another link onto it is a duplicate too; saving a link unchanged is not.
+        const gadget = await admin.postJson('/api/products', { name: 'Gadget' })
+        const second = await admin.postJson('/api/category-product', {
+          ...inShoes,
+          product_id: Number(idOf(gadget)),
+        })
+        second.assertStatus(201)
+        ;(
+          await admin.patchJson(`/api/category-product/${idOf(second)}`, {
+            product_id: Number(idOf(widget)),
+          })
+        ).assertProblem(422, 'validation_failed')
+        ;(await admin.patchJson(`/api/category-product/${idOf(first)}`, inShoes)).assertStatus(200)
+        const inShoesNow = await admin.getJson(
+          `/api/category-product?filter[product_id][eq]=${idOf(widget)}`,
+        )
+        expect(rowsOf(inShoesNow)).toHaveLength(1)
+
+        // 6. A guest can't see products at all: nothing is described.
         const asGuest = await manifestOf(anonymous)
         expect(asGuest.resources).toEqual([])
       } finally {

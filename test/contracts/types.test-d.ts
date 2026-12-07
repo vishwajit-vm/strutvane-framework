@@ -153,26 +153,38 @@ describe('ResourceRelationDescriptor (RFC-0011)', () => {
     path: 'product-tag',
     foreignKey: 'product_id',
     relatedKey: 'tag_id',
-    foreignKeyType: 'integer',
-    relatedKeyType: 'integer',
+    maxPerPage: 100,
     capabilities: { list: true, attach: false, detach: false },
+  }
+  const tags: ResourceRelationDescriptor = {
+    name: 'tags',
+    kind: 'manyToMany',
+    label: 'Tags',
+    target: 'Tag',
+    titleField: 'name',
+    pivot,
   }
 
   test('is an optional, readonly member of a resource (older servers omit it)', () => {
     expectTypeOf<ResourceDescriptor['relations']>().toEqualTypeOf<
       readonly ResourceRelationDescriptor[] | undefined
     >()
+    const resource = {} as ResourceDescriptor
+    // @ts-expect-error the list is readonly: a client reads the manifest, never edits it
+    resource.relations?.push(tags)
+  })
+
+  test('has exactly the members RFC-0011 names', () => {
+    expectTypeOf<keyof ResourceRelationDescriptor>().toEqualTypeOf<
+      'name' | 'kind' | 'label' | 'target' | 'titleField' | 'pivot'
+    >()
+    expectTypeOf<keyof PivotDescriptor>().toEqualTypeOf<
+      'path' | 'foreignKey' | 'relatedKey' | 'maxPerPage' | 'capabilities'
+    >()
+    expectTypeOf<keyof PivotCapabilities>().toEqualTypeOf<'list' | 'attach' | 'detach'>()
   })
 
   test('describes many-to-many only, always with its pivot', () => {
-    const tags: ResourceRelationDescriptor = {
-      name: 'tags',
-      kind: 'manyToMany',
-      label: 'Tags',
-      target: 'Tag',
-      titleField: 'name',
-      pivot,
-    }
     // @ts-expect-error belongsTo is a field (FieldDescriptor.relation), not a resource relation
     const wrongKind: ResourceRelationDescriptor = { ...tags, kind: 'belongsTo' }
     // @ts-expect-error the pivot is what makes links listable and editable
@@ -183,17 +195,40 @@ describe('ResourceRelationDescriptor (RFC-0011)', () => {
       target: 'Tag',
       titleField: 'name',
     }
-    void tags
+    // @ts-expect-error a relation's name is fixed by the server
+    tags.name = 'other'
     void wrongKind
     void noPivot
   })
 
-  test('key types are the two a client can send, and every capability is named', () => {
-    // @ts-expect-error a key is sent as an integer or as text, nothing else
-    const json: PivotDescriptor = { ...pivot, relatedKeyType: 'json' }
+  test('every capability is named and boolean, and the pivot carries no extra members', () => {
     // @ts-expect-error capabilities are exhaustive: a missing one is a compile error
     const partial: PivotCapabilities = { list: true, attach: true }
-    void json
+    // @ts-expect-error a capability is a yes/no hint, not a string
+    const text: PivotCapabilities = { list: 'yes', attach: true, detach: true }
+    // @ts-expect-error not in RFC-0011: a client derives key types from the linked id fields
+    const keyType: PivotDescriptor = { ...pivot, foreignKeyType: 'integer' }
+    // @ts-expect-error the path and the keys are required
+    const noPath: PivotDescriptor = {
+      foreignKey: 'product_id',
+      relatedKey: 'tag_id',
+      maxPerPage: 100,
+      capabilities: pivot.capabilities,
+    }
+    // @ts-expect-error the page size is a number the client pages with, not text
+    const textSize: PivotDescriptor = { ...pivot, maxPerPage: '100' }
+    // @ts-expect-error clients need the page size to page links without a 422
+    const noSize: PivotDescriptor = {
+      path: 'product-tag',
+      foreignKey: 'product_id',
+      relatedKey: 'tag_id',
+      capabilities: pivot.capabilities,
+    }
     void partial
+    void text
+    void keyType
+    void noPath
+    void textSize
+    void noSize
   })
 })

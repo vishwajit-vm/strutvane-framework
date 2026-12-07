@@ -136,6 +136,10 @@ export interface ResourceCapabilities {
  * What the actor may do with the links of a many-to-many relation (RFC-0011). Like
  * {@link ResourceCapabilities}, a per-resource hint that mirrors the API's own checks; the API
  * still decides every request.
+ *
+ * @example
+ * // A member who may see a product's tags but not change them:
+ * const member: PivotCapabilities = { list: true, attach: false, detach: false }
  */
 export interface PivotCapabilities {
   /** List the links: `GET /api/<pivot>?filter[<foreignKey>][eq]=<id>`. */
@@ -146,7 +150,21 @@ export interface PivotCapabilities {
   readonly detach: boolean
 }
 
-/** The pure pivot resource that stores the links of a many-to-many relation (RFC-0011). */
+/**
+ * The pure pivot resource that stores the links of a many-to-many relation (RFC-0011). The pivot
+ * has no screen of its own (RFC-0009), so this is how a client finds its API. Every value comes
+ * from the server's routes and `resources.json`, never from a request.
+ *
+ * A client sends each key in the JSON type of the linked resource's own primary-key field, which
+ * the manifest already describes (`type: 'id'` → a number, `uuid`/`ulid` → text).
+ *
+ * @example
+ * const productTag: PivotDescriptor = {
+ *   path: 'product-tag', foreignKey: 'product_id', relatedKey: 'tag_id', maxPerPage: 100,
+ *   capabilities: { list: true, attach: true, detach: true },
+ * }
+ * // attach: POST /api/product-tag { "product_id": 12, "tag_id": 3 }
+ */
 export interface PivotDescriptor {
   /** API path segment of the pivot resource, e.g. `"product-tag"` (`/api/product-tag`). */
   readonly path: string
@@ -155,12 +173,11 @@ export interface PivotDescriptor {
   /** Pivot field holding the RELATED record's id, e.g. `"tag_id"`. */
   readonly relatedKey: string
   /**
-   * The JSON type the API expects for `foreignKey` when a link is added. Record ids travel as
-   * text in clients, and an integer key sent as `"12"` is refused (422).
+   * The largest `page[size]` the app's list APIs accept, e.g. `100`: for paging the links and
+   * the target picker without a 422 `invalid_page_size`. The same cap applies to every resource.
    */
-  readonly foreignKeyType: 'integer' | 'string'
-  /** The JSON type the API expects for `relatedKey`. */
-  readonly relatedKeyType: 'integer' | 'string'
+  readonly maxPerPage: number
+  /** What this actor may do with the links (a hint; the API decides every request). */
   readonly capabilities: PivotCapabilities
 }
 
@@ -168,24 +185,31 @@ export interface PivotDescriptor {
  * A relation of a resource that is not one of its fields (RFC-0011): many-to-many today. `kind`
  * leaves room for more kinds; a client ignores an entry whose `kind` it doesn't know.
  *
+ * A model's `belongsToMany` (`tags() { return this.belongsToMany(Tag, 'product_tag') }`) is
+ * described here, never as a field: the framework sends no `manyToMany` field in `fields` (the
+ * name stays in {@link FieldTypeName} and {@link RelationDescriptor} for other servers), because a
+ * client renders every field as a column and a form input, and the API refuses it on save. Each
+ * side of a pivot is described on its own (`Product.tags`, `Tag.products`).
+ *
  * @example
  * const tags: ResourceRelationDescriptor = {
  *   name: 'tags', kind: 'manyToMany', label: 'Tags', target: 'Tag', titleField: 'name',
- *   pivot: { path: 'product-tag', foreignKey: 'product_id', relatedKey: 'tag_id',
- *            foreignKeyType: 'integer', relatedKeyType: 'integer',
+ *   pivot: { path: 'product-tag', foreignKey: 'product_id', relatedKey: 'tag_id', maxPerPage: 100,
  *            capabilities: { list: true, attach: true, detach: true } },
  * }
  */
 export interface ResourceRelationDescriptor {
   /** The relation's name: the model method (`"tags"`), also its `?include=` name. */
   readonly name: string
+  /** The relation's kind. Only `"manyToMany"` today; a client skips kinds it doesn't know. */
   readonly kind: 'manyToMany'
   /** Human label: the related resource's plural label, e.g. `"Tags"`. */
   readonly label: string
   /** The related resource's name, e.g. `"Tag"`. Always a resource in the same manifest. */
   readonly target: string
-  /** The related resource's title field, e.g. `"name"`. */
+  /** The related resource's title field, e.g. `"name"`. Always one of its described fields. */
   readonly titleField: string
+  /** The pure pivot resource whose API lists, adds and removes the links. */
   readonly pivot: PivotDescriptor
 }
 

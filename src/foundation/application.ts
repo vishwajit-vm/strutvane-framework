@@ -67,6 +67,7 @@ import type { Connection } from '../database/db/connection.ts'
 import { runWithConnections } from '../database/db/manager.ts'
 import { OrmUsageError } from '../database/orm/errors.ts'
 import { type ModelEventDispatcher, runWithModelEvents } from '../database/orm/events.ts'
+import { maxListPageSize } from '../database/orm/resource.ts'
 import { leaveTenantFreeScope, runWithTenant } from '../database/orm/tenancy.ts'
 import { runWithoutTenant } from '../database/orm/tenant-scope.ts'
 import { ExceptionHandler, ExceptionsConfig } from '../exceptions/handler.ts'
@@ -1638,6 +1639,8 @@ export class Application implements CoreApplication<object> {
       metadata: this.#appMetadata.value,
       user: ctx.user,
       now: () => new Date(clock.now()),
+      // What the list APIs accept as `page[size]`, so the admin pages links without a 422.
+      maxPerPage: maxListPageSize(),
     })
     return ctx.json(manifest, 200, {
       'cache-control': 'private, no-store',

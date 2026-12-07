@@ -46,7 +46,12 @@ import type {
   FieldMetadata,
   ResourceMetadata as GeneratedResource,
 } from '../../schema/generate/metadata.ts'
-import { manyToManyOf, mayOnSomeRows, type RelationContext } from './manifest-relations.ts'
+import {
+  manyToManyOf,
+  mayOnSomeRows,
+  pruneManifestRelations,
+  type RelationContext,
+} from './manifest-relations.ts'
 import type { ResourceMetadata } from './resource-model.ts'
 
 /**
@@ -74,6 +79,13 @@ export interface AppManifestOptions {
   readonly metadata: AppMetadata | undefined
   readonly user: AuthUser | null
   readonly now: () => Date
+  /**
+   * The largest `page[size]` the app's resource lists accept, told to clients as
+   * `PivotDescriptor.maxPerPage` (RFC-0011). The application passes the ORM's
+   * `maxListPageSize()`; this module never reads ORM settings itself (it talks to models only
+   * through the `ResourceModel` contract). Default: 100, the ORM's own default.
+   */
+  readonly maxPerPage?: number
 }
 
 /** `resources.json` filter operators → the manifest's (contracts) operators. */
@@ -158,11 +170,16 @@ export async function buildAppManifest(options: AppManifestOptions): Promise<Res
     generated,
     served: new Map(options.resources.map((resource) => [resource.metadata.table, resource])),
     described: new Map(described.map((entry) => [entry.resource.metadata.table, entry.descriptor])),
+    maxPerPage: options.maxPerPage ?? DEFAULT_MAX_PER_PAGE,
   }
   const resources: ResourceDescriptor[] = []
   for (const entry of described) {
     const relations: ResourceRelationDescriptor[] = []
-    for (const relation of entry.full?.relations ?? []) {
+    // `resources.json` is read without a schema: a hand-edited `relations` that is not a list
+    // describes nothing rather than failing the whole manifest.
+    const full = entry.full
+    const declared = full !== undefined && Array.isArray(full.relations) ? full.relations : []
+    for (const relation of declared) {
       const descriptor = await manyToManyOf(relation, entry.resource, context)
       if (descriptor !== undefined) relations.push(descriptor)
     }
@@ -170,13 +187,18 @@ export async function buildAppManifest(options: AppManifestOptions): Promise<Res
     // missing member as none.
     resources.push(relations.length > 0 ? { ...entry.descriptor, relations } : entry.descriptor)
   }
-  return {
+  // The last step, and the one the v1 runtime repeats after its `manifest.build` hooks: whatever
+  // changed the resources, a relation never outlives its target or names a hidden title field.
+  return pruneManifestRelations({
     manifestVersion: MANIFEST_VERSION,
     app: options.app,
     generatedAt: options.now().toISOString(),
     resources,
-  }
+  })
 }
+
+/** {@link AppManifestOptions.maxPerPage} when the caller doesn't say: the ORM's default cap. */
+const DEFAULT_MAX_PER_PAGE = 100
 
 /** What this actor may do with a resource (see the module comment for the rules). */
 async function capabilitiesFor(

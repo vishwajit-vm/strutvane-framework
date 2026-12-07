@@ -18,6 +18,7 @@ import {
   type ResourceManifest,
 } from '../contracts/index.ts'
 import type { HookRegistry } from '../core/index.ts'
+import { pruneManifestRelations } from '../http/app/manifest-relations.ts'
 import { permissionFor } from '../http/permissions.ts'
 import {
   ACTION_PERMISSIONS,
@@ -155,5 +156,7 @@ export async function buildManifest(
   const hooked = (await options.hooks.run('manifest.build', { actor, manifest })) as {
     manifest: ResourceManifest
   }
-  return hooked.manifest
+  // Hooks may reshape resources (auth limits fields per actor and spreads the rest, `relations`
+  // included): relations are checked against the result last, never widened (RFC-0011).
+  return pruneManifestRelations(hooked.manifest)
 }

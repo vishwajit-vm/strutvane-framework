@@ -592,6 +592,19 @@ function parseFields(
   return accepted
 }
 
+/**
+ * The largest `page[size]` a resource list accepts: `configureOrm({ maxPerPage })`, capped at
+ * 100 so one request never reads an unbounded page. The same for every resource, which is why
+ * the manifest can tell a client once (`PivotDescriptor.maxPerPage`, RFC-0011) instead of letting
+ * it guess and meet a 422 `invalid_page_size`.
+ *
+ * @example
+ * maxListPageSize() // 100 (the default)
+ */
+export function maxListPageSize(): number {
+  return Math.min(ormConfig().maxPerPage, 100)
+}
+
 interface PageRequest {
   readonly number: number
   readonly size: number
@@ -603,7 +616,7 @@ function parsePage(
   query: URLSearchParams,
   issues: IssueInput[],
 ): PageRequest {
-  const max = Math.min(ormConfig().maxPerPage, 100)
+  const max = maxListPageSize()
   let size = Math.min(meta.perPage, max)
   const sizeRaw = query.get('page[size]')
   if (sizeRaw !== null) {
