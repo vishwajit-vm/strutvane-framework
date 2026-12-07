@@ -1,3 +1,6 @@
+# STOP 2026-12-07 ~20:20 IST (weekly usage cap) — gate NOT finished, coordinator review NOT done
+- One commit per item: H-05 6efb9ba, H-01 hint b6624a1, H-03/H-04 aa94db9, H-08 a62e046, README + patch changeset a83feac (issues #28, #30, #31, #32, #34). Pre-review gate run green (6,073 passed, agent-reported); the next run had 17 timeouts from four gates at once. Next: coordinator review (post on GitHub), gate 3x on a quiet machine, fold in fix/queue-max-time (H-06, #33), PR with Closes lines, changeset version, merge → stage 0.4.1.
+
 # fix/0.4.1-acceptance: follow-ups from the 0.4 acceptance run (2026-12-07, agent session)
 
 Worktree `packages/_work/fw-041`, on top of `origin/main` 44a8ed5 (0.4.0). One patch changeset
