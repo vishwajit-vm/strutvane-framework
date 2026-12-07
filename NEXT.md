@@ -1,8 +1,43 @@
-# STOP 2026-12-06 ~21:45 IST (the lead: "stop now") — WIP, gate NOT run
+# fix/0.4.1-acceptance: follow-ups from the 0.4 acceptance run (2026-12-07, agent session)
 
-- Branch `fix/0.4.1-acceptance`: H-01 (migrate writes hasMany/belongsToMany parent relations), H-03 (record_in_use label) committed as WIP in e64fe72; uncommitted `make:policy` table name (H-05: make.ts, migration-first.ts + test) committed in the WIP commit after it.
-- Not done: H-04 (one issue for a duplicate pivot pair), H-08 (watcher doubled path), the 422 include_not_allowed fix hint, changeset, README, gate 3x, PR. H-06 stays open.
-- Next: finish the above, `STRUTVANE_TEST_DOCKER=off npm run ci` 3x, open the PR. Evidence: hub `packages/_work/_acceptance/ACCEPTANCE-2026-12-06-0.4.md`.
+Worktree `packages/_work/fw-041`, on top of `origin/main` 44a8ed5 (0.4.0). One patch changeset
+(`.changeset/acceptance-0-4-1.md`); `changeset version` NOT run. Evidence: hub
+`packages/_work/_acceptance/ACCEPTANCE-2026-12-06-0.4.md` (H-01, H-03, H-04, H-05, H-08).
+
+## Done (each with a test that fails without its fix)
+- **H-01 (#28) `migrate` writes the parent side.** `src/runtime/inverse-relations.ts` (new:
+  plan + add-only insertion by syntax tree), `fillModelStubs` in `src/runtime/model-generation.ts`,
+  wired in `fillModels` (`src/runtime/schema-commands.ts`); names from `hasManyRelationName` /
+  `belongsToManyRelationName` (`src/schema/generate/metadata.ts`). Tests:
+  `test/runtime/inverse-relations.test.ts`, `test/runtime/shop-relations.test.ts` ("H-01: the
+  parent models get hasMany and belongsToMany…", "every include works…"),
+  `test/runtime/generated-models.test.ts` (issue #13 suite, `Customer.orders()`).
+- **H-01 include hint.** `validation.include_not_allowed` in `src/messages.ts` names every
+  condition (one-line method, `node strut migrate`, permission to view) without saying which one
+  failed (no enumeration). Test: shop-relations "every include works…" (`?include=lines`).
+- **H-03 (#30) `record_in_use` label.** `ResourceController.destroy` passes `this.label()`;
+  the generic mapping uses `singularLabelOf(table)` (`src/http/errors.ts`). Tests:
+  `test/http/orm-errors.test.ts` "record_in_use names the singular label…", shop-relations.
+- **H-04 (#31) composite unique = one issue.** `uniqueCombinationIssue` in `src/http/errors.ts`,
+  catalog `validation.unique_combination`. Tests: orm-errors "a unique index over several
+  columns…", `test/database/orm/relations-include.test.ts` (duplicate pivot pair, every engine),
+  shop-relations.
+- **H-05 (#32) `make:policy` table.** `policyStubFor` (`src/console/commands/make.ts`),
+  `policyStub(…, names)` (`src/console/make/migration-first.ts`). Test:
+  `test/console/make-migration-first.test.ts` "H-05: …".
+- **H-08 (#34) watcher path.** `APPLICATION_WATCH` watches `.strutvane` (folder), `devWatchArgs`
+  in `src/commands.ts`. Test: `test/runtime/dev-watch.test.ts` (spawns Node's watch mode and reads
+  its log line). `.env` is still a file watch (its folder is the project root), so Node still
+  doubles that one name; documented in the code.
+- README (migrate fills the parent side; include hint; composite unique; record_in_use label).
+
+## Gate
+GATE_PLACEHOLDER
+
+## Next
+- Coordinator re-runs the gate 3x; PR CI on all OS; merge; version with `changeset version`.
+- Still open from the acceptance run: H-02 (belongsToMany in the manifest/ui), H-06
+  (`queue:work --max-time` stops late), H-07 (installer).
 
 # feat/relations-0.4: relations come from the model (RFC-0009, acceptance F-11)
 
