@@ -465,12 +465,17 @@ const buildCommand: ContributedCommand = {
  * `.strutvane` is watched as a folder, not as `.strutvane/resources.json` (acceptance H-08,
  * 2026-12-06): Node's watch mode watches every `--watch-path` recursively and reports a change as
  * the watched path joined with the changed file's name, so a watched *file* was logged as
- * "Change detected in '….strutvaneesources.jsonesources.json'". The folder holds only what
- * `node strut migrate` / `sync` / `upgrade` write (resources.json, schema.json, types, SQL), never
- * anything the running server writes, so watching all of it restarts no more often than a
- * migrate already does. `.env` stays a file path: its folder is the project root (with
- * `node_modules`), which must not be watched recursively, so Node still doubles its name in that
- * one message. The restart itself is right either way.
+ * "Change detected in '….strutvane\resources.json\resources.json'". The folder holds only what
+ * `node strut migrate` / `sync` / `upgrade` write (resources.json, schema.json, schema.ts, types,
+ * SQL) and the installer's machine state in `.strutvane/local/` (written during setup, before
+ * it starts `npm run dev`), never anything the running server writes. So watching all of it
+ * restarts no more often than a migrate already does (Node batches the files one migrate writes
+ * into one restart), and never loops. Keep it that way: a tool that writes into `.strutvane/`
+ * while `dev` runs would restart the server on every write.
+ *
+ * `.env` stays a file path: its folder is the project root (with `node_modules`), which must not
+ * be watched recursively, so Node still doubles its name in that one message. The restart itself
+ * is right either way.
  */
 export const APPLICATION_WATCH: readonly string[] = Object.freeze([
   'app',
