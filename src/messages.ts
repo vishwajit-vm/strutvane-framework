@@ -43,8 +43,11 @@ export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'validation.conflicting_pagination': 'Use either a page cursor or a page number, not both.',
   'validation.invalid_cursor':
     'The page cursor is invalid or expired. Start again from the first page.',
+  // The fix hint is for the developer who wrote the include (acceptance H-01, 2026-12-06). It
+  // names every condition at once and never says which one failed: an include the caller may not
+  // view is refused exactly like an unknown name, so the message must not tell the two apart.
   'validation.include_not_allowed':
-    'Including "{relation}" is not allowed. To make it includable, add a one-line relation method {relation}() to the model, whose body is only return this.hasMany(…), this.belongsTo(…) or this.belongsToMany(…), then run node strut migrate.',
+    'Including "{relation}" is not allowed. An include works only when the model has a one-line relation method {relation}() whose body is return this.hasMany(…), this.belongsTo(…) or this.belongsToMany(…), node strut migrate has run since it was added, and the caller may view the related records (in a strutvane.config.ts project: when the resource lists it in includes).',
   'validation.unique_combination': 'This combination of {attributes} is already taken.',
   'validation.too_many_includes': 'Include at most {max} relations.',
   'validation.page_too_deep':
