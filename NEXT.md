@@ -1,3 +1,6 @@
+# STOP 2026-12-07 ~20:20 IST (weekly usage cap) — gate NOT finished, coordinator review NOT done
+- 7dd194a: RFC-0011 review fixes (hub#22, revised draft 4fdef8d). The first gate hung in queue-signal.test.ts under load (unrelated). Waits for the lead to accept RFC-0011; then review, gate 3x, draft PR with Closes #29, then the ui part (ui#14).
+
 # feat/manifest-belongs-to-many: the manifest describes belongsToMany relations (H-02, RFC-0011 draft)
 
 ## 2026-12-07 (account A, agent session): done, draft PR open, waits for RFC-0011 acceptance (issue #29)
