@@ -1,0 +1,12 @@
+---
+"@strutvane/framework": patch
+---
+
+Follow-ups from the 0.4 acceptance run (2026-12-06).
+
+- **`migrate` writes the parent side of relations (H-01, #28).** For each `belongsTo` it fills into a new model, `migrate` now also adds the inverse to the parent model, in the one-line shape includes need: `Customer.orders()` (`this.hasMany(Order, 'customer_id')`), and for a pure pivot such as `product_tag`, `Product.tags()` and `Tag.products()` (`belongsToMany`). `?include=orders` and `?include=tags` work after one `migrate`, with no hand edit. The method is only ever added at the end of the class, with one `import` line; nothing already in the file changes. It is skipped, with a warning showing the method to add by hand, when the model already declares the relation under any name, the name is taken, the class name is bound to something else, the file has no single `extends Model('<table>')` class, or a pivot links a table to itself. A deleted method is never written back.
+- **The `include_not_allowed` message says how to fix it (H-01).** The catalog message now names the conditions for an include (a one-line relation method, `node strut migrate` since it was added, permission to view the related records) without saying which one failed. Apps that override `validation.include_not_allowed` in `lang/` keep their text.
+- **`record_in_use` names the resource's singular label (H-03, #30):** "This customer is still referenced by other records.", not "This customers …".
+- **A duplicate under a composite unique index is one issue (H-04, #31).** `t.unique(['product_id', 'tag_id'])` now gives one issue `unique_combination` (path `[]`, `params.fields: "product_id, tag_id"`, message "This combination of Product and Tag is already taken.") instead of one `unique` issue per column. Single-column unique issues are unchanged. Clients that matched the per-column `unique` issues for a composite index should match `unique_combination`.
+- **`make:policy` names the model's real table (H-05, #32):** `make:policy ProductTag` reads `product_tag` from the model file instead of guessing `product_tags`; when the file names no single table, the comment says the name is a guess.
+- **`node strut dev` logs the real path of a changed `resources.json` (H-08, #34):** it watches the `.strutvane` folder instead of the file, because Node's watch mode logged a watched file as `….strutvane\resources.json\resources.json`.
