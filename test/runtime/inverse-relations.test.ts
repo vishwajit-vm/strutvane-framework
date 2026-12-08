@@ -234,7 +234,9 @@ export class Order extends Model('orders', { fillable: ['total'] }) {
     ['a file that does not parse', 'export class Order extends Model(', 'could not be parsed'],
   ])('skips with a reason: %s', (_case, source, reason) => {
     const edited = insertRelationMethod(source, 'app/models/order.ts', PLAN)
-    expect(edited).toEqual({ reason: expect.stringContaining(reason) })
+    expect(edited).toMatchObject({ reason: expect.stringContaining(reason) })
+    // Only a clash on the planned name itself says the name is taken (finding 7, PR #36).
+    expect('nameTaken' in edited && edited.nameTaken).toBe(reason.includes('already has a member'))
   })
 
   test('a self-reference needs no import', () => {
@@ -326,9 +328,48 @@ export class Customer extends Model('customers', { fillable: ['name'] }) {
         already: false,
         reason: 'customers has a column named orders',
         call: "this.hasMany(Order, 'customer_id')",
+        example: "ordersRows() { return this.hasMany(Order, 'customer_id') }",
       }),
     ])
     expect(read(root, 'app/models/customer.ts')).not.toContain('this.hasMany')
+  })
+
+  test('a member with the planned name: the example suggests a free name, not the taken one', () => {
+    const customer = `import { Model } from '@strutvane/framework/database'
+export class Customer extends Model('customers', { fillable: ['name'] }) {
+  orders(): number {
+    return 0
+  }
+}
+`
+    const root = app({
+      'app/models/customer.ts': customer,
+      'app/models/order.ts': modelStub('orders'),
+    })
+    const outcome = migrateModels(root, { tables: [customers, orders] })
+    // Before the fix the warning said "e.g. orders() { … }": the very clash it had refused.
+    expect(outcome.skipped).toEqual([
+      expect.objectContaining({
+        name: 'orders',
+        reason: 'Customer already has a member named orders',
+        example: "ordersRows() { return this.hasMany(Order, 'customer_id') }",
+      }),
+    ])
+    expect(read(root, 'app/models/customer.ts')).toBe(customer)
+  })
+
+  test('a free name keeps the planned name in the example', () => {
+    const root = app({
+      'app/models/customer.ts': HAND_WRITTEN_CUSTOMER,
+      'app/models/order.ts': modelStub('orders'),
+    })
+    const state = { tables: [customers, orders] }
+    const filled = fillModelStubs(root, state, readAppModels(root))
+    const busy = (): never => {
+      throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+    }
+    const [skipped] = addInverseRelations(root, state, filled, { write: busy }).skipped
+    expect(skipped?.example).toBe("orders() { return this.hasMany(Order, 'customer_id') }")
   })
 
   test('two models on the parent table: skipped, nothing written', () => {

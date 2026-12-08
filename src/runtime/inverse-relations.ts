@@ -100,6 +100,13 @@ export interface SkippedInverse {
   readonly call: string
   readonly reason: string
   readonly already: boolean
+  /**
+   * The method to add by hand (`orderItems() { return this.hasMany(…) }`), or `undefined` when
+   * migrate can't name a free one. When the planned name is the very thing that is taken (a member,
+   * a column, the model base), the example uses `<name>Rows` instead: suggesting the taken name
+   * would tell the developer to write the clash migrate just refused.
+   */
+  readonly example: string | undefined
 }
 
 /** What {@link addInverseRelations} did. */
@@ -260,13 +267,14 @@ export function addInverseRelations(
     ...entry,
     file: undefined,
     already: false,
+    example: exampleMethod(entry.name, entry.call),
   }))
   if (planned.length === 0) return { added, skipped }
   // Read after the stubs were filled: a parent filled in this same run is seen as written.
   let models: AppModels = readAppModels(root)
   for (const plan of planned) {
     const options = models.tables.get(plan.table)
-    const skip = (reason: string, already = false): void => {
+    const skip = (reason: string, { already = false, nameTaken = false }: SkipFlags = {}): void => {
       skipped.push({
         table: plan.table,
         file: options?.file,
@@ -274,6 +282,7 @@ export function addInverseRelations(
         call: plan.call,
         reason,
         already,
+        example: exampleMethod(nameTaken ? `${plan.name}Rows` : plan.name, plan.call),
       })
     }
     if (options === undefined) {
@@ -290,16 +299,16 @@ export function addInverseRelations(
       sameRelation(relation, plan.relation),
     )
     if (existing !== undefined) {
-      skip(`${options.model}.${existing.name}() already declares it`, true)
+      skip(`${options.model}.${existing.name}() already declares it`, { already: true })
       continue
     }
     const columns = state.tables.find((table) => table.name === plan.table)?.columns ?? []
     if (columns.some((column) => column.name === plan.name)) {
-      skip(`${plan.table} has a column named ${plan.name}`)
+      skip(`${plan.table} has a column named ${plan.name}`, { nameTaken: true })
       continue
     }
     if (plan.name in ModelBase.prototype || !/^[a-z][A-Za-z0-9]*$/.test(plan.name)) {
-      skip(`${plan.name} is not free to use as a relation name on a model`)
+      skip(`${plan.name} is not free to use as a relation name on a model`, { nameTaken: true })
       continue
     }
     const path = join(root, ...options.file.split('/'))
@@ -319,7 +328,7 @@ export function addInverseRelations(
     }
     const edited = insertRelationMethod(source, options.file, plan)
     if ('reason' in edited) {
-      skip(edited.reason)
+      skip(edited.reason, { nameTaken: edited.nameTaken === true })
       continue
     }
     try {
@@ -343,6 +352,22 @@ export function addInverseRelations(
   return { added, skipped }
 }
 
+/** How a skip is reported: already declared (no warning), or the planned name is taken. */
+interface SkipFlags {
+  readonly already?: boolean
+  readonly nameTaken?: boolean
+}
+
+/**
+ * `orderItemsRows() { return this.hasMany(OrderItem, 'order_id') }`: the one-line method the
+ * warning shows, or `undefined` when `name` can't be a method name (then the warning gives no
+ * example rather than one that would not be allow-listed).
+ */
+function exampleMethod(name: string, call: string): string | undefined {
+  if (!/^[a-z][A-Za-z0-9]*$/.test(name) || name in ModelBase.prototype) return undefined
+  return `${name}() { return ${call} }`
+}
+
 /** `app/models/order.ts could not be written: EBUSY`: the skip reason for a file error. */
 function unwritable(file: string, error: unknown): string {
   const code =
@@ -364,7 +389,7 @@ export function insertRelationMethod(
   source: string,
   file: string,
   plan: Pick<PlannedInverse, 'table' | 'name' | 'related' | 'relatedFile' | 'call' | 'doc'>,
-): { readonly content: string } | { readonly reason: string } {
+): { readonly content: string } | { readonly reason: string; readonly nameTaken?: true } {
   const parsed = parseSync(file, source, { sourceType: 'module', lang: 'ts' })
   if (parsed.errors.length > 0) return { reason: `${file} could not be parsed` }
   const program = parsed.program as unknown as AstNode
@@ -377,7 +402,7 @@ export function insertRelationMethod(
   const body = target.body
   const members = Array.isArray(body['body']) ? body['body'].filter(isAstNode) : []
   if (members.some((member) => memberName(member) === plan.name))
-    return { reason: `${target.name} already has a member named ${plan.name}` }
+    return { reason: `${target.name} already has a member named ${plan.name}`, nameTaken: true }
   const specifier = importSpecifier(file, plan.relatedFile)
   const binding = target.name === plan.related ? 'self' : bindingOf(program, plan.related)
   if (binding !== 'self' && binding !== undefined && !sameModule(binding, specifier))

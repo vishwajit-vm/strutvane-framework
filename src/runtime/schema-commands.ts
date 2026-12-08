@@ -475,7 +475,7 @@ function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void
   for (const skipped of inverse.skipped) {
     if (skipped.already) continue
     ctx.out.warn(
-      `Did not add ${skipped.name}() to ${skipped.file ?? `the ${skipped.table} model`}: ${skipped.reason}. To include it, add a one-line method under a free name, e.g. ${skipped.name}() { return ${skipped.call} }, then run node strut migrate.`,
+      `Did not add ${skipped.name}() to ${skipped.file ?? `the ${skipped.table} model`}: ${skipped.reason}. To include it, add a one-line method under a free name${skipped.example === undefined ? ` returning ${skipped.call}` : `, e.g. ${skipped.example}`}, then run node strut migrate.`,
     )
   }
   // After the models, so a seeder that runs in this migrate finds a factory with values.

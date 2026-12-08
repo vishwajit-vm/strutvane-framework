@@ -246,6 +246,26 @@ export class Customer extends Model('customers', { fillable: ['name', 'email'] }
     },
   )
 
+  test('a parent model with a member of the planned name: the warning suggests a free name', async () => {
+    const root = shop()
+    write(
+      root,
+      'app/models/customer.ts',
+      `import { Model } from '@strutvane/framework/database'
+export class Customer extends Model('customers', { fillable: ['name', 'email'] }) {
+  orders(): number {
+    return 0
+  }
+}
+`,
+    )
+    const output = await migrate(root)
+    const warning = output.warn.find((line) => line.startsWith('Did not add orders()'))
+    expect(warning).toBe(
+      "Did not add orders() to app/models/customer.ts: Customer already has a member named orders. To include it, add a one-line method under a free name, e.g. ordersRows() { return this.hasMany(Order, 'customer_id') }, then run node strut migrate.",
+    )
+  })
+
   test('every include works, a duplicate pivot pair is one issue, and in-use names the label', async () => {
     const root = shop()
     await migrate(root)
