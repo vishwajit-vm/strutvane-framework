@@ -256,16 +256,19 @@ function suite(engine: Engine): void {
     }
     expect(await refused(Added, 'labels')).toEqual(includeNotAllowed('labels'))
     expect(sideEffects).toEqual([])
-    expect(warnings).toHaveLength(3)
-    expect(warnings[0]).toMatch(
+    // The refused-include hint (once per table) is tested on its own below.
+    const drift = warnings.filter((warning) => warning.includes('resources.json'))
+    expect(drift).toHaveLength(3)
+    expect(drift).toEqual(warnings.filter((warning) => !warning.startsWith('An ?include=')))
+    expect(drift[0]).toMatch(
       /^Audited\.tags\(\) is listed in \.strutvane\/resources\.json, but the method is missing or no longer one/,
     )
-    expect(warnings[1]).toContain('Swapped.tags()')
-    expect(warnings[1]).toContain(
+    expect(drift[1]).toContain('Swapped.tags()')
+    expect(drift[1]).toContain(
       'while the allow-list says belongsToMany tags (post_id → id via post_tag.tag_id)',
     )
-    expect(warnings[2]).toContain('Added.tags()')
-    for (const warning of warnings) expect(warning).toContain('Run node strut migrate')
+    expect(drift[2]).toContain('Added.tags()')
+    for (const warning of drift) expect(warning).toContain('Run node strut migrate')
     // The unchanged model is still fine.
     expect((await Post.paginate(query('include=tags'), [])).data).toHaveLength(2)
   })
@@ -374,6 +377,34 @@ function suite(engine: Engine): void {
       expect(await refused(Billing, name)).toEqual(includeNotAllowed(name))
     expect(sideEffects).toEqual([])
     expect((await Billing.paginate(query('include=tags'), [])).data).toHaveLength(2)
+  })
+
+  test('a refused include: a short message for the client, the fix hint logged once per model', async () => {
+    await seedBlog()
+    const warnings: string[] = []
+    registerRelationAllowList([POSTS, TAGS], { warn: (message) => warnings.push(message) })
+    for (const name of ['lines', 'secretThing', 'lines', 'other'])
+      expect(await refused(Post, name)).toEqual(
+        expect.objectContaining({
+          issues: [
+            {
+              path: ['query', 'include'],
+              code: 'include_not_allowed',
+              params: { relation: name },
+            },
+          ],
+        }),
+      )
+    await refused(Tag, 'nope')
+    // One hint per model, whatever names a client sends, and none of the names in it.
+    expect(warnings).toEqual([
+      expect.stringMatching(/^An \?include= on Post \(posts\) was refused\. An include works only/),
+      expect.stringMatching(/^An \?include= on Tag \(tags\) was refused\./),
+    ])
+    for (const warning of warnings) {
+      expect(warning).toContain('node strut migrate has run since it was added')
+      expect(warning).not.toMatch(/lines|secretThing|other|nope/)
+    }
   })
 }
 

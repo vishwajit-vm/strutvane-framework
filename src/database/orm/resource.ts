@@ -54,7 +54,11 @@ import { ormConfig } from './config.ts'
 import { CastError, OrmUsageError } from './errors.ts'
 import { capPerParent } from './include-cap.ts'
 import type { ModelBase } from './model.ts'
-import { relationAllowListVersion, verifiedRelations } from './relation-allow-list.ts'
+import {
+  relationAllowListVersion,
+  verifiedRelations,
+  warnRefusedInclude,
+} from './relation-allow-list.ts'
 import { attribute, isModelRuntime, type ModelRuntime, setLoaded } from './runtime.ts'
 import type { AnyModelClass } from './types.ts'
 
@@ -563,13 +567,14 @@ function parseIncludes(
   const accepted: string[] = []
   for (const name of names) {
     // With access decided, an include the controller didn't clear is refused like an unknown one.
-    if (includableModel(model, name) === undefined || (access && !access.includes.has(name)))
+    if (includableModel(model, name) === undefined || (access && !access.includes.has(name))) {
       issues.push({
         path: ['query', 'include'],
         code: 'include_not_allowed',
         params: { relation: name },
       })
-    else accepted.push(name)
+      warnRefusedInclude(model)
+    } else accepted.push(name)
   }
   return accepted
 }

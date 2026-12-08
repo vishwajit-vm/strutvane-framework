@@ -309,8 +309,8 @@ export class Customer extends Model('customers', { fillable: ['name', 'email'] }
     products.assertStatus(200)
     expect(products.json).toMatchObject({ data: { products: [{ id: productId }] } })
 
-    // H-01: a refused include tells the developer how to make it work (from the catalog), with
-    // every condition at once, so it never says which one failed.
+    // A refused include: the short catalog message for every client (the developer's fix hint is
+    // logged once per model instead; relation-allow-list.test.ts).
     const refused = await admin.getJson(`/api/orders/${orderId}?include=lines`)
     refused.assertStatus(422)
     expect(refused.json).toMatchObject({
@@ -318,8 +318,7 @@ export class Customer extends Model('customers', { fillable: ['name', 'email'] }
         {
           code: 'include_not_allowed',
           params: { relation: 'lines' },
-          message:
-            'Including "lines" is not allowed. An include works only when the model has a one-line relation method lines() whose body is return this.hasMany(…), this.belongsTo(…) or this.belongsToMany(…), node strut migrate has run since it was added, and the caller may view the related records (in a strutvane.config.ts project: when the resource lists it in includes).',
+          message: 'Including "lines" is not allowed.',
         },
       ],
     })
