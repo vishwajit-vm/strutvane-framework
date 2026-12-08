@@ -34,6 +34,9 @@ Worktree `packages/_work/fw-041`, on top of `origin/main` 44a8ed5 (0.4.0). One p
   doubles that one name; documented in the code.
 - README (migrate fills the parent side; include hint; composite unique; record_in_use label).
 
+## Review fixes (2026-12-08, review on PR #36; each with a test that fails without it)
+- **1** a model file that can't be read or written (read-only, EBUSY) is a skip (`<file> could not be written: <code>`), so the "add by hand" warning prints and migrate succeeds; writes are atomic (`writeFileAtomic`, mode kept). Tests: inverse-relations "a model file another program holds open (EBUSY)…", "a read-only model file…"; shop-relations "a read-only parent model…".
+
 ## Gate
 GATE_PLACEHOLDER
 

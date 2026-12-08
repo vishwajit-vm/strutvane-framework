@@ -29,7 +29,11 @@
  *   type-only import, a local declaration);
  * - the file can't be parsed, or doesn't hold exactly one `class … extends Model('<table>', …)`;
  * - the table has two models, a pivot links a table to itself, or a key doesn't point at `id`
- *   (`belongsToMany` always pairs the pivot with the parents' `id`).
+ *   (`belongsToMany` always pairs the pivot with the parents' `id`);
+ * - the model file can't be read or written (read-only, or held open by another program on
+ *   Windows: EACCES, EPERM, EBUSY). The database migration is already committed by then, so a
+ *   failed write must not crash `migrate`: it is a skip like any other, and the "add by hand"
+ *   warning names the error code.
  *
  * **Once only:** the trigger is a model stub being filled, which happens once per new table. A
  * method you delete later is never written back.
@@ -39,7 +43,7 @@
  *
  * @module
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import { parseSync } from 'oxc-parser'
 import { ModelBase } from '../database/orm/model.ts'
@@ -58,6 +62,7 @@ import {
   stringLiteral,
   unwrapAst,
 } from '../schema/generate/relation-ast.ts'
+import { writeFileAtomic } from '../support/atomic-write.ts'
 import type { GeneratedModel } from './model-generation.ts'
 
 /** One inverse relation migrate wants to add to a parent model. */
@@ -101,6 +106,23 @@ export interface SkippedInverse {
 export interface InverseOutcome {
   readonly added: readonly AddedInverse[]
   readonly skipped: readonly SkippedInverse[]
+}
+
+/**
+ * How {@link addInverseRelations} writes a model file. The default writes atomically (a temporary
+ * file in the same folder, renamed over the model, with Windows' transient sharing errors retried:
+ * `writeFileAtomic`), so a crash or a full disk never leaves half a model behind, and keeps the
+ * file's permission bits. Tests replace it to simulate a file another program holds open.
+ *
+ * @example
+ * addInverseRelations(root, state, filled, { write: (path, content) => writeFileAtomic(path, content) })
+ */
+export interface ModelFileIo {
+  readonly write: (path: string, content: string) => void
+}
+
+const DEFAULT_IO: ModelFileIo = {
+  write: (path, content) => writeFileAtomic(path, content, { mode: statSync(path).mode & 0o777 }),
 }
 
 /** Plans that could not even be planned (a self pivot, a non-`id` key), with the reason. */
@@ -230,6 +252,7 @@ export function addInverseRelations(
   root: string,
   state: SchemaState,
   filled: readonly GeneratedModel[],
+  io: ModelFileIo = DEFAULT_IO,
 ): InverseOutcome {
   const { planned, unplannable } = planInverseRelations(state, filled)
   const added: AddedInverse[] = []
@@ -284,13 +307,29 @@ export function addInverseRelations(
       skip(`${options.file} is missing`)
       continue
     }
-    const source = readFileSync(path, 'utf8')
+    let source: string
+    try {
+      // A read-only model is the developer saying "don't touch": the atomic rename below would
+      // replace it anyway on Linux and macOS, so ask first and treat it like a failed write.
+      accessSync(path, constants.R_OK | constants.W_OK)
+      source = readFileSync(path, 'utf8')
+    } catch (error) {
+      skip(unwritable(options.file, error))
+      continue
+    }
     const edited = insertRelationMethod(source, options.file, plan)
     if ('reason' in edited) {
       skip(edited.reason)
       continue
     }
-    writeFileSync(path, edited.content)
+    try {
+      io.write(path, edited.content)
+    } catch (error) {
+      // The migration is committed already: report it (the caller prints the method to add by
+      // hand) instead of throwing, and leave the file as it was (the write is atomic).
+      skip(unwritable(options.file, error))
+      continue
+    }
     added.push({
       file: options.file,
       model: options.model,
@@ -302,6 +341,15 @@ export function addInverseRelations(
     models = readAppModels(root)
   }
   return { added, skipped }
+}
+
+/** `app/models/order.ts could not be written: EBUSY`: the skip reason for a file error. */
+function unwritable(file: string, error: unknown): string {
+  const code =
+    error instanceof Error && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : 'unknown error'
+  return `${file} could not be written: ${code}`
 }
 
 /** Does a declared relation say what the plan would add (kind, table, keys, pivot)? */

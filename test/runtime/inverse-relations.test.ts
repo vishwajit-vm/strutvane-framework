@@ -4,7 +4,15 @@
  * the developer wrote is never overwritten or duplicated, and each skip says why. The end-to-end
  * proof (real migrate, boot and includes) is shop-relations.test.ts.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, test } from 'vitest'
@@ -60,6 +68,11 @@ const orders = table('orders', [
   fk('customer_id', 'customers'),
   col('total', 'decimal'),
 ])
+
+/** A model the developer wrote (not an untouched stub), so only the inverse step edits it. */
+const HAND_WRITTEN_CUSTOMER = `import { Model } from '@strutvane/framework/database'
+export class Customer extends Model('customers', { fillable: ['name'] }) {}
+`
 
 /** Fill the stubs, then add the inverses: what `migrate` does. */
 function migrateModels(root: string, state: SchemaState) {
@@ -374,6 +387,70 @@ export class Customer extends Model('customers', { fillable: ['name'] }) {
     expect(outcome.skipped).toHaveLength(2)
     expect(outcome.skipped[0]?.reason).toContain('points at a column other than id')
   })
+
+  test('a model file another program holds open (EBUSY) is a skip with the code, file unchanged', () => {
+    const customer = HAND_WRITTEN_CUSTOMER
+    const root = app({
+      'app/models/customer.ts': customer,
+      'app/models/order.ts': modelStub('orders'),
+    })
+    const state = { tables: [customers, orders] }
+    const filled = fillModelStubs(root, state, readAppModels(root))
+    const busy = (): never => {
+      throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+    }
+    // Before the fix the error escaped and crashed migrate after the migration had committed.
+    const outcome = addInverseRelations(root, state, filled, { write: busy })
+    expect(outcome.added).toEqual([])
+    expect(outcome.skipped).toEqual([
+      expect.objectContaining({
+        name: 'orders',
+        already: false,
+        reason: 'app/models/customer.ts could not be written: EBUSY',
+        call: "this.hasMany(Order, 'customer_id')",
+      }),
+    ])
+    expect(read(root, 'app/models/customer.ts')).toBe(customer)
+  })
+
+  test('the default write is atomic: no temporary file is left next to the model', () => {
+    const root = app({
+      'app/models/customer.ts': modelStub('customers'),
+      'app/models/order.ts': modelStub('orders'),
+    })
+    const outcome = migrateModels(root, { tables: [customers, orders] })
+    expect(outcome.added.map((added) => added.name)).toEqual(['orders'])
+    expect(readdirSync(join(root, 'app', 'models')).sort()).toEqual(['customer.ts', 'order.ts'])
+  })
+
+  // Root ignores file permissions on Linux and macOS, so the check can't be made there.
+  test.skipIf(process.getuid?.() === 0)(
+    'a read-only model file is a skip with the code, file unchanged',
+    () => {
+      const customer = HAND_WRITTEN_CUSTOMER
+      const root = app({
+        'app/models/customer.ts': customer,
+        'app/models/order.ts': modelStub('orders'),
+      })
+      const file = join(root, 'app', 'models', 'customer.ts')
+      chmodSync(file, 0o444)
+      try {
+        const outcome = migrateModels(root, { tables: [customers, orders] })
+        expect(outcome.added).toEqual([])
+        expect(outcome.skipped).toEqual([
+          expect.objectContaining({
+            name: 'orders',
+            reason: expect.stringMatching(
+              /^app\/models\/customer\.ts could not be written: E(?:ACCES|PERM)$/,
+            ),
+          }),
+        ])
+        expect(read(root, 'app/models/customer.ts')).toBe(customer)
+      } finally {
+        chmodSync(file, 0o644)
+      }
+    },
+  )
 
   test('nothing filled, nothing planned, no file read', () => {
     expect(addInverseRelations(app(), { tables: [] }, [])).toEqual({ added: [], skipped: [] })

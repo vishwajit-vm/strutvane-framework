@@ -10,7 +10,15 @@
  * - **H-03:** deleting a referenced customer said "This customers is still referenced…".
  * - **H-04:** a duplicate pivot pair gave two per-column `unique` issues.
  */
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -206,6 +214,37 @@ describe('the 0.4 acceptance shop after one migrate, no hand edits', () => {
     expect(again.info.join('\n')).not.toContain('Added')
     expect(read(root, 'app/models/product.ts')).toBe(product)
   })
+
+  // Root ignores file permissions on Linux and macOS, so the check can't be made there.
+  test.skipIf(process.getuid?.() === 0)(
+    'a read-only parent model: migrate still succeeds, warns with the method to add, file unchanged',
+    async () => {
+      const root = shop()
+      const customer = `import { Model } from '@strutvane/framework/database'
+export class Customer extends Model('customers', { fillable: ['name', 'email'] }) {}
+`
+      write(root, 'app/models/customer.ts', customer)
+      const file = join(root, 'app', 'models', 'customer.ts')
+      chmodSync(file, 0o444)
+      try {
+        // Before the fix the write threw after the migration had committed, and no warning printed.
+        const output = await migrate(root)
+        expect(output.warn).toEqual(
+          expect.arrayContaining([
+            expect.stringMatching(
+              /^Did not add orders\(\) to app\/models\/customer\.ts: app\/models\/customer\.ts could not be written: E(?:ACCES|PERM)\. To include it, add a one-line method/,
+            ),
+          ]),
+        )
+        expect(read(root, 'app/models/customer.ts')).toBe(customer)
+        // Everything after the skipped file still happened.
+        expect(read(root, 'app/models/order.ts')).toContain('orderItems() {')
+        expect(read(root, '.strutvane/resources.json')).toContain('"order_items"')
+      } finally {
+        chmodSync(file, 0o644)
+      }
+    },
+  )
 
   test('every include works, a duplicate pivot pair is one issue, and in-use names the label', async () => {
     const root = shop()
