@@ -464,7 +464,14 @@ function reporter(ctx: CommandContextLike): (event: MigrationEvent) => void {
  * a new method; nothing in it is rewritten (`inverse-relations.ts`).
  */
 function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void {
-  const filled = fillModelStubs(root, replay.state, readAppModels(root))
+  const filled = fillModelStubs(root, replay.state, readAppModels(root), {
+    // The migration has committed: a stub that can't be written is a warning, never a crash
+    // (issue #37). It stays the untouched stub, so the next migrate fills it.
+    onSkip: (file, reason) =>
+      ctx.out.warn(
+        `Did not fill ${file} from its migration: ${reason}. Close the program holding it or make it writable, then run node strut migrate again.`,
+      ),
+  })
   for (const model of filled)
     ctx.out.info(`Filled ${model.file} from its migration (fillable and belongsTo relations)`)
   const inverse = addInverseRelations(root, replay.state, filled)
