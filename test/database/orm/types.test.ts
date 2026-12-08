@@ -191,6 +191,26 @@ async function relationIntrospection(): Promise<void> {
   void hasOne
 }
 
+async function scalarAggregates(): Promise<void> {
+  // RFC-0014 §1: exact sums are text, min/max keep the column's row type.
+  expectTypeOf(await Project.query().sum('budget')).toEqualTypeOf<string | null>()
+  expectTypeOf(await Project.query().avg('budget')).toEqualTypeOf<string | null>()
+  expectTypeOf(await Post.query().sum('view_count')).toEqualTypeOf<string | number | null>()
+  expectTypeOf(await Post.query().min('created_at')).toEqualTypeOf<Date | null>()
+  expectTypeOf(await Post.query().max('view_count')).toEqualTypeOf<number | null>()
+  expectTypeOf(await Post.query().count('category_id')).toEqualTypeOf<number>()
+  // @ts-expect-error: no column "view_cuont" (typo)
+  await Post.query().sum('view_cuont')
+  // @ts-expect-error: a timestamp can't be summed
+  await Post.query().sum('created_at')
+  // @ts-expect-error: a boolean has no min (PostgreSQL has no min(boolean))
+  await User.query().min('is_admin')
+  // @ts-expect-error: JSON can't be averaged
+  await Post.query().avg('meta')
+  // @ts-expect-error: count(column) takes a real column
+  await Post.query().count('nowhere')
+}
+
 describe('types', () => {
   test('the checks in this file compiled (tsc runs before vitest in npm test)', () => {
     expectTypeOf(columnsAndValues).toBeFunction()
@@ -201,5 +221,6 @@ describe('types', () => {
     expectTypeOf(serialization).toBeFunction()
     expectTypeOf(namedConnections).toBeFunction()
     expectTypeOf(relationIntrospection).toBeFunction()
+    expectTypeOf(scalarAggregates).toBeFunction()
   })
 })

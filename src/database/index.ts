@@ -36,6 +36,11 @@ export {
 export { type PgPoolSettings, pgDriver } from './db/pg-driver.ts'
 export { pgliteDriver } from './db/pglite-driver.ts'
 export { sqliteDriver } from './db/sqlite-driver.ts'
+export {
+  AggregateOutOfRangeError,
+  type MinMaxResult,
+  type NumericSumResult,
+} from './orm/aggregates.ts'
 export { Builder, type FilterOperator } from './orm/builder.ts'
 export { type Cast, cast, json } from './orm/casts.ts'
 export { configureOrm, type OrmConfig, type UnsafeTenancyEvent } from './orm/config.ts'
@@ -75,11 +80,13 @@ export type { RelationContract, RelationShape } from './orm/runtime.ts'
 export { currentTenant, runWithTenant } from './orm/tenancy.ts'
 export { runWithoutTenant, TenantScopeMissingError, unsafeRaw } from './orm/tenant-scope.ts'
 export type {
+  AggregatableColumnOf,
   JsonOf,
   QueryBuilder,
   RelationPath,
   ScopeQuery,
   Scopes,
+  SummableColumnOf,
   WithCounts,
   WithRelations,
 } from './orm/types.ts'

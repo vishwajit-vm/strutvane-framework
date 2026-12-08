@@ -91,6 +91,24 @@ export type SelectItem =
   | { readonly kind: 'column'; readonly column: ColumnRef; readonly as: string }
   | { readonly kind: 'count'; readonly as: string }
   | { readonly kind: 'subquery'; readonly query: SelectAst; readonly as: string }
+  | AggregateItem
+
+/**
+ * An aggregate over one column (RFC-0014). `asText` selects the result cast to text (exact sums),
+ * and `scaleFactor` (SQLite decimals only) sums `ROUND(column × factor)` as integers. The factor is
+ * a power of ten computed by the ORM, never input; the compiler re-checks its shape.
+ *
+ * @example
+ * const total: SelectItem = { kind: 'aggregate', fn: 'sum', column: ref, asText: true, as: 'aggregate' }
+ */
+export interface AggregateItem {
+  readonly kind: 'aggregate'
+  readonly fn: 'count' | 'sum' | 'avg' | 'min' | 'max'
+  readonly column: ColumnRef
+  readonly asText: boolean
+  readonly scaleFactor?: string
+  readonly as: string
+}
 
 /**
  * An inner join on one equality (all the ORM's relations need).

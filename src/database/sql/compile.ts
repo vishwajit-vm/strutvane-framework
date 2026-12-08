@@ -18,6 +18,7 @@
  */
 import { compileFilterSql } from '../../query/compile-sql.ts'
 import type {
+  AggregateItem,
   ColumnRef,
   CompareOperator,
   OrderNode,
@@ -107,7 +108,44 @@ function selectItemSql(item: SelectItem, grammar: Grammar): SqlFragment {
         text(') AS '),
         identifier(item.as),
       )
+    case 'aggregate':
+      return concat(aggregateSql(item, grammar), text(' AS '), identifier(item.as))
   }
+}
+
+/** The SQL function of each aggregate: a fixed table, never input. */
+const AGGREGATE_FUNCTIONS: Readonly<Record<AggregateItem['fn'], string>> = {
+  count: 'COUNT',
+  sum: 'SUM',
+  avg: 'AVG',
+  min: 'MIN',
+  max: 'MAX',
+}
+
+/**
+ * `SUM(c)`, or the exact forms of RFC-0014 §1.1: `CAST(SUM(c) AS TEXT)` (`CHAR` on MySQL), and on
+ * SQLite decimals `CAST(SUM(CAST(ROUND(c * 100) AS INTEGER)) AS TEXT)`.
+ *
+ * @example
+ * aggregateSql({ kind: 'aggregate', fn: 'max', column: ref, asText: false, as: 'aggregate' }, sqliteGrammar)
+ */
+export function aggregateSql(item: AggregateItem, grammar: Grammar): SqlFragment {
+  const fn = AGGREGATE_FUNCTIONS[item.fn]
+  if (fn === undefined) throw new Error('Unknown aggregate function.')
+  let argument = columnSql(item.column)
+  if (item.scaleFactor !== undefined) {
+    // Defence in depth: the factor becomes SQL text, so it must be a power of ten (digits only).
+    if (!/^10*$/.test(item.scaleFactor))
+      throw new Error('An aggregate scale factor must be a power of ten.')
+    argument = concat(text('CAST(ROUND('), argument, text(` * ${item.scaleFactor}) AS INTEGER)`))
+  }
+  const call = concat(text(`${fn}(`), argument, text(')'))
+  if (!item.asText) return call
+  return concat(
+    text('CAST('),
+    call,
+    text(isMysqlFamily(grammar.dialect) ? ' AS CHAR)' : ' AS TEXT)'),
+  )
 }
 
 function orderSql(order: OrderNode): SqlFragment {

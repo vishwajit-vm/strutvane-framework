@@ -42,7 +42,19 @@ import type {
 import { columnSql, compileSelect } from '../sql/compile.ts'
 import { concat, SqlFragment, text, value } from '../sql/fragment.ts'
 import type { RenderedSql } from '../sql/grammar.ts'
-import { applyCast, toDatabase } from './casts.ts'
+import {
+  type AggregateFunction,
+  AggregateOutOfRangeError,
+  doubleValue,
+  exactAverage,
+  exactSum,
+  isAggregateOverflow,
+  type MinMaxResult,
+  type NumericSumResult,
+  planAggregate,
+  safeCount,
+} from './aggregates.ts'
+import { applyCast, fromDatabase, toDatabase } from './casts.ts'
 import { ormConfig } from './config.ts'
 import { CastError, ModelNotFoundError, OrmUsageError } from './errors.ts'
 import type { ModelBase } from './model.ts'
@@ -64,6 +76,7 @@ import {
   tenantMode,
 } from './tenant-scope.ts'
 import type {
+  AggregatableColumnOf,
   AnyModelClass,
   ColumnValue,
   InstanceOf,
@@ -72,6 +85,7 @@ import type {
   RelatedQuery,
   RelationNames,
   RelationPath,
+  SummableColumnOf,
   TableOf,
   WithCounts,
   WithRelations,
@@ -750,12 +764,80 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * @example
    * const drafts = await Post.query().where('status', 'draft').count()
    */
-  async count(): Promise<number> {
+  async count(column?: ColumnOf<TableOf<TClass>>): Promise<number> {
+    // count('col') counts non-NULL values of one column (RFC-0014), through the scalar path.
+    if (column !== undefined)
+      return safeCount(await this.#scalar('count', column), this.#model.table, column)
     const ast: SelectAst = { ...this.#ast([{ kind: 'count', as: 'aggregate' }]), orderBy: [] }
     const { rows } = await this.#model
       .connection()
       .run(this.#compile(withoutPaging(ast)), this.#runOptions())
     return Number(rows[0]?.['aggregate'] ?? 0)
+  }
+
+  /**
+   * The sum of a number column over the matching rows (ignores order, limit and offset, like
+   * {@link count}). Integer and decimal sums are **exact decimal text** at the column's scale
+   * (`"1250.50"`), so money never rounds through a JavaScript `number`; a `double` column's sum
+   * is a `number`. `null` when no row has a value (SQL semantics; write `?? '0'` for Laravel's 0).
+   * Scoping is identical to `get()`: tenant, soft deletes and global scopes apply.
+   *
+   * @example
+   * const total = await Project.query().where('name', 'Apollo').sum('budget') // '1250.50' | null
+   */
+  async sum<TColumn extends SummableColumnOf<TableOf<TClass>>>(
+    column: TColumn,
+  ): Promise<NumericSumResult<ColumnValue<TableOf<TClass>, TColumn>>> {
+    return (await this.#scalar('sum', column)) as NumericSumResult<
+      ColumnValue<TableOf<TClass>, TColumn>
+    >
+  }
+
+  /**
+   * The average of a number column. For integer and decimal columns it is computed exactly from
+   * the database's exact sum and count, with `scale + 4` decimals rounded half away from zero, so
+   * every engine returns the identical text (`"312.625000"`); a `double` column gives SQL's `AVG`.
+   * `null` when no row has a value.
+   *
+   * @example
+   * const average = await Project.query().avg('budget') // '312.625000' | null
+   */
+  async avg<TColumn extends SummableColumnOf<TableOf<TClass>>>(
+    column: TColumn,
+  ): Promise<NumericSumResult<ColumnValue<TableOf<TClass>, TColumn>>> {
+    return (await this.#scalar('avg', column)) as NumericSumResult<
+      ColumnValue<TableOf<TClass>, TColumn>
+    >
+  }
+
+  /**
+   * The smallest value of a number, date or timestamp column, read back with the same casts as a
+   * row (a `Date` for timestamps, decimal text for decimals). `null` when no row has a value. Text
+   * and boolean columns are refused (`not_aggregatable`): text order differs by engine and collation.
+   *
+   * @example
+   * const first = await Post.query().min('created_at') // Date | null
+   */
+  async min<TColumn extends AggregatableColumnOf<TableOf<TClass>>>(
+    column: TColumn,
+  ): Promise<MinMaxResult<ColumnValue<TableOf<TClass>, TColumn>>> {
+    return (await this.#scalar('min', column)) as MinMaxResult<
+      ColumnValue<TableOf<TClass>, TColumn>
+    >
+  }
+
+  /**
+   * The largest value of a number, date or timestamp column (see `min()`).
+   *
+   * @example
+   * const latest = await Post.query().max('created_at') // Date | null
+   */
+  async max<TColumn extends AggregatableColumnOf<TableOf<TClass>>>(
+    column: TColumn,
+  ): Promise<MinMaxResult<ColumnValue<TableOf<TClass>, TColumn>>> {
+    return (await this.#scalar('max', column)) as MinMaxResult<
+      ColumnValue<TableOf<TClass>, TColumn>
+    >
   }
 
   /**
@@ -923,6 +1005,68 @@ export class Builder<TClass extends AnyModelClass, TResult> {
       setLoaded(model, `${name}_count`, Number(row[`${name}_count`] ?? 0))
     }
     return model
+  }
+
+  /**
+   * Run one scalar aggregate through the single AST path (`#ast` → `#compile`), so it is scoped
+   * exactly like `get()`. Hidden columns answer like missing ones (no oracle, RFC-0014 §3).
+   */
+  async #scalar(fn: AggregateFunction, name: string): Promise<unknown> {
+    const ref = this.#requestColumn(name)
+    const column = this.#definition(name)
+    const connection = this.#model.connection()
+    const dialect = connection.grammar.dialect
+    const plan = planAggregate(this.#model.table, column, fn, dialect)
+    const items: SelectItem[] = []
+    if (plan.mode === 'exact') {
+      items.push({
+        kind: 'aggregate',
+        fn: 'sum',
+        column: ref,
+        asText: true,
+        ...(plan.scaleFactor === undefined ? {} : { scaleFactor: plan.scaleFactor }),
+        as: 'aggregate',
+      })
+      // The exact average divides in JS, so it needs the non-NULL count too.
+      if (fn === 'avg')
+        items.push({
+          kind: 'aggregate',
+          fn: 'count',
+          column: ref,
+          asText: false,
+          as: 'aggregate_count',
+        })
+    } else {
+      items.push({ kind: 'aggregate', fn, column: ref, asText: false, as: 'aggregate' })
+    }
+    const ast: SelectAst = withoutPaging({ ...this.#ast(items), orderBy: [] })
+    let rows: readonly Row[]
+    try {
+      rows = (await connection.run(this.#compile(ast), this.#runOptions())).rows
+    } catch (error) {
+      if (isAggregateOverflow(error, dialect))
+        throw new AggregateOutOfRangeError(
+          this.#model.table,
+          name,
+          'the database reported an overflow.',
+        )
+      throw error
+    }
+    const raw = rows[0]?.['aggregate']
+    switch (plan.mode) {
+      case 'count':
+        return raw
+      case 'double':
+        return doubleValue(raw)
+      case 'value':
+        return fromDatabase(column, raw, dialect)
+      case 'exact': {
+        const sum = exactSum(raw, plan.scale, plan.scaleFactor !== undefined)
+        if (fn !== 'avg') return sum
+        const count = safeCount(rows[0]?.['aggregate_count'], this.#model.table, name)
+        return exactAverage(sum, count, plan.scale)
+      }
+    }
   }
 
   #push(node: WhereNode): this {

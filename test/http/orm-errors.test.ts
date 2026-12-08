@@ -126,6 +126,8 @@ const CASES: readonly {
       ['too_many_values', '"in" takes at most 100 values.'],
       ['search_too_long', 'A search may be at most 200 characters.'],
       ['sort_too_long', 'A sort may name at most 5 columns.'],
+      ['not_aggregatable', 'sum("title") is not possible: posts.title is a string column.'],
+      ['invalid_bucket', 'A date column has no hour bucket.'],
     ] as const
   ).map(([code, message]) => ({
     name: `usage-${code}`,

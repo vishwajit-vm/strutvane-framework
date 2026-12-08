@@ -167,6 +167,34 @@ export type ColumnValue<
   TColumn extends ColumnOf<TTable>,
 > = RowOf<TTable>[TColumn]
 
+/**
+ * Columns whose row type is a number or a decimal string: what `sum()`/`avg()` accept at compile
+ * time. Dates, booleans and JSON fail to compile; text vs decimal is checked at run time until the
+ * generated types carry column kinds (RFC-0014 §1.2).
+ *
+ * @example
+ * type Summable = SummableColumnOf<'projects'> // 'budget' | …
+ */
+export type SummableColumnOf<TTable extends TableName> = {
+  [TColumn in ColumnOf<TTable>]: [NonNullable<RowOf<TTable>[TColumn]>] extends [number | string]
+    ? TColumn
+    : never
+}[ColumnOf<TTable>]
+
+/**
+ * Columns `min()`/`max()` accept at compile time: numbers, decimal or date strings and `Date`s.
+ *
+ * @example
+ * type Ordered = AggregatableColumnOf<'posts'> // 'created_at' | 'view_count' | …
+ */
+export type AggregatableColumnOf<TTable extends TableName> = {
+  [TColumn in ColumnOf<TTable>]: [NonNullable<RowOf<TTable>[TColumn]>] extends [
+    number | string | Date,
+  ]
+    ? TColumn
+    : never
+}[ColumnOf<TTable>]
+
 // ---------------------------------------------------------------------------------------------
 // Relations
 // ---------------------------------------------------------------------------------------------

@@ -157,6 +157,9 @@ const REQUEST_SHAPED_USAGE: ReadonlySet<string> = new Set([
   'too_many_values',
   'search_too_long',
   'sort_too_long',
+  // RFC-0014: an aggregate over a column of the wrong kind can come from a request (?groupBy=).
+  'not_aggregatable',
+  'invalid_bucket',
 ])
 
 /**
