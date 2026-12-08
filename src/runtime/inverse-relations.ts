@@ -47,7 +47,7 @@ import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:
 import { join, posix } from 'node:path'
 import { parseSync } from 'oxc-parser'
 import { ModelBase } from '../database/orm/model.ts'
-import type { DeclaredRelation } from '../database/orm/relation-methods.ts'
+import { type DeclaredRelation, sameRelation } from '../database/orm/relation-methods.ts'
 import type { SchemaState } from '../schema/columns.ts'
 import {
   belongsToManyRelationName,
@@ -287,7 +287,7 @@ export function addInverseRelations(
       continue
     }
     const existing = (options.relations ?? []).find((relation) =>
-      sameInverse(relation, plan.relation),
+      sameRelation(relation, plan.relation),
     )
     if (existing !== undefined) {
       skip(`${options.model}.${existing.name}() already declares it`, true)
@@ -350,18 +350,6 @@ function unwritable(file: string, error: unknown): string {
       ? error.code
       : 'unknown error'
   return `${file} could not be written: ${code}`
-}
-
-/** Does a declared relation say what the plan would add (kind, table, keys, pivot)? */
-function sameInverse(declared: DeclaredRelation, plan: Omit<DeclaredRelation, 'name'>): boolean {
-  return (
-    declared.kind === plan.kind &&
-    declared.table === plan.table &&
-    declared.foreignKey === plan.foreignKey &&
-    declared.ownerKey === plan.ownerKey &&
-    declared.pivot?.table === plan.pivot?.table &&
-    declared.pivot?.relatedKey === plan.pivot?.relatedKey
-  )
 }
 
 /**
