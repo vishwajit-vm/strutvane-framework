@@ -65,6 +65,14 @@ describe('node strut dev: watch paths (H-08)', () => {
       output += chunk.toString('utf8')
     })
     const resources = join(root, '.strutvane', 'resources.json')
+    // Only the path is matched, never Node's wording around it ("Change detected in …" may change
+    // between Node 24 and 26). Node quotes the path the way util.inspect would, so backslashes are
+    // doubled on Windows: undo that before comparing.
+    const pathLine = (): string | undefined =>
+      output
+        .split(/\r?\n/)
+        .map((entry) => entry.replaceAll('\\\\', '\\'))
+        .find((entry) => entry.includes(resources))
     // Rewrite the file until watch mode reports it: the watcher may need a moment to start,
     // more so on a loaded machine.
     const deadline = Date.now() + 20_000
@@ -72,12 +80,10 @@ describe('node strut dev: watch paths (H-08)', () => {
     for (let round = 0; line === undefined && Date.now() < deadline; round += 1) {
       writeFileSync(resources, `{"resources":[],"round":${round}}\n`)
       await new Promise((resolve) => setTimeout(resolve, 400))
-      line = output.split(/\r?\n/).find((entry) => entry.includes('Change detected in'))
+      line = pathLine()
     }
     expect(line, output).toBeDefined()
-    // Node quotes the path the way util.inspect would (backslashes doubled on Windows).
-    const quoted = `'${resources.replaceAll('\\', '\\\\')}'`
-    expect(line).toContain(`Change detected in ${quoted}`)
-    expect(line).not.toContain(`resources.json${process.platform === 'win32' ? '\\\\' : '/'}`)
+    // Before H-08 the logged path was the file's name joined onto itself.
+    expect(line).not.toContain(join(resources, 'resources.json'))
   }, 30_000)
 })

@@ -332,7 +332,7 @@ for (const engine of ENGINES) {
     // Real time on purpose (the fake-timer cases are in worker.test.ts): this proves the deadline
     // holds with real database round trips. In-process SQLite only, so it costs ~4 s once.
     test.skipIf(engine.name !== 'sqlite')(
-      '--max-time stops a resting and an idle worker within a second of the limit (H-06)',
+      '--max-time=2 stops a resting and an idle worker in 1.9–3.5 s, not after the rest or the next poll (H-06)',
       async () => {
         const h = onDatabase(db.connection)
         const Job = defineJob({ name: 'rest-then-stop', async handle(_data: unknown) {} })
