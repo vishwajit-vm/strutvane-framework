@@ -26,7 +26,7 @@ import type { Actor, QueryFilter } from '../../contracts/index.ts'
 import { bindFilter } from '../../query/bind.ts'
 import { tableQueryFields } from '../../query/table-fields.ts'
 import type { Row } from '../db/driver.ts'
-import type { ColumnOf } from '../schema/registry.ts'
+import type { ColumnOf, RowOf } from '../schema/registry.ts'
 import { tableState } from '../schema/registry.ts'
 import type { ColumnDef } from '../schema/snapshot.ts'
 import type {
@@ -170,6 +170,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   #limit: number | undefined
   #offset: number | undefined
   #eager: EagerTree = new Map()
+  /** `selectRows()`: the columns of plain rows, or `undefined` for models. */
+  #rowColumns: readonly string[] | undefined
   #counts: { readonly name: string; readonly constrain: StoredCallback | undefined }[] = []
   #withoutScopes = new Set<string>()
   #trashed: 'without' | 'with' | 'only' = 'without'
@@ -608,6 +610,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     constraints: { readonly [TKey in TName]: (query: RelatedQuery<TResult, TKey>) => void },
   ): QueryBuilder<TClass, WithRelations<TResult, TName>>
   with(...args: readonly unknown[]): unknown {
+    this.#refuseWithRows('with()')
     const [first] = args
     if (typeof first === 'object' && first !== null) {
       for (const [name, constrain] of Object.entries(first)) {
@@ -640,6 +643,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   withCount<TName extends RelationNames<InstanceOf<TClass>>>(
     ...names: TName[]
   ): QueryBuilder<TClass, WithCounts<TResult, TName>> {
+    this.#refuseWithRows('withCount()')
     for (const name of names) {
       // Resolve now so a typo fails here, with a suggestion, rather than at execution.
       this.#model.relation(name)
@@ -717,7 +721,40 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * @example
    * const posts = await Post.query().where('status', 'published').get()
    */
+  /**
+   * Read only these columns, as plain, frozen rows instead of models (RFC-0014 §1): no instances,
+   * no relations, the same casts as a model's attributes. For lists and charts that need a few
+   * columns of many rows. Hidden columns are refused (a plain object would serialise them), and so
+   * are `with()` and `withCount()`. Named `selectRows` because Eloquent's `select()` returns
+   * partial *models*; that name stays free for the Laravel behaviour.
+   *
+   * @example
+   * const slim = await Post.query().selectRows('id', 'title', 'created_at').latest().limit(50).get()
+   * // readonly { id: number; title: string; created_at: Date | null }[]
+   */
+  selectRows<const TColumns extends readonly ColumnOf<TableOf<TClass>>[]>(
+    ...columns: TColumns
+  ): QueryBuilder<TClass, Readonly<Pick<RowOf<TableOf<TClass>>, TColumns[number]>>> {
+    if (this.#eager.size > 0 || this.#counts.length > 0)
+      throw new OrmUsageError(
+        'invalid_select',
+        "selectRows() can't follow with() or withCount(): plain rows carry no relations.",
+      )
+    if (columns.length === 0)
+      throw new OrmUsageError('invalid_select', 'selectRows() needs at least one column.')
+    const names: string[] = []
+    for (const column of columns) {
+      // Hidden columns answer like missing ones, whoever calls (no oracle).
+      this.#requestColumn(column)
+      if (!names.includes(column)) names.push(column)
+    }
+    this.#rowColumns = names
+    return this.#retype<Readonly<Pick<RowOf<TableOf<TClass>>, TColumns[number]>>>()
+  }
+
   async get(): Promise<TResult[]> {
+    if (this.#rowColumns !== undefined)
+      return (await this.#plainRows(this.#rowColumns)) as TResult[]
     const fetched = await this.fetchWithRows()
     return this.#asResults(fetched.map((item) => item.model))
   }
@@ -940,6 +977,11 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     cursor?: string,
   ): Promise<CursorPage<TResult>> {
     assertPageSize(perPage)
+    if (this.#rowColumns !== undefined)
+      throw new OrmUsageError(
+        'invalid_select',
+        'cursorPaginate() is not available after selectRows() yet: use paginate(), or read models.',
+      )
     const orders = this.#cursorOrders()
     const fingerprint = `${this.#model.table}:${orders.map((order) => `${order.column.column}:${order.direction}`).join(',')}`
     const query = this.clone()
@@ -990,6 +1032,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     copy.#offset = this.#offset
     copy.#eager = this.#eager
     copy.#counts = [...this.#counts]
+    copy.#rowColumns = this.#rowColumns
     copy.#withoutScopes = new Set(this.#withoutScopes)
     copy.#trashed = this.#trashed
     copy.#tenancy = this.#tenancy
@@ -1109,7 +1152,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
       case 'double':
         return doubleValue(raw)
       case 'value':
-        return fromDatabase(column, raw, dialect)
+        return this.#readColumn(column, raw)
       case 'exact': {
         const sum = exactSum(raw, plan.scale, plan.scaleFactor !== undefined)
         if (fn !== 'avg') return sum
@@ -1133,6 +1176,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
       throw invalidAggregate(
         'aggregate() can\'t follow limit() or offset(): pass the spec\'s own "limit" for a top N.',
       )
+    if (this.#rowColumns !== undefined)
+      throw invalidAggregate("aggregate() can't follow selectRows(): it returns groups, not rows.")
     if (this.#eager.size > 0 || this.#counts.length > 0)
       throw invalidAggregate(
         "aggregate() can't follow with() or withCount(): it returns groups, not models.",
@@ -1242,7 +1287,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
           ? (row) => safeCount(row[alias], table, name)
           : plan.mode === 'double'
             ? (row) => doubleValue(row[alias])
-            : (row) => fromDatabase(column, row[alias], dialect),
+            : (row) => this.#readColumn(column, row[alias]),
       )
     }
 
@@ -1308,10 +1353,39 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     )
   }
 
+  /** `selectRows()`: run the query and return frozen plain rows, read with the model's casts. */
+  async #plainRows(columns: readonly string[]): Promise<Readonly<Record<string, unknown>>[]> {
+    const { rows } = await this.#model
+      .connection()
+      .run(this.#compile(this.#ast()), this.#runOptions())
+    const definitions = columns.map((name) => [name, this.#definition(name)] as const)
+    return rows.map((row) =>
+      Object.freeze(
+        Object.fromEntries(
+          definitions.map(([name, column]) => [name, this.#readColumn(column, row[name])]),
+        ),
+      ),
+    )
+  }
+
+  /** A stored value as the model would expose it: the row cast, then the model's own cast. */
+  #readColumn(column: ColumnDef, raw: unknown): unknown {
+    const stored = fromDatabase(column, raw, this.#model.connection().grammar.dialect)
+    const cast = this.#model.settings().casts.get(column.name)
+    return cast === undefined || stored === null ? stored : cast.get(stored)
+  }
+
+  #refuseWithRows(what: string): void {
+    if (this.#rowColumns !== undefined)
+      throw new OrmUsageError(
+        'invalid_select',
+        `${what} can't follow selectRows(): plain rows carry no relations.`,
+      )
+  }
+
   /** One `by` entry: a plain column of a groupable kind, or a validated bucket. */
   #groupKey(key: unknown): { node: GroupKeyNode; read: (raw: unknown) => unknown } {
     const table = this.#model.table
-    const dialect = this.#model.connection().grammar.dialect
     if (typeof key === 'string') {
       const ref = this.#requestColumn(key)
       const column = this.#definition(key)
@@ -1322,7 +1396,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
         )
       return {
         node: { kind: 'column', column: ref },
-        read: (raw) => fromDatabase(column, raw, dialect),
+        read: (raw) => this.#readColumn(column, raw),
       }
     }
     if (!isBucketSpec(key))
@@ -1549,7 +1623,15 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     return {
       table: this.#model.table,
       alias: this.#alias,
-      select: select ?? [{ kind: 'all', alias: this.#alias }, ...this.#extraSelect, ...counts],
+      select:
+        select ??
+        (this.#rowColumns === undefined
+          ? [{ kind: 'all', alias: this.#alias }, ...this.#extraSelect, ...counts]
+          : this.#rowColumns.map((column) => ({
+              kind: 'column' as const,
+              column: { alias: this.#alias, column },
+              as: column,
+            }))),
       joins: this.#joins,
       where: [...this.#fixed, ...own, ...scopes],
       orderBy: this.#orderBy,

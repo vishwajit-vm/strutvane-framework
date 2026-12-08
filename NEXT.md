@@ -1,79 +1,92 @@
-# perf/lazy-boot-deps: heavy dependencies off the CLI startup path (issue #35, framework part)
+# feat/query-aggregates: query aggregates, buckets and selectRows (RFC-0014, issue #41)
 
-Worktree `packages/_work/fw-lazy`, on top of `origin/main` 9e64e68. One patch changeset
-(`.changeset/lazy-boot-deps.md`); `changeset version` NOT run. Not pushed: the coordinator reviews
-and pushes. The auth part of #35 is strutvane-auth#20.
+Worktree `packages/_work/fw-agg`, from `main` 3d50dd1 (0.4.2). RFC-0014 is a **draft** (hub branch
+`rfc/query-aggregates`), so: no PR, no merge, no release until the lead accepts it. One minor
+changeset (`.changeset/query-aggregates.md`); `changeset version` not run.
 
-## Why they were loaded (traced with a `module.registerHooks` resolve/load hook, `list` in a fresh 0.4.1 app)
-Every command module is imported eagerly by `src/console/commands/builtins.ts` (`list` needs each
-command's name and flags), and several of them import helpers that statically imported a heavy
-package at module scope:
-- `diff`, `magicast` (+ `@babel/parser`), `node-diff3`: `builtins → app/index → app/key-rotate →
-  commands/env → src/devkit/index.ts → secret-files.ts / app-patcher.ts (+ config-patcher.ts) /
-  merge/merge.ts`.
-- `oxc-parser` (native binding): `builtins → design → packages → make/apply → registry/compiler →
-  registry/analyze.ts`; also `console/project/package-migrations.ts`, `migrations/sandbox.ts`,
-  `runtime/inverse-relations.ts`, `schema/generate/model-options.ts`.
-- `@clack/prompts`: `builtins → doctor → framework/run.ts → framework/prompter.ts`.
-- `busboy`: the CLI loads the framework's own contribution (`dist/commands.mjs`) to list its
-  commands; `commands.mjs → create-http-app → route → storage/multipart.ts`.
+## Done (each with tests on all five ORM engines: MySQL 8.4, MariaDB 11.4, PostgreSQL 18, PGlite, SQLite)
+1. **Scalar aggregates** `sum`, `avg`, `min`, `max`, `count(column)` on the builder
+   (`src/database/orm/aggregates.ts`, `builder.ts#scalar`). Exact integer/decimal sums are selected
+   as text (`CAST(SUM(c) AS TEXT)`, `CAST(… AS CHAR)` on MySQL) and parsed with one strict regex
+   (fail closed, `aggregate_format`). SQLite sums decimals as scaled integers
+   (`SUM(CAST(ROUND(c * 100) AS INTEGER))`, factor computed with bigint, re-checked as a power of
+   ten in the compiler) and refuses precision > 15 (`not_aggregatable`). Exact `avg` = bigint
+   division in JS, `scale + 4` decimals, half away from zero. Counts above 2^53-1 and engine
+   overflows → `AggregateOutOfRangeError` (`aggregate_out_of_range`). Scalar aggregates ignore
+   limit/offset/order like `count()`.
+2. **Grouped `aggregate({ by, values, orderBy, limit }, { maxGroups })`** with spec constructors
+   `sum/avg/min/max/count/bucket` exported from `@strutvane/framework/database`
+   (`src/database/orm/aggregate-spec.ts`). New AST items `aggregate`, `groupKey`, plus
+   `SelectAst.groupBy` / `aggregateOrder`; everything still goes through `#ast` → `#compile` →
+   `assertSelectScoped`. ORDER BY uses the numeric expression (never the text cast), NULLs last
+   (PostgreSQL `NULLS LAST`, others `(x IS NULL), x`), ties by every `by` key ascending. On MySQL
+   a group key is ordered by its select alias (MySQL 8's ONLY_FULL_GROUP_BY doesn't match a GROUP BY
+   expression nested inside `(x IS NULL)`; found by the MySQL tests). `maxGroups` defaults to
+   `configureOrm({ maxAggregateGroups })` = 10,000 (1–1,000,000); runs with `LIMIT maxGroups + 1`
+   and throws `AggregateTooManyGroupsError` (`aggregate_too_many_groups`). Refused with
+   `invalid_aggregate`: builder `limit`/`offset`/`with`/`withCount`/`selectRows`, ordering by an
+   exact avg, `limit` > maxGroups, `limit` without `by`, bad aliases (must match
+   `^[a-z](?:[a-z0-9]|_(?!_)){0,49}$`; `__` is reserved for the ORM's helper columns), duplicate
+   aliases, non-spec values.
+3. **`bucket(column, unit, { timeZone: 'UTC' })`**: the exact SQL table of RFC §5 in
+   `src/database/sql/compile.ts` (`BUCKET_SQL`), per dialect × timestamp/date × unit. Keys come back
+   as `Date` (timestamps) or `YYYY-MM-DD` (date columns), parsed strictly (`readBucket`).
+   `invalid_bucket` for unknown units, non-UTC zones, `hour` on a date column, non-date columns.
+   Tested against a JS reference over boundary instants (29 Feb, Sunday 23:59:59.999 → Monday,
+   month end 23:30, hour edges), and on PGlite under `America/Los_Angeles` and
+   `Pacific/Kiritimati` sessions for timestamp **and** date columns.
+4. **`selectRows(...columns)`**: plain frozen rows typed `Readonly<Pick<Row, …>>`, model casts
+   applied (`#readColumn`, also now used for min/max and group keys). Refuses hidden columns,
+   `with`/`withCount` (either order), `aggregate()` and `cursorPaginate()` after it
+   (`invalid_select`).
+5. HTTP: `not_aggregatable` and `invalid_bucket` added to `REQUEST_SHAPED_USAGE` (400), with tests.
+6. Type-level tests in `test/database/orm/types.test.ts` (`scalarAggregates`, `groupedAggregates`,
+   `plainRows`): typos, `sum('created_at')`, `min('is_admin')`, `bucket(date, 'hour')`,
+   `bucket(number, 'day')`, `timeZone: 'Europe/Berlin'`, unknown `orderBy` alias, missing
+   `values`, writes to read-only rows.
 
-## Done
-- `src/support/lazy.ts` (new, a leaf: imports only `node:module`): `lazy(load)` memoizes a sync
-  loader and forgets a failed load (next call retries); `lazyRequire<T>(specifier)` loads a
-  package with `createRequire(import.meta.url)` on first call. Node >= 24 `require()`s ES modules
-  synchronously and shares the instance with `import` (tested). Sync callers keep their sync
-  signatures, so no public API changes.
-- Lazy now: `oxc-parser` (5 files), `magicast` (2), `diff`, `node-diff3`, `busboy` (loaded before
-  the temp folder and outside the parser's try, so a missing package is a 500, never a "malformed
-  upload" 400), `@clack/prompts` (`await import()` on the first question in
-  `createInteractivePrompter`; tests still inject their own API).
-- Tests: `test/support/lazy.test.ts` (memoization, falsy values, retry after failure, ESM-only and
-  CJS packages, missing package error not cached); `test/support/lazy-boot-deps.test.ts` (source
-  scan: no static value import of the six packages anywhere in `src/`, plus scanner unit cases).
-  `scripts/smoke-dist.mjs` (part of `npm run ci`) now runs the BUILT `strutvane list` under a
-  module-load hook and fails if any of the six loads; verified it fails on the 0.4.1 dist
-  ("loaded @clack/prompts, diff, magicast, node-diff3, oxc-parser") and passes on this build.
+## Decisions taken on RFC-0014 open questions (the RFC's recommended options)
+1. Time zones: UTC only (`{ timeZone: 'UTC' }` typed, re-checked at run time).
+2. `having`: deferred (not implemented).
+3. `pg` cancel: not reached yet (see "Not done").
+4. MySQL/MariaDB per-statement backstops: not reached yet.
+5. Integer sums: returned as exact `string` (RFC §1.1 table), not `number`.
+6. Eloquent-style `select()`: left for a later RFC; only `selectRows()` exists.
+7. Week start: Monday (ISO 8601) only.
+8. Ordering by an exact avg: refused (`invalid_aggregate`).
+Own choices (not in the RFC): helper aliases use `__` (`<alias>__count` for exact avg), so user
+aliases can't contain `__`; `cursorPaginate()` after `selectRows()` is refused in v1 (cursor values
+need the order columns, which plain rows may not carry); the builder's own `orderBy` is ignored by
+`aggregate()` (like `count()`).
 
-## Results (boot app = fresh 0.4.1 app, `node node_modules/@strutvane/framework/dist/console/bin.mjs list`, Windows, machine under load)
-| | modules | median of 5 (ms) | runs (ms) |
-|---|---|---|---|
-| before (0.4.1 dist) | 753 | 1,858 | 1303, 1688, 1858, 1901, 1957 |
-| after (this branch) | 705 | 1,765 | 1676, 1758, 1765, 1813, 2013 |
-| after, second pair | 705 | 2,106 | 2037, 2102, 2106, 2122, 2525 |
-| before, second pair | 753 | 2,255 | 2183, 2226, 2255, 2336, 2735 |
+## Not done (next, in this order)
+- **`withSignal(signal)` / `timeout(ms)`** (RFC §4): nothing implemented. Needs `RunOptions.signal`,
+  `Driver.acquire({ signal })`, `DriverSession.run(…, { signal })`, the `cancelled` flag on
+  transaction/session state, pg CancelRequest via a `Query` instance + `maxCancels`, MySQL
+  `KILL QUERY`, `QueryAbortedError` (`query_aborted` / `query_timed_out`, 503) and the PostgreSQL
+  `SET LOCAL statement_timeout` backstop. Biggest remaining piece; do it as its own commit series.
+- `Model.column(name, { readable })` and `.readableBy(fields)` (RFC §3 readable fields) and
+  `scopedQuery(Model, { policy, user })` in `auth` (RFC §2/§3). Today aggregates refuse hidden
+  columns but have no readable-fields binding.
+- Type generator `TableShapes.kinds` (RFC §1.2): without it, `sum()` on an integer vs double column
+  types as `string | number | null`, and `sum('title')` on a text column is caught only at run time.
+- HTTP branches + RFC-0003 catalog messages for `aggregate_too_many_groups` (422) and
+  `aggregate_out_of_range` (500); today they fall through to the generic ORM error mapping.
+- Property tests with fast-check (RFC §6.1) over random builder states; today S.2 is checked by a
+  fixed in-memory fold test, not a generator.
+- RLS-under-app-role aggregate test on PostgreSQL (RFC §6.2), `toSql()` WHERE-sharing test, a hand-built
+  aggregate AST without a tenant reference rejected by `assertSelectScoped`.
+- Precision tests near `10^(p-s)` with a high-precision fixture column, SQLite int64 overflow on a
+  real engine, a `double` fixture column (none exists in the fixtures yet).
+- Docs page, docs/20 Laravel parity row, threat-model section (R3) in the security docs.
 
-After: `diff`, `oxc-parser`, `magicast`, `@babel/parser`, `@clack/prompts`, `busboy`, `node-diff3`
-= 0 modules each. Unchanged: drizzle-orm 136, zod 95, hono 31, `@hono/zod-openapi` +
-`zod-to-openapi`. Timing is noisy (other agents were running); the module count is the
-deterministic number. The boot app's original `dist` was restored after measuring.
-
-## Gate
-Run 1 (`STRUTVANE_TEST_DOCKER=require npm.cmd run ci`, real Postgres/MySQL/MariaDB via Docker,
-quiet machine): exit 0. 317 files, 6,113 passed, 30 skipped; coverage 96.35 / 90.93 / 97.2 /
-97.48; build ok; both dist smoke checks pass *(agent-reported)*. Only one run (usage budget);
-after it, one comment line in `prompter.ts` was re-wrapped (biome check clean). The coordinator's
-3x gate is still needed.
-
-## Not done / next (need decisions)
-- **Layering:** `src/devkit/*` now imports `../support/lazy.ts`. CLAUDE.md says devkit imports only
-  `contracts` (and framework modules only `contracts` + `core`); `src/console` already imports
-  `src/support/` today. `support/lazy.ts` is a pure leaf, but the coordinator should confirm
-  `src/support/` as an allowed shared leaf layer, or move the helper into `contracts`/`core`.
-- **Root entry (needs an RFC, out of scope here):** `@hono/zod-openapi` (+ `zod-to-openapi`, the
-  ~305 ms item) is still loaded by `list` because the CLI boots the app
-  (`main → foundation/load.ts → the app's bootstrap → @strutvane/framework` root `index.mjs →
-  create-http-app`). The root entry re-exports the whole HTTP stack. I also tried loading
-  `runtime/server.ts` lazily in `src/commands.ts`: no gain while the root entry pulls it in
-  (713 modules, more chunks), so it was reverted; worth redoing together with the root-entry split.
-- drizzle-orm (136) comes from `runtime/migrations.ts`/`migrations/files.ts`/`repository` in
-  `commands.mjs` and the root entry; zod (95) from `devkit/index.ts` schemas. Both core, left as is.
-- Possible larger win: let `builtins.ts` register command metadata and import each command's
-  implementation on demand (a console-internal change, no public API).
+## Test results (this worktree)
+See the commit log for the final numbers; the last targeted run is recorded at the bottom.
 
 ## How to verify
-1. `npx vitest run test/support` (31 tests).
-2. `npx tsdown && node scripts/smoke-dist.mjs` (prints "list starts without …").
-3. Module count: run `list` in a fresh app with a `module.registerHooks` load hook counting
-   `node_modules/<pkg>` URLs, before and after copying this `dist/` into the app.
-4. Gate: `STRUTVANE_TEST_DOCKER=require npm.cmd run ci`.
+```bash
+npm ci
+npx vitest run test/database/orm/aggregates.test.ts test/database/orm/aggregate-grouped.test.ts \
+  test/database/orm/select-rows.test.ts test/database/orm-types.test.ts test/http/orm-errors.test.ts
+STRUTVANE_TEST_DOCKER=require npm run ci   # the full gate (30–40 min)
+```

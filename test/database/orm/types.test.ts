@@ -263,6 +263,20 @@ async function groupedAggregates(): Promise<void> {
   await Post.query().aggregate({ by: { status: 'status' } })
 }
 
+async function plainRows(): Promise<void> {
+  // RFC-0014 §1: selectRows() returns read-only rows of exactly the asked columns.
+  const rows = await Post.query().selectRows('id', 'title', 'created_at').latest().limit(5).get()
+  expectTypeOf(rows).toEqualTypeOf<
+    Readonly<{ id: number; title: string; created_at: Date | null }>[]
+  >()
+  const first = await Post.query().selectRows('status').first()
+  expectTypeOf(first).toEqualTypeOf<Readonly<{ status: 'draft' | 'published' }> | undefined>()
+  // @ts-expect-error: no column "titel" (typo)
+  Post.query().selectRows('titel')
+  // @ts-expect-error: plain rows are read-only
+  if (rows[0] !== undefined) rows[0].title = 'changed'
+}
+
 describe('types', () => {
   test('the checks in this file compiled (tsc runs before vitest in npm test)', () => {
     expectTypeOf(columnsAndValues).toBeFunction()
@@ -275,5 +289,6 @@ describe('types', () => {
     expectTypeOf(relationIntrospection).toBeFunction()
     expectTypeOf(scalarAggregates).toBeFunction()
     expectTypeOf(groupedAggregates).toBeFunction()
+    expectTypeOf(plainRows).toBeFunction()
   })
 })

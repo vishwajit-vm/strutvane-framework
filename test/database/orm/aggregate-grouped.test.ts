@@ -261,6 +261,35 @@ function suite(engine: Engine): void {
     )
   })
 
+  // RFC-0014 §5/§6.3: the PostgreSQL bucket SQL must not read the session time zone. PGlite is one
+  // session, so SET TIME ZONE there changes exactly the session the aggregate runs in.
+  test.runIf(engine.name === 'pglite').each(['America/Los_Angeles', 'Pacific/Kiritimati'])(
+    'PostgreSQL buckets ignore a %s session (timestamp and date columns)',
+    async (zone) => {
+      await seed()
+      const spec = {
+        by: {
+          month: bucket('created_at', 'month'),
+          week: bucket('created_at', 'week'),
+          hour: bucket('created_at', 'hour'),
+          published: bucket('published_on', 'week'),
+        },
+        values: { n: count() },
+      } as const
+      const utc = await Post.query().aggregate(spec)
+      await connection().run(sql`SELECT set_config('TimeZone', ${zone}, false)`)
+      try {
+        const shown = await connection().run(sql`SELECT current_setting('TimeZone') AS zone`)
+        expect(shown.rows[0]?.['zone']).toBe(zone)
+        expect(await Post.query().aggregate(spec)).toEqual(utc)
+      } finally {
+        await connection().run(sql`SET TIME ZONE 'UTC'`)
+      }
+      // The month boundary instant (31 Mar 23:30 UTC) stays in March in every zone.
+      expect(utc.some((row) => row.month?.toISOString() === '2024-03-01T00:00:00.000Z')).toBe(true)
+    },
+  )
+
   describe('attacks and misuse (refused before any SQL)', () => {
     const misuse: readonly (readonly [string, () => Promise<unknown>, string])[] = [
       [
