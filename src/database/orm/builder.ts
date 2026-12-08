@@ -46,6 +46,7 @@ import type {
 import { columnSql, compileSelect } from '../sql/compile.ts'
 import { concat, SqlFragment, text, value } from '../sql/fragment.ts'
 import type { RenderedSql } from '../sql/grammar.ts'
+import { type AbortState, assertTimeout, throwIfAborted } from './abort.ts'
 import {
   type AggregateOptions,
   type AggregateRow,
@@ -170,6 +171,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   #limit: number | undefined
   #offset: number | undefined
   #eager: EagerTree = new Map()
+  /** `withSignal()` / `timeout()`: checked before every statement this builder sends. */
+  #abort: AbortState = {}
   /** `selectRows()`: the columns of plain rows, or `undefined` for models. */
   #rowColumns: readonly string[] | undefined
   #counts: { readonly name: string; readonly constrain: StoredCallback | undefined }[] = []
@@ -722,6 +725,36 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * const posts = await Post.query().where('status', 'published').get()
    */
   /**
+   * Cancel this query when `signal` fires (RFC-0014 §4), for example the request's signal. A fired
+   * signal throws `QueryAbortedError` (`query_aborted`, never retried) before any statement is
+   * sent; a statement that already finished is returned. Server-side cancel of a running statement
+   * is not wired yet (the pool's statement timeout stays the outer bound).
+   *
+   * @example
+   * const rows = await Post.query().withSignal(request.signal).get()
+   */
+  withSignal(signal: AbortSignal): this {
+    if (!(signal instanceof AbortSignal))
+      throw new TypeError(
+        'withSignal() takes an AbortSignal, e.g. request.signal or controller.signal.',
+      )
+    this.#abort = { ...this.#abort, signal }
+    return this
+  }
+
+  /**
+   * Give this query `ms` milliseconds from now (RFC-0014 §4). Past the deadline, statements are
+   * refused with `QueryAbortedError` (`query_timed_out`, `timedOut: true`).
+   *
+   * @example
+   * const total = await Invoice.query().timeout(5_000).sum('amount')
+   */
+  timeout(ms: number): this {
+    this.#abort = { ...this.#abort, deadline: Date.now() + assertTimeout(ms) }
+    return this
+  }
+
+  /**
    * Read only these columns, as plain, frozen rows instead of models (RFC-0014 §1): no instances,
    * no relations, the same casts as a model's attributes. For lists and charts that need a few
    * columns of many rows. Hidden columns are refused (a plain object would serialise them), and so
@@ -1033,6 +1066,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     copy.#eager = this.#eager
     copy.#counts = [...this.#counts]
     copy.#rowColumns = this.#rowColumns
+    copy.#abort = this.#abort
     copy.#withoutScopes = new Set(this.#withoutScopes)
     copy.#trashed = this.#trashed
     copy.#tenancy = this.#tenancy
@@ -1642,6 +1676,9 @@ export class Builder<TClass extends AnyModelClass, TResult> {
 
   /** Tenant statements tell the connection their tenant, so Postgres can set it for RLS. */
   #runOptions(): { readonly tenantId?: string } {
+    // Every statement this builder sends asks for its run options right before it is sent: the
+    // one place to refuse a cancelled or timed-out query (RFC-0014 §4 rule 1).
+    throwIfAborted(this.#abort, this.#model.table)
     const tenant = currentTenant()
     return tenantMode(this.#model.table) === 'scoped' && tenant !== undefined
       ? { tenantId: tenant }

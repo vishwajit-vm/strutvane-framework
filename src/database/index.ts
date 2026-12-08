@@ -36,6 +36,7 @@ export {
 export { type PgPoolSettings, pgDriver } from './db/pg-driver.ts'
 export { pgliteDriver } from './db/pglite-driver.ts'
 export { sqliteDriver } from './db/sqlite-driver.ts'
+export { QueryAbortedError } from './orm/abort.ts'
 export {
   type AggregateOptions,
   type AggregateRow,

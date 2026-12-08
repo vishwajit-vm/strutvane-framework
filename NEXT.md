@@ -39,8 +39,13 @@ changeset (`.changeset/query-aggregates.md`); `changeset version` not run.
    applied (`#readColumn`, also now used for min/max and group keys). Refuses hidden columns,
    `with`/`withCount` (either order), `aggregate()` and `cursorPaginate()` after it
    (`invalid_select`).
-5. HTTP: `not_aggregatable` and `invalid_bucket` added to `REQUEST_SHAPED_USAGE` (400), with tests.
-6. Type-level tests in `test/database/orm/types.test.ts` (`scalarAggregates`, `groupedAggregates`,
+5. **`withSignal(signal)` / `timeout(ms)`, first slice** (`src/database/orm/abort.ts`): RFC §4 rules 1
+   and 4 on every driver. The check sits in `builder.ts#runOptions()`, which every statement the
+   builder sends calls right before `connection.run` (get/first/find/count/scalar/aggregate/paginate/
+   cursorPaginate/selectRows). `QueryAbortedError` (`query_aborted`, `cause` = signal reason;
+   `query_timed_out`, `timedOut: true`). `timeout(ms)` sets a deadline when called (1 ms – 1 day).
+6. HTTP: `not_aggregatable` and `invalid_bucket` added to `REQUEST_SHAPED_USAGE` (400), with tests.
+7. Type-level tests in `test/database/orm/types.test.ts` (`scalarAggregates`, `groupedAggregates`,
    `plainRows`): typos, `sum('created_at')`, `min('is_admin')`, `bucket(date, 'hour')`,
    `bucket(number, 'day')`, `timeZone: 'Europe/Berlin'`, unknown `orderBy` alias, missing
    `values`, writes to read-only rows.
@@ -48,7 +53,7 @@ changeset (`.changeset/query-aggregates.md`); `changeset version` not run.
 ## Decisions taken on RFC-0014 open questions (the RFC's recommended options)
 1. Time zones: UTC only (`{ timeZone: 'UTC' }` typed, re-checked at run time).
 2. `having`: deferred (not implemented).
-3. `pg` cancel: not reached yet (see "Not done").
+3. `pg` cancel: not reached yet (see "Not done"); the RFC recommends asking node-postgres for a supported AbortSignal either way.
 4. MySQL/MariaDB per-statement backstops: not reached yet.
 5. Integer sums: returned as exact `string` (RFC §1.1 table), not `number`.
 6. Eloquent-style `select()`: left for a later RFC; only `selectRows()` exists.
@@ -60,10 +65,11 @@ need the order columns, which plain rows may not carry); the builder's own `orde
 `aggregate()` (like `count()`).
 
 ## Not done (next, in this order)
-- **`withSignal(signal)` / `timeout(ms)`** (RFC §4): nothing implemented. Needs `RunOptions.signal`,
+- **Server-side cancel for `withSignal`/`timeout`** (RFC §4 rules 2, 3, 5–7): not implemented. Eager-load
+  queries of `with()` don't carry the signal yet (they run on relation builders). Needs `RunOptions.signal`,
   `Driver.acquire({ signal })`, `DriverSession.run(…, { signal })`, the `cancelled` flag on
   transaction/session state, pg CancelRequest via a `Query` instance + `maxCancels`, MySQL
-  `KILL QUERY`, `QueryAbortedError` (`query_aborted` / `query_timed_out`, 503) and the PostgreSQL
+  `KILL QUERY`, the 503 HTTP branch for `QueryAbortedError`, and the PostgreSQL
   `SET LOCAL statement_timeout` backstop. Biggest remaining piece; do it as its own commit series.
 - `Model.column(name, { readable })` and `.readableBy(fields)` (RFC §3 readable fields) and
   `scopedQuery(Model, { policy, user })` in `auth` (RFC §2/§3). Today aggregates refuse hidden
