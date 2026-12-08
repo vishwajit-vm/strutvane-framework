@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { lazy, lazyRequire } from '../../src/support/lazy.ts'
 
@@ -63,5 +64,16 @@ describe('lazyRequire', () => {
         expect.objectContaining({ code: 'MODULE_NOT_FOUND' }) as unknown as Error,
       )
     }
+  })
+})
+
+describe('lazy.ts stays a leaf', () => {
+  // devkit may import only contracts (CLAUDE.md "Boundaries"); it may use this helper only because
+  // the helper imports nothing of ours. A relative or package import here would break that.
+  it('imports only Node built-ins', () => {
+    const source = readFileSync(new URL('../../src/support/lazy.ts', import.meta.url), 'utf8')
+    const specifiers = [...source.matchAll(/^import[^'"]*['"]([^'"]+)['"]/gm)].map((m) => m[1])
+    expect(specifiers.length).toBeGreaterThan(0)
+    for (const specifier of specifiers) expect(specifier).toMatch(/^node:/)
   })
 })
