@@ -45,6 +45,25 @@ export function writeFileAtomic(
 }
 
 /**
+ * The reason a file could not be written, for a "skipped" report: the file and the error code
+ * (`EBUSY`, `EPERM`, `EACCES`, ...), never the full message, which can hold absolute paths.
+ *
+ * Why: generators that edit app files after a migration has committed (model stubs, inverse
+ * relations) must not crash on a locked or read-only file; they report the file as skipped with
+ * this reason, and the next run retries it.
+ *
+ * @example
+ * writeFailureReason('app/models/order.ts', error) // 'app/models/order.ts could not be written: EBUSY'
+ */
+export function writeFailureReason(file: string, error: unknown): string {
+  const code =
+    error instanceof Error && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : 'unknown error'
+  return `${file} could not be written: ${code}`
+}
+
+/**
  * Delete a file if it exists, with the same Windows retry. Returns `true` when a file was removed.
  *
  * @example

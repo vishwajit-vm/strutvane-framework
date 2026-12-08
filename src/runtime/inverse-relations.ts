@@ -67,7 +67,7 @@ import {
   unwrapAst,
 } from '../schema/generate/relation-ast.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
-import { writeFileAtomic } from '../support/atomic-write.ts'
+import { writeFailureReason, writeFileAtomic } from '../support/atomic-write.ts'
 import type { GeneratedModel, GeneratedRelation } from './model-generation.ts'
 
 /** One inverse relation migrate wants to add to a parent model. */
@@ -394,7 +394,7 @@ export function addInverseRelations(
       accessSync(path, constants.R_OK | constants.W_OK)
       source = readFileSync(path, 'utf8')
     } catch (error) {
-      skip(unwritable(options.file, error))
+      skip(writeFailureReason(options.file, error))
       continue
     }
     const edited = insertRelationMethod(source, options.file, plan)
@@ -407,7 +407,7 @@ export function addInverseRelations(
     } catch (error) {
       // The migration is committed already: report it (the caller prints the method to add by
       // hand) instead of throwing, and leave the file as it was (the write is atomic).
-      skip(unwritable(options.file, error))
+      skip(writeFailureReason(options.file, error))
       continue
     }
     added.push({
@@ -437,15 +437,6 @@ interface SkipFlags {
 function exampleMethod(name: string, call: string): string | undefined {
   if (!/^[a-z][A-Za-z0-9]*$/.test(name) || name in ModelBase.prototype) return undefined
   return `${name}() { return ${call} }`
-}
-
-/** `app/models/order.ts could not be written: EBUSY`: the skip reason for a file error. */
-function unwritable(file: string, error: unknown): string {
-  const code =
-    error instanceof Error && 'code' in error && typeof error.code === 'string'
-      ? error.code
-      : 'unknown error'
-  return `${file} could not be written: ${code}`
 }
 
 /**
