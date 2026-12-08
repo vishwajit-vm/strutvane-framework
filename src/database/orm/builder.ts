@@ -1338,6 +1338,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     }
     const aggregateOrder: AggregateOrderNode[] = []
     const ordered = new Set<string>()
+    if (!grouped && (spec.orderBy?.length ?? 0) > 0)
+      throw invalidAggregate('An "orderBy" needs "by": an aggregate without groups is one row.')
     for (const term of spec.orderBy ?? []) {
       const [alias, direction] = Array.isArray(term) ? term : []
       const expression = typeof alias === 'string' ? orderable.get(alias) : undefined

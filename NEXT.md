@@ -62,7 +62,7 @@ changeset (`.changeset/query-aggregates.md`); `changeset version` not run.
 Own choices (not in the RFC): helper aliases use `__` (`<alias>__count` for exact avg), so user
 aliases can't contain `__`; `cursorPaginate()` after `selectRows()` is refused in v1 (cursor values
 need the order columns, which plain rows may not carry); the builder's own `orderBy` is ignored by
-`aggregate()` (like `count()`).
+`aggregate()` (like `count()`); `orderBy`/`limit` in a spec without `by` are refused (`invalid_aggregate`).
 
 ## Not done (next, in this order)
 - **Server-side cancel for `withSignal`/`timeout`** (RFC §4 rules 2, 3, 5–7): not implemented. Eager-load
@@ -86,8 +86,26 @@ need the order columns, which plain rows may not carry); the builder's own `orde
   real engine, a `double` fixture column (none exists in the fixtures yet).
 - Docs page, docs/20 Laravel parity row, threat-model section (R3) in the security docs.
 
-## Test results (this worktree)
-See the commit log for the final numbers; the last targeted run is recorded at the bottom.
+## Test results (this worktree, 2026-12-09, all *agent-reported* until the coordinator re-runs them)
+Real servers through the Docker harness (default `auto`; all five engines ran, none skipped):
+- New suites: `aggregates.test.ts` 97; `aggregate-grouped.test.ts` 207 (199 passed + 8 skipped: the
+  PGlite-only time-zone session tests on the other four engines); `select-rows.test.ts` 25;
+  `abort.test.ts` 19 (run together with orm-types).
+- `npx vitest run test/database` on the final code (with the orderBy-without-by fix): 30 files,
+  1,524 passed, 8 skipped. (After the abort commit, `test/database` + `test/http/orm-errors.test.ts`:
+  31 files, 1,556 passed, 8 skipped.)
+- `test/database test/http test/query test/foundation test/schema test/readme.test.ts
+  test/runtime/generated-files-typecheck.test.ts` at 6ee11f2: 74 files, 2,178 passed, 9 skipped,
+  1 failed. The one failure was orm-types compiling `abort.test.ts`, written during that run before
+  `withSignal` existed; it passes since cacfed7.
+- `test/security test/facades test/app test/data test/testing test/exceptions test/support`:
+  66 files, 1,999 passed, 8 skipped.
+- `test/runtime test/migrations test/routing test/model`: 51 files, 674 passed, 3 skipped.
+- `biome check .` clean; `tsc --noEmit` clean (root and `test/database/orm/tsconfig.json`);
+  `tsdown` + `scripts/smoke-dist.mjs` OK.
+- **The full gate (`STRUTVANE_TEST_DOCKER=require npm run ci`, with coverage) was NOT run**: not enough time
+  before the 04:30 stop. Not run at all: test/cache, commands, console, contracts, core, devkit, logging, mail,
+  notifications, queue, schedule, soak, storage, helpers. Coverage thresholds unchecked.
 
 ## How to verify
 ```bash

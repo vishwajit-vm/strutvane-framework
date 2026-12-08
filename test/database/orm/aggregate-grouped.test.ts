@@ -435,6 +435,11 @@ function suite(engine: Engine): void {
         'invalid_aggregate',
       ],
       [
+        'orderBy without by',
+        () => Post.query().aggregate({ values: { n: count() }, orderBy: [['n', 'desc']] }),
+        'invalid_aggregate',
+      ],
+      [
         'builder limit',
         () =>
           Post.query()
