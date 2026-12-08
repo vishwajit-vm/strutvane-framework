@@ -42,9 +42,12 @@ Worktree `packages/_work/fw-041`, on top of `origin/main` 44a8ed5 (0.4.0). One p
 - **2** `validation.include_not_allowed` is the short `Including "{relation}" is not allowed.` again; the developer hint is logged once per model table (`warnRefusedInclude` in `relation-allow-list.ts`, through the boot-registered logger; why a log and not a debug-only hint is in its TSDoc). `parseInclude` dedupes, caps at `MAX_INCLUDES` (10, moved from `resource-routes.ts` to `list-query.ts` and shared), and echoes only `/^[A-Za-z][A-Za-z0-9_]{0,63}$/` names (the rest: one `invalid` issue). README + changeset updated. Tests: wiring "include: refused names give a bounded set of issues…" (4), relation-allow-list "a refused include: a short message…, the fix hint logged once per model", shop-relations (short message).
 - **5** test-only: table `customers` with label "Client" (model overrides `static metadata()`); DELETE in use says "This client…". Fails ("This customer…") when the H-03 try/catch in `ResourceController.destroy` is removed. Test: shop-relations "H-03: a label that differs from the table is the one record_in_use names".
 - **8** test-only: `test/queue/database.test.ts` title states the real bounds (1.9–3.5 s); `test/runtime/dev-watch.test.ts` finds the log line by the path alone (no "Change detected in" wording) and still fails with the old file watch (`.strutvane/resources.json`).
+- **9** the placeholder under "Gate" replaced with "See the PR description."
+- Not here: finding 3 (RFC-0003 amendment for `unique_combination`, `path: []`) is the coordinator's, in the hub. Same class as finding 1 but not in the review: `fillModelStubs` (`model-generation.ts`) still writes a stub with plain `writeFileSync` and no error handling.
+- Targeted tests only here (the full gate is the coordinator's).
 
 ## Gate
-GATE_PLACEHOLDER
+See the PR description.
 
 ## Next
 - Coordinator re-runs the gate 3x; PR CI on all OS; merge; version with `changeset version`.
