@@ -2,7 +2,7 @@
  * The worker loop (RFC-0006 §4): graceful stop that drains the running job, the limits, the
  * restart signal and the "handler never stopped" exit.
  */
-import { describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { defineJob } from '../../src/queue/job.ts'
 import { WORKER_EXIT, Worker } from '../../src/queue/worker.ts'
 import { harness, runWithDispatcher } from './support.ts'
@@ -209,5 +209,113 @@ describe('Worker', () => {
     expect(() => new Worker(h.manager, { connection: 'sync' })).toThrow(
       expect.objectContaining({ code: 'queue_invalid_option' }),
     )
+  })
+})
+
+/**
+ * `--max-time` on time (acceptance H-06), on fake timers so the waits are exact and instant. The
+ * worker reads `Date.now()` (its default clock) and sleeps with `setTimeout`; both are faked.
+ */
+describe('Worker --max-time deadline (H-06)', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  /** Start `work` and report whether it settled, without awaiting it. */
+  function track<T>(work: Promise<T>): {
+    readonly settled: () => boolean
+    readonly result: Promise<T>
+  } {
+    let done = false
+    const result = work.finally(() => {
+      done = true
+    })
+    return { settled: () => done, result }
+  }
+
+  test.each([
+    // The acceptance runs: --max-time=5 (default sleep 3) and --max-time=3 --sleep=1.
+    { maxTime: 5, sleep: undefined },
+    { maxTime: 3, sleep: 1 },
+    { maxTime: 2, sleep: 60 },
+  ])('an idle worker (max-time $maxTime, sleep $sleep) stops at the deadline', async (options) => {
+    vi.useFakeTimers()
+    const h = harness()
+    const run = track(
+      new Worker(h.manager, {
+        maxTime: options.maxTime,
+        ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
+      }).run(),
+    )
+    await vi.advanceTimersByTimeAsync(options.maxTime * 1000 - 1)
+    expect(run.settled()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(run.settled()).toBe(true)
+    expect(await run.result).toEqual({ code: WORKER_EXIT.ok, reason: 'max-time', processed: 0 })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  test('the --rest pause is cut to the time left', async () => {
+    vi.useFakeTimers()
+    const h = harness()
+    const Job = defineJob({ name: 'quick', async handle(_data: unknown) {} })
+    h.jobs.register(Job)
+    await runWithDispatcher(h.manager, async () => {
+      await Job.dispatch({})
+      await Job.dispatch({})
+    })
+    const run = track(new Worker(h.manager, { maxTime: 2, rest: 60 }).run())
+    // Before the fix the worker rested the full 60 s after the first job.
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(run.settled()).toBe(true)
+    expect(await run.result).toEqual({ code: WORKER_EXIT.ok, reason: 'max-time', processed: 1 })
+    expect(await h.driver.size('default')).toBe(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  test('no job starts past the limit, even when the restart read was slow', async () => {
+    const h = harness()
+    const ran: string[] = []
+    const Job = defineJob({
+      name: 'late-start',
+      async handle(_data: unknown) {
+        ran.push('ran')
+      },
+    })
+    h.jobs.register(Job)
+    await runWithDispatcher(h.manager, () => Job.dispatch({}))
+    let reads = 0
+    const result = await new Worker(h.manager, {
+      maxTime: 5,
+      clock: h.clock,
+      // The first read is the baseline at start; the one in the first turn takes 10 s (a cache
+      // store under load), so the limit passes while it waits.
+      restartSignal: async () => {
+        if (reads++ === 1) h.clock.advance(10_000)
+        return undefined
+      },
+    }).run()
+    expect(result).toEqual({ code: WORKER_EXIT.ok, reason: 'max-time', processed: 0 })
+    expect(ran).toEqual([])
+    expect(await h.driver.size('default')).toBe(1)
+  })
+
+  test('a running job finishes even when it outlasts the limit; the worker then stops', async () => {
+    const h = harness()
+    const Job = defineJob({
+      name: 'outlasts',
+      async handle(_data: unknown) {
+        h.clock.advance(30_000)
+      },
+    })
+    h.jobs.register(Job)
+    await runWithDispatcher(h.manager, async () => {
+      await Job.dispatch({})
+      await Job.dispatch({})
+    })
+    const result = await new Worker(h.manager, { maxTime: 5, clock: h.clock }).run()
+    expect(result).toEqual({ code: WORKER_EXIT.ok, reason: 'max-time', processed: 1 })
+    expect(await h.failed.all()).toEqual([])
+    expect(await h.driver.size('default')).toBe(1)
   })
 })
