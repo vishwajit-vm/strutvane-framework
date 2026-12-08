@@ -7,16 +7,21 @@
  */
 import { describe, expectTypeOf, test } from 'vitest'
 import {
+  avg,
   type BelongsTo,
+  bucket,
   type Connection,
   configureOrm,
+  count,
   db,
   type HasMany,
   type JsonOf,
   Model,
+  min,
   type Page,
   type RelationKind,
   type RelationShape,
+  sum,
 } from '../../../src/database/index.ts'
 import type { ResourcePresentation } from '../../../src/index.ts'
 import { Post, type PostMeta } from './fixtures/app/models/post.ts'
@@ -211,6 +216,53 @@ async function scalarAggregates(): Promise<void> {
   await Post.query().count('nowhere')
 }
 
+async function groupedAggregates(): Promise<void> {
+  // RFC-0014 §1: specs are checked against the table; rows are typed from the columns.
+  const rows = await Post.query().aggregate({
+    by: { day: bucket('created_at', 'day', { timeZone: 'UTC' }), status: 'status' },
+    values: { views: sum('view_count'), posts: count(), first: min('created_at') },
+    orderBy: [['views', 'desc']],
+    limit: 10,
+  })
+  const [row] = rows
+  expectTypeOf(row?.day).toEqualTypeOf<Date | null | undefined>()
+  expectTypeOf(row?.status).toEqualTypeOf<'draft' | 'published' | undefined>()
+  expectTypeOf(row?.views).toEqualTypeOf<string | number | null | undefined>()
+  expectTypeOf(row?.posts).toEqualTypeOf<number | undefined>()
+  expectTypeOf(row?.first).toEqualTypeOf<Date | null | undefined>()
+
+  const [kpi] = await Project.query().aggregate({
+    values: { total: sum('budget'), mean: avg('budget') },
+  })
+  expectTypeOf(kpi?.total).toEqualTypeOf<string | null | undefined>()
+  const weeks = await Post.query().aggregate({
+    by: { week: bucket('published_on', 'week') },
+    values: { n: count() },
+  })
+  expectTypeOf(weeks[0]?.week).toEqualTypeOf<string | null | undefined>()
+  // @ts-expect-error: no column "amont" (typo)
+  await Post.query().aggregate({ values: { total: sum('amont') } })
+  // @ts-expect-error: a timestamp can't be summed
+  await Post.query().aggregate({ values: { total: sum('created_at') } })
+  await Post.query().aggregate({
+    // @ts-expect-error: a date column has no hour bucket
+    by: { h: bucket('published_on', 'hour') },
+    values: { n: count() },
+  })
+  // @ts-expect-error: a number column can't be bucketed
+  await Post.query().aggregate({ by: { h: bucket('view_count', 'day') }, values: { n: count() } })
+  // @ts-expect-error: only UTC buckets for now
+  bucket('created_at', 'day', { timeZone: 'Europe/Berlin' })
+  await Post.query().aggregate({
+    by: { status: 'status' },
+    values: { n: count() },
+    // @ts-expect-error: "nope" is not a by or values key
+    orderBy: [['nope', 'asc']],
+  })
+  // @ts-expect-error: values is required
+  await Post.query().aggregate({ by: { status: 'status' } })
+}
+
 describe('types', () => {
   test('the checks in this file compiled (tsc runs before vitest in npm test)', () => {
     expectTypeOf(columnsAndValues).toBeFunction()
@@ -222,5 +274,6 @@ describe('types', () => {
     expectTypeOf(namedConnections).toBeFunction()
     expectTypeOf(relationIntrospection).toBeFunction()
     expectTypeOf(scalarAggregates).toBeFunction()
+    expectTypeOf(groupedAggregates).toBeFunction()
   })
 })

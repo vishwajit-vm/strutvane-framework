@@ -37,7 +37,24 @@ export { type PgPoolSettings, pgDriver } from './db/pg-driver.ts'
 export { pgliteDriver } from './db/pglite-driver.ts'
 export { sqliteDriver } from './db/sqlite-driver.ts'
 export {
+  type AggregateOptions,
+  type AggregateRow,
+  type AggregateSpec,
+  avg,
+  type BucketSpec,
+  type BucketUnit,
+  bucket,
+  count,
+  type GroupSpecOf,
+  max,
+  min,
+  sum,
+  type ValueSpec,
+  type ValueSpecOf,
+} from './orm/aggregate-spec.ts'
+export {
   AggregateOutOfRangeError,
+  AggregateTooManyGroupsError,
   type MinMaxResult,
   type NumericSumResult,
 } from './orm/aggregates.ts'

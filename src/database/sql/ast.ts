@@ -92,6 +92,43 @@ export type SelectItem =
   | { readonly kind: 'count'; readonly as: string }
   | { readonly kind: 'subquery'; readonly query: SelectAst; readonly as: string }
   | AggregateItem
+  | { readonly kind: 'groupKey'; readonly key: GroupKeyNode; readonly as: string }
+
+/** A time bucket width (RFC-0014 §5). Weeks start on Monday (ISO 8601). */
+export type BucketUnit = 'hour' | 'day' | 'week' | 'month'
+
+/**
+ * One `GROUP BY` key: a plain column, or the UTC start of a time bucket of a timestamp or date
+ * column, emitted as text from a fixed per-dialect table (never input).
+ *
+ * @example
+ * const day: GroupKeyNode = { kind: 'bucket', column: ref, unit: 'day', source: 'timestamp' }
+ */
+export type GroupKeyNode =
+  | { readonly kind: 'column'; readonly column: ColumnRef }
+  | {
+      readonly kind: 'bucket'
+      readonly column: ColumnRef
+      readonly unit: BucketUnit
+      readonly source: 'timestamp' | 'date'
+    }
+
+/**
+ * One `ORDER BY` term of a grouped aggregate: a group key, an aggregate (its numeric expression,
+ * never the text cast) or `COUNT(*)`. NULLs always sort last.
+ *
+ * @example
+ * const byTotal: AggregateOrderNode = { expression: { kind: 'countAll' }, direction: 'desc' }
+ */
+export interface AggregateOrderNode {
+  readonly expression: GroupKeyNode | AggregateItem | { readonly kind: 'countAll' }
+  readonly direction: 'asc' | 'desc'
+  /**
+   * The select alias of a group key. MySQL 8 (ONLY_FULL_GROUP_BY) matches GROUP BY expressions only
+   * whole, so inside `(x IS NULL), x` a group key is referenced by its alias there.
+   */
+  readonly alias?: string
+}
 
 /**
  * An aggregate over one column (RFC-0014). `asText` selects the result cast to text (exact sums),
@@ -147,6 +184,10 @@ export interface SelectAst {
   readonly joins: readonly JoinNode[]
   readonly where: readonly WhereNode[]
   readonly orderBy: readonly OrderNode[]
+  /** Grouped aggregates only (RFC-0014): the GROUP BY keys. */
+  readonly groupBy?: readonly GroupKeyNode[]
+  /** Grouped aggregates only: replaces `orderBy` with expression terms, NULLs last. */
+  readonly aggregateOrder?: readonly AggregateOrderNode[]
   readonly limit?: number
   readonly offset?: number
 }

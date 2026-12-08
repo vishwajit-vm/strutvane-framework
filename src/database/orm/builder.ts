@@ -30,9 +30,13 @@ import type { ColumnOf } from '../schema/registry.ts'
 import { tableState } from '../schema/registry.ts'
 import type { ColumnDef } from '../schema/snapshot.ts'
 import type {
+  AggregateItem,
+  AggregateOrderNode,
+  BucketUnit,
   ColumnRef,
   CompareOperator,
   Conjunction,
+  GroupKeyNode,
   JoinNode,
   OrderNode,
   SelectAst,
@@ -43,8 +47,23 @@ import { columnSql, compileSelect } from '../sql/compile.ts'
 import { concat, SqlFragment, text, value } from '../sql/fragment.ts'
 import type { RenderedSql } from '../sql/grammar.ts'
 import {
+  type AggregateOptions,
+  type AggregateRow,
+  type AggregateSpec,
+  assertResultAlias,
+  BUCKET_UNITS,
+  GROUPABLE_KINDS,
+  type GroupSpecOf,
+  invalidAggregate,
+  isBucketSpec,
+  isValueSpec,
+  readBucket,
+  type ValueSpecOf,
+} from './aggregate-spec.ts'
+import {
   type AggregateFunction,
   AggregateOutOfRangeError,
+  AggregateTooManyGroupsError,
   doubleValue,
   exactAverage,
   exactSum,
@@ -55,7 +74,7 @@ import {
   safeCount,
 } from './aggregates.ts'
 import { applyCast, fromDatabase, toDatabase } from './casts.ts'
-import { ormConfig } from './config.ts'
+import { MAX_AGGREGATE_GROUPS, ormConfig } from './config.ts'
 import { CastError, ModelNotFoundError, OrmUsageError } from './errors.ts'
 import type { ModelBase } from './model.ts'
 import {
@@ -841,6 +860,37 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   }
 
   /**
+   * Grouped aggregates in one statement (RFC-0014): group by columns and UTC time buckets, compute
+   * `sum`/`avg`/`min`/`max`/`count` per group, optionally ordered and cut to a top N. Scoped exactly
+   * like `get()` (same WHERE and JOIN tree: tenant, soft deletes, global scopes, relation joins).
+   * More than `maxGroups` groups are refused with `aggregate_too_many_groups`, never truncated.
+   * Without `by` it returns exactly one row, also on an empty set.
+   *
+   * Refused with `invalid_aggregate`: a builder with `limit`, `offset`, `with()` or `withCount()`
+   * ("limit 10" would be ambiguous between rows and groups; use the spec's `limit`), ordering by an
+   * exact `avg`, and a `limit` above `maxGroups`. The builder's own `orderBy` is ignored.
+   *
+   * @example
+   * const rows = await Post.query().aggregate({
+   *   by: { day: bucket('created_at', 'day'), status: 'status' },
+   *   values: { views: sum('view_count'), posts: count() },
+   *   orderBy: [['views', 'desc']],
+   *   limit: 10,
+   * })
+   * // readonly { day: Date; status: 'draft' | 'published'; views: string | number | null; posts: number }[]
+   */
+  async aggregate<
+    TBy extends Readonly<Record<string, GroupSpecOf<TableOf<TClass>>>> = Record<never, never>,
+    TValues extends Readonly<Record<string, ValueSpecOf<TableOf<TClass>>>> = Record<never, never>,
+  >(
+    spec: AggregateSpec<TableOf<TClass>, TBy, TValues>,
+    options: AggregateOptions = {},
+  ): Promise<readonly AggregateRow<TableOf<TClass>, TBy, TValues>[]> {
+    const rows = await this.#aggregate(spec, options)
+    return rows as readonly AggregateRow<TableOf<TClass>, TBy, TValues>[]
+  }
+
+  /**
    * Does any row match?
    *
    * @example
@@ -1066,6 +1116,244 @@ export class Builder<TClass extends AnyModelClass, TResult> {
         const count = safeCount(rows[0]?.['aggregate_count'], this.#model.table, name)
         return exactAverage(sum, count, plan.scale)
       }
+    }
+  }
+
+  async #aggregate(
+    spec: {
+      readonly by?: Readonly<Record<string, unknown>>
+      readonly values: Readonly<Record<string, unknown>>
+      readonly orderBy?: readonly (readonly [string, string])[]
+      readonly limit?: number
+    },
+    options: AggregateOptions,
+  ): Promise<readonly Readonly<Record<string, unknown>>[]> {
+    const table = this.#model.table
+    if (this.#limit !== undefined || this.#offset !== undefined)
+      throw invalidAggregate(
+        'aggregate() can\'t follow limit() or offset(): pass the spec\'s own "limit" for a top N.',
+      )
+    if (this.#eager.size > 0 || this.#counts.length > 0)
+      throw invalidAggregate(
+        "aggregate() can't follow with() or withCount(): it returns groups, not models.",
+      )
+    if (
+      typeof spec !== 'object' ||
+      spec === null ||
+      typeof spec.values !== 'object' ||
+      spec.values === null
+    )
+      throw invalidAggregate(
+        'aggregate() needs a spec with "values", e.g. { values: { n: count() } }.',
+      )
+    const dialect = this.#model.connection().grammar.dialect
+    const maxGroups = options.maxGroups ?? ormConfig().maxAggregateGroups
+    if (!Number.isSafeInteger(maxGroups) || maxGroups < 1 || maxGroups > MAX_AGGREGATE_GROUPS)
+      throw invalidAggregate(
+        `maxGroups must be a whole number from 1 to 1,000,000; got ${String(maxGroups)}.`,
+      )
+    const seen = new Set<string>()
+    const select: SelectItem[] = []
+    const groupBy: GroupKeyNode[] = []
+    const readers: ((row: Row) => unknown)[] = []
+    const aliases: string[] = []
+    /** Each alias → its ORDER BY expression, or a reason it can't be ordered by. */
+    const orderable = new Map<string, AggregateOrderNode['expression'] | string>()
+
+    for (const [alias, key] of Object.entries(spec.by ?? {})) {
+      assertResultAlias(alias, seen)
+      const { node, read } = this.#groupKey(key)
+      select.push({ kind: 'groupKey', key: node, as: alias })
+      groupBy.push(node)
+      orderable.set(alias, node)
+      aliases.push(alias)
+      readers.push((row) => read(row[alias]))
+    }
+    const keyAliases = [...aliases]
+    const entries = Object.entries(spec.values)
+    if (entries.length === 0)
+      throw invalidAggregate('aggregate() needs at least one entry in "values".')
+    for (const [alias, value] of entries) {
+      assertResultAlias(alias, seen)
+      aliases.push(alias)
+      if (!isValueSpec(value))
+        throw invalidAggregate(`"${alias}" must be an aggregate such as sum('amount') or count().`)
+      if (value.fn === 'count' && value.column === undefined) {
+        select.push({ kind: 'count', as: alias })
+        orderable.set(alias, { kind: 'countAll' })
+        readers.push((row) => safeCount(row[alias], table, '*'))
+        continue
+      }
+      if (typeof value.column !== 'string')
+        throw invalidAggregate(`"${alias}" needs a column name.`)
+      const name = value.column
+      const ref = this.#requestColumn(name)
+      const column = this.#definition(name)
+      const plan = planAggregate(table, column, value.fn, dialect)
+      if (plan.mode === 'exact') {
+        const item: AggregateItem = {
+          kind: 'aggregate',
+          fn: 'sum',
+          column: ref,
+          asText: true,
+          ...(plan.scaleFactor === undefined ? {} : { scaleFactor: plan.scaleFactor }),
+          as: alias,
+        }
+        select.push(item)
+        const scaled = plan.scaleFactor !== undefined
+        if (value.fn === 'avg') {
+          // Helper alias with "__": user aliases can't contain a double underscore.
+          const countAlias = `${alias}__count`
+          select.push({
+            kind: 'aggregate',
+            fn: 'count',
+            column: ref,
+            asText: false,
+            as: countAlias,
+          })
+          orderable.set(
+            alias,
+            `ordering by an exact avg ("${alias}") isn't supported; fetch the groups without limit and sort them in JS.`,
+          )
+          readers.push((row) =>
+            exactAverage(
+              exactSum(row[alias], plan.scale, scaled),
+              safeCount(row[countAlias], table, name),
+              plan.scale,
+            ),
+          )
+        } else {
+          orderable.set(alias, item)
+          readers.push((row) => exactSum(row[alias], plan.scale, scaled))
+        }
+        continue
+      }
+      const item: AggregateItem = {
+        kind: 'aggregate',
+        fn: value.fn,
+        column: ref,
+        asText: false,
+        as: alias,
+      }
+      select.push(item)
+      orderable.set(alias, item)
+      readers.push(
+        plan.mode === 'count'
+          ? (row) => safeCount(row[alias], table, name)
+          : plan.mode === 'double'
+            ? (row) => doubleValue(row[alias])
+            : (row) => fromDatabase(column, row[alias], dialect),
+      )
+    }
+
+    const grouped = groupBy.length > 0
+    let limit: number | undefined
+    if (spec.limit !== undefined) {
+      if (!grouped)
+        throw invalidAggregate('A "limit" needs "by": an aggregate without groups is one row.')
+      limit = assertCount('limit', spec.limit)
+      if (limit > maxGroups)
+        throw invalidAggregate(
+          `"limit" (${String(limit)}) can't exceed maxGroups (${String(maxGroups)}).`,
+        )
+    }
+    const aggregateOrder: AggregateOrderNode[] = []
+    const ordered = new Set<string>()
+    for (const term of spec.orderBy ?? []) {
+      const [alias, direction] = Array.isArray(term) ? term : []
+      const expression = typeof alias === 'string' ? orderable.get(alias) : undefined
+      if (expression === undefined || typeof alias !== 'string')
+        throw invalidAggregate(`orderBy names "${String(alias)}", which is not a by or values key.`)
+      if (typeof expression === 'string') throw invalidAggregate(expression)
+      if (direction !== 'asc' && direction !== 'desc')
+        throw invalidAggregate(
+          `An orderBy direction is "asc" or "desc"; got "${String(direction)}".`,
+        )
+      if (ordered.has(alias)) continue
+      ordered.add(alias)
+      aggregateOrder.push({
+        expression,
+        direction,
+        ...(keyAliases.includes(alias) ? { alias } : {}),
+      })
+    }
+    // Default order and tie-breaks: every by key ascending, NULLs last.
+    for (const alias of keyAliases) {
+      const expression = orderable.get(alias)
+      if (ordered.has(alias) || expression === undefined || typeof expression === 'string') continue
+      aggregateOrder.push({ expression, direction: 'asc', alias })
+    }
+    const base = withoutPaging({ ...this.#ast(select), orderBy: [] })
+    const ast: SelectAst = grouped
+      ? { ...base, groupBy, aggregateOrder, limit: limit ?? maxGroups + 1 }
+      : base
+    let rows: readonly Row[]
+    try {
+      rows = (await this.#model.connection().run(this.#compile(ast), this.#runOptions())).rows
+    } catch (error) {
+      if (isAggregateOverflow(error, dialect))
+        throw new AggregateOutOfRangeError(
+          table,
+          aliases.join(', '),
+          'the database reported an overflow.',
+        )
+      throw error
+    }
+    if (grouped && limit === undefined && rows.length > maxGroups)
+      throw new AggregateTooManyGroupsError(table, maxGroups)
+    return rows.map((row) =>
+      Object.freeze(
+        Object.fromEntries(aliases.map((alias, index) => [alias, readers[index]?.(row)])),
+      ),
+    )
+  }
+
+  /** One `by` entry: a plain column of a groupable kind, or a validated bucket. */
+  #groupKey(key: unknown): { node: GroupKeyNode; read: (raw: unknown) => unknown } {
+    const table = this.#model.table
+    const dialect = this.#model.connection().grammar.dialect
+    if (typeof key === 'string') {
+      const ref = this.#requestColumn(key)
+      const column = this.#definition(key)
+      if (!GROUPABLE_KINDS.has(column.kind))
+        throw new OrmUsageError(
+          'not_aggregatable',
+          `${table}.${key} is a ${column.kind} column and can't be a group key. Group by enum, boolean, string, id, number or date columns; use bucket() for timestamps.`,
+        )
+      return {
+        node: { kind: 'column', column: ref },
+        read: (raw) => fromDatabase(column, raw, dialect),
+      }
+    }
+    if (!isBucketSpec(key))
+      throw invalidAggregate('A "by" entry is a column name or bucket(column, unit).')
+    if (!BUCKET_UNITS.has(key.unit))
+      throw new OrmUsageError(
+        'invalid_bucket',
+        `"${String(key.unit).slice(0, 20)}" is not a bucket unit. Use "hour", "day", "week" or "month".`,
+      )
+    if (key.timeZone !== 'UTC')
+      throw new OrmUsageError(
+        'invalid_bucket',
+        'Buckets are computed in UTC only for now; pass { timeZone: "UTC" } (named time zones are planned).',
+      )
+    const ref = this.#requestColumn(key.column)
+    const column = this.#definition(key.column)
+    const unit = key.unit as BucketUnit
+    if (column.kind !== 'timestamp' && column.kind !== 'date')
+      throw new OrmUsageError(
+        'invalid_bucket',
+        `bucket() needs a timestamp or date column; ${table}.${key.column} is a ${column.kind} column.`,
+      )
+    if (column.kind === 'date' && unit === 'hour')
+      throw new OrmUsageError(
+        'invalid_bucket',
+        `${table}.${key.column} is a date column, which has no hours. Use "day", "week" or "month".`,
+      )
+    const source = column.kind
+    return {
+      node: { kind: 'bucket', column: ref, unit, source },
+      read: (raw) => readBucket(raw, unit, source),
     }
   }
 

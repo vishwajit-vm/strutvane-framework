@@ -69,6 +69,27 @@ export class AggregateOutOfRangeError extends OrmError {
 }
 
 /**
+ * A grouped `aggregate()` found more groups than `maxGroups`: refused, never truncated, so a chart
+ * never silently drops its tail. Narrow the period or the grouping, or pass a top-N `limit`.
+ *
+ * @example
+ * throw new AggregateTooManyGroupsError('posts', 10_000)
+ */
+export class AggregateTooManyGroupsError extends OrmError {
+  override readonly name = 'AggregateTooManyGroupsError'
+  /** The limit that was exceeded. */
+  readonly maxGroups: number
+
+  constructor(table: string, maxGroups: number) {
+    super(
+      'aggregate_too_many_groups',
+      `The aggregate over ${table} has more than ${String(maxGroups)} groups. Narrow the filters or the grouping, pass a top-N limit, or raise maxGroups.`,
+    )
+    this.maxGroups = maxGroups
+  }
+}
+
+/**
  * How one aggregate is selected and read back.
  * - `exact`: an exact sum (integer or decimal column), selected as text at `scale` decimals;
  *   `scaleFactor` is set on SQLite decimals (the scaled-integer sum).

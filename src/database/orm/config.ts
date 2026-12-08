@@ -29,6 +29,11 @@ export interface OrmConfig {
    */
   readonly maxIncludedPerParent: number
   /**
+   * The most groups one `aggregate()` may return (RFC-0014 §3). More groups are refused with
+   * `aggregate_too_many_groups`, never silently truncated. Default 10,000; range 1–1,000,000.
+   */
+  readonly maxAggregateGroups: number
+  /**
    * Multi-tenancy: the one canonical tenant column for the whole app (`tenant_id`, or `team_id`
    * for "teams"), or `false` for a single-tenant app (the default; `config/tenancy.ts`'s
    * `enabled` turns it on, CONSISTENCY #90). With tenancy on, every table either has that column
@@ -56,11 +61,15 @@ export interface UnsafeTenancyEvent {
   readonly reason: string
 }
 
+/** The upper bound of `maxAggregateGroups` (and of a per-call `maxGroups`). */
+export const MAX_AGGREGATE_GROUPS = 1_000_000
+
 let config: OrmConfig = {
   preventLazyLoading: process.env['NODE_ENV'] !== 'production',
   maxPerPage: 100,
   maxInValues: 1000,
   maxIncludedPerParent: 100,
+  maxAggregateGroups: 10_000,
   tenancy: false,
   onUnsafeTenancy: () => undefined,
 }
@@ -76,6 +85,14 @@ export function configureOrm(changes: Partial<OrmConfig>): void {
   if (cap !== undefined && (!Number.isSafeInteger(cap) || cap < 1))
     throw new RangeError(
       `configureOrm: maxIncludedPerParent must be a whole number of at least 1; got ${String(cap)}.`,
+    )
+  const groups = changes.maxAggregateGroups
+  if (
+    groups !== undefined &&
+    (!Number.isSafeInteger(groups) || groups < 1 || groups > MAX_AGGREGATE_GROUPS)
+  )
+    throw new RangeError(
+      `configureOrm: maxAggregateGroups must be a whole number from 1 to 1,000,000; got ${String(groups)}.`,
     )
   config = { ...config, ...changes }
 }

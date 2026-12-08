@@ -19,8 +19,10 @@
 import { compileFilterSql } from '../../query/compile-sql.ts'
 import type {
   AggregateItem,
+  AggregateOrderNode,
   ColumnRef,
   CompareOperator,
+  GroupKeyNode,
   OrderNode,
   SelectAst,
   SelectItem,
@@ -67,7 +69,26 @@ export function compileSelect(ast: SelectAst, grammar: Grammar): SqlFragment {
   }
   const where = compileWhere(ast.where, grammar)
   if (where !== undefined) parts.push(text(' WHERE '), where)
-  if (ast.orderBy.length > 0)
+  if (ast.groupBy !== undefined && ast.groupBy.length > 0) {
+    // GROUP BY repeats each key expression; they hold no parameters, so ONLY_FULL_GROUP_BY accepts it.
+    parts.push(
+      text(' GROUP BY '),
+      sql.join(
+        ast.groupBy.map((key) => groupKeySql(key, grammar)),
+        ', ',
+      ),
+    )
+  }
+  if (ast.aggregateOrder !== undefined) {
+    if (ast.aggregateOrder.length > 0)
+      parts.push(
+        text(' ORDER BY '),
+        sql.join(
+          ast.aggregateOrder.map((order) => aggregateOrderSql(order, grammar)),
+          ', ',
+        ),
+      )
+  } else if (ast.orderBy.length > 0)
     parts.push(text(' ORDER BY '), sql.join(ast.orderBy.map(orderSql), ', '))
   parts.push(...pagingSql(ast, grammar))
   return concat(...parts)
@@ -110,7 +131,78 @@ function selectItemSql(item: SelectItem, grammar: Grammar): SqlFragment {
       )
     case 'aggregate':
       return concat(aggregateSql(item, grammar), text(' AS '), identifier(item.as))
+    case 'groupKey':
+      return concat(groupKeySql(item.key, grammar), text(' AS '), identifier(item.as))
   }
+}
+
+/**
+ * The bucket SQL of RFC-0014 §5: `[dialect][source][unit]` → a template where `{c}` is the
+ * column. Every entry is a constant written here; units and sources are closed unions, and an
+ * unknown combination throws (fail closed). PostgreSQL never reads the session time zone: a
+ * `timestamptz` goes `AT TIME ZONE 'UTC'` (giving a zone-less timestamp), a `date` goes `::timestamp`.
+ */
+const BUCKET_SQL: Readonly<Record<string, string>> = {
+  'sqlite:timestamp:hour': "strftime('%Y-%m-%dT%H:00:00Z', {c})",
+  'sqlite:timestamp:day': "strftime('%Y-%m-%d', {c})",
+  'sqlite:timestamp:week': "strftime('%Y-%m-%d', {c}, 'weekday 0', '-6 days')",
+  'sqlite:timestamp:month': "strftime('%Y-%m-01', {c})",
+  'sqlite:date:day': "strftime('%Y-%m-%d', {c})",
+  'sqlite:date:week': "strftime('%Y-%m-%d', {c}, 'weekday 0', '-6 days')",
+  'sqlite:date:month': "strftime('%Y-%m-01', {c})",
+  'postgres:timestamp:hour':
+    "to_char(date_trunc('hour', {c} AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:00:00\"Z\"')",
+  'postgres:timestamp:day': "to_char(date_trunc('day', {c} AT TIME ZONE 'UTC'), 'YYYY-MM-DD')",
+  'postgres:timestamp:week': "to_char(date_trunc('week', {c} AT TIME ZONE 'UTC'), 'YYYY-MM-DD')",
+  'postgres:timestamp:month': "to_char(date_trunc('month', {c} AT TIME ZONE 'UTC'), 'YYYY-MM-DD')",
+  'postgres:date:day': "to_char(date_trunc('day', {c}::timestamp), 'YYYY-MM-DD')",
+  'postgres:date:week': "to_char(date_trunc('week', {c}::timestamp), 'YYYY-MM-DD')",
+  'postgres:date:month': "to_char(date_trunc('month', {c}::timestamp), 'YYYY-MM-DD')",
+  'mysql:timestamp:hour': "DATE_FORMAT({c}, '%Y-%m-%dT%H:00:00Z')",
+  'mysql:timestamp:day': "DATE_FORMAT({c}, '%Y-%m-%d')",
+  'mysql:timestamp:week': "DATE_FORMAT(DATE_SUB(DATE({c}), INTERVAL WEEKDAY({c}) DAY), '%Y-%m-%d')",
+  'mysql:timestamp:month': "DATE_FORMAT({c}, '%Y-%m-01')",
+  'mysql:date:day': "DATE_FORMAT({c}, '%Y-%m-%d')",
+  'mysql:date:week': "DATE_FORMAT(DATE_SUB({c}, INTERVAL WEEKDAY({c}) DAY), '%Y-%m-%d')",
+  'mysql:date:month': "DATE_FORMAT({c}, '%Y-%m-01')",
+}
+
+/**
+ * A group key's SQL: the column, or its bucket expression for this dialect.
+ *
+ * @example
+ * groupKeySql({ kind: 'bucket', column: ref, unit: 'day', source: 'timestamp' }, sqliteGrammar)
+ */
+export function groupKeySql(key: GroupKeyNode, grammar: Grammar): SqlFragment {
+  if (key.kind === 'column') return columnSql(key.column)
+  const family = isMysqlFamily(grammar.dialect) ? 'mysql' : grammar.dialect
+  const template = BUCKET_SQL[`${family}:${key.source}:${key.unit}`]
+  if (template === undefined)
+    throw new Error(`No ${key.unit} bucket for a ${key.source} column on ${grammar.dialect}.`)
+  const pieces = template.split('{c}')
+  const column = columnSql(key.column)
+  const parts: SqlFragment[] = []
+  pieces.forEach((piece, index) => {
+    if (index > 0) parts.push(column)
+    if (piece !== '') parts.push(text(piece))
+  })
+  return concat(...parts)
+}
+
+/** `x ASC NULLS LAST` on PostgreSQL; `(x IS NULL), x ASC` elsewhere (spike 16 finding 3). */
+function aggregateOrderSql(order: AggregateOrderNode, grammar: Grammar): SqlFragment {
+  const { expression } = order
+  const expr =
+    expression.kind === 'countAll'
+      ? text('COUNT(*)')
+      : expression.kind === 'aggregate'
+        ? aggregateSql({ ...expression, asText: false }, grammar)
+        : order.alias !== undefined && isMysqlFamily(grammar.dialect)
+          ? identifier(order.alias)
+          : groupKeySql(expression, grammar)
+  const direction = text(order.direction === 'desc' ? ' DESC' : ' ASC')
+  if (grammar.dialect === 'postgres') return concat(expr, direction, text(' NULLS LAST'))
+  return concat(text('('), expr, text(' IS NULL), '), expr, direction)
 }
 
 /** The SQL function of each aggregate: a fixed table, never input. */
