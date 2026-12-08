@@ -266,6 +266,40 @@ export class Customer extends Model('customers', { fillable: ['name', 'email'] }
     )
   })
 
+  test('H-03: a label that differs from the table is the one record_in_use names', async () => {
+    const root = shop()
+    // Table `customers`, label "Client": only the controller's own label can say "client"; the
+    // generic mapping derives "customer" from the table. Removing the try/catch in
+    // ResourceController.destroy makes this answer "This customer is still referenced…".
+    write(
+      root,
+      'app/models/customer.ts',
+      `import { Model } from '@strutvane/framework/database'
+export class Customer extends Model('customers', { fillable: ['name', 'email'] }) {
+  static override metadata() {
+    return { ...super.metadata(), label: { singular: 'Client', plural: 'Clients' } }
+  }
+}
+`,
+    )
+    await migrate(root)
+    const app = await boot(root, 's2')
+    await app.boot()
+    const admin = testClient(app).withoutCsrf().actingAs(ADMIN)
+    const customerId = idOf(
+      (await admin.postJson('/api/customers', { name: 'Acme', email: 'a@acme.test' })).json,
+    )
+    ;(
+      await admin.postJson('/api/orders', { customer_id: customerId, total: '25.00' })
+    ).assertStatus(201)
+    const inUse = await admin.deleteJson(`/api/customers/${customerId}`)
+    inUse.assertStatus(409)
+    expect(inUse.json).toMatchObject({
+      code: 'record_in_use',
+      detail: 'This client is still referenced by other records.',
+    })
+  })
+
   test('every include works, a duplicate pivot pair is one issue, and in-use names the label', async () => {
     const root = shop()
     await migrate(root)
