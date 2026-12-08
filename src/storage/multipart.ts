@@ -15,8 +15,9 @@ import { mkdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import busboy from 'busboy'
+import type busboy from 'busboy'
 import { StrutvaneError, ValidationError } from '../core/index.ts'
+import { lazyRequire } from '../support/lazy.ts'
 import { sanitizeFileName } from './keys.ts'
 import { detectMime, SNIFF_BYTES } from './mime.ts'
 import { UploadedFile } from './uploaded-file.ts'
@@ -61,6 +62,9 @@ export interface MultipartResult {
 
 const MB = 1024 * 1024
 
+/** `busboy`, loaded on the first upload: CLI runs and most requests never need it (issue #35). */
+const loadBusboy = lazyRequire<typeof busboy>('busboy')
+
 /** Parse a multipart/form-data request. */
 export async function parseMultipart(
   request: Request,
@@ -74,6 +78,9 @@ export async function parseMultipart(
     })
   }
   if (!request.body) throw new StrutvaneError('upload_incomplete', { status: 400 })
+  // Loaded before the temp folder exists and outside the parser's try: a missing package is a
+  // server fault (500), never reported to the client as a malformed upload.
+  const createParser = loadBusboy()
   const maxFileSize = limits.maxFileSize ?? 25 * MB
   const maxFiles = limits.maxFiles ?? 10
   const maxTotal = limits.maxTotalSize ?? 100 * MB
@@ -89,7 +96,7 @@ export async function parseMultipart(
 
   let parser: busboy.Busboy
   try {
-    parser = busboy({
+    parser = createParser({
       headers: { 'content-type': type },
       limits: {
         fileSize: maxFileSize,

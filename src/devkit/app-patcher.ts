@@ -28,7 +28,8 @@
  *
  * @module
  */
-import { parseModule } from 'magicast'
+import type * as Magicast from 'magicast'
+import { lazyRequire } from '../support/lazy.ts'
 import {
   type AstNode,
   appendItem,
@@ -48,6 +49,9 @@ import {
   unwrap,
 } from './config-patcher.ts'
 import { DevkitError } from './errors.ts'
+
+/** `magicast`, loaded on first use: most CLI runs never need it (issue #35). */
+const magicast = lazyRequire<typeof Magicast>('magicast')
 
 /**
  * One thing to list: what to import, from where, and how.
@@ -145,7 +149,7 @@ interface ImportSpecifierNode extends AstNode {
 function analyse(source: string, kind: Kind): AppShape | undefined {
   let body: readonly AstNode[]
   try {
-    body = (parseModule(source).$ast as unknown as { body: AstNode[] }).body
+    body = (magicast().parseModule(source).$ast as unknown as { body: AstNode[] }).body
   } catch {
     return undefined
   }

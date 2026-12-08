@@ -34,8 +34,9 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseSync } from 'oxc-parser'
+import type * as Oxc from 'oxc-parser'
 import { discoverMigrations, type Replay, replayRecorded } from '../schema/replay.ts'
+import { lazyRequire } from '../support/lazy.ts'
 import {
   isInside,
   RESULT_LIMIT_BYTES,
@@ -44,6 +45,9 @@ import {
   SCHEMA_SPECIFIER,
   type WorkerMessage,
 } from './replay-protocol.ts'
+
+/** `oxc-parser`, loaded on first use: most CLI runs never need it (issue #35). */
+const oxc = lazyRequire<typeof Oxc>('oxc-parser')
 
 /** How long a replay may take before the child is killed (ms). */
 export const DEFAULT_SANDBOX_TIMEOUT_MS = 10_000
@@ -306,7 +310,7 @@ function gate(folder: string, path: string, approved: Record<string, string>): v
   const { hash, source } = readChecked(path, label)
   // Approve before descending, so import cycles end; a refusal below aborts the whole replay.
   approved[path] = hash
-  const parsed = parseSync(path, source, { sourceType: 'module', lang: 'ts' })
+  const parsed = oxc().parseSync(path, source, { sourceType: 'module', lang: 'ts' })
   const where = (node: AstNode): string => `${label}:${position(source, node.start)}`
   const firstError = parsed.errors[0]
   if (firstError !== undefined)
