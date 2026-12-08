@@ -30,6 +30,9 @@
  * - the file can't be parsed, or doesn't hold exactly one `class … extends Model('<table>', …)`;
  * - the table has two models, a pivot links a table to itself, or a key doesn't point at `id`
  *   (`belongsToMany` always pairs the pivot with the parents' `id`);
+ * - the parent is one of the framework's own tables (`users`, anything flagged `internal`): it
+ *   has no API resource, so the method could never make `?include=` work;
+ * - a pure pivot got only one `belongsTo` (the other parent has no single model yet);
  * - the model file can't be read or written (read-only, or held open by another program on
  *   Windows: EACCES, EPERM, EBUSY). The database migration is already committed by then, so a
  *   failed write must not crash `migrate`: it is a skip like any other, and the "add by hand"
@@ -46,9 +49,10 @@
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import { parseSync } from 'oxc-parser'
+import { modelNameForTable } from '../core/inflection.ts'
 import { ModelBase } from '../database/orm/model.ts'
 import { type DeclaredRelation, sameRelation } from '../database/orm/relation-methods.ts'
-import type { SchemaState } from '../schema/columns.ts'
+import type { SchemaState, TableState } from '../schema/columns.ts'
 import {
   belongsToManyRelationName,
   hasManyRelationName,
@@ -62,8 +66,9 @@ import {
   stringLiteral,
   unwrapAst,
 } from '../schema/generate/relation-ast.ts'
+import { isInternalTable } from '../schema/internal-tables.ts'
 import { writeFileAtomic } from '../support/atomic-write.ts'
-import type { GeneratedModel } from './model-generation.ts'
+import type { GeneratedModel, GeneratedRelation } from './model-generation.ts'
 
 /** One inverse relation migrate wants to add to a parent model. */
 export interface PlannedInverse {
@@ -107,6 +112,11 @@ export interface SkippedInverse {
    * would tell the developer to write the clash migrate just refused.
    */
   readonly example: string | undefined
+  /**
+   * `false` when no method could make `?include=` work (the parent is a framework table with no
+   * API resource): the warning then gives the reason alone, without "to include it".
+   */
+  readonly includable: boolean
 }
 
 /** What {@link addInverseRelations} did. */
@@ -132,12 +142,18 @@ const DEFAULT_IO: ModelFileIo = {
   write: (path, content) => writeFileAtomic(path, content, { mode: statSync(path).mode & 0o777 }),
 }
 
-/** Plans that could not even be planned (a self pivot, a non-`id` key), with the reason. */
+/**
+ * Plans that could not even be planned (a self pivot, a non-`id` key, a pivot with one parent
+ * model, an internal parent table), with the reason. `includable: false` means no hand-written
+ * method would make `?include=` work either (the parent has no API resource), so the warning must
+ * not say it would.
+ */
 interface Unplannable {
   readonly table: string
   readonly name: string
   readonly call: string
   readonly reason: string
+  readonly includable?: false
 }
 
 /**
@@ -156,7 +172,7 @@ export function planInverseRelations(
     const table = state.tables.find((candidate) => candidate.name === child.table)
     if (table === undefined) continue
     if (isPurePivot(state, table)) {
-      pivotPlans(child, planned, unplannable)
+      pivotPlans(child, table, planned, unplannable)
       continue
     }
     for (const relation of child.relations) {
@@ -165,6 +181,20 @@ export function planInverseRelations(
       )
       const name = hasManyRelationName(child.table, relation.column, keys.length > 1)
       const localKey = relation.parentColumn === 'id' ? '' : `, '${relation.parentColumn}'`
+      const call = `this.hasMany(${child.model}, '${relation.column}'${localKey})`
+      if (isInternalParent(state, relation.parentTable)) {
+        // `users`, `teams`…: the framework's tables have no API resource, so `?include=` can't
+        // reach them whatever the model says. Writing the method would make the "so ?include=
+        // works" line untrue; the developer adds it by hand if their own code wants it.
+        unplannable.push({
+          table: relation.parentTable,
+          name,
+          call,
+          reason: `${relation.parentTable} is a framework table with no API resource, so ?include= can't reach it; add ${name}() { return ${call} } by hand if your code needs it`,
+          includable: false,
+        })
+        continue
+      }
       planned.push({
         table: relation.parentTable,
         name,
@@ -177,7 +207,7 @@ export function planInverseRelations(
           foreignKey: relation.column,
           ownerKey: relation.parentColumn,
         },
-        call: `this.hasMany(${child.model}, '${relation.column}'${localKey})`,
+        call,
         doc: `The ${child.table} rows that point at this one (${child.table}.${relation.column} → ${relation.parentTable}.${relation.parentColumn}).`,
       })
     }
@@ -185,15 +215,30 @@ export function planInverseRelations(
   return { planned, unplannable }
 }
 
+/**
+ * Is `name` one of the framework's own tables (flagged `internal`, or a known name like `users`)?
+ * The same test `isPurePivot` and the resource metadata use, so "has no API resource" here means
+ * exactly what it means there.
+ */
+function isInternalParent(state: SchemaState, name: string): boolean {
+  const parent = state.tables.find((table) => table.name === name)
+  return parent?.internal === true || isInternalTable(name)
+}
+
 /** `Product.tags()` and `Tag.products()` for the pure pivot `product_tag`. */
 function pivotPlans(
   pivot: GeneratedModel,
+  table: TableState,
   planned: PlannedInverse[],
   unplannable: Unplannable[],
 ): void {
   const [first, second] = pivot.relations
-  // Both parents need a model (the belongsTo was written) or there is nothing to point at.
-  if (first === undefined || second === undefined || pivot.relations.length !== 2) return
+  if (first === undefined || second === undefined || pivot.relations.length !== 2) {
+    // Only one parent has a model (the other belongsTo was not written): there is no class to
+    // point the belongsToMany at. Say so for the side that has a model, instead of staying silent.
+    if (first !== undefined) halfPivot(pivot, table, first, unplannable)
+    return
+  }
   const sides = [
     [first, second],
     [second, first],
@@ -240,6 +285,30 @@ function pivotPlans(
   }
 }
 
+/**
+ * The report for a pure pivot whose model got only one `belongsTo` (`own`): the other key's
+ * parent has no single model yet. The call names the class `make:migration` would create for that
+ * table, so the line is ready to paste once the model exists.
+ */
+function halfPivot(
+  pivot: GeneratedModel,
+  table: TableState,
+  own: GeneratedRelation,
+  unplannable: Unplannable[],
+): void {
+  const key = table.columns.find(
+    (column) => column.references !== undefined && column.name !== own.column,
+  )
+  const otherTable = key?.references?.table
+  if (key === undefined || otherTable === undefined) return
+  unplannable.push({
+    table: own.parentTable,
+    name: belongsToManyRelationName(otherTable),
+    call: `this.belongsToMany(${modelNameForTable(otherTable)}, '${pivot.table}', '${own.column}', '${key.name}')`,
+    reason: `${otherTable} has no single model yet, so ${pivot.table} can't link ${own.parentTable} to it (create its model, then add the method)`,
+  })
+}
+
 /** The other parent's file, from the pivot model's import of it (`./tag.ts` → `app/models/tag.ts`). */
 function otherModelFile(pivot: GeneratedModel, importFrom: string | undefined): string | undefined {
   if (importFrom === undefined) return undefined
@@ -268,6 +337,7 @@ export function addInverseRelations(
     file: undefined,
     already: false,
     example: exampleMethod(entry.name, entry.call),
+    includable: entry.includable !== false,
   }))
   if (planned.length === 0) return { added, skipped }
   // Read after the stubs were filled: a parent filled in this same run is seen as written.
@@ -283,6 +353,7 @@ export function addInverseRelations(
         reason,
         already,
         example: exampleMethod(nameTaken ? `${plan.name}Rows` : plan.name, plan.call),
+        includable: true,
       })
     }
     if (options === undefined) {

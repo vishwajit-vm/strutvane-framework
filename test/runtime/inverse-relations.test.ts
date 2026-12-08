@@ -493,6 +493,70 @@ export class Customer extends Model('customers', { fillable: ['name'] }) {
     },
   )
 
+  test('a pure pivot with only one parent model is reported for that parent, not skipped silently', () => {
+    const products = table('products', [col('id', 'id'), col('name', 'string')])
+    const tags = table('tags', [col('id', 'id'), col('name', 'string')])
+    const pivot = table('product_tag', [
+      col('id', 'id'),
+      fk('product_id', 'products'),
+      fk('tag_id', 'tags'),
+    ])
+    const product =
+      "import { Model } from '@strutvane/framework/database'\nexport class Product extends Model('products', { fillable: [] }) {}\n"
+    // No tag model: the pivot's stub gets a belongsTo to Product only.
+    const root = app({
+      'app/models/product.ts': product,
+      'app/models/product-tag.ts': modelStub('product_tag'),
+    })
+    const outcome = migrateModels(root, { tables: [products, tags, pivot] })
+    expect(outcome.added).toEqual([])
+    // Before the fix: no entry at all, so migrate said nothing about the missing tags().
+    expect(outcome.skipped).toEqual([
+      {
+        table: 'products',
+        file: undefined,
+        name: 'tags',
+        call: "this.belongsToMany(Tag, 'product_tag', 'product_id', 'tag_id')",
+        reason:
+          "tags has no single model yet, so product_tag can't link products to it (create its model, then add the method)",
+        already: false,
+        example: "tags() { return this.belongsToMany(Tag, 'product_tag', 'product_id', 'tag_id') }",
+        includable: true,
+      },
+    ])
+    expect(read(root, 'app/models/product.ts')).toBe(product)
+  })
+
+  test.each([
+    ['flagged internal', 'members', true],
+    ['a known framework name', 'users', false],
+  ])('an internal parent table (%s) gets no method, with the reason', (_case, name, flag) => {
+    const parent: TableState = {
+      ...table(name, [col('id', 'id'), col('email', 'string')]),
+      ...(flag ? { internal: true as const } : {}),
+    }
+    // A title makes posts an entity, not a pivot.
+    const posts = table('posts', [col('id', 'id'), col('title', 'string'), fk('author_id', name)])
+    const model = `import { Model } from '@strutvane/framework/database'\nexport class Owner extends Model('${name}', { fillable: [] }) {}\n`
+    const root = app({
+      'app/models/owner.ts': model,
+      'app/models/post.ts': modelStub('posts'),
+    })
+    const outcome = migrateModels(root, { tables: [parent, posts] })
+    // Before the fix: Owner.posts() was written and migrate said "so ?include=posts works", but a
+    // framework table has no API resource to include it from.
+    expect(outcome.added).toEqual([])
+    expect(outcome.skipped).toEqual([
+      expect.objectContaining({
+        table: name,
+        name: 'posts',
+        includable: false,
+        reason: `${name} is a framework table with no API resource, so ?include= can't reach it; add posts() { return this.hasMany(Post, 'author_id') } by hand if your code needs it`,
+      }),
+    ])
+    expect(read(root, 'app/models/owner.ts')).toBe(model)
+  })
+
   test('nothing filled, nothing planned, no file read', () => {
     expect(addInverseRelations(app(), { tables: [] }, [])).toEqual({ added: [], skipped: [] })
   })

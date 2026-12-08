@@ -474,6 +474,13 @@ function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void
     )
   for (const skipped of inverse.skipped) {
     if (skipped.already) continue
+    if (!skipped.includable) {
+      // The reason already says what to do; "to include it" would promise what can't work.
+      ctx.out.warn(
+        `Did not add ${skipped.name}() to ${skipped.file ?? `the ${skipped.table} model`}: ${skipped.reason}.`,
+      )
+      continue
+    }
     ctx.out.warn(
       `Did not add ${skipped.name}() to ${skipped.file ?? `the ${skipped.table} model`}: ${skipped.reason}. To include it, add a one-line method under a free name${skipped.example === undefined ? ` returning ${skipped.call}` : `, e.g. ${skipped.example}`}, then run node strut migrate.`,
     )

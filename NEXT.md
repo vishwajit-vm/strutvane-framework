@@ -38,6 +38,7 @@ Worktree `packages/_work/fw-041`, on top of `origin/main` 44a8ed5 (0.4.0). One p
 - **1** a model file that can't be read or written (read-only, EBUSY) is a skip (`<file> could not be written: <code>`), so the "add by hand" warning prints and migrate succeeds; writes are atomic (`writeFileAtomic`, mode kept). Tests: inverse-relations "a model file another program holds open (EBUSY)…", "a read-only model file…"; shop-relations "a read-only parent model…".
 - **6** `sameInverse` removed; the step uses the exported `sameRelation` (`relation-methods.ts`). Pure refactor, so no new failing test: inverse-relations "a relation the model already declares, under any name…" covers it.
 - **7** a skip whose planned name is taken (member, column, model base) suggests `<name>Rows()` in the warning (`SkippedInverse.example`; no example when no valid name exists). Tests: inverse-relations "a member with the planned name: the example suggests a free name…", "a column with the name…"; shop-relations "a parent model with a member of the planned name…".
+- **4** (a) a pure pivot with one written `belongsTo` reports an unplannable entry for the parent that has a model (`halfPivot`); (b) an internal parent table (`internal` flag or `isInternalTable`) gets no method and a reason instead of "so ?include= works" (`includable: false`; the warning drops "to include it"). Tests: inverse-relations "a pure pivot with only one parent model…", "an internal parent table (…)…" ×2.
 
 ## Gate
 GATE_PLACEHOLDER
