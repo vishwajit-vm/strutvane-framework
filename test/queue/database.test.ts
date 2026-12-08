@@ -329,6 +329,35 @@ for (const engine of ENGINES) {
       expect((await h.failed.all())[0]?.error.code).toBe('queue_payload_tampered')
     })
 
+    // Real time on purpose (the fake-timer cases are in worker.test.ts): this proves the deadline
+    // holds with real database round trips. In-process SQLite only, so it costs ~4 s once.
+    test.skipIf(engine.name !== 'sqlite')(
+      '--max-time=2 stops a resting and an idle worker in 1.9–3.5 s, not after the rest or the next poll (H-06)',
+      async () => {
+        const h = onDatabase(db.connection)
+        const Job = defineJob({ name: 'rest-then-stop', async handle(_data: unknown) {} })
+        h.jobs.register(Job)
+        await runWithDispatcher(h.manager, async () => {
+          await Job.dispatch({})
+          await Job.dispatch({})
+        })
+        // Busy, then a 60 s rest: the rest is cut at the 2 s limit.
+        let started = performance.now()
+        const resting = await new Worker(h.manager, { maxTime: 2, rest: 60 }).run()
+        let elapsed = performance.now() - started
+        expect(resting).toEqual({ code: WORKER_EXIT.ok, reason: 'max-time', processed: 1 })
+        expect(elapsed).toBeGreaterThanOrEqual(1900)
+        expect(elapsed).toBeLessThan(3500)
+        // Idle on an empty queue with a 3 s poll sleep: stops at 2 s, not at the next poll.
+        started = performance.now()
+        const idle = await new Worker(h.manager, { maxTime: 2, sleep: 3, queues: ['empty'] }).run()
+        elapsed = performance.now() - started
+        expect(idle).toEqual({ code: WORKER_EXIT.ok, reason: 'max-time', processed: 0 })
+        expect(elapsed).toBeGreaterThanOrEqual(1900)
+        expect(elapsed).toBeLessThan(3500)
+      },
+    )
+
     test.skipIf(!engine.server)(
       'two workers on separate pools run each of 30 jobs exactly once',
       async () => {

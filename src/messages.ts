@@ -43,7 +43,11 @@ export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'validation.conflicting_pagination': 'Use either a page cursor or a page number, not both.',
   'validation.invalid_cursor':
     'The page cursor is invalid or expired. Start again from the first page.',
+  // Short and stable for every client: an include the caller may not view is refused exactly like
+  // an unknown name, so the message must not tell the two apart. The developer's fix hint
+  // (acceptance H-01) is logged once per model instead (`warnRefusedInclude`).
   'validation.include_not_allowed': 'Including "{relation}" is not allowed.',
+  'validation.unique_combination': 'This combination of {attributes} is already taken.',
   'validation.too_many_includes': 'Include at most {max} relations.',
   'validation.page_too_deep':
     'Page numbers can reach at most {max} records deep. Use the page cursor to go further.',

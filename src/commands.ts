@@ -393,10 +393,7 @@ const devCommand: ContributedCommand = {
     const port = flagPort ? Number(flagPort) : target.port
     await assertCanListen(port, str(ctx.flags['host']) ?? target.host ?? '127.0.0.1')
     const main = fileURLToPath(new URL('./serve-main.mjs', import.meta.url))
-    const watch = (isApplicationProject(root) ? APPLICATION_WATCH : PROJECT_WATCH)
-      .map((p) => join(root, p))
-      .filter((p) => existsSync(p))
-      .map((p) => `--watch-path=${p}`)
+    const watch = devWatchArgs(root, isApplicationProject(root) ? APPLICATION_WATCH : PROJECT_WATCH)
     const args = [
       ...watch,
       main,
@@ -462,15 +459,47 @@ const buildCommand: ContributedCommand = {
   },
 }
 
-/** What `node strut dev` watches in an application (`bootstrap/app.ts`); Vite watches the UI. */
+/**
+ * What `node strut dev` watches in an application (`bootstrap/app.ts`); Vite watches the UI.
+ *
+ * `.strutvane` is watched as a folder, not as `.strutvane/resources.json` (acceptance H-08,
+ * 2026-12-06): Node's watch mode watches every `--watch-path` recursively and reports a change as
+ * the watched path joined with the changed file's name, so a watched *file* was logged as
+ * "Change detected in '….strutvane\resources.json\resources.json'". The folder holds only what
+ * `node strut migrate` / `sync` / `upgrade` write (resources.json, schema.json, schema.ts, types,
+ * SQL) and the installer's machine state in `.strutvane/local/` (written during setup, before
+ * it starts `npm run dev`), never anything the running server writes. So watching all of it
+ * restarts no more often than a migrate already does (Node batches the files one migrate writes
+ * into one restart), and never loops. Keep it that way: a tool that writes into `.strutvane/`
+ * while `dev` runs would restart the server on every write.
+ *
+ * `.env` stays a file path: its folder is the project root (with `node_modules`), which must not
+ * be watched recursively, so Node still doubles its name in that one message. The restart itself
+ * is right either way.
+ */
 export const APPLICATION_WATCH: readonly string[] = Object.freeze([
   'app',
   'bootstrap',
   'config',
   'routes',
-  '.strutvane/resources.json',
+  '.strutvane',
   '.env',
 ])
+
+/**
+ * The `--watch-path=` arguments `node strut dev` hands Node's watch mode: each entry of `entries`
+ * (relative to `root`) that exists, as an absolute path. Missing entries are left out, because
+ * Node refuses to start on a `--watch-path` that does not exist.
+ *
+ * @example
+ * devWatchArgs('/srv/shop', APPLICATION_WATCH) // ['--watch-path=/srv/shop/app', …, '--watch-path=/srv/shop/.strutvane']
+ */
+export function devWatchArgs(root: string, entries: readonly string[]): string[] {
+  return entries
+    .map((entry) => join(root, entry))
+    .filter((path) => existsSync(path))
+    .map((path) => `--watch-path=${path}`)
+}
 
 /** What `node strut dev` watches in a `strutvane.config.ts` project. */
 const PROJECT_WATCH: readonly string[] = Object.freeze([

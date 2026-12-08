@@ -21,9 +21,12 @@
  * exception is a missing queue table: that never heals by waiting, so `run()` rejects with
  * `queue_tables_missing` and its fix (`queue:table`, then `migrate`) instead of looping.
  *
- * **`--max-time` holds while idle too** (Laravel checks it in the idle loop): the limit is checked
- * at the top of every turn, and idle sleeps and error back-offs end when it is reached, so a
- * supervisor can recycle an idle worker on time.
+ * **`--max-time` holds while idle and resting too** (Laravel checks it in the idle loop): the limit
+ * is checked at the top of every turn and again right before a job is reserved, and every wait
+ * (the idle sleep, the `--rest` pause, the error back-off) is cut to the time that is left, so a
+ * worker stops on time and never starts a job past the limit (acceptance G-04, H-06). A job that
+ * is already running is allowed to finish, as in Laravel. The limit counts from {@link Worker.run},
+ * that is once the app has booted, like Laravel's daemon start time: boot time is not work time.
  *
  * @module
  */
@@ -238,6 +241,10 @@ export class Worker {
       const restartAt = await this.#readRestart()
       if (restartAt !== undefined && restartAt !== restartBaseline)
         return finish('restart', WORKER_EXIT.ok)
+      // Checked again after the restart read: that read goes to the cache store (a database or
+      // Redis round trip that can be slow under load), and no job may start past the limit.
+      if (this.#stopRequested) return finish('stopped', WORKER_EXIT.ok)
+      if (timeLeft() === 0) return finish('max-time', WORKER_EXIT.ok)
       let result: Awaited<ReturnType<QueueManager['processNext']>>
       try {
         result = await this.#manager.processNext(this.#connection, this.#queues, processOptions)
@@ -291,7 +298,9 @@ export class Worker {
         lastRelay = this.#clock.now()
         await this.#manager.relayOutbox()
       }
-      if (restMs > 0) await this.#sleep(restMs)
+      // The rest is cut to the time left, like the idle sleep: `--rest=60 --max-time=5` must not
+      // run a minute late (the top of the next turn then stops the worker).
+      if (restMs > 0) await this.#sleep(Math.min(restMs, timeLeft()))
     }
   }
 
@@ -305,7 +314,11 @@ export class Worker {
     }
   }
 
-  /** Sleep, but wake up at once when {@link Worker.stop} is called. */
+  /**
+   * Sleep, but wake up at once when {@link Worker.stop} is called. Callers pass a time already cut
+   * to what `--max-time` leaves; the timer is always cleared, whichever way the sleep ends, so a
+   * stopped worker leaves no handle that keeps the process alive.
+   */
   async #sleep(ms: number): Promise<void> {
     if (this.#stopRequested || ms <= 0) return
     await new Promise<void>((resolve) => {

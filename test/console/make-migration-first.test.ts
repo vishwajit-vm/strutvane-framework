@@ -249,6 +249,28 @@ describe('make:policy in migration-first apps (FW-5: class policies with a list 
     expect(owner).toContain('lists run viewScope() in the database')
   })
 
+  test('H-05: the comment names the table the model uses, not a pluralised guess', async () => {
+    // make:migration create_product_tag_table makes `product_tag`; 0.4.0 wrote `product_tags`.
+    const root = v2Project({
+      'app/models/product-tag.ts':
+        "import { Model } from '@strutvane/framework/database'\nexport class ProductTag extends Model('product_tag', { fillable: [] }) {}\n",
+    })
+    const r = await cli(['make:policy', 'ProductTag'], { cwd: root })
+    expect(r.code, r.stdout + r.stderr).toBe(0)
+    const policy = read(root, 'app/policies/product-tag.policy.ts')
+    expect(policy).toContain('Who may do what with `product_tag`.')
+    expect(policy).not.toContain('product_tags')
+    expect(policy).toContain("import type { ProductTag } from '../models/product-tag.ts'")
+
+    // A model whose table can't be read: the guess is labelled as one, with where to check.
+    const unread = v2Project({ 'app/models/product-tag.ts': 'export class ProductTag {}\n' })
+    const g = await cli(['make:policy', 'ProductTag', '--template', 'owner'], { cwd: unread })
+    expect(g.code, g.stdout + g.stderr).toBe(0)
+    expect(read(unread, 'app/policies/product-tag.policy.ts')).toContain(
+      'Who may do what with `product_tags` (a guess from the model name: check it against the table in app/models/product-tag.ts):',
+    )
+  })
+
   test('tenant-admin has no class form, and a missing model is reported', async () => {
     const root = v2Project({ 'app/models/invoice.ts': 'export class Invoice {}\n' })
     const tenant = await cli(['make:policy', 'Invoice', '--template', 'tenant-admin'], {

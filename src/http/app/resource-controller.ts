@@ -45,6 +45,7 @@ import {
   ValidationError,
 } from '../../core/errors/errors.ts'
 import { camelCase } from '../../core/inflection.ts'
+import { ReferenceViolationError } from '../../database/orm/constraint-errors.ts'
 import { BootError } from '../../foundation/boot-error.ts'
 import { currentApplication } from '../../foundation/current.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
@@ -218,7 +219,15 @@ export abstract class ResourceController<
     const record = await this.visible(ctx)
     await authorize(await this.resolvedPolicy(), 'delete', ctx.user, record)
     await this.assertPivotParentsUpdatable(ctx, [this.pivotKeysOf(record)])
-    await record.delete()
+    try {
+      await record.delete()
+    } catch (error) {
+      // 409 in this resource's own label ("This customer is still referenced…", H-03), so a
+      // label set in the metadata is used too; the generic mapping only knows the table.
+      if (error instanceof ReferenceViolationError && error.kind === 'in_use')
+        throw new ConflictError('record_in_use', { resource: this.label() }, { cause: error })
+      throw error
+    }
     return ctx.noContent()
   }
 

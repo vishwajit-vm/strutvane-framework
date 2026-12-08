@@ -20,6 +20,7 @@ import { type PgClientLike, type PgPoolLike, pgDatabase } from '../../src/databa
 import { createHttpApp } from '../../src/http/create-http-app.ts'
 import {
   type ListQueryRules,
+  MAX_INCLUDES,
   parseListQuery,
   serializeListParams,
 } from '../../src/http/list-query.ts'
@@ -133,6 +134,53 @@ describe('list query protocol', () => {
       maxPageSize: 20,
     })
     expect(custom.ok && custom.query.page).toEqual({ kind: 'cursor', size: 10 })
+  })
+
+  describe('include: refused names give a bounded set of issues (review of PR #36)', () => {
+    const issuesOf = (qs: string) => {
+      const r = parse(qs)
+      return r.ok ? [] : r.issues
+    }
+
+    it('thousands of commas are one generic issue, not one per comma', () => {
+      // Before: 5,000 `include_not_allowed` issues, each echoing an empty name.
+      expect(issuesOf(`include=${','.repeat(5000)}`)).toEqual([
+        { path: ['query', 'include'], code: 'invalid' },
+      ])
+    })
+
+    it('a name repeated thousands of times counts once', () => {
+      expect(issuesOf(`include=${new Array(5000).fill('lines').join(',')}`)).toEqual([
+        { path: ['query', 'include'], code: 'include_not_allowed', params: { relation: 'lines' } },
+      ])
+      const accepted = parse(`include=${new Array(5000).fill('customer').join(',')}`)
+      expect(accepted.ok && accepted.query.include).toEqual(['customer'])
+    })
+
+    it('more distinct names than the cap is one too_many_includes', () => {
+      const names = Array.from({ length: 5000 }, (_, i) => `r${i}`).join(',')
+      expect(issuesOf(`include=${names}`)).toEqual([
+        { path: ['query', 'include'], code: 'too_many_includes', params: { max: MAX_INCLUDES } },
+      ])
+      // At the cap, every name is still judged on its own.
+      const atCap = Array.from({ length: MAX_INCLUDES }, (_, i) => `r${i}`).join(',')
+      expect(issuesOf(`include=${atCap}`)).toHaveLength(MAX_INCLUDES)
+    })
+
+    it('only identifier-like names are echoed back; the rest share one issue', () => {
+      const long = `a${'b'.repeat(64)}`
+      expect(
+        issuesOf(`include=lines,${encodeURIComponent('<script>')},${long},_x,9a,customer`),
+      ).toEqual([
+        { path: ['query', 'include'], code: 'include_not_allowed', params: { relation: 'lines' } },
+        { path: ['query', 'include'], code: 'invalid' },
+      ])
+      // 64 characters is still a name.
+      const max = `a${'b'.repeat(63)}`
+      expect(issuesOf(`include=${max}`)).toEqual([
+        { path: ['query', 'include'], code: 'include_not_allowed', params: { relation: max } },
+      ])
+    })
   })
 })
 
