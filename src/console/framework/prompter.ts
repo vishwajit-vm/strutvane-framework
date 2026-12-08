@@ -9,11 +9,12 @@
  * A CI job therefore either succeeds deterministically or fails fast; it never hangs.
  *
  * The interactive implementation uses `@clack/prompts`, chosen for its small size (no
- * dependencies beyond its own core), accessible defaults and clean cancel handling.
+ * dependencies beyond its own core), accessible defaults and clean cancel handling. It is loaded
+ * on the first question, not with this module: most runs never ask anything (issue #35).
  *
  * @module
  */
-import * as clack from '@clack/prompts'
+import type * as clack from '@clack/prompts'
 import { CliError, usageError } from './errors.ts'
 import { EXIT } from './exit-codes.ts'
 
@@ -82,11 +83,16 @@ function unwrap<T>(api: ClackApi, value: T): Exclude<T, symbol> {
   return value as Exclude<T, symbol>
 }
 
-/** A prompter that asks in the terminal. */
-export function createInteractivePrompter(api: ClackApi = clack): Prompter {
+/**
+ * A prompter that asks in the terminal. `injected` (tests) defaults to `@clack/prompts`, imported
+ * on the first question (Node caches the module, so later questions reuse it).
+ */
+export function createInteractivePrompter(injected?: ClackApi): Prompter {
+  const load = async (): Promise<ClackApi> => injected ?? (await import('@clack/prompts'))
   return {
     interactive: true,
     async confirm(message, opts = {}) {
+      const api = await load()
       return unwrap(
         api,
         await api.confirm({
@@ -96,6 +102,7 @@ export function createInteractivePrompter(api: ClackApi = clack): Prompter {
       )
     },
     async text(message, opts = {}) {
+      const api = await load()
       const validate = opts.validate
       const value = unwrap(
         api,
@@ -111,6 +118,7 @@ export function createInteractivePrompter(api: ClackApi = clack): Prompter {
       return value
     },
     async select(message, choices, opts = {}) {
+      const api = await load()
       const value = unwrap(
         api,
         await api.select({

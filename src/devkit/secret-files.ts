@@ -14,7 +14,11 @@
  *
  * @module
  */
-import { formatPatch, structuredPatch } from 'diff'
+import type * as Diff from 'diff'
+import { lazyRequire } from '../support/lazy.ts'
+
+/** `diff`, loaded on first use: most CLI runs never need it (issue #35). */
+const jsdiff = lazyRequire<typeof Diff>('diff')
 
 /** Matches the key part of an env assignment (`KEY=`, `export KEY =`). Group 1 is the key. */
 export const ENV_LINE_KEY: RegExp = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/
@@ -56,7 +60,7 @@ export function unifiedPatch(
   after: string,
   options: UnifiedPatchOptions,
 ): string {
-  const patch = structuredPatch(
+  const patch = jsdiff().structuredPatch(
     oldName,
     newName,
     before,
@@ -74,5 +78,5 @@ export function unifiedPatch(
       }),
     }))
   }
-  return formatPatch(patch)
+  return jsdiff().formatPatch(patch)
 }

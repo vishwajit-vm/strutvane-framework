@@ -48,7 +48,7 @@
  */
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { join, posix } from 'node:path'
-import { parseSync } from 'oxc-parser'
+import type * as Oxc from 'oxc-parser'
 import { modelNameForTable } from '../core/inflection.ts'
 import { ModelBase } from '../database/orm/model.ts'
 import { type DeclaredRelation, sameRelation } from '../database/orm/relation-methods.ts'
@@ -68,7 +68,11 @@ import {
 } from '../schema/generate/relation-ast.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
 import { writeFailureReason, writeFileAtomic } from '../support/atomic-write.ts'
+import { lazyRequire } from '../support/lazy.ts'
 import type { GeneratedModel, GeneratedRelation } from './model-generation.ts'
+
+/** `oxc-parser`, loaded on first use: most CLI runs never need it (issue #35). */
+const oxc = lazyRequire<typeof Oxc>('oxc-parser')
 
 /** One inverse relation migrate wants to add to a parent model. */
 export interface PlannedInverse {
@@ -452,7 +456,7 @@ export function insertRelationMethod(
   file: string,
   plan: Pick<PlannedInverse, 'table' | 'name' | 'related' | 'relatedFile' | 'call' | 'doc'>,
 ): { readonly content: string } | { readonly reason: string; readonly nameTaken?: true } {
-  const parsed = parseSync(file, source, { sourceType: 'module', lang: 'ts' })
+  const parsed = oxc().parseSync(file, source, { sourceType: 'module', lang: 'ts' })
   if (parsed.errors.length > 0) return { reason: `${file} could not be parsed` }
   const program = parsed.program as unknown as AstNode
   const classes = modelClasses(program, plan.table)

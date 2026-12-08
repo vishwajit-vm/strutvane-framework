@@ -20,7 +20,8 @@
  *
  * @module
  */
-import { diff3MergeRegions, diffIndices } from 'node-diff3'
+import type * as Diff3 from 'node-diff3'
+import { lazyRequire } from '../../support/lazy.ts'
 import {
   type Eol,
   fromLines,
@@ -30,6 +31,9 @@ import {
   type TextShape,
   toLines,
 } from '../text.ts'
+
+/** `node-diff3`, loaded on first use: most CLI runs never need it (issue #35). */
+const diff3 = lazyRequire<typeof Diff3>('node-diff3')
 
 /** How a conflict came about. */
 export type ConflictKind =
@@ -116,17 +120,19 @@ export function mergeThreeWay(
 
   // o→a offset mapping, used to emit the USER's version of regions both sides left unchanged.
   const oToA = offsetMapper(
-    diffIndices(oK, aK).map((h) => ({
-      oStart: h.buffer1[0],
-      oLength: h.buffer1[1],
-      xLength: h.buffer2[1],
-    })),
+    diff3()
+      .diffIndices(oK, aK)
+      .map((h) => ({
+        oStart: h.buffer1[0],
+        oLength: h.buffer1[1],
+        xLength: h.buffer2[1],
+      })),
   )
 
   const out: string[] = []
   const conflicts: Conflict[] = []
 
-  for (const region of diff3MergeRegions(aK, oK, bK)) {
+  for (const region of diff3().diff3MergeRegions(aK, oK, bK)) {
     if (region.stable) {
       const { buffer, bufferStart: s, bufferLength: n } = region
       if (buffer === 'a') out.push(...a.slice(s, s + n))
@@ -209,7 +215,7 @@ export function mergeTwoWay(
   const out: string[] = []
   const conflicts: Conflict[] = []
   let ai = 0
-  for (const h of diffIndices(a.map(key), b.map(key))) {
+  for (const h of diff3().diffIndices(a.map(key), b.map(key))) {
     const [aStart, aLength] = h.buffer1
     const [bStart, bLength] = h.buffer2
     out.push(...a.slice(ai, aStart))

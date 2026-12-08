@@ -1,0 +1,67 @@
+import { describe, expect, it } from 'vitest'
+import { lazy, lazyRequire } from '../../src/support/lazy.ts'
+
+describe('lazy', () => {
+  it('does not run the loader until the first call', () => {
+    let runs = 0
+    lazy(() => ++runs)
+    expect(runs).toBe(0)
+  })
+
+  it('runs the loader once and returns the same value on every call', () => {
+    let runs = 0
+    const value = lazy(() => ({ run: ++runs }))
+    const first = value()
+    expect(value()).toBe(first)
+    expect(value()).toBe(first)
+    expect(runs).toBe(1)
+  })
+
+  it('caches falsy values too (undefined is a loaded value, not "not loaded")', () => {
+    let runs = 0
+    const value = lazy(() => {
+      runs++
+      return undefined
+    })
+    value()
+    value()
+    expect(runs).toBe(1)
+  })
+
+  it('forgets a failed load, so the next call tries again', () => {
+    let runs = 0
+    const value = lazy(() => {
+      runs++
+      if (runs === 1) throw new Error('transient')
+      return 'ok'
+    })
+    expect(() => value()).toThrow('transient')
+    expect(value()).toBe('ok')
+    expect(value()).toBe('ok')
+    expect(runs).toBe(2)
+  })
+})
+
+describe('lazyRequire', () => {
+  it('loads an ES-module-only dependency synchronously, sharing the instance with import()', async () => {
+    const oxc = lazyRequire<typeof import('oxc-parser')>('oxc-parser')
+    const imported = await import('oxc-parser')
+    expect(oxc().parseSync).toBe(imported.parseSync)
+    expect(oxc()).toBe(oxc())
+    expect(oxc().parseSync('a.ts', 'const a = 1', { sourceType: 'module' }).errors).toEqual([])
+  })
+
+  it('loads a CommonJS dependency (busboy exports a function)', () => {
+    const busboy = lazyRequire<typeof import('busboy')>('busboy')
+    expect(typeof busboy()).toBe('function')
+  })
+
+  it('throws Node’s own error for a missing package, on every call (failures are not cached)', () => {
+    const missing = lazyRequire<unknown>('@strutvane/this-package-does-not-exist')
+    for (let i = 0; i < 2; i++) {
+      expect(() => missing()).toThrow(
+        expect.objectContaining({ code: 'MODULE_NOT_FOUND' }) as unknown as Error,
+      )
+    }
+  })
+})
