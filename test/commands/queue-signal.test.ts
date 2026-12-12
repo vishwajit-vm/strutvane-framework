@@ -132,7 +132,9 @@ describe('queue:work in a real process', () => {
     expect(code, output()).toBe(0)
     expect(existsSync(join(base, 'finished.txt')), output()).toBe(true)
     expect(readFileSync(join(base, 'finished.txt'), 'utf8')).toBe('1\n2\n')
-    expect(output()).toContain('Worker stopped (empty) after 2 job(s).')
+    expect(output()).toContain('Worker stopped (empty) after 2 job(s) in ')
+    // Boot time is shown apart from work time: --max-time counts only the latter (H-06).
+    expect(output()).toMatch(/job types from 1 files; app ready in \d+\.\d s\)/)
   }, 90_000)
 })
 
@@ -179,7 +181,7 @@ describe('queue:work and a handler that never stops', () => {
     } finally {
       if (child.exitCode === null) child.kill('SIGKILL')
     }
-    expect(output()).toContain('Worker stopped (timed-out) after 1 job(s).')
+    expect(output()).toContain('Worker stopped (timed-out) after 1 job(s) in ')
     expect(output()).toContain('outlived its timeout and would not stop')
     // The job was abandoned, not acknowledged: still in the table, reserved until retryAfter.
     const after = buildApp(base, { env }).app
@@ -200,7 +202,7 @@ describe('queue:work and a handler that never stops', () => {
     } finally {
       if (child.exitCode === null) child.kill('SIGKILL')
     }
-    expect(output()).toContain('Worker stopped (timed-out) after 1 job(s).')
+    expect(output()).toContain('Worker stopped (timed-out) after 1 job(s) in ')
   }, 90_000)
 })
 

@@ -129,6 +129,34 @@ export function verifiedRelations(model: ModelRuntime): DeclaredRelation[] {
   return verified
 }
 
+/**
+ * Log, once per model table per registered allow-list, how to make a refused `?include=` work
+ * (acceptance H-01). Clients get only the short catalog message `Including "x" is not allowed.`.
+ *
+ * Why a one-time log rather than a debug-only response hint: a refused include is an expected
+ * 422 (`ValidationError`), and the exception handler renders expected errors the same in every
+ * environment; its `debug` member (APP_DEBUG plus `local`/`testing`, `DEBUG_ENVIRONMENTS`) is only
+ * for unexpected errors, and the older `strutvane.config.ts` pipeline doesn't go through the
+ * handler at all. The log reaches the developer wherever `node strut dev` prints, never reaches a
+ * client, and "once per model" keeps it bounded: a client sending many names can't flood it. The
+ * hint names every condition and the requested name is left out, so the log is the same whatever
+ * a client sends.
+ *
+ * @example
+ * warnRefusedInclude(Order) // logs the hint the first time an include on orders is refused
+ */
+export function warnRefusedInclude(model: { readonly name: string; readonly table: string }): void {
+  const current = registered
+  if (current === undefined) return
+  // Drift keys are `Model.relation`; a colon can't appear in those, so the two never collide.
+  const key = `include:${model.table}`
+  if (current.warned.has(key)) return
+  current.warned.add(key)
+  current.warn(
+    `An ?include= on ${model.name} (${model.table}) was refused. An include works only when the model has a one-line relation method whose body is return this.hasMany(…), this.belongsTo(…) or this.belongsToMany(…), node strut migrate has run since it was added, and the caller may view the related records. Clients only see "Including … is not allowed."; this hint is logged once per model.`,
+  )
+}
+
 /** Why an allow-listed relation no longer matches the model, or `undefined` when it does. */
 function driftOf(
   model: ModelRuntime,

@@ -164,6 +164,7 @@ async function boot(root: string, generation: string): Promise<Application> {
     const source = read(root, `app/models/${file}.ts`)
       .replaceAll("'@strutvane/framework/database'", `'${SRC}/database/index.ts'`)
       .replaceAll(`from './customer.ts'`, `from './customer.${generation}.ts'`)
+      .replaceAll(`from './order.ts'`, `from './order.${generation}.ts'`)
     write(root, `app/models/${file}.${generation}.ts`, source)
   }
   const routes = read(root, 'routes/resources.gen.ts')
@@ -258,7 +259,12 @@ describe('issue #13: migrate fills new models, so the generated API works untouc
     const customer = read(root, 'app/models/customer.ts')
     expect(customer).toContain("fillable: ['name', 'email'],")
     expect(customer).toContain('//   is_active: privilege-like')
-    expect(customer).toContain('}) {}')
+    // H-01: the parent side is written too, in RFC-0009's one-line shape.
+    expect(customer).toContain("import { Order } from './order.ts'")
+    expect(customer).toContain("  orders() {\n    return this.hasMany(Order, 'customer_id')\n  }")
+    expect(output.info).toContain(
+      'Added Customer.orders() to app/models/customer.ts (hasMany), so ?include=orders works',
+    )
     const order = read(root, 'app/models/order.ts')
     expect(order).toContain("import { Customer } from './customer.ts'")
     expect(order).toContain("fillable: ['customer_id', 'total', 'quantity', 'ordered_on'],")
@@ -267,8 +273,16 @@ describe('issue #13: migrate fills new models, so the generated API works untouc
     )
     // resources.json agrees with the models (the UI offers exactly what the API accepts).
     const resources = JSON.parse(read(root, '.strutvane/resources.json')) as {
-      resources: { table: string; fields: { name: string; fillable: boolean }[] }[]
+      resources: {
+        table: string
+        fields: { name: string; fillable: boolean }[]
+        relations: { name: string; kind: string }[]
+      }[]
     }
+    // The allow-list lists the new hasMany in the same migrate: no second run needed.
+    expect(
+      resources.resources.find((resource) => resource.table === 'customers')?.relations,
+    ).toEqual([expect.objectContaining({ name: 'orders', kind: 'hasMany' })])
     const fillableOf = (table: string): string[] =>
       (resources.resources.find((resource) => resource.table === table)?.fields ?? [])
         .filter((field) => field.fillable)
@@ -279,6 +293,8 @@ describe('issue #13: migrate fills new models, so the generated API works untouc
     // Idempotent, and an edited model is the developer's: neither migrate nor sync rewrites it.
     const again = await run(root, 'migrate')
     expect(again.info.join('\n')).not.toContain('Filled')
+    expect(again.info.join('\n')).not.toContain('Added')
+    expect(read(root, 'app/models/customer.ts')).toBe(customer)
     expect(read(root, 'app/models/order.ts')).toBe(order)
     const edited = customer.replace("fillable: ['name', 'email'],", "fillable: ['name'],")
     write(root, 'app/models/customer.ts', edited)
@@ -305,6 +321,11 @@ describe('issue #13: migrate fills new models, so the generated API works untouc
     })
     order.assertStatus(201)
     const orderId = (order.json as { data: { id: number } }).data.id
+
+    // H-01: the parent side is includable without any hand edit.
+    const withOrders = await admin.getJson(`/api/customers/${customerId}?include=orders`)
+    withOrders.assertStatus(200)
+    expect(withOrders.json).toMatchObject({ data: { id: customerId, orders: [{ id: orderId }] } })
 
     const shown = await admin.getJson(`/api/orders/${orderId}?include=customer`)
     shown.assertStatus(200)

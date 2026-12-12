@@ -24,7 +24,7 @@ import {
 } from '../../src/database/orm/errors.ts'
 import { runWithTenant } from '../../src/database/orm/tenancy.ts'
 import { Application } from '../../src/foundation/application.ts'
-import { normalizeError } from '../../src/http/errors.ts'
+import { normalizeError, singularLabelOf, uniqueCombinationIssue } from '../../src/http/errors.ts'
 import { defineRoutes, Route } from '../../src/routing/route.ts'
 import { testClient } from '../../src/testing/app-client.ts'
 import { APP_KEY } from '../app/helpers.ts'
@@ -152,6 +152,20 @@ afterAll(() => {
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 })
 
+/** An application serving only `routes`, in a temporary folder removed after the file. */
+function appWith(routes: ReturnType<typeof defineRoutes>): Application {
+  const root = mkdtempSync(join(tmpdir(), 'sv-orm-errors-'))
+  roots.push(root)
+  return Application.configure({
+    basePath: root,
+    env: { APP_ENV: 'testing', APP_DEBUG: 'false', APP_KEY },
+  })
+    .withRouting({ api: routes })
+    .create()
+}
+
+const response = (res: { readonly json: unknown }) => expect(res.json)
+
 function app(): Application {
   const root = mkdtempSync(join(tmpdir(), 'sv-orm-errors-'))
   roots.push(root)
@@ -192,6 +206,55 @@ describe('ORM errors as problems', () => {
     ;(await testClient(app()).getJson('/api/lazy')).assertProblem(500, 'internal_error')
     for (const code of ['no_connection', 'unknown_relation', 'raw_sql_not_template', 'not_a_model'])
       expect(normalizeError(new OrmUsageError(code, 'x'))).toBeInstanceOf(OrmUsageError)
+  })
+})
+
+describe('composite unique and in-use problems speak about the row (H-03, H-04)', () => {
+  test('a unique index over several columns is one issue for the combination', async () => {
+    const routes = defineRoutes([
+      Route.get('/pair', () => {
+        throw new UniqueViolationError('product_tag', ['product_id', 'tag_id'], { cause: driver })
+      }),
+      Route.get('/triple', () => {
+        throw new UniqueViolationError('slots', ['room_id', 'day', 'starts_at'], { cause: driver })
+      }),
+    ])
+    const client = testClient(appWith(routes))
+    const pair = await client.getJson('/api/pair')
+    pair.assertProblem(422, 'validation_failed')
+    expect((pair.json as { issues: unknown[] }).issues).toEqual([
+      {
+        path: [],
+        field: '',
+        code: 'unique_combination',
+        params: { fields: 'product_id, tag_id', attributes: 'Product and Tag' },
+        message: 'This combination of Product and Tag is already taken.',
+      },
+    ])
+    const triple = await client.getJson('/api/triple')
+    response(triple).toMatchObject({
+      issues: [{ message: 'This combination of Room, Day and Starts at is already taken.' }],
+    })
+    // The issue builder on its own: columns in index order, labels joined for the message.
+    expect(uniqueCombinationIssue(['a_id', 'b'])).toEqual({
+      path: [],
+      code: 'unique_combination',
+      params: { fields: 'a_id, b', attributes: 'A and B' },
+    })
+  })
+
+  test('record_in_use names the singular label of the table, not the table', async () => {
+    const routes = defineRoutes([
+      Route.get('/in-use', () => {
+        throw new ReferenceViolationError('order_items', 'in_use', [], { cause: driver })
+      }),
+    ])
+    const inUse = await testClient(appWith(routes)).getJson('/api/in-use')
+    inUse.assertProblem(409, 'record_in_use')
+    response(inUse).toMatchObject({
+      detail: 'This order item is still referenced by other records.',
+    })
+    expect(singularLabelOf('customers')).toBe('customer')
   })
 })
 

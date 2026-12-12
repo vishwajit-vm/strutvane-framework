@@ -509,6 +509,18 @@ describe.each(ENGINES)('relations come from the model on $name (F-11)', (engine)
         ;(await member.deleteJson(`/api/product-tag/${idOf(saleLink)}`)).assertStatus(403)
         expect(await linkCount()).toBe(2)
         ;(await admin.postJson('/api/product-tag', link(widget, locked))).assertStatus(201)
+        // H-04, on every engine: the duplicate pair is one issue for the combination, never one
+        // "already taken" per column (neither column is unique on its own).
+        const duplicatePair = await admin.postJson('/api/product-tag', link(widget, locked))
+        duplicatePair.assertProblem(422, 'validation_failed')
+        expect((duplicatePair.json as { issues: unknown[] }).issues).toEqual([
+          expect.objectContaining({
+            path: [],
+            code: 'unique_combination',
+            params: { fields: 'product_id, tag_id', attributes: 'Product and Tag' },
+          }),
+        ])
+        expect(duplicatePair.text).not.toMatch(/UNIQUE constraint|duplicate key|Duplicate entry/i)
 
         const tagged = await admin.getJson(`/api/products/${idOf(widget)}?include=tags`)
         tagged.assertStatus(200)

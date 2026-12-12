@@ -28,10 +28,14 @@
  * @module
  */
 
-import { parseModule } from 'magicast'
+import type * as Magicast from 'magicast'
 import type { InstallConfig } from '../contracts/index.ts'
+import { lazyRequire } from '../support/lazy.ts'
 import { DevkitError, describeError } from './errors.ts'
 import { fromLines, shapeOf, toLines } from './text.ts'
+
+/** `magicast`, loaded on first use: most CLI runs never need it (issue #35). */
+const magicast = lazyRequire<typeof Magicast>('magicast')
 
 /** The minimal file access the patcher needs (a {@link StagedFs} fits). */
 export interface ConfigPatcherFs {
@@ -167,7 +171,7 @@ function isProvidersKey(node: AstNode): node is ObjectProperty {
 function analyse(path: string, source: string): ConfigShape {
   let body: readonly AstNode[]
   try {
-    body = (parseModule(source).$ast as unknown as { body: AstNode[] }).body
+    body = (magicast().parseModule(source).$ast as unknown as { body: AstNode[] }).body
   } catch (error) {
     throw unrecognised(path, `cannot be parsed (${describeError(error)})`)
   }

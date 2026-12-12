@@ -19,7 +19,8 @@
  */
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import { parseSync } from 'oxc-parser'
+import type * as Oxc from 'oxc-parser'
+import { lazyRequire } from '../../support/lazy.ts'
 import type { Project } from '../framework/command.ts'
 import { CliError } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
@@ -31,6 +32,9 @@ import {
   readInstalledPackage,
   strutvaneField,
 } from './project.ts'
+
+/** `oxc-parser`, loaded on first use: most CLI runs never need it (issue #35). */
+const oxc = lazyRequire<typeof Oxc>('oxc-parser')
 
 /** A vetted migrations folder of one package. */
 export interface PackageMigrationDir {
@@ -66,7 +70,7 @@ export function enabledPackages(root: string): ReadonlySet<string> {
   // Parsed, not pattern-matched: an import inside a block comment or a template string is not
   // an import, and must not enable a package's migrations. A file that does not parse enables
   // nothing (fail closed); loading the config reports the syntax error itself.
-  const parsed = parseSync('strutvane.config.ts', source, { sourceType: 'module' })
+  const parsed = oxc().parseSync('strutvane.config.ts', source, { sourceType: 'module' })
   const program: unknown = parsed.program
   if (parsed.errors.length > 0 || !isNode(program)) return new Set()
   const out = new Set<string>()

@@ -39,6 +39,7 @@ import {
 } from '../make/generators.ts'
 import {
   blankSeederStub,
+  type ClassPolicyTemplate,
   DATABASE_SEEDER_FILE,
   databaseSeederStub,
   factoryStub,
@@ -375,7 +376,30 @@ async function writeV2Files(
   return data
 }
 
-/** The v2 model file must exist for make:factory / make:seeder --model. */
+/**
+ * The policy for an app model, naming the model's real table (acceptance H-05: `make:policy
+ * ProductTag` wrote `product_tags`, but `make:migration create_product_tag_table` made
+ * `product_tag`). The table is read from the model file's single `extends Model('<table>'` call;
+ * if the file has none or several, the name is derived from the model name and the comment says
+ * it is a guess. Only the generated comment depends on it: the policy is found by file name.
+ *
+ * A pattern, not the framework's syntax-tree reader (`schema/generate/model-options.ts`): the
+ * console layer may not import the framework's modules, and a wrong read here costs one comment
+ * line that is labelled as a guess whenever the read is not unambiguous.
+ */
+function policyStubFor(root: string, n: Names, template: ClassPolicyTemplate): string {
+  // requireV2Model ran first, so the file exists.
+  const source = readFileSync(join(root, 'app', 'models', `${n.kebab}.ts`), 'utf8')
+  const tables = [...source.matchAll(/\bextends\s+Model\(\s*(['"`])([A-Za-z_]\w*)\1/g)].map(
+    (match) => match[2],
+  )
+  const [table] = tables
+  return table !== undefined && tables.length === 1
+    ? policyStub(table, template, { model: n.pascal, file: n.kebab })
+    : policyStub(n.snakePlural, template, { model: n.pascal, file: n.kebab, tableDerived: true })
+}
+
+/** The v2 model file must exist for make:factory, make:seeder --model and make:policy. */
 function requireV2Model(root: string, n: Names): void {
   const path = `app/models/${n.kebab}.ts`
   if (!existsSync(join(root, path)))
@@ -668,7 +692,7 @@ export const makePolicyCommand: AnyCommand = defineCommand({
         [
           {
             path: `app/policies/${n.kebab}.policy.ts`,
-            content: policyStub(n.snakePlural, template),
+            content: policyStubFor(projectRoot, n, template),
           },
         ],
         [],

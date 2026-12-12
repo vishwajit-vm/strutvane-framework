@@ -3,13 +3,22 @@
  * `fillable`, which `belongsTo` relations it gets, and that a model the developer touched is never
  * rewritten. The end-to-end proof (real migrate, boot and requests) is generated-models.test.ts.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, test } from 'vitest'
 import { migrationFirstFiles } from '../../src/console/make/migration-first.ts'
 import { modelStub } from '../../src/console/make/migration-stubs.ts'
 import {
+  fillModelStubs,
   fillNewModels,
   generatedModel,
   modelFileForTable,
@@ -280,4 +289,73 @@ describe('fillNewModels', () => {
     expect(read(root, 'app/models/note.ts')).toBe(modelStub('notes'))
     expect(read(root, 'app/models/job.ts')).toBe(modelStub('jobs'))
   })
+})
+
+describe('fillModelStubs: a stub that cannot be written is a skip, never a crash (#37)', () => {
+  const orders = table('orders', [col('id', 'id'), col('total', 'decimal'), ...timestamps])
+  const stub = modelStub('orders')
+
+  test('a stub another program holds open (EBUSY) is reported with the code, file unchanged', () => {
+    const root = app({ 'app/models/order.ts': stub })
+    const skipped: string[] = []
+    const busy = (): never => {
+      throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+    }
+    // Before the fix the error escaped and crashed migrate after the migration had committed.
+    const filled = fillModelStubs(root, { tables: [orders] }, readAppModels(root), {
+      write: busy,
+      onSkip: (file, reason) => skipped.push(`${file} | ${reason}`),
+    })
+    expect(filled).toEqual([])
+    expect(skipped).toEqual([
+      'app/models/order.ts | app/models/order.ts could not be written: EBUSY',
+    ])
+    expect(read(root, 'app/models/order.ts')).toBe(stub)
+    // Still the untouched stub, so the next run fills it.
+    expect(fillNewModels(root, { tables: [orders] }, readAppModels(root))).toEqual([
+      'app/models/order.ts',
+    ])
+  })
+
+  test('without onSkip a failed write is skipped silently, not thrown', () => {
+    const root = app({ 'app/models/order.ts': stub })
+    const fail = (): never => {
+      throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })
+    }
+    expect(
+      fillModelStubs(root, { tables: [orders] }, readAppModels(root), { write: fail }),
+    ).toEqual([])
+    expect(read(root, 'app/models/order.ts')).toBe(stub)
+  })
+
+  test('the default write is atomic: no temporary file is left next to the model', () => {
+    const root = app({ 'app/models/order.ts': stub })
+    expect(fillNewModels(root, { tables: [orders] }, readAppModels(root))).toEqual([
+      'app/models/order.ts',
+    ])
+    expect(readdirSync(join(root, 'app', 'models'))).toEqual(['order.ts'])
+  })
+
+  // Root ignores file permissions on Linux and macOS, so the check can't be made there.
+  test.skipIf(process.getuid?.() === 0)(
+    'a read-only stub is reported with the code, file unchanged',
+    () => {
+      const root = app({ 'app/models/order.ts': stub })
+      const file = join(root, 'app', 'models', 'order.ts')
+      chmodSync(file, 0o444)
+      try {
+        const reasons: string[] = []
+        const filled = fillModelStubs(root, { tables: [orders] }, readAppModels(root), {
+          onSkip: (_file, reason) => reasons.push(reason),
+        })
+        expect(filled).toEqual([])
+        expect(reasons).toEqual([
+          expect.stringMatching(/^app\/models\/order\.ts could not be written: E(?:ACCES|PERM)$/),
+        ])
+        expect(read(root, 'app/models/order.ts')).toBe(stub)
+      } finally {
+        chmodSync(file, 0o644)
+      }
+    },
+  )
 })

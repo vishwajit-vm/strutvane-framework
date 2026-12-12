@@ -2,9 +2,35 @@
 // sandbox must start dist/replay-worker.mjs in a child process, map @strutvane/framework/schema to
 // dist/schema.mjs, replay a migration, and refuse one that reads process.env. Unit tests run the
 // worker from src/, so only this catches a bundling change that breaks the published sandbox.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+//
+// It also runs the built CLI's `list` with a module-load hook and fails if a package that is
+// meant to load on first use (issue #35) is loaded at startup: the bundler could hoist a lazy
+// load back into a shared chunk, which the source scan in test/support cannot see.
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+/** Keep in step with LAZY_PACKAGES in test/support/lazy-boot-deps.test.ts. */
+const LAZY_PACKAGES = ['@clack/prompts', 'busboy', 'diff', 'magicast', 'node-diff3', 'oxc-parser']
+
+/** A module-load hook that records which packages a process loads (written to $TRACE_OUT). */
+const TRACE_HOOK = `import { registerHooks } from 'node:module'
+import { writeFileSync } from 'node:fs'
+const seen = new Set()
+registerHooks({
+  load(url, context, next) {
+    const at = url.lastIndexOf('/node_modules/')
+    if (at >= 0) {
+      const parts = url.slice(at + '/node_modules/'.length).split('/')
+      seen.add(parts[0].startsWith('@') ? parts[0] + '/' + parts[1] : parts[0])
+    }
+    return next(url, context)
+  },
+})
+process.on('exit', () => writeFileSync(process.env.TRACE_OUT, JSON.stringify([...seen])))
+`
 
 const { replayInSandbox } = await import(new URL('../dist/database.mjs', import.meta.url).href)
 const dir = mkdtempSync(join(tmpdir(), 'sv-dist-smoke-'))
@@ -34,6 +60,24 @@ try {
   }
   if (!refused) throw new Error('the built sandbox ran a migration that reads process.env')
   process.stdout.write('dist smoke test: the replay sandbox works from dist/\n')
+
+  // Boot graph of `strutvane list` outside any project (the built-in commands only).
+  const hook = join(dir, 'trace-hook.mjs')
+  const out = join(dir, 'trace.json')
+  writeFileSync(hook, TRACE_HOOK)
+  const bin = fileURLToPath(new URL('../dist/console/bin.mjs', import.meta.url))
+  const run = spawnSync(process.execPath, ['--import', pathToFileURL(hook).href, bin, 'list'], {
+    cwd: dir,
+    env: { ...process.env, TRACE_OUT: out, NO_COLOR: '1' },
+    encoding: 'utf8',
+  })
+  if (run.status !== 0) throw new Error(`strutvane list failed (${run.status}): ${run.stderr}`)
+  const loaded = new Set(JSON.parse(readFileSync(out, 'utf8')))
+  const eager = LAZY_PACKAGES.filter((pkg) => loaded.has(pkg))
+  if (eager.length > 0) {
+    throw new Error(`strutvane list loaded ${eager.join(', ')} at startup; load them on first use`)
+  }
+  process.stdout.write(`dist smoke test: list starts without ${LAZY_PACKAGES.join(', ')}\n`)
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }

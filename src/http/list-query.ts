@@ -291,18 +291,56 @@ function parsePage(
   return { kind: 'cursor', size }
 }
 
+/**
+ * Most relations one request may include (`?include=a,b,…`), counted after duplicates are
+ * removed. Shared by the list parser and the single-record route (`resource-routes.ts`), so both
+ * refuse the same requests. Why a cap at all: each name is a query and, when refused, an issue in
+ * the 422; without it `?include=` with thousands of names made a response thousands of issues long.
+ */
+export const MAX_INCLUDES = 10
+
+/**
+ * A refused include name that may be repeated back in its issue (`params.relation`): a plain
+ * identifier of at most 64 characters, the shape every relation method name has. Anything else
+ * (empty segments, punctuation, long strings) can't be a relation, and echoing it would only let a
+ * client make the response say what it likes, so all of those share one generic `invalid` issue.
+ */
+const ECHOABLE_INCLUDE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/
+
+/**
+ * The accepted `include` names, deduplicated and in request order. Refused names become issues,
+ * bounded: duplicates count once, more than {@link MAX_INCLUDES} names is one
+ * `too_many_includes`, and names that don't look like identifiers share one `invalid` issue
+ * (review of PR #36: `?include=,,,,…` used to give one issue per comma).
+ *
+ * @example
+ * parseInclude('customer,customer,lines', { includes: ['customer'] }, issues) // ['customer'], one issue for lines
+ */
 function parseInclude(raw: string | null, rules: ListQueryRules, issues: IssueInput[]): string[] {
   if (raw === null || raw === '') return []
+  const names = [...new Set(raw.split(','))]
+  if (names.length > MAX_INCLUDES) {
+    issues.push({
+      path: ['query', 'include'],
+      code: 'too_many_includes',
+      params: { max: MAX_INCLUDES },
+    })
+    return []
+  }
   const out: string[] = []
-  for (const name of raw.split(',')) {
-    if (!rules.includes.includes(name)) {
+  let unnamed = false
+  for (const name of names) {
+    if (rules.includes.includes(name)) out.push(name)
+    else if (ECHOABLE_INCLUDE.test(name))
       issues.push({
         path: ['query', 'include'],
         code: 'include_not_allowed',
         params: { relation: name },
       })
-    } else if (!out.includes(name)) out.push(name)
+    else unnamed = true
   }
+  // An existing code with a catalog message ("Include is invalid."), so no new contract.
+  if (unnamed) issues.push({ path: ['query', 'include'], code: 'invalid' })
   return out
 }
 

@@ -20,12 +20,14 @@
  * resource controller needs to check that a written id names a row the caller may view
  * (`unresolved_reference` otherwise). When the parent table has no model (or the name would
  * clash), no relation is written and the column stays out of `fillable`, so the app still boots.
+ * The parent side (`hasMany`, or `belongsToMany` for a pure pivot) is added to the parent model
+ * by `inverse-relations.ts` (H-01).
  *
  * Model files are read as text and written from templates, never run.
  *
  * @module
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import { camelCase, modelNameForTable, singularize } from '../core/inflection.ts'
 import { ModelBase } from '../database/orm/model.ts'
@@ -39,6 +41,7 @@ import {
 import type { AppModels, ModelOptions } from '../schema/generate/model-options.ts'
 import { isFillable } from '../schema/generate/semantics.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
+import { writeFailureReason, writeFileAtomic } from '../support/atomic-write.ts'
 
 /**
  * The model file `make:migration create_<table>_table` writes: `app/models/<singular-kebab>.ts`.
@@ -148,7 +151,48 @@ export function generatedModel(root: string, table: TableState, models: AppModel
  * for (const file of fillNewModels(root, replay.state, readAppModels(root))) out.info(`Filled ${file}`)
  */
 export function fillNewModels(root: string, state: SchemaState, models: AppModels): string[] {
-  const written: string[] = []
+  return fillModelStubs(root, state, models).map((generated) => generated.file)
+}
+
+/** How {@link fillModelStubs} writes a stub, and where it reports one it could not write. */
+export interface StubWriteOptions {
+  /**
+   * Writes one stub. Default: atomic (temporary file + rename), keeping the file's mode, so a
+   * crash or a full disk never leaves half a model. Tests inject a failing writer.
+   */
+  readonly write?: (path: string, content: string) => void
+  /**
+   * Called for a stub that could not be written (held by another program, read-only, disk
+   * full), with the reason. `migrate` warns; without it the stub is skipped silently.
+   */
+  readonly onSkip?: (file: string, reason: string) => void
+}
+
+const DEFAULT_STUB_WRITE = (path: string, content: string): void =>
+  writeFileAtomic(path, content, { mode: statSync(path).mode & 0o777 })
+
+/**
+ * {@link fillNewModels}, returning what was generated for each model written: `migrate` hands
+ * these to `addInverseRelations` (H-01), so each new `belongsTo` also gets its parent side.
+ *
+ * A stub that can't be written is skipped, never thrown (issue #37): `migrate` calls this after
+ * the migration has committed, so a crash would leave the database migrated with a stack trace.
+ * The stub stays unchanged, so the next `migrate` fills it.
+ *
+ * @example
+ * const filled = fillModelStubs(root, replay.state, readAppModels(root), {
+ *   onSkip: (file, reason) => out.warn(`Did not fill ${file}: ${reason}`),
+ * })
+ * addInverseRelations(root, replay.state, filled)
+ */
+export function fillModelStubs(
+  root: string,
+  state: SchemaState,
+  models: AppModels,
+  options: StubWriteOptions = {},
+): GeneratedModel[] {
+  const write = options.write ?? DEFAULT_STUB_WRITE
+  const written: GeneratedModel[] = []
   for (const table of state.tables) {
     if (table.internal === true || isInternalTable(table.name)) continue
     const relative = modelFileForTable(table.name)
@@ -160,8 +204,16 @@ export function fillNewModels(root: string, state: SchemaState, models: AppModel
     // Nothing to add yet (only id and timestamps so far): leave the stub for a later migrate.
     if (generated.fillable.length === 0 && generated.relations.length === 0) continue
     const eol = current.includes('\r\n') ? '\r\n' : '\n'
-    writeFileSync(path, generated.content.replace(/\n/g, eol))
-    written.push(relative)
+    try {
+      // A read-only stub is the developer saying "don't touch": the atomic rename would replace
+      // it anyway on Linux and macOS, so ask first and treat it like a failed write.
+      accessSync(path, constants.W_OK)
+      write(path, generated.content.replace(/\n/g, eol))
+    } catch (error) {
+      options.onSkip?.(relative, writeFailureReason(relative, error))
+      continue
+    }
+    written.push(generated)
   }
   return written
 }
@@ -284,7 +336,8 @@ function render(
  */
 export class ${model} extends Model('${table}', {
   // The columns a request may set with ${model}.create(…) / fill(…), filled in from the migration
-  // while this model was new. It is your file now: migrate never rewrites it.
+  // while this model was new. It is your file now: migrate never rewrites it. It only adds the
+  // inverse relation method (hasMany, belongsToMany) when a new table points at this one.
 ${notes === '' ? '' : `  // Left out on purpose:\n${notes}`}  fillable: [${list}],
 }) ${body}
 `

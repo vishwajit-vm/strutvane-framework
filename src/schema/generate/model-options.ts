@@ -19,7 +19,7 @@
  */
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { parseSync } from 'oxc-parser'
+import type * as Oxc from 'oxc-parser'
 import {
   type DeclaredRelation,
   defaultBelongsToKey,
@@ -28,6 +28,7 @@ import {
   SKIPPED_REASONS,
   type SkippedRelation,
 } from '../../database/orm/relation-methods.ts'
+import { lazyRequire } from '../../support/lazy.ts'
 import {
   type AstNode,
   classifyMember,
@@ -37,6 +38,9 @@ import {
   stringLiteral,
   unwrapAst,
 } from './relation-ast.ts'
+
+/** `oxc-parser`, loaded on first use: most CLI runs never need it (issue #35). */
+const oxc = lazyRequire<typeof Oxc>('oxc-parser')
 
 /**
  * One model's mass-assignment settings. `fillable: undefined` means the model declares none, so
@@ -248,7 +252,7 @@ function modelFiles(dir: string, problems: string[]): string[] {
 
 /** Every `Model('<table>', { … })` call in one file, with the class that extends it when named. */
 function modelsIn(label: string, source: string, problems: string[]): FoundModel[] {
-  const parsed = parseSync(label, source, { sourceType: 'module', lang: 'ts' })
+  const parsed = oxc().parseSync(label, source, { sourceType: 'module', lang: 'ts' })
   if (parsed.errors.length > 0) {
     problems.push(`${label} could not be parsed, so its model settings were not read.`)
     return []

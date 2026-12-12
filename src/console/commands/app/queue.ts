@@ -124,6 +124,16 @@ async function friendly<TResult>(work: () => Promise<TResult>): Promise<TResult>
   }
 }
 
+/**
+ * Milliseconds as seconds with one decimal, for the worker's timing notes.
+ *
+ * @example
+ * seconds(5012) // '5.0 s'
+ */
+function seconds(ms: number): string {
+  return `${(ms / 1000).toFixed(1)} s`
+}
+
 const WORK_FLAGS = {
   queue: { type: 'string', valueName: '<a,b>', description: 'Queues in priority order' },
   sleep: {
@@ -138,7 +148,11 @@ const WORK_FLAGS = {
     description: 'Stop above this memory (default 512)',
   },
   'max-jobs': { type: 'string', valueName: '<n>', description: 'Stop after n jobs' },
-  'max-time': { type: 'string', valueName: '<s>', description: 'Stop after s seconds' },
+  'max-time': {
+    type: 'string',
+    valueName: '<s>',
+    description: 'Stop after s seconds of work, counted once the app has booted',
+  },
   rest: { type: 'string', valueName: '<s>', description: 'Seconds to rest between jobs' },
   'stop-when-empty': { type: 'boolean', description: 'Stop once every queue is empty' },
   once: {
@@ -198,6 +212,9 @@ export function queueCommands(deps: QueueCommandDeps): readonly AnyCommand[] {
         'node strut queue:work --once',
       ],
       async run(ctx) {
+        // Taken before the app loads: the "ready in" note shows how much of a run is boot time,
+        // which --max-time does not count (acceptance H-06 read a slow boot as a late stop).
+        const commandStarted = performance.now()
         return withBootedApp(ctx, deps, (app) =>
           friendly(async () => {
             const manager = managerOf(app)
@@ -249,11 +266,14 @@ export function queueCommands(deps: QueueCommandDeps): readonly AnyCommand[] {
               worker.stop()
             })
             ctx.out.info(
-              `Processing ${worker.queues.join(', ')} on "${manager.connection(options.connection).name}" (${manager.jobs.names().length} job types from ${files.length} files).`,
+              `Processing ${worker.queues.join(', ')} on "${manager.connection(options.connection).name}" (${manager.jobs.names().length} job types from ${files.length} files; app ready in ${seconds(performance.now() - commandStarted)}).`,
             )
             try {
+              const workStarted = performance.now()
               const result = await worker.run()
-              ctx.out.info(`Worker stopped (${result.reason}) after ${result.processed} job(s).`)
+              ctx.out.info(
+                `Worker stopped (${result.reason}) after ${result.processed} job(s) in ${seconds(performance.now() - workStarted)}.`,
+              )
               if (result.code === WORKER_EXIT.timedOut) {
                 ctx.out.warn(
                   'A job outlived its timeout and would not stop; the process ends so the supervisor starts a clean worker. The job comes back after retryAfter.',

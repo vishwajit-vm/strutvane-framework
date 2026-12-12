@@ -48,7 +48,12 @@ import { issuesFromZod, modelLabels, modelSchemas } from '../model/schemas.ts'
 import { andAll, type BoundFilter, bindFilter } from '../query/bind.ts'
 import { clientQueryFields, narrowQueryFields, type QueryField } from '../query/fields.ts'
 import { normalizeError } from './errors.ts'
-import { type ParsedListQuery, parseListQuery, serializeListParams } from './list-query.ts'
+import {
+  MAX_INCLUDES,
+  type ParsedListQuery,
+  parseListQuery,
+  serializeListParams,
+} from './list-query.ts'
 import { permissionFor } from './permissions.ts'
 import { policyFilterFor } from './policy-filter.ts'
 import {
@@ -138,9 +143,6 @@ export const MAX_INCLUDED_CHILDREN = 1000
 
 /** The header naming the relations a single-record response cut at {@link MAX_INCLUDED_CHILDREN}. */
 const TRUNCATED_HEADER = 'Strutvane-Truncated-Includes'
-
-/** Most relations one request may include. */
-const MAX_INCLUDES = 10
 
 /** What the engine needs (resolved once by `createHttpApp`). */
 export interface EngineDeps {

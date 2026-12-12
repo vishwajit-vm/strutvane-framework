@@ -585,6 +585,38 @@ export function isPurePivot(state: SchemaState, table: TableState): boolean {
   )
 }
 
+/**
+ * The name of the `hasMany` from a parent to `childTable` through `column`: the child table in
+ * camelCase (`order_items` → `orderItems`, `orders` → `orders`). When the child has two keys to the
+ * same parent (`author_id`, `editor_id`), both would be `posts`, so each gets its key's name:
+ * `postsAsAuthor`, `postsAsEditor`. Shared by the metadata of model-less tables and by
+ * `node strut migrate`, which writes this method into the parent model (H-01), so both use one
+ * deterministic name.
+ *
+ * @example
+ * hasManyRelationName('order_items', 'order_id', false) // 'orderItems'
+ * hasManyRelationName('posts', 'editor_id', true) // 'postsAsEditor'
+ */
+export function hasManyRelationName(
+  childTable: string,
+  column: string,
+  ambiguous: boolean,
+): string {
+  const base = camelCase(childTable)
+  return ambiguous ? `${base}As${pascalCase(column.replace(/_id$/, ''))}` : base
+}
+
+/**
+ * The name of a `belongsToMany` to `relatedTable` through a pure pivot: the related table in
+ * camelCase (`tags` on Product, `products` on Tag), as Laravel names it.
+ *
+ * @example
+ * belongsToManyRelationName('tags') // 'tags'
+ */
+export function belongsToManyRelationName(relatedTable: string): string {
+  return camelCase(relatedTable)
+}
+
 function relationsOf(state: SchemaState, table: TableState): RelationMetadata[] {
   const internal = new Set(state.tables.filter(isInternal).map((other) => other.name))
   const belongsTo: RelationMetadata[] = table.columns.flatMap((column) =>
@@ -608,12 +640,9 @@ function relationsOf(state: SchemaState, table: TableState): RelationMetadata[] 
         .map((column) => ({ child, column })),
     )
   const hasMany: RelationMetadata[] = children.map(({ child, column }) => {
-    // Two keys from the same child table (author_id, editor_id) would both be "posts": disambiguate.
     const ambiguous = children.filter((other) => other.child.name === child.name).length > 1
-    const base = camelCase(child.name)
-    const name = ambiguous ? `${base}As${pascalCase(column.name.replace(/_id$/, ''))}` : base
     return {
-      name,
+      name: hasManyRelationName(child.name, column.name, ambiguous),
       kind: 'hasMany' as const,
       resource: child.name,
       foreignKey: column.name,

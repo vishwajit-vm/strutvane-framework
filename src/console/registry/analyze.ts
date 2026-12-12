@@ -5,7 +5,8 @@
  * Parser: oxc-parser (Rust, native binding). See README §Design for the measured comparison with
  * the TypeScript 6 compiler API.
  */
-import { parseSync } from 'oxc-parser'
+import type * as Oxc from 'oxc-parser'
+import { lazyRequire } from '../../support/lazy.ts'
 import {
   type AstNode,
   booleanValue,
@@ -29,6 +30,9 @@ import type { DiscoveredFile } from './discover.ts'
 import { type Diagnostic, diagnosticAt, lineColumn } from './errors.ts'
 import { isPascalCase, modelNameFromFile, pageRoute } from './names.ts'
 import { resolveRelativeImport } from './paths.ts'
+
+/** `oxc-parser`, loaded on first use: most CLI runs never need it (issue #35). */
+const oxc = lazyRequire<typeof Oxc>('oxc-parser')
 
 export interface Position {
   readonly line: number
@@ -194,7 +198,7 @@ export function analyzeFile(file: DiscoveredFile, text: string): FileAnalysis {
     ])
   }
 
-  const parsed = parseSync(relPath, text, { sourceType: 'module' })
+  const parsed = oxc().parseSync(relPath, text, { sourceType: 'module' })
   const parseErrors = parsed.errors.filter((e) => e.severity === 'Error')
   if (parseErrors.length > 0) {
     for (const error of parseErrors) {
