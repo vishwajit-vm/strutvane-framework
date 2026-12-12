@@ -178,6 +178,13 @@ export interface CommandDefinition<F extends FlagMap = FlagMap, A extends ArgMap
    * (no prefix abbreviations).
    */
   readonly destructive?: boolean
+  /**
+   * Runs only when typed by its exact name (or an exact alias): a prefix abbreviation such as
+   * `i:i` is answered as an unknown command that suggests the full name, never run. Set on every
+   * `install:<name>` command, so that an abbreviation can never start a package's installer, and
+   * so that installing another package can never change what an abbreviation runs.
+   */
+  readonly exactOnly?: boolean
   /** Hidden from `node strut help` listings (still runnable, still in `node strut help <name>`). */
   readonly hidden?: boolean
   run(ctx: CommandContext<F, A>): CommandOutcome | undefined | Promise<CommandOutcome | undefined>

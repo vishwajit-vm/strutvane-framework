@@ -7,9 +7,9 @@
  *   several commands is an error listing them, never a guess.
  * - Exact matches always beat prefix matches, so adding a command can never change what an exact
  *   name means.
- * - Destructive commands (`migrate:fresh`, `db:wipe`…) are never reached by a prefix: the input is
- *   reported as unknown with the full name suggested, so they always need their exact name (or an
- *   exact alias).
+ * - Destructive commands (`migrate:fresh`, `db:wipe`…) and exact-only commands (every
+ *   `install:<name>`) are never reached by a prefix: the input is reported as unknown with the full
+ *   name suggested, so they always need their exact name (or an exact alias).
  *
  * @module
  */
@@ -54,7 +54,16 @@ export type Resolution =
       readonly group: string
       readonly commands: readonly AnyCommand[]
     }
-  | { readonly kind: 'unknown'; readonly input: string; readonly suggestions: readonly string[] }
+  | {
+      readonly kind: 'unknown'
+      readonly input: string
+      readonly suggestions: readonly string[]
+      /**
+       * The input abbreviates exactly one command, which needs its exact name (destructive or
+       * exact-only); the suggestion is that name.
+       */
+      readonly exactNameRequired?: true
+    }
 
 function allNames(table: CommandTable): string[] {
   return table.commands.flatMap((c) => [c.name, ...(c.aliases ?? [])])
@@ -86,9 +95,15 @@ export function resolveCommand(table: CommandTable, words: readonly string[]): R
     const commands = [...new Set(matches.map((m) => table.get(m)?.name ?? m))]
     if (commands.length === 1) {
       const command = table.get(matches[0] ?? '')
-      // Destructive commands need their exact name: an abbreviation never drops a database.
-      if (command?.destructive === true) {
-        return { kind: 'unknown', input: text, suggestions: [command.name] }
+      // Destructive and exact-only commands need their exact name: an abbreviation never drops a
+      // database or starts an installer.
+      if (command?.destructive === true || command?.exactOnly === true) {
+        return {
+          kind: 'unknown',
+          input: text,
+          suggestions: [command.name],
+          exactNameRequired: true,
+        }
       }
       if (command !== undefined) return { kind: 'found', command, consumed }
     }
