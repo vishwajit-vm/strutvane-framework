@@ -52,6 +52,7 @@ import type { AuthUser } from '../../foundation/registry.ts'
 import { UrlGeneratorToken } from '../../routing/url.ts'
 import type { FormRequest } from '../../validation/form-request.ts'
 import { MetadataRequest } from '../../validation/from-metadata.ts'
+import { uniqueCombinationIssue } from '../errors.ts'
 import type { HttpContext } from './context.ts'
 import type {
   Constraint,
@@ -412,9 +413,11 @@ export abstract class ResourceController<
 
   /**
    * A **pure pivot** stores each link once (RFC-0011): a create, or an update that moves a link,
-   * onto a pair of ids that is already linked answers 422 `validation_failed` with a `unique`
-   * issue on each key, exactly what a unique index on both keys answers (the ORM's
-   * `UniqueViolationError`), so a client sees one shape with or without the index. RFC-0009's
+   * onto a pair of ids that is already linked answers 422 `validation_failed` with one
+   * `unique_combination` issue (path `[]`, `params.fields` the two keys in column order), exactly
+   * what a unique index on both keys answers (the ORM's `UniqueViolationError`, mapped by
+   * `uniqueCombinationIssue` since acceptance H-04), so a client sees one shape with or without
+   * the index (RFC-0011 §3a: "both paths change together"). RFC-0009's
    * pure-pivot detection doesn't require that index, so the controller checks; where the index
    * exists it still settles a race between two requests. The lookup runs tenant-scoped like
    * every query, and only after the caller has passed the pivot's policy and `update` on both
@@ -447,14 +450,11 @@ export abstract class ResourceController<
       (row) => self === undefined || String(row.routeKey(meta.primaryKey)) !== self,
     )
     if (clash)
-      throw new ValidationError(
-        keys.map((key) => ({ path: [key.name], code: 'unique' })),
-        {
-          cause: new Error(
-            `${this.label()} already links these rows (${keys.map((key) => `${key.name}=${String(link[key.name])}`).join(', ')}); remove the existing link or pick another record.`,
-          ),
-        },
-      )
+      throw new ValidationError([uniqueCombinationIssue(keys.map((key) => key.name))], {
+        cause: new Error(
+          `${this.label()} already links these rows (${keys.map((key) => `${key.name}=${String(link[key.name])}`).join(', ')}); remove the existing link or pick another record.`,
+        ),
+      })
   }
 
   /**

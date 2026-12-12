@@ -12,7 +12,8 @@
  * 3. the requests the admin UI makes work as described: list links by the owner's key, read the
  *    related titles, attach with both keys, detach by the pivot row's id;
  * 4. a relation whose target the actor may not see (categories, admins only) is not described;
- * 5. a duplicate link is refused alike (422, `unique` on both keys) with or without a unique index.
+ * 5. a duplicate link is refused alike (422, one `unique_combination` issue naming both keys, the
+ *    H-04 shape) with or without a unique index.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -360,12 +361,17 @@ describe.each(ENGINES)('many-to-many relations in the manifest on $name (H-02)',
         expect(rowsOf(after).map((row) => String(row['tag_id']))).toEqual([idOf(blue)])
 
         // 5. Each link is stored once: product_tag has a unique index on both keys and
-        // category_product has none, and both answer a duplicate alike: 422 with a `unique`
-        // issue on each key.
-        ;(await editor.postJson('/api/product-tag', link(blue))).assertProblem(
-          422,
-          'validation_failed',
-        )
+        // category_product has none, and both answer a duplicate alike: 422 with one
+        // `unique_combination` issue naming both keys (the H-04 shape of the index's answer).
+        const indexed = await editor.postJson('/api/product-tag', link(blue))
+        indexed.assertProblem(422, 'validation_failed')
+        expect((indexed.json as { issues: unknown[] }).issues).toEqual([
+          expect.objectContaining({
+            path: [],
+            code: 'unique_combination',
+            params: { fields: 'product_id, tag_id', attributes: 'Product and Tag' },
+          }),
+        ])
         const shoes = await admin.postJson('/api/categories', { name: 'Shoes' })
         shoes.assertStatus(201)
         const inShoes = { category_id: Number(idOf(shoes)), product_id: Number(idOf(widget)) }
@@ -373,11 +379,14 @@ describe.each(ENGINES)('many-to-many relations in the manifest on $name (H-02)',
         first.assertStatus(201)
         const duplicate = await admin.postJson('/api/category-product', inShoes)
         duplicate.assertProblem(422, 'validation_failed')
-        expect(
-          (duplicate.json as { issues: { path: string[]; code: string }[] }).issues.map(
-            (issue) => `${issue.path.join('.')}:${issue.code}`,
-          ),
-        ).toEqual(['category_id:unique', 'product_id:unique'])
+        expect((duplicate.json as { issues: unknown[] }).issues).toEqual([
+          expect.objectContaining({
+            path: [],
+            code: 'unique_combination',
+            params: { fields: 'category_id, product_id', attributes: 'Category and Product' },
+          }),
+        ])
+        expect(duplicate.text).not.toMatch(/UNIQUE constraint|duplicate key|Duplicate entry/i)
         // Moving another link onto it is a duplicate too; saving a link unchanged is not.
         const gadget = await admin.postJson('/api/products', { name: 'Gadget' })
         const second = await admin.postJson('/api/category-product', {

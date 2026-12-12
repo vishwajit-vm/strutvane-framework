@@ -114,7 +114,7 @@ export interface RelationContext {
  * gets no `Product.tags` (for example when `product_id` can't be filtered with `eq`). Each linked
  * resource's policy is the one its own controller uses. The API still decides every request: a
  * parent row the actor may not update answers 403 `forbidden`; a related id they can't see, or a
- * link that already exists, 422 `validation_failed` (`not_found` / `unique` issues).
+ * link that already exists, 422 `validation_failed` (a `not_found` issue / one `unique_combination` issue).
  *
  * `resource.beforeWrite` handlers (the v1 runtime's last write check, which `auth.fieldWrite`
  * uses) decide on a concrete payload, so they can't be asked here; the v2 `ResourceController`
