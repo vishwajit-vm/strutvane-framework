@@ -28,7 +28,7 @@
  *
  * @module
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { modelNameForTable, singularize } from '../core/inflection.ts'
 import {
@@ -39,6 +39,7 @@ import {
   type TableState,
 } from '../schema/columns.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
+import { writeFileAtomic } from '../support/atomic-write.ts'
 
 /** `posts` → `post`, `order_items` → `order-item`: the file name part of a table's files. */
 function fileStem(table: string): string {
@@ -200,6 +201,11 @@ export interface FactoryWrite {
   readonly for?: string
 }
 
+/** The import of a parent factory, as a generated factory writes it. */
+function stemImport(table: string): string {
+  return `import ${modelNameForTable(table)}Factory from './${fileStem(table)}.factory.ts'`
+}
+
 /** Planned new parent factories, by table. */
 type PlannedFactories = Map<string, { readonly content: string; readonly for: string }>
 
@@ -233,8 +239,10 @@ function isUntouchedGenerated(table: TableState, normalized: string): boolean {
 export function fillNewFactories(root: string, state: SchemaState): FactoryWrite[] {
   const written: FactoryWrite[] = []
   const tables = new Map(state.tables.map((table) => [table.name, table]))
-  const onDisk = (table: string): boolean =>
-    existsSync(join(root, ...factoryFileForTable(table).split('/')))
+  const onDisk = (table: string): boolean => {
+    const path = join(root, ...factoryFileForTable(table).split('/'))
+    return existsSync(path) && statSync(path).isFile()
+  }
   const created: PlannedFactories = new Map()
 
   /**
@@ -271,11 +279,17 @@ export function fillNewFactories(root: string, state: SchemaState): FactoryWrite
     !visiting.has(parent) &&
     (onDisk(parent) || planned.has(parent) || plan(parent, child, visiting, planned))
 
+  const fills: {
+    readonly table: string
+    readonly relative: string
+    readonly current: string
+    readonly content: string
+  }[] = []
   for (const table of state.tables) {
     if (table.internal === true || isInternalTable(table.name)) continue
     const relative = factoryFileForTable(table.name)
     const path = join(root, ...relative.split('/'))
-    if (!existsSync(path)) continue
+    if (!onDisk(table.name)) continue
     const current = readFileSync(path, 'utf8')
     const normalized = current.replace(/\r\n/g, '\n')
     const legacy = normalized === legacyFactoryStub(table.name)
@@ -295,23 +309,42 @@ export function fillNewFactories(root: string, state: SchemaState): FactoryWrite
           : undefined
     if (content === undefined || content === normalized) continue
     const eol = current.includes('\r\n') ? '\r\n' : '\n'
-    writeFileSync(path, content.replace(/\n/g, eol))
-    written.push({ file: relative, table: table.name, kind: 'filled' })
+    fills.push({ table: table.name, relative, current, content: content.replace(/\n/g, eol) })
   }
+  // Parents first, so a filled factory never imports a file that isn't there yet.
+  const missing = new Set<string>()
   for (const [table, entry] of created) {
     const relative = factoryFileForTable(table)
     const path = join(root, ...relative.split('/'))
-    // Never over a file that appeared meanwhile: that one is the developer's.
-    if (existsSync(path)) continue
+    // Never over a file that appeared meanwhile: that one is the developer's. Something else
+    // there (a folder) can't be written over either.
+    if (existsSync(path)) {
+      if (!statSync(path).isFile()) missing.add(stemImport(table))
+      continue
+    }
     try {
       mkdirSync(dirname(path), { recursive: true })
       writeFileSync(path, entry.content, { flag: 'wx' })
     } catch {
-      // The migration has committed; the child's factory then names a missing file, and the next
-      // migrate tries again. Never fail the command over an optional helper file.
+      // The migration has committed: never fail the command over a helper file. The factories
+      // that need it are left as they are, and the next migrate tries again.
+      missing.add(stemImport(table))
       continue
     }
     written.push({ file: relative, table, kind: 'created', for: entry.for })
+  }
+  for (const fill of fills) {
+    if ([...missing].some((statement) => fill.content.includes(statement))) continue
+    const path = join(root, ...fill.relative.split('/'))
+    try {
+      // Read again just before replacing it: an edit made meanwhile makes the file the
+      // developer's. Written atomically (temporary file + rename), like the models.
+      if (readFileSync(path, 'utf8') !== fill.current) continue
+      writeFileAtomic(path, fill.content, { mode: statSync(path).mode & 0o777 })
+    } catch {
+      continue
+    }
+    written.push({ file: fill.relative, table: fill.table, kind: 'filled' })
   }
   return written
 }

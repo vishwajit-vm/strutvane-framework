@@ -247,14 +247,15 @@ export default defineFactory(Post, ({ faker }) => ({
   test('a parent without a factory gets one from its migration, and the child uses it', () => {
     const root = app({ ...MODELS, 'database/factories/post.factory.ts': factoryStub('posts') })
     const writes = fillNewFactories(root, { tables: [categories, posts] })
+    // Parents are written first, so a filled factory never imports a missing file.
     expect(writes).toEqual([
-      { file: 'database/factories/post.factory.ts', table: 'posts', kind: 'filled' },
       {
         file: 'database/factories/category.factory.ts',
         table: 'categories',
         kind: 'created',
         for: 'posts',
       },
+      { file: 'database/factories/post.factory.ts', table: 'posts', kind: 'filled' },
     ])
     const post = read(root, 'database/factories/post.factory.ts')
     expect(post).toContain("import CategoryFactory from './category.factory.ts'")
@@ -274,9 +275,9 @@ export default defineFactory(Post, ({ faker }) => ({
       'database/factories/comment.factory.ts': factoryStub('comments'),
     })
     expect(files(fillNewFactories(chain, { tables: [categories, posts, comments] }))).toEqual([
-      'database/factories/comment.factory.ts',
       'database/factories/category.factory.ts',
       'database/factories/post.factory.ts',
+      'database/factories/comment.factory.ts',
     ])
     expect(read(chain, 'database/factories/post.factory.ts')).toContain(
       'category_id: CategoryFactory,',
@@ -369,12 +370,20 @@ export default defineFactory(Post, ({ faker }) => ({
       ),
     })
     expect(files(fillNewFactories(current, { tables: [categories, posts] }))).toEqual([
-      'database/factories/post.factory.ts',
       'database/factories/category.factory.ts',
+      'database/factories/post.factory.ts',
     ])
     expect(read(current, 'database/factories/post.factory.ts')).toContain(
       'category_id: CategoryFactory,\r\n',
     )
+  })
+
+  test('a parent factory that cannot be written leaves the child as it was (next migrate retries)', () => {
+    const root = app({ ...MODELS, 'database/factories/post.factory.ts': factoryStub('posts') })
+    // A folder where the parent's file would go makes its write fail.
+    mkdirSync(join(root, 'database', 'factories', 'category.factory.ts'))
+    expect(fillNewFactories(root, { tables: [categories, posts] })).toEqual([])
+    expect(read(root, 'database/factories/post.factory.ts')).toBe(factoryStub('posts'))
   })
 
   test("an edited generated factory is the developer's and is never refilled", () => {
