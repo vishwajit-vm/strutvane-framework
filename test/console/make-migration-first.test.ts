@@ -229,6 +229,38 @@ describe('make:model, make:factory and make:seeder write v2 shapes (docs agent, 
     expect(migrations()).toHaveLength(1)
   })
 
+  test('J-02: a table dropped or renamed by a later migration may be created again', async () => {
+    const source = (up: string, down: string): string =>
+      `import { migration } from '@strutvane/framework/schema'\nexport default migration({\n  up(schema) {\n    ${up}\n  },\n  down(schema) {\n    ${down}\n  },\n})\n`
+    const root = v2Project({
+      'database/migrations/2026_01_01_000000_create_posts_table.ts': source(
+        "schema.create('posts', (t) => { t.id() })",
+        "schema.dropIfExists('posts')",
+      ),
+      'database/migrations/2026_01_02_000000_drop_posts_table.ts': source(
+        "schema.drop('posts')",
+        "schema.create('posts', (t) => { t.id() })",
+      ),
+      'database/migrations/2026_01_03_000000_create_drafts_table.ts': source(
+        "// schema.create('notes', (t) => { t.id() })\n    schema.create('drafts', (t) => { t.id() })",
+        "schema.dropIfExists('drafts')",
+      ),
+      'database/migrations/2026_01_04_000000_rename_drafts_to_articles.ts': source(
+        "schema.rename('drafts', 'articles')",
+        "schema.rename('articles', 'drafts')",
+      ),
+    })
+    expect(existingCreateMigration(root, 'posts')).toBeUndefined()
+    expect(existingCreateMigration(root, 'notes')).toBeUndefined()
+    expect(existingCreateMigration(root, 'drafts')).toBeUndefined()
+    expect(existingCreateMigration(root, 'articles')).toBe(
+      'database/migrations/2026_01_03_000000_create_drafts_table.ts',
+    )
+    const again = await cli(['make:migration', 'create_posts_table'], { cwd: root })
+    expect(again.code, again.stderr).toBe(0)
+    expect((await cli(['make:migration', 'create_articles_table'], { cwd: root })).code).toBe(4)
+  })
+
   test('J-02: a table created under another file name (schema.create) counts too', async () => {
     const root = v2Project({
       'database/migrations/2026_01_01_000000_blog_schema.ts': `import { migration } from '@strutvane/framework/schema'

@@ -330,16 +330,31 @@ export function registerSeederV2(
   return { status: 'registered', content: next.replace(/\n/g, eol) }
 }
 
-/** Escape a string for use inside a regular expression. */
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+/** `schema.create('t')`, `schema.drop('t')`, `schema.dropIfExists('t')`, `schema.rename('a', 'b')`. */
+const SCHEMA_STEP =
+  /schema\s*\.\s*(create|drop|dropIfExists|rename)\s*\(\s*(['"`])([a-z0-9_]+)\2(?:\s*,\s*(['"`])([a-z0-9_]+)\4)?/g
+
+/**
+ * The `up()` part of a migration's source, without comments: from `up(` to `down(` (or the end
+ * when `down` comes first or is missing). Rough, but it is only a guard for generators: the real
+ * check is the replay `migrate` runs.
+ */
+function upSection(source: string): string {
+  const text = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const up = text.search(/\bup\s*\(/)
+  if (up === -1) return text
+  const down = text.slice(up).search(/\bdown\s*\(/)
+  return down === -1 ? text.slice(up) : text.slice(up, up + down)
 }
 
 /**
- * The migration file (`database/migrations/<name>.ts`) that already creates `table`: one named
- * `…_create_<table>_table.ts`, or one whose code calls `schema.create('<table>', …)`. A second
- * create migration for the same table makes every later `migrate` and `migrate:status` fail
- * ("The table … already exists", acceptance J-02), so generators never write one.
+ * The migration file (`database/migrations/<name>.ts`) whose `up()` creates `table` as the
+ * migrations stand now: the files are read in order and their `schema.create`, `drop`,
+ * `dropIfExists` and `rename` steps followed, so a table that a later migration dropped or renamed
+ * away doesn't count (recreating it is fine). A file named `…_create_<table>_table.ts` whose
+ * `up()` names no table counts as creating it. A second create migration for an existing table
+ * makes every later `migrate` and `migrate:status` fail ("The table … already exists",
+ * acceptance J-02), so generators never write one.
  *
  * @example
  * existingCreateMigration('/srv/app', 'posts') // 'database/migrations/2026_12_12_101500_create_posts_table.ts'
@@ -347,17 +362,26 @@ function escapeRegExp(text: string): string {
 export function existingCreateMigration(root: string, table: string): string | undefined {
   const dir = join(root, 'database', 'migrations')
   if (!existsSync(dir)) return undefined
-  const byName = `_create_${table}_table.ts`
-  const creates = new RegExp(`schema\\s*\\.\\s*create\\s*\\(\\s*(['"\`])${escapeRegExp(table)}\\1`)
+  const creator = new Map<string, string>()
   for (const file of readdirSync(dir).sort()) {
     if (!file.endsWith('.ts') || file.endsWith('.d.ts')) continue
     const path = join(dir, file)
     if (!statSync(path).isFile()) continue
-    if (file.endsWith(byName) || creates.test(readFileSync(path, 'utf8'))) {
-      return `database/migrations/${file}`
+    const relative = `database/migrations/${file}`
+    const steps = [...upSection(readFileSync(path, 'utf8')).matchAll(SCHEMA_STEP)]
+    const named = /_create_([a-z0-9_]+?)_table\.ts$/.exec(file)?.[1]
+    if (steps.length === 0 && named !== undefined) creator.set(named, relative)
+    for (const [, step, , name, , to] of steps) {
+      if (name === undefined) continue
+      if (step === 'create') creator.set(name, relative)
+      else if (step === 'rename') {
+        const from = creator.get(name)
+        creator.delete(name)
+        if (to !== undefined && from !== undefined) creator.set(to, from)
+      } else creator.delete(name)
     }
   }
-  return undefined
+  return creator.get(table)
 }
 
 /** What {@link migrationFirstFiles} produces. */
