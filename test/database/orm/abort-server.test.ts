@@ -165,7 +165,9 @@ const marker = (): string => `sv_cancel_${randomUUID().replaceAll('-', '').slice
 /**
  * Start a sleep of `seconds` and abort it once the server shows it running (a fixed delay is not
  * enough under load: opening a connection can take longer, and the statement is then never sent).
- * Returns the abort error and when the abort fired.
+ * Returns the abort error, when the statement was sent and when the abort fired. Under load the
+ * observer itself can be slow, so the statement may have run a while before the abort: measure how
+ * long it held its slot from `sentAt` (it can't start earlier), never from the abort.
  */
 async function abortOnceRunning(
   engine: ServerEngine,
@@ -173,15 +175,16 @@ async function abortOnceRunning(
   observer: Connection,
   seconds: number,
   name: string,
-): Promise<{ readonly error: unknown; readonly abortedAt: number }> {
+): Promise<{ readonly error: unknown; readonly sentAt: number; readonly abortedAt: number }> {
   const controller = new AbortController()
+  const sentAt = Date.now()
   const pending = errorOf(() =>
     connection.run(sleepFor(engine, seconds, name), { signal: controller.signal }),
   )
   if (!(await eventually(() => running(engine, observer, name)))) throw new Error('never ran')
   const abortedAt = Date.now()
   controller.abort()
-  return { error: await pending, abortedAt }
+  return { error: await pending, sentAt, abortedAt }
 }
 
 /** The ids of every server connection to this test's database, except the observer's own. */
@@ -420,7 +423,13 @@ function suite(engine: ServerEngine): void {
     const { connection, driver } = await open({ poolSize: 1 })
     const id = await backendId(engine, connection)
     const name = marker()
-    const { error, abortedAt } = await abortOnceRunning(engine, connection, watch(), 3, name)
+    const { error, sentAt, abortedAt } = await abortOnceRunning(
+      engine,
+      connection,
+      watch(),
+      4,
+      name,
+    )
     expect(error).toBeInstanceOf(QueryAbortedError)
     expect(Date.now() - abortedAt).toBeLessThan(1_000)
     expect(driver.activeCancels).toBe(0)
@@ -430,7 +439,7 @@ function suite(engine: ServerEngine): void {
     // The only slot is still taken by the aborted statement: the next query waits for it to end,
     // then runs on a new connection (the aborted one was destroyed, never reused).
     const next = await backendId(engine, connection)
-    expect(Date.now() - abortedAt).toBeGreaterThanOrEqual(1_500)
+    expect(Date.now() - sentAt).toBeGreaterThanOrEqual(3_800)
     expect(next).not.toBe(id)
     expect(await running(engine, watch(), name)).toBe(false)
     expect(await eventually(async () => !(await backendAlive(engine, watch(), id)), 5_000)).toBe(
@@ -451,8 +460,10 @@ function suite(engine: ServerEngine): void {
       const name = marker()
       const { error } = await abortOnceRunning(engine, connection, watch(), 4, name)
       expect(error).toBeInstanceOf(QueryAbortedError)
-      // Cancelled on the server: gone well before the 4 s sleep (and its backstop) would end it.
-      return eventually(async () => !(await running(engine, watch(), name)), 1_000)
+      // Cancelled on the server: gone a moment after the abort (a cancel lands within
+      // milliseconds); without a cancel the 4 s sleep is still running then.
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      return !(await running(engine, watch(), name))
     }
     expect(await outcome({ DB_QUERY_CANCEL: 'true' })).toBe(true)
     expect(await outcome({})).toBe(false)
@@ -582,26 +593,24 @@ function suite(engine: ServerEngine): void {
       // connection can take longer than a fixed delay, and an abort then never sends it).
       await backendId(engine, connection)
       const name = marker()
-      const controller = new AbortController()
-      const pending = errorOf(() =>
-        connection.run(sleepFor(engine, 5, name), { signal: controller.signal }),
+      const { error, sentAt, abortedAt } = await abortOnceRunning(
+        engine,
+        connection,
+        watch(),
+        8,
+        name,
       )
-      expect(await eventually(() => running(engine, watch(), name))).toBe(true)
-      const seenRunning = Date.now()
-      const started = Date.now()
-      controller.abort()
-      const error = await pending
       expect(error).toBeInstanceOf(QueryAbortedError)
-      expect(Date.now() - started).toBeLessThan(1_000)
+      expect(Date.now() - abortedAt).toBeLessThan(1_000)
       expect(driver.activeCancels).toBe(0)
       // Not cancelled: still running a moment after the abort (a cancel lands within
-      // milliseconds), then ended by statement_timeout (3 s) before the 5 s sleep would end.
+      // milliseconds), then ended by statement_timeout (3 s) well before the 8 s sleep would end.
       await new Promise((resolve) => setTimeout(resolve, 300))
       expect(await running(engine, watch(), name)).toBe(true)
-      expect(await eventually(async () => !(await running(engine, watch(), name)), 5_000)).toBe(
+      expect(await eventually(async () => !(await running(engine, watch(), name)), 8_000)).toBe(
         true,
       )
-      expect(Date.now() - seenRunning).toBeLessThan(4_500)
+      expect(Date.now() - sentAt).toBeLessThan(7_000)
     })
 
     test('PostgreSQL: the backstop alone stops a statement whose cancel was skipped', async () => {
