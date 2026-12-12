@@ -711,7 +711,7 @@ function suite(engine: ServerEngine): void {
     // PostgreSQL stops it by the pool's statement_timeout, MariaDB by SET STATEMENT
     // max_statement_time; MySQL has no limit for writes (MAX_EXECUTION_TIME is SELECT only), so
     // without server cancel the write runs on until the lock goes, and then commits.
-    const { connection } = await open({ poolSize: 1, statementTimeoutMs: 1_000 })
+    const { connection } = await open({ poolSize: 1, statementTimeoutMs: 3_000 })
     await watch().run(
       sql`INSERT INTO ${sql.id('cancel_notes')} (${sql.id('id')}, ${sql.id('body')}) VALUES (${77}, ${'locked'})`,
     )
@@ -729,12 +729,19 @@ function suite(engine: ServerEngine): void {
     })
     try {
       expect(await eventually(async () => locked)).toBe(true)
-      const error = await errorOf(() =>
+      // Abort only once the write waits on the lock (under load the driver may still be
+      // preparing it after a fixed delay, and an abort then never sends it).
+      const controller = new AbortController()
+      const pending = errorOf(() =>
         connection.run(
           sql`UPDATE ${sql.id('cancel_notes')} SET ${sql.id('body')} = ${'changed'} WHERE ${sql.id('id')} = ${77}`,
-          { signal: AbortSignal.timeout(200), timeoutMs: 300 },
+          { signal: controller.signal, timeoutMs: 3_000 },
         ),
       )
+      const waiting = engine === 'postgres' ? 'SET "body"' : 'SET `body`'
+      expect(await eventually(() => running(engine, watch(), waiting), 10_000)).toBe(true)
+      controller.abort()
+      const error = await pending
       expect(error).toBeInstanceOf(QueryAbortedError)
       const abortedAt = Date.now()
       const next = backendId(engine, connection)
@@ -754,7 +761,7 @@ function suite(engine: ServerEngine): void {
         expect(rows[0]?.['body']).toBe('changed')
       } else {
         await next
-        expect(Date.now() - abortedAt).toBeLessThan(1_000 + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS)
+        expect(Date.now() - abortedAt).toBeLessThan(3_000 + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS)
       }
     } finally {
       unlock()
