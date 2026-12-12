@@ -206,7 +206,8 @@ export function sendPgCancel(
       resolve()
     }
     socket.setTimeout(timeoutMs, done)
-    socket.once('error', done)
+    // `on`, not `once`: a second error after destroy() must never be an unhandled 'error' event.
+    socket.on('error', done)
     socket.once('close', done)
     socket.once('connect', () => {
       socket.end(pgCancelPacket(target.processId, target.secretKey))

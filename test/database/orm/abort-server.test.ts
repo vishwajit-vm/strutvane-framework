@@ -10,8 +10,15 @@
  * `maxCancels` the cancel is skipped (the statement keeps running) but the caller is still freed.
  */
 import { randomUUID } from 'node:crypto'
+import { createServer } from 'node:net'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
-import { CancelGate, pgCancelPacket } from '../../../src/database/db/cancel.ts'
+import {
+  CancelGate,
+  cancellable,
+  pgCancelPacket,
+  StatementCancelledError,
+  sendPgCancel,
+} from '../../../src/database/db/cancel.ts'
 import { statementTimeout } from '../../../src/database/db/connection.ts'
 import {
   Connection,
@@ -404,6 +411,100 @@ describe('cancel helpers (pure)', () => {
     expect(() => new CancelGate(65)).toThrow(RangeError)
     expect(() => new CancelGate(1.5)).toThrow(RangeError)
     expect(new CancelGate(0).tryRun(() => Promise.resolve())).toBe(false)
+  })
+
+  test('sendPgCancel writes the packet to the server and resolves when it closes', async () => {
+    const received = new Promise<Buffer>((resolve) => {
+      const server = createServer((socket) => {
+        const chunks: Buffer[] = []
+        socket.on('data', (chunk: Buffer) => chunks.push(chunk))
+        socket.on('end', () => {
+          socket.end()
+          server.close()
+          resolve(Buffer.concat(chunks))
+        })
+      })
+      server.listen(0, '127.0.0.1', () => {
+        const address = server.address()
+        if (address === null || typeof address === 'string') throw new Error('no port')
+        void sendPgCancel({ host: '127.0.0.1', port: address.port, processId: 42, secretKey: 7 })
+      })
+    })
+    expect(await received).toEqual(pgCancelPacket(42, 7))
+  })
+
+  test('sendPgCancel never rejects: a refused port, a missing socket, a silent server', async () => {
+    const closed = createServer()
+    const port = await new Promise<number>((resolve) => {
+      closed.listen(0, '127.0.0.1', () => {
+        const address = closed.address()
+        resolve(address !== null && typeof address !== 'string' ? address.port : 0)
+      })
+    })
+    await new Promise((resolve) => closed.close(resolve))
+    await expect(
+      sendPgCancel({ host: '127.0.0.1', port, processId: 1, secretKey: 1 }),
+    ).resolves.toBeUndefined()
+    await expect(
+      sendPgCancel({ host: '/nonexistent-sv-dir', port: 5432, processId: 1, secretKey: 1 }),
+    ).resolves.toBeUndefined()
+    // A server that accepts and never closes: bounded by the timeout.
+    const silent = createServer(() => undefined)
+    const silentPort = await new Promise<number>((resolve) => {
+      silent.listen(0, '127.0.0.1', () => {
+        const address = silent.address()
+        resolve(address !== null && typeof address !== 'string' ? address.port : 0)
+      })
+    })
+    try {
+      await expect(
+        sendPgCancel({ host: '127.0.0.1', port: silentPort, processId: 1, secretKey: 1 }, 50),
+      ).resolves.toBeUndefined()
+    } finally {
+      silent.close()
+    }
+  })
+
+  test('cancellable: no signal runs as is; a fired signal never sends; first to settle wins', async () => {
+    let sent = 0
+    const send = async (): Promise<string> => {
+      sent++
+      return 'done'
+    }
+    expect(await cancellable(send, undefined, () => undefined)).toBe('done')
+    const fired = new AbortController()
+    fired.abort('gone')
+    await expect(cancellable(send, fired.signal, () => undefined)).rejects.toBeInstanceOf(
+      StatementCancelledError,
+    )
+    expect(sent).toBe(1)
+    // The statement fails on its own first: its error, not an abort.
+    const live = new AbortController()
+    await expect(
+      cancellable(
+        () => Promise.reject(new Error('syntax')),
+        live.signal,
+        () => undefined,
+      ),
+    ).rejects.toThrow('syntax')
+    // Aborted mid-flight: onAbort runs once, the late result is dropped.
+    const midway = new AbortController()
+    let aborted = 0
+    let finish: (value: string) => void = () => undefined
+    const pending = cancellable(
+      () =>
+        new Promise<string>((resolve) => {
+          finish = resolve
+        }),
+      midway.signal,
+      () => {
+        aborted++
+      },
+    )
+    midway.abort('stop')
+    finish('late')
+    await expect(pending).rejects.toMatchObject({ cause: 'stop' })
+    expect(aborted).toBe(1)
   })
 
   test('the backstop value is a whole number of milliseconds from 1 to one day', () => {

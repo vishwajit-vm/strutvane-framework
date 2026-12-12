@@ -14,7 +14,7 @@
  * while `precision <= 15`; above that the stored values are already approximate, so an exact sum
  * is refused rather than faked.
  */
-import type { ColumnDef } from '../../schema/columns.ts'
+import { type ColumnDef, DECIMAL_DEFAULTS } from '../../schema/columns.ts'
 import type { Dialect } from '../sql/grammar.ts'
 import { OrmError, OrmUsageError } from './errors.ts'
 
@@ -41,10 +41,6 @@ export type MinMaxResult<TValue> = NonNullable<TValue> | null
 /** The aggregate functions the builder offers. */
 export type AggregateFunction = 'count' | 'sum' | 'avg' | 'min' | 'max'
 
-/** The default precision of a `decimal` column without one (schema/columns.ts). */
-const DEFAULT_DECIMAL_PRECISION = 12
-/** The default scale of a `decimal` column without one. */
-const DEFAULT_DECIMAL_SCALE = 2
 /** The most significant digits SQLite's REAL storage holds exactly (2^53 > 10^15). */
 const SQLITE_EXACT_PRECISION = 15
 /** Extra decimals of an exact average beyond the column's scale. */
@@ -139,9 +135,9 @@ export function planAggregate(
   if (column.kind === 'double') return { mode: 'double' }
   if (!EXACT_KINDS.has(column.kind)) throw notAggregatable(table, column, fn)
   if (column.kind !== 'decimal') return { mode: 'exact', scale: 0 }
-  const scale = column.scale ?? DEFAULT_DECIMAL_SCALE
+  const scale = column.scale ?? DECIMAL_DEFAULTS.scale
   if (dialect !== 'sqlite') return { mode: 'exact', scale }
-  const precision = column.precision ?? DEFAULT_DECIMAL_PRECISION
+  const precision = column.precision ?? DECIMAL_DEFAULTS.precision
   if (precision > SQLITE_EXACT_PRECISION) {
     throw new OrmUsageError(
       'not_aggregatable',
