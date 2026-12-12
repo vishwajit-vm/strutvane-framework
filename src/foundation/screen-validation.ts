@@ -12,7 +12,9 @@
  * - the two known types (`table-timeline`, `widget-grid` at type version 1) are checked member by
  *   member, with unknown members refused (a typo fails here, not in the UI). A type this framework
  *   doesn't know is accepted when its common shape is valid and its other members are plain JSON:
- *   the type contract belongs to ui and the add-on.
+ *   the type contract belongs to ui and the add-on. Its address members (`endpoint`, `href`,
+ *   `url`, `src`, `link`, `action`, `…Url`, `…Href`) must be same-origin paths, and every other
+ *   string must be inert ({@link isInertString}).
  *
  * The registration is copied (`structuredClone`) **before** it is checked and the checked copy is
  * frozen, so a getter or a later mutation by the add-on can't change what was validated.
@@ -724,13 +726,13 @@ class ScreenChecker {
           'the config is larger than 64 KB',
           'Keep screen config small: it is sent on every manifest request.',
         )
-      // Only endpoint and href are checked as paths; any other member that looks like a URL is
-      // refused, so a type this framework can't read can't smuggle another origin either.
-      if (URL_LIKE.test(value))
+      // Address members are checked as paths (below); every other string must be inert, so a type
+      // this framework can't read can't smuggle another origin or a script either.
+      if (!isInertString(value))
         this.fail(
           member,
-          'a string looks like a URL',
-          "Members that hold addresses are named endpoint or href and are same-origin paths ('/api/x').",
+          "a string could be read as an address (a 'scheme:' or '//' start, a backslash or a control character)",
+          `Members that hold addresses are named ${ADDRESS_MEMBERS_TEXT} and are same-origin paths ('/api/x'); other strings are plain text without those.`,
         )
       return
     }
@@ -751,12 +753,12 @@ class ScreenChecker {
       budget.characters += key.length
       if (FORBIDDEN_KEYS.has(key))
         this.fail(member, `it has a "${key}" member`, 'Rename the member.')
-      // Any endpoint, at any depth, is still a same-origin path (RFC-0016 §3.2).
-      if ((key === 'endpoint' || key === 'href') && !isSameOriginPath(inner, ANY_PLACEHOLDER))
+      // Any address member, at any depth, is still a same-origin path (RFC-0016 §3.2).
+      if (isAddressMember(key) && !isSameOriginPath(inner, ANY_PLACEHOLDER))
         this.fail(
           `${member}.${key}`,
           'it is not a same-origin path',
-          "Use an absolute path on this app such as '/api/x'.",
+          `Members named ${ADDRESS_MEMBERS_TEXT} hold addresses: use an absolute path on this app such as '/api/x'.`,
         )
       this.json(inner, `${member}.${key}`, depth + 1, budget)
     }
@@ -766,9 +768,54 @@ class ScreenChecker {
 /** The most characters (strings and keys) an unknown type's own members may hold: 64 KB. */
 const MAX_UNKNOWN_CHARACTERS = 65_536
 
-/** A scheme URL, a protocol-relative or backslash address, or a script/data scheme. */
-const URL_LIKE =
-  /^\s*(?:[a-z][a-z0-9+.-]*:\/\/|\/\/|\\\\|\/\\|(?:javascript|data|vbscript|file|blob):)/i
+/**
+ * A `scheme:` start (a letter, then letters, digits, `+`, `.` or `-`, then `:`; `https:evil.example`
+ * is a full URL without any slash) or a protocol-relative `//` start, after any leading whitespace
+ * (URL parsers skip it).
+ */
+const SCHEME_OR_NETWORK_PATH = /^\s*(?:[A-Za-z][A-Za-z0-9+.-]*:|\/\/)/
+
+/**
+ * Whether a string in an unknown type's config is inert: no browser can read it as an address on
+ * another origin or as a script, whatever the add-on's UI later does with it (RFC-0016 §3.2).
+ *
+ * An allow-list rule, not a list of bad schemes (which always misses one). Refused:
+ * - any backslash: browsers read `\` as `/` in URLs, so `\/evil.example` is `//evil.example`;
+ * - any control character (C0, DEL, C1): URL parsers drop tab, CR and LF anywhere, so
+ *   `java<TAB>script:x` is `javascript:x` and `/<TAB>/evil.example` is `//evil.example`;
+ * - a `scheme:` start (`https:evil.example`, `vbscript:`) or a `//` start.
+ *
+ * Plain text such as `Drag a card (10 at most)` or `10:30` passes. Text that starts like a
+ * scheme (`Note: …`) does not; such a config can use a catalog key or another wording.
+ *
+ * @example
+ * isInertString('Drag a card to move it') // true
+ * isInertString('https:evil.example')     // false
+ * isInertString('\\/evil.example')         // false
+ */
+export function isInertString(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index)
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x5c) return false
+  }
+  return !SCHEME_OR_NETWORK_PATH.test(value)
+}
+
+/** Members of an unknown type that hold addresses: each must be a same-origin path. */
+const ADDRESS_MEMBERS = new Set(['endpoint', 'href', 'url', 'src', 'link', 'action'])
+
+/** {@link ADDRESS_MEMBERS} and the `*Url` / `*Href` suffixes, for error hints. */
+const ADDRESS_MEMBERS_TEXT = 'endpoint, href, url, src, link, action or …Url / …Href'
+
+/**
+ * Whether an unknown type's member holds an address and so must be a same-origin path, like
+ * `endpoint`: `url`, `src`, `link`, `action`, or a name ending in `Url` or `Href` (`imageUrl`,
+ * `detailHref`). Compared without case, so `avatarURL` counts too.
+ */
+function isAddressMember(key: string): boolean {
+  const lower = key.toLowerCase()
+  return ADDRESS_MEMBERS.has(lower) || lower.endsWith('url') || lower.endsWith('href')
+}
 
 /** For unknown types: any `{dataKey}` placeholder segment is allowed (their rowKey is unknown). */
 const ANY_PLACEHOLDER: Pick<ReadonlySet<string>, 'has'> = { has: (key) => isDataKey(key) }

@@ -10,6 +10,7 @@ import type { ScreenRegistration } from '../../src/contracts/index.ts'
 import { createMessages, defineMessages } from '../../src/core/index.ts'
 import {
   isDataKey,
+  isInertString,
   isSameOriginPath,
   screenPrefixOf,
 } from '../../src/foundation/screen-validation.ts'
@@ -483,8 +484,49 @@ describe('AppScreenRegistry: invalid entries (attack-style)', () => {
     ['a javascript: URL', 'JavaScript:alert(1)'],
     ['a data: URL', ' data:text/html,x'],
     ['a backslash address', '\\\\evil\\x'],
+    ['a backslash-slash address', '\\/evil.example'],
+    ['a slash-tab-slash address', '/\t/evil.example'],
+    ['a scheme split by a tab', 'java\tscript:x'],
+    ['a scheme split by a newline', 'java\nscript:alert(1)'],
+    ['a scheme without slashes', 'https:evil.example'],
+    ['an unlisted scheme', 'vbscript:x'],
+    ['a scheme after spaces', '   ws:evil.example'],
+    ['a protocol-relative URL after spaces', '  //evil.example'],
+    ['a carriage return', 'line\rbreak'],
+    ['a NUL character', 'a\u0000b'],
+    ['a C1 control character', 'a\u0085b'],
   ])('refuses %s under any member of an unknown type', (_name, value) => {
-    refused(
+    for (const member of ['note', 'url'])
+      refused(
+        {
+          audience: 'any',
+          permission: 'kanban.view',
+          screen: {
+            id: 'kanban',
+            type: 'kanban',
+            typeVersion: 1,
+            path: '/kanban',
+            title: t('k.t'),
+            config: { [member]: value },
+          },
+        },
+        'invalid_screen',
+        '@acme/kanban',
+      )
+  })
+
+  it.each([
+    ['url', 'evil.example/x'],
+    ['src', 'evil.example/x.png'],
+    ['link', 'evil.example'],
+    ['action', 'evil.example/post'],
+    ['imageUrl', 'cdn.evil.example/x.png'],
+    ['avatarURL', 'evil.example'],
+    ['detailHref', 'evil.example'],
+    ['url', '/api/x?next=evil'],
+    ['src', 42],
+  ])('treats the unknown-type member %s like an endpoint (%j is refused)', (member, value) => {
+    const error = refused(
       {
         audience: 'any',
         permission: 'kanban.view',
@@ -494,12 +536,40 @@ describe('AppScreenRegistry: invalid entries (attack-style)', () => {
           typeVersion: 1,
           path: '/kanban',
           title: t('k.t'),
-          config: { url: value },
+          deep: [{ card: { [member]: value } }],
         },
       },
       'invalid_screen',
       '@acme/kanban',
     )
+    expect(error.message).toContain(`deep[0].card.${member}`)
+  })
+
+  it('accepts same-origin paths in address members and plain text elsewhere in an unknown type', () => {
+    const registry = new AppScreenRegistry()
+    registry.for('@acme/kanban').add({
+      audience: 'any',
+      permission: 'kanban.view',
+      screen: {
+        id: 'kanban',
+        type: 'kanban',
+        typeVersion: 1,
+        path: '/kanban',
+        title: t('k.t'),
+        card: {
+          url: '/kanban/cards',
+          src: '/img/card.png',
+          link: '/kanban',
+          action: '/api/kanban/move',
+          imageUrl: '/img/x.png',
+          detailHref: '/api/kanban/{id}',
+          note: 'Drag a card to move it (10 at most).',
+          time: '10:30',
+          path: 'relative/segment',
+        },
+      },
+    })
+    expect(registry.entries()).toHaveLength(1)
   })
 
   it('refuses an unknown-type config over 64 KB', () => {
@@ -586,6 +656,50 @@ describe('the path and key rules (property tests)', () => {
         expect(path.split('/').slice(1)).not.toContain('..')
         expect(new URL(path, 'https://app.example').origin).toBe('https://app.example')
       }),
+    )
+  })
+
+  it('an unknown-type string that passes can never be read as another origin or a script', () => {
+    const piece = fc.constantFrom(
+      '/',
+      '\\',
+      ':',
+      '//',
+      'https',
+      'javascript',
+      'java',
+      'script',
+      'evil.example',
+      ' ',
+      '\t',
+      '\n',
+      '\r',
+      '\u0000',
+      '.',
+      '-',
+      '+',
+      'a',
+      '1',
+      '?',
+      '#',
+      '@',
+      '%2f',
+      '\u00a0',
+    )
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.array(piece, { maxLength: 8 }).map((p) => p.join('')),
+          fc.string(),
+        ),
+        (value) => {
+          if (!isInertString(value)) return
+          const url = new URL(value, 'https://app.example/base/')
+          expect(url.origin).toBe('https://app.example')
+          expect(url.protocol).toBe('https:')
+        },
+      ),
+      { numRuns: 2000 },
     )
   })
 
