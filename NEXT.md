@@ -74,8 +74,12 @@ types (caps, URL-like strings, links dropped); L5 facade; L6 navigation frozen +
 context with the actor captured once; L9 `\p{Cc}\p{Cf}` stripped. **L8 (placeholder values `.`/`..`/empty must
 be refused before filling `{rowKey}`) is for ui (step 2)** and the RFC text: the framework only serves templates.
 
+## Gate (agent-reported until the coordinator re-runs it)
+`STRUTVANE_TEST_DOCKER=require npm.cmd run ci` at **1a893be**, 3 runs in a row, all exit 0 (2026-12-13 ~01:40–02:10 IST):
+328 files, **6,713 passed, 38 skipped** each; lint, typecheck, coverage thresholds, build and dist smoke green.
+(An earlier run at f3f8348 failed one test only because sources were being edited while it ran.)
+
 ## Next
-- Full gate `STRUTVANE_TEST_DOCKER=require npm.cmd run ci` 3× (only when no other framework gate runs).
 - Then ui (step 2, incl. L8), inspector (3, with `guests: true` for local mode), dashboards (4) per RFC §9.
 
 ---
