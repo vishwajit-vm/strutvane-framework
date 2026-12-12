@@ -24,6 +24,36 @@ export interface QueryResult {
 }
 
 /**
+ * Options for one statement (RFC-0014 §4).
+ *
+ * @example
+ * await session.run('SELECT pg_sleep(5)', [], { signal: AbortSignal.timeout(100) })
+ */
+export interface StatementOptions {
+  /**
+   * Cancels the statement. A driver that can, cancels it on the server when the signal fires
+   * mid-statement, rejects at once, and destroys the connection on release whatever the outcome
+   * (a late cancel must never hit the next statement on that backend). A driver that ignores it
+   * keeps working: it just can't cancel, and the connection checks the signal around the call.
+   */
+  readonly signal?: AbortSignal
+}
+
+/**
+ * Options for {@link Driver.acquire}.
+ *
+ * @example
+ * const session = await driver.acquire({ signal: request.signal })
+ */
+export interface AcquireOptions {
+  /**
+   * Stop waiting for a connection when it fires. Optional for drivers: the connection races the
+   * wait anyway, and gives a connection that arrives too late straight back.
+   */
+  readonly signal?: AbortSignal
+}
+
+/**
  * One borrowed connection. Everything a transaction does goes through the same session, and it
  * must be released exactly once.
  *
@@ -32,7 +62,7 @@ export interface QueryResult {
  * try { await session.run('SELECT 1', []) } finally { session.release() }
  */
 export interface DriverSession {
-  run(sql: string, params: readonly unknown[]): Promise<QueryResult>
+  run(sql: string, params: readonly unknown[], options?: StatementOptions): Promise<QueryResult>
   /** Give the connection back. `broken: true` destroys it instead of reusing it (ADR-0007 rule 5). */
   release(broken?: boolean): void
 }
@@ -48,7 +78,7 @@ export interface Driver {
   /** Set when the server version changes the dialect's default (MariaDB 10.4: no INSERT … RETURNING). */
   readonly insertReturning?: boolean
   /** Borrow a connection, waiting if none is free. */
-  acquire(): Promise<DriverSession>
+  acquire(options?: AcquireOptions): Promise<DriverSession>
   /** Close every connection. Safe to call twice. */
   close(): Promise<void>
 }

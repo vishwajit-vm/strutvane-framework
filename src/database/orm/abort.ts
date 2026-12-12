@@ -1,18 +1,29 @@
 /**
  * Query cancellation for the builder (RFC-0014 §4): `withSignal(signal)` and `timeout(ms)`.
  *
- * This first slice implements lifecycle rules 1 and 4 on every driver: a signal that has already
- * fired (or a timeout that has already run out) throws before the statement is sent, and a
- * statement that finished is returned (the next call sees the abort). Server-side cancel of a
- * running statement (PostgreSQL CancelRequest, MySQL `KILL QUERY`) needs the driver contract
- * changes of RFC-0014 §4 and is not wired yet; until then the pool's `statement_timeout` /
- * `query_timeout` stays the outer bound.
+ * The builder turns its cancellation state into one `AbortSignal` per statement
+ * ({@link statementSignal}) and hands it to the connection, which hands it to the driver:
+ *
+ * 1. already aborted → thrown before a connection is borrowed;
+ * 2. aborted while waiting for a pooled connection → rejected at once, a late connection goes back
+ *    untouched (the connection races the wait);
+ * 3. aborted while the statement runs → the driver cancels it on the server where it can
+ *    (PostgreSQL CancelRequest, MySQL/MariaDB `KILL QUERY`) and the connection is destroyed;
+ * 4. a statement that finished before the abort is returned; the next one sees the abort;
+ * 5. inside `transaction()`/`session()` the cancelled state refuses every later statement and
+ *    COMMIT, and the connection is destroyed when the block ends;
+ * 6. never retried: the abort error wins over the driver's "transient" cancel error;
+ * 7. cancel connections are capped per pool (`maxCancels`).
+ *
+ * Eager loads (`with()`) run on their own relation builders; they inherit the parent query's
+ * state through {@link withInheritedAbort}, so one `withSignal()` covers the whole read.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { OrmError } from './errors.ts'
 
 /**
- * The caller's signal fired (`query_aborted`) or `timeout(ms)` ran out (`query_timed_out`) before
- * the statement could run. Never retried. `cause` is the signal's reason.
+ * The caller's signal fired (`query_aborted`) or `timeout(ms)` ran out (`query_timed_out`). Never
+ * retried. `cause` is the signal's reason.
  *
  * @example
  * try { await Post.query().withSignal(request.signal).get() }
@@ -23,12 +34,17 @@ export class QueryAbortedError extends OrmError {
   /** `true` when `timeout(ms)` fired rather than the caller's own signal. */
   readonly timedOut: boolean
 
-  constructor(table: string, timedOut: boolean, reason: unknown) {
+  /**
+   * @param table - what was being read (`posts`), for the developer's message; the connection
+   *   uses `undefined` when it doesn't know.
+   */
+  constructor(table: string | undefined, timedOut: boolean, reason: unknown) {
+    const subject = table === undefined ? 'The statement' : `The query on ${table}`
     super(
       timedOut ? 'query_timed_out' : 'query_aborted',
       timedOut
-        ? `The query on ${table} ran out of time (timeout()). Narrow it, or raise the timeout.`
-        : `The query on ${table} was cancelled by its caller (the AbortSignal fired).`,
+        ? `${subject} ran out of time (timeout()). Narrow it, or raise the timeout.`
+        : `${subject} was cancelled by its caller (the AbortSignal fired).`,
     )
     this.timedOut = timedOut
     this.cause = reason
@@ -74,4 +90,76 @@ export function throwIfAborted(state: AbortState, table: string, now: number = D
   if (state.signal?.aborted === true) throw new QueryAbortedError(table, false, state.signal.reason)
   if (state.deadline !== undefined && now >= state.deadline)
     throw new QueryAbortedError(table, true, undefined)
+}
+
+/**
+ * Is this abort reason a timeout? `AbortSignal.timeout()` (which `timeout(ms)` uses) aborts with a
+ * `DOMException` named `TimeoutError`; a caller's own `AbortSignal.timeout()` counts too.
+ *
+ * @example
+ * isTimeoutReason(AbortSignal.timeout(1).reason) // true once it fired
+ */
+export function isTimeoutReason(reason: unknown): boolean {
+  return reason instanceof DOMException && reason.name === 'TimeoutError'
+}
+
+/**
+ * The error for a signal that fired: `query_timed_out` for a timeout reason, else `query_aborted`.
+ *
+ * @example
+ * throw abortErrorFor(signal, 'posts')
+ */
+export function abortErrorFor(signal: AbortSignal, table: string | undefined): QueryAbortedError {
+  return new QueryAbortedError(table, isTimeoutReason(signal.reason), signal.reason)
+}
+
+/**
+ * What one statement is sent with: the signal that cancels it (the caller's signal and the
+ * remaining time, merged) and the remaining time itself (PostgreSQL's `SET LOCAL
+ * statement_timeout` backstop, RFC-0014 §3). Both are absent when the query has no cancellation.
+ *
+ * @example
+ * const { signal, timeoutMs } = statementSignal({ deadline: Date.now() + 5_000 }, 'posts')
+ */
+export function statementSignal(
+  state: AbortState,
+  table: string,
+  now: number = Date.now(),
+): { readonly signal?: AbortSignal; readonly timeoutMs?: number } {
+  throwIfAborted(state, table, now)
+  if (state.deadline === undefined)
+    return state.signal === undefined ? {} : { signal: state.signal }
+  const timeoutMs = state.deadline - now
+  const timer = AbortSignal.timeout(timeoutMs)
+  return {
+    signal: state.signal === undefined ? timer : AbortSignal.any([state.signal, timer]),
+    timeoutMs,
+  }
+}
+
+/** The cancellation state of the query whose eager loads are running (rule: `with()` inherits). */
+const inherited = new AsyncLocalStorage<AbortState>()
+
+/**
+ * Run `fn` (a query's eager loads) so that relation queries without their own cancellation use
+ * `state`. A state with neither signal nor deadline changes nothing.
+ *
+ * @example
+ * await withInheritedAbort(state, () => loadRelations(models, tree))
+ */
+export function withInheritedAbort<T>(state: AbortState, fn: () => Promise<T>): Promise<T> {
+  if (state.signal === undefined && state.deadline === undefined) return fn()
+  return inherited.run(state, fn)
+}
+
+/**
+ * The cancellation state a query runs with: its own, or the one it inherited from the query whose
+ * eager loads it serves.
+ *
+ * @example
+ * const state = effectiveAbort(ownState)
+ */
+export function effectiveAbort(own: AbortState): AbortState {
+  if (own.signal !== undefined || own.deadline !== undefined) return own
+  return inherited.getStore() ?? own
 }

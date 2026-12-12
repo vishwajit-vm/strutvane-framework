@@ -4,13 +4,22 @@
  *
  * @module
  */
+
+export { StatementCancelledError } from './db/cancel.ts'
 export {
   type AfterCommitCallback,
   type AfterCommitOptions,
   Connection,
   type QueryEvent,
 } from './db/connection.ts'
-export type { Driver, DriverSession, QueryResult, Row } from './db/driver.ts'
+export type {
+  AcquireOptions,
+  Driver,
+  DriverSession,
+  QueryResult,
+  Row,
+  StatementOptions,
+} from './db/driver.ts'
 export {
   afterCommit,
   type ConnectionResolver,
@@ -29,11 +38,12 @@ export {
 export {
   connectMysqlFamily,
   detectMysqlServer,
+  type MysqlCancelOptions,
   type MysqlPoolOptions,
   type MysqlServer,
   mysqlDriver,
 } from './db/mysql-driver.ts'
-export { type PgPoolSettings, pgDriver } from './db/pg-driver.ts'
+export { type PgDriverOptions, type PgPoolSettings, pgDriver } from './db/pg-driver.ts'
 export { pgliteDriver } from './db/pglite-driver.ts'
 export { sqliteDriver } from './db/sqlite-driver.ts'
 export { QueryAbortedError } from './orm/abort.ts'

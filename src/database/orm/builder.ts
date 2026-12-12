@@ -25,7 +25,8 @@
 import type { Actor, QueryFilter } from '../../contracts/index.ts'
 import { bindFilter } from '../../query/bind.ts'
 import { tableQueryFields } from '../../query/table-fields.ts'
-import type { Row } from '../db/driver.ts'
+import type { RunOptions } from '../db/connection.ts'
+import type { QueryResult, Row } from '../db/driver.ts'
 import type { ColumnOf, RowOf } from '../schema/registry.ts'
 import { tableState } from '../schema/registry.ts'
 import type { ColumnDef } from '../schema/snapshot.ts'
@@ -46,7 +47,14 @@ import type {
 import { columnSql, compileSelect } from '../sql/compile.ts'
 import { concat, SqlFragment, text, value } from '../sql/fragment.ts'
 import type { RenderedSql } from '../sql/grammar.ts'
-import { type AbortState, assertTimeout, throwIfAborted } from './abort.ts'
+import {
+  type AbortState,
+  assertTimeout,
+  effectiveAbort,
+  QueryAbortedError,
+  statementSignal,
+  withInheritedAbort,
+} from './abort.ts'
 import {
   type AggregateOptions,
   type AggregateRow,
@@ -719,16 +727,15 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   // -------------------------------------------------------------------------------------------
 
   /**
-   * Run the query and return every row as a model.
-   *
-   * @example
-   * const posts = await Post.query().where('status', 'published').get()
-   */
-  /**
-   * Cancel this query when `signal` fires (RFC-0014 §4), for example the request's signal. A fired
-   * signal throws `QueryAbortedError` (`query_aborted`, never retried) before any statement is
-   * sent; a statement that already finished is returned. Server-side cancel of a running statement
-   * is not wired yet (the pool's statement timeout stays the outer bound).
+   * Cancel this query when `signal` fires (RFC-0014 §4), for example the request's signal, so a
+   * client that went away stops holding a pooled connection. Covers every statement the query
+   * sends, including the eager loads of `with()`:
+   * - fired before a statement → `QueryAbortedError` (`query_aborted`, `cause` = the signal's
+   *   reason) before any connection is borrowed; while waiting for one → rejected at once;
+   * - fired mid-statement → the statement is cancelled on the server (PostgreSQL CancelRequest,
+   *   MySQL/MariaDB `KILL QUERY`; not possible on SQLite and PGlite) and its connection destroyed;
+   * - inside `transaction()` the whole transaction is cancelled: it can't commit;
+   * - a statement that finished first is returned. Never retried.
    *
    * @example
    * const rows = await Post.query().withSignal(request.signal).get()
@@ -743,8 +750,10 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   }
 
   /**
-   * Give this query `ms` milliseconds from now (RFC-0014 §4). Past the deadline, statements are
-   * refused with `QueryAbortedError` (`query_timed_out`, `timedOut: true`).
+   * Give this query `ms` milliseconds from now (1 ms to one day; RFC-0014 §3, §4). The deadline
+   * cancels it exactly like {@link withSignal} (both can be combined), with `QueryAbortedError`
+   * `query_timed_out` (`timedOut: true`). On PostgreSQL a tenant statement also gets
+   * `SET LOCAL statement_timeout` as a server-side backstop.
    *
    * @example
    * const total = await Invoice.query().timeout(5_000).sum('amount')
@@ -785,6 +794,12 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     return this.#retype<Readonly<Pick<RowOf<TableOf<TClass>>, TColumns[number]>>>()
   }
 
+  /**
+   * Run the query and return every row as a model.
+   *
+   * @example
+   * const posts = await Post.query().where('status', 'published').get()
+   */
   async get(): Promise<TResult[]> {
     if (this.#rowColumns !== undefined)
       return (await this.#plainRows(this.#rowColumns)) as TResult[]
@@ -858,9 +873,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     if (column !== undefined)
       return safeCount(await this.#scalar('count', column), this.#model.table, column)
     const ast: SelectAst = { ...this.#ast([{ kind: 'count', as: 'aggregate' }]), orderBy: [] }
-    const { rows } = await this.#model
-      .connection()
-      .run(this.#compile(withoutPaging(ast)), this.#runOptions())
+    const { rows } = await this.#send(this.#compile(withoutPaging(ast)))
     return Number(rows[0]?.['aggregate'] ?? 0)
   }
 
@@ -1109,14 +1122,17 @@ export class Builder<TClass extends AnyModelClass, TResult> {
 
   /** @internal Run the query and keep each raw row next to its model (for pivot keys). */
   async fetchWithRows(): Promise<{ readonly model: ModelBase; readonly row: Row }[]> {
-    const connection = this.#model.connection()
-    const { rows } = await connection.run(this.#compile(this.#ast()), this.#runOptions())
+    const { rows } = await this.#send(this.#compile(this.#ast()))
     // Models that arrive together are remembered as "from a list", for lazy-loading detection.
     const fromList = rows.length > 1
     const fetched = rows.map((row) => ({ model: this.#hydrate(row, fromList), row }))
-    await loadRelations(
-      fetched.map((item) => item.model),
-      this.#eager,
+    // Eager loads run on their own relation builders; they inherit this query's signal and
+    // deadline (RFC-0014 §4), so one withSignal() covers the whole read.
+    await withInheritedAbort(effectiveAbort(this.#abort), () =>
+      loadRelations(
+        fetched.map((item) => item.model),
+        this.#eager,
+      ),
     )
     return fetched
   }
@@ -1169,7 +1185,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     const ast: SelectAst = withoutPaging({ ...this.#ast(items), orderBy: [] })
     let rows: readonly Row[]
     try {
-      rows = (await connection.run(this.#compile(ast), this.#runOptions())).rows
+      rows = (await this.#send(this.#compile(ast))).rows
     } catch (error) {
       if (isAggregateOverflow(error, dialect))
         throw new AggregateOutOfRangeError(
@@ -1370,7 +1386,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
       : base
     let rows: readonly Row[]
     try {
-      rows = (await this.#model.connection().run(this.#compile(ast), this.#runOptions())).rows
+      rows = (await this.#send(this.#compile(ast))).rows
     } catch (error) {
       if (isAggregateOverflow(error, dialect))
         throw new AggregateOutOfRangeError(
@@ -1391,9 +1407,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
 
   /** `selectRows()`: run the query and return frozen plain rows, read with the model's casts. */
   async #plainRows(columns: readonly string[]): Promise<Readonly<Record<string, unknown>>[]> {
-    const { rows } = await this.#model
-      .connection()
-      .run(this.#compile(this.#ast()), this.#runOptions())
+    const { rows } = await this.#send(this.#compile(this.#ast()))
     const definitions = columns.map((name) => [name, this.#definition(name)] as const)
     return rows.map((row) =>
       Object.freeze(
@@ -1676,15 +1690,28 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     }
   }
 
-  /** Tenant statements tell the connection their tenant, so Postgres can set it for RLS. */
-  #runOptions(): { readonly tenantId?: string } {
-    // Every statement this builder sends asks for its run options right before it is sent: the
-    // one place to refuse a cancelled or timed-out query (RFC-0014 §4 rule 1).
-    throwIfAborted(this.#abort, this.#model.table)
+  /**
+   * Send one compiled statement: the single place every statement of this builder goes through.
+   * Tenant statements tell the connection their tenant, so Postgres can set it for RLS; the
+   * cancellation state becomes the statement's signal (RFC-0014 §4), checked here first (rule 1),
+   * and an abort reported by the connection is re-thrown naming this query's table.
+   */
+  async #send(fragment: SqlFragment): Promise<QueryResult> {
+    const table = this.#model.table
+    const { signal, timeoutMs } = statementSignal(effectiveAbort(this.#abort), table)
     const tenant = currentTenant()
-    return tenantMode(this.#model.table) === 'scoped' && tenant !== undefined
-      ? { tenantId: tenant }
-      : {}
+    const options: RunOptions = {
+      ...(tenantMode(table) === 'scoped' && tenant !== undefined ? { tenantId: tenant } : {}),
+      ...(signal === undefined ? {} : { signal }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    }
+    try {
+      return await this.#model.connection().run(fragment, options)
+    } catch (error) {
+      if (error instanceof QueryAbortedError)
+        throw new QueryAbortedError(table, error.timedOut, error.cause)
+      throw error
+    }
   }
 
   /** The single exit to SQL: check every tenant reference in the tree, then compile. */

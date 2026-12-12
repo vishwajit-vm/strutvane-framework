@@ -19,6 +19,11 @@
  *   MySQL's JSON type and MariaDB 11's JSON alias itself, but MariaDB 10.4's JSON is a plain
  *   LONGTEXT; asking for text always makes every server behave the same.
  *
+ * - Cancel (RFC-0014 §4): a statement run with a `signal` that fires mid-statement is stopped with
+ *   `KILL QUERY <thread id>` on a separate, unpooled connection (the same credentials), at most
+ *   `maxCancels` at once; the pooled connection is destroyed whatever the outcome. Behind a proxy
+ *   (ProxySQL, a managed proxy) the thread id may not be the server's: pass `{ cancel: false }`.
+ *
  * MariaDB (`DB_CONNECTION=mariadb`, what XAMPP ships) uses the same driver with its own dialect:
  * pass `{ dialect: 'mariadb' }`, or let {@link connectMysqlFamily} detect it from `VERSION()`.
  */
@@ -49,7 +54,8 @@ function loadMysql2(): Promise<typeof import('mysql2/promise')> {
   return import('mysql2/promise').then((module) => module.default ?? module)
 }
 
-import type { Driver, DriverSession, QueryResult, Row } from './driver.ts'
+import { CANCEL_TIMEOUT_MS, CancelGate, cancellable, DEFAULT_MAX_CANCELS } from './cancel.ts'
+import type { AcquireOptions, Driver, DriverSession, QueryResult, Row } from './driver.ts'
 
 /**
  * Which server of the MySQL family is on the other end, and what it supports.
@@ -61,6 +67,19 @@ export interface MysqlServer {
   readonly dialect: 'mysql' | 'mariadb'
   /** `INSERT … RETURNING` (MariaDB 10.5+). Undefined means "the dialect's default". */
   readonly insertReturning?: boolean
+}
+
+/**
+ * Server-side cancel settings (RFC-0014 §4).
+ *
+ * @example
+ * mysqlDriver({ uri }, { dialect: 'mysql' }, { cancel: false }) // behind ProxySQL
+ */
+export interface MysqlCancelOptions {
+  /** Send `KILL QUERY` for an aborted statement. Default `true`; turn off behind a proxy. */
+  readonly cancel?: boolean
+  /** Concurrent `KILL QUERY` connections, 0–64 (default 2). */
+  readonly maxCancels?: number
 }
 
 /**
@@ -88,14 +107,17 @@ export function detectMysqlServer(version: string): MysqlServer {
  * @example
  * const driver = await connectMysqlFamily({ uri: process.env.DATABASE_URL })
  */
-export async function connectMysqlFamily(options: MysqlPoolOptions): Promise<Driver> {
+export async function connectMysqlFamily(
+  options: MysqlPoolOptions,
+  cancel: MysqlCancelOptions = {},
+): Promise<Driver> {
   const mysql = await loadMysql2()
   const probe = await mysql.createConnection({ ...options })
   try {
     const [rows] = await probe.query('SELECT VERSION() AS version')
     const first = Array.isArray(rows) ? rows[0] : undefined
     const version = isRow(first) ? String(first['version']) : ''
-    return mysqlDriver(options, detectMysqlServer(version))
+    return mysqlDriver(options, detectMysqlServer(version), cancel)
   } finally {
     await probe.end()
   }
@@ -112,9 +134,13 @@ export async function connectMysqlFamily(options: MysqlPoolOptions): Promise<Dri
 export function mysqlDriver(
   options: MysqlPoolOptions,
   server: MysqlServer = { dialect: 'mysql' },
-): Driver {
+  cancel: MysqlCancelOptions = {},
+): Driver & { readonly activeCancels: number } {
   let pool: Promise<Pool> | undefined
   let closed = false
+  const gate = new CancelGate(
+    cancel.cancel === false ? 0 : (cancel.maxCancels ?? DEFAULT_MAX_CANCELS),
+  )
   const settings = sessionSettings(server.dialect)
   const open = (): Promise<Pool> => {
     pool ??= loadMysql2().then((mysql) => {
@@ -141,19 +167,36 @@ export function mysqlDriver(
   return {
     dialect: server.dialect,
     ...(server.insertReturning === undefined ? {} : { insertReturning: server.insertReturning }),
-    async acquire(): Promise<DriverSession> {
+    /** `KILL QUERY` connections open right now (bounded by `maxCancels`). */
+    get activeCancels(): number {
+      return gate.active
+    },
+    // The acquire signal is not used here: the connection races the pool wait (rule 2).
+    async acquire(_options?: AcquireOptions): Promise<DriverSession> {
       if (closed)
         throw new Error(
           'This MySQL pool is closed. Create a new connection instead of reusing a closed one.',
         )
       const connection = await (await open()).getConnection()
       let released = false
+      // Set once a statement was aborted mid-flight: destroy on release, whatever happens (rule 3).
+      let poisoned = false
       return {
-        run: (sql, params) => runOn(connection, sql, params),
+        run: (sql, params, statement) =>
+          cancellable(
+            () => runOn(connection, sql, params),
+            statement?.signal,
+            () => {
+              poisoned = true
+              const threadId = connection.threadId
+              if (Number.isSafeInteger(threadId) && threadId > 0)
+                gate.tryRun(() => killQuery(options, threadId))
+            },
+          ),
         release(broken = false) {
           if (released) return
           released = true
-          if (broken) connection.destroy()
+          if (broken || poisoned) connection.destroy()
           else connection.release()
         },
       }
@@ -163,6 +206,34 @@ export function mysqlDriver(
       closed = true
       if (pool !== undefined) await (await pool).end()
     },
+  }
+}
+
+/** mysql2 options that only a pool understands (a single connection warns about them). */
+const POOL_ONLY_OPTIONS: ReadonlySet<string> = new Set([
+  'connectionLimit',
+  'waitForConnections',
+  'queueLimit',
+  'maxIdle',
+  'idleTimeout',
+])
+
+/**
+ * Stop the statement running on `threadId` with `KILL QUERY`, on a new unpooled connection with the
+ * pool's own credentials. The id is a server-issued integer, checked by the caller and written as a
+ * literal (KILL takes no placeholder). Bounded by the connect timeout; errors (the thread already
+ * finished: "Unknown thread id") are ignored by the gate.
+ */
+async function killQuery(options: MysqlPoolOptions, threadId: number): Promise<void> {
+  const mysql = await loadMysql2()
+  const single = Object.fromEntries(
+    Object.entries(options).filter(([key]) => !POOL_ONLY_OPTIONS.has(key)),
+  )
+  const killer = await mysql.createConnection({ ...single, connectTimeout: CANCEL_TIMEOUT_MS })
+  try {
+    await killer.query(`KILL QUERY ${String(threadId)}`)
+  } finally {
+    killer.destroy()
   }
 }
 
