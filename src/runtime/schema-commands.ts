@@ -493,8 +493,12 @@ function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void
     )
   }
   // After the models, so a seeder that runs in this migrate finds a factory with values.
-  for (const file of fillNewFactories(root, replay.state))
-    ctx.out.info(`Filled ${file} from its migration (fake values for each column a row needs)`)
+  for (const write of fillNewFactories(root, replay.state))
+    ctx.out.info(
+      write.kind === 'created'
+        ? `Created ${write.file} from its migration: the ${write.for ?? ''} factory needs a ${write.table} row for each row it makes`
+        : `Filled ${write.file} from its migration (fake values for each column a row needs)`,
+    )
 }
 
 /** After a schema change: regenerate `.strutvane/` and compare the database with the replay. */
