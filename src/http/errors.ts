@@ -165,7 +165,10 @@ const REQUEST_SHAPED_USAGE: ReadonlySet<string> = new Set([
   'too_many_values',
   'search_too_long',
   'sort_too_long',
-  // RFC-0014: an aggregate over a column of the wrong kind can come from a request (?groupBy=).
+  // RFC-0014: a column of the wrong kind for an aggregate or bucket. A 400 rather than a 500 so
+  // the answer stays a stable problem, NOT because request input is supported there: in 0.5.0
+  // aggregate columns, group keys and buckets must be written in app code (readable-field checks,
+  // RFC-0014 §3, arrive later; only hidden columns are refused today).
   'not_aggregatable',
   'invalid_bucket',
 ])
