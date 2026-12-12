@@ -145,6 +145,23 @@ describe('query cancel keys (RFC-0014 §4)', () => {
     },
   )
 
+  test.each([
+    ['0', 0],
+    ['5000', 5_000],
+    ['86400000', 86_400_000],
+  ])('DB_STATEMENT_TIMEOUT_MS=%s', (raw, expected) => {
+    expect(databaseSettings({ ...pg, DB_STATEMENT_TIMEOUT_MS: raw }, root).statementTimeoutMs).toBe(
+      expected,
+    )
+  })
+
+  test.each(['86400001', '-1', '1.5', '5s', 'five', '1e3'])(
+    'DB_STATEMENT_TIMEOUT_MS=%s is refused (fail closed)',
+    (raw) => {
+      expect(problems({ ...pg, DB_STATEMENT_TIMEOUT_MS: raw })).toEqual(['DB_STATEMENT_TIMEOUT_MS'])
+    },
+  )
+
   test('an extra connection reads its own prefixed keys', () => {
     const settings = databaseSettings(
       {

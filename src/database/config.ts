@@ -11,6 +11,7 @@
  * | `DB_SSL_CA` | path to the CA certificate that signs the server's certificate |
  * | `DB_QUERY_CANCEL` | `true` cancels an aborted statement on the server too (default `false`; keep it off behind PgBouncer transaction pooling or a MySQL proxy until proven there) |
  * | `DB_MAX_CANCELS` | concurrent server-cancel connections per pool, 0–64 (default 2); further cancels queue |
+ * | `DB_STATEMENT_TIMEOUT_MS` | server-side limit of a statement without its own `timeout(ms)`, 0–86400000 ms (default 5000; 0 = none): PostgreSQL's pool `statement_timeout`, MySQL/MariaDB's limit for a statement with a signal |
  *
  * For SQLite, `DB_DATABASE` is the file (default `database/database.sqlite`, #96), relative to the
  * project root, or `:memory:`.
@@ -93,6 +94,12 @@ export interface DatabaseSettings {
   readonly queryCancel?: boolean
   /** `DB_MAX_CANCELS`: concurrent server-cancel connections per pool, 0–64 (default 2). */
   readonly maxCancels?: number
+  /**
+   * `DB_STATEMENT_TIMEOUT_MS`: the server-side limit, in milliseconds, of a statement without a
+   * `timeout(ms)` of its own (0 = none; default 5 s): PostgreSQL's pool `statement_timeout`, and
+   * on MySQL/MariaDB the limit of a statement that has a signal. Raise it for long jobs.
+   */
+  readonly statementTimeoutMs?: number
 }
 
 /**
@@ -302,20 +309,26 @@ function flag(env: EnvSource, key: string, problems: EnvProblem[]): boolean {
 }
 
 /**
- * `DB_MAX_CANCELS`: empty → `undefined` (the driver's default), a whole number from 0 to 64 →
- * that number, anything else is a problem (never silently the default).
+ * A whole-number key (`DB_MAX_CANCELS`, `DB_STATEMENT_TIMEOUT_MS`): empty → `undefined` (the
+ * default), digits from 0 to `max` → that number, anything else is a problem (never silently the
+ * default).
  */
-function maxCancelsOf(env: EnvSource, key: string, problems: EnvProblem[]): number | undefined {
+function wholeNumberOf(
+  env: EnvSource,
+  key: string,
+  max: number,
+  problems: EnvProblem[],
+): number | undefined {
   const raw = value(env, key)
   if (raw === undefined) return undefined
-  const parsed = /^\d{1,2}$/.test(raw) ? Number(raw) : Number.NaN
-  if (Number.isSafeInteger(parsed) && parsed <= MAX_MAX_CANCELS) return parsed
-  problems.push({
-    key,
-    message: `must be a whole number from 0 to ${String(MAX_MAX_CANCELS)}`,
-  })
+  const parsed = /^\d{1,9}$/.test(raw) ? Number(raw) : Number.NaN
+  if (Number.isSafeInteger(parsed) && parsed <= max) return parsed
+  problems.push({ key, message: `must be a whole number from 0 to ${String(max)}` })
   return undefined
 }
+
+/** The longest `DB_STATEMENT_TIMEOUT_MS`: one day, like `timeout(ms)`. */
+const MAX_STATEMENT_TIMEOUT_MS = 86_400_000
 
 /**
  * Read the `DB_*` keys (or another connection's prefixed keys, see {@link DatabaseKeys}). Throws
@@ -429,7 +442,13 @@ export function databaseSettings(
   const unsafeNoTls = flag(env, key('UNSAFE_NO_TLS'), problems)
   const unsafePrivilegedRole = flag(env, key('UNSAFE_PRIVILEGED_ROLE'), problems)
   const queryCancel = flag(env, key('QUERY_CANCEL'), problems)
-  const maxCancels = maxCancelsOf(env, key('MAX_CANCELS'), problems)
+  const maxCancels = wholeNumberOf(env, key('MAX_CANCELS'), MAX_MAX_CANCELS, problems)
+  const statementTimeoutMs = wholeNumberOf(
+    env,
+    key('STATEMENT_TIMEOUT_MS'),
+    MAX_STATEMENT_TIMEOUT_MS,
+    problems,
+  )
 
   const socket = value(env, key('SOCKET'))
   const host = value(env, key('HOST')) ?? '127.0.0.1'
@@ -484,6 +503,7 @@ export function databaseSettings(
     ...(migration !== undefined ? { migration } : {}),
     ...(queryCancel ? { queryCancel } : {}),
     ...(maxCancels !== undefined ? { maxCancels } : {}),
+    ...(statementTimeoutMs !== undefined ? { statementTimeoutMs } : {}),
   }
   if (connection !== 'sqlite') return base
   const file = database ?? DEFAULT_SQLITE_FILE
@@ -806,10 +826,14 @@ export function openDatabaseLazily(
 function cancelOptions(settings: DatabaseSettings): {
   readonly cancel: boolean
   readonly maxCancels?: number
+  readonly statementTimeoutMs?: number
 } {
   return {
     cancel: settings.queryCancel === true,
     ...(settings.maxCancels === undefined ? {} : { maxCancels: settings.maxCancels }),
+    ...(settings.statementTimeoutMs === undefined
+      ? {}
+      : { statementTimeoutMs: settings.statementTimeoutMs }),
   }
 }
 
@@ -841,7 +865,9 @@ function pgOptions(
             lockTimeoutMs: migrations.lockTimeoutMs,
           },
         }
-      : {}),
+      : settings.statementTimeoutMs !== undefined
+        ? { pool: { statementTimeoutMs: settings.statementTimeoutMs } }
+        : {}),
   })
 }
 

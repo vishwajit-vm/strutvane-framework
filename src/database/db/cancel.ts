@@ -28,6 +28,7 @@
  * @module
  */
 import { connect, type Socket } from 'node:net'
+import { type DriverReport, reportDriverProblem } from './report.ts'
 
 /** How long a cancel connection may take (connect, send, close) before it is dropped. */
 export const CANCEL_TIMEOUT_MS = 5_000
@@ -50,6 +51,28 @@ export class StatementCancelledError extends Error {
 
   constructor(reason: unknown) {
     super('The statement was cancelled: its AbortSignal fired.', { cause: reason })
+  }
+}
+
+/**
+ * The server-side time limit the driver gave a statement (or its client-side timeout) ended it.
+ * The connection turns it into the ORM's `QueryAbortedError` with `query_timed_out`, like a
+ * `timeout(ms)` that fired, so it is never retried. `cause` is the driver's own error.
+ *
+ * @example
+ * throw new StatementTimeLimitError(driverError, true)
+ */
+export class StatementTimeLimitError extends Error {
+  override readonly name = 'StatementTimeLimitError'
+  /**
+   * `true`: the server stopped the statement (the connection is free again). `false`: the driver
+   * gave up waiting; the statement may still run and the connection is discarded.
+   */
+  readonly serverStopped: boolean
+
+  constructor(cause: unknown, serverStopped: boolean) {
+    super('The statement reached the time limit the driver gave it.', { cause })
+    this.serverStopped = serverStopped
   }
 }
 
@@ -162,40 +185,100 @@ export class CancelGate {
 }
 
 /**
+ * How long past its own time limit (plus {@link CANCEL_TIMEOUT_MS}) a cancelled statement may
+ * keep its pool place before its connection is closed by force.
+ */
+export const RELEASE_GRACE_MS = 1_000
+
+/**
  * The statement a pooled session is running, so the session is given back only once that
- * statement has really ended on the driver (point 3 of the module notes).
+ * statement has really ended on the driver (point 3 of the module notes), but never later than a
+ * hard ceiling: the statement's own time limit (when it has one) plus {@link CANCEL_TIMEOUT_MS}
+ * and {@link RELEASE_GRACE_MS}. Past the ceiling the driver closes the connection by force
+ * (`onOverdue`), the server may still be running the statement (an *orphan*, reported), and the
+ * place is given back: a pool place is never held without bound.
  *
  * @example
  * const inFlight = new InFlight()
- * const result = await inFlight.track(client.query(sql, params))
- * inFlight.whenIdle(() => client.release(error))
+ * const result = await inFlight.track(client.query(sql, params), 5_000)
+ * inFlight.whenIdle(() => client.release(error), () => socket.destroy())
  */
 export class InFlight {
   #pending: Promise<void> | undefined
+  #startedAt = 0
+  #limitMs: number | undefined
+  readonly #report: DriverReport
+
+  /** @param report - where a release that throws, or a forced close, is reported. */
+  constructor(report: DriverReport = reportDriverProblem) {
+    this.#report = report
+  }
 
   /** Is a statement still running on the driver (even if its caller was already rejected)? */
   get busy(): boolean {
     return this.#pending !== undefined
   }
 
-  /** Remember `statement` until it settles; returns it unchanged. */
-  track<T>(statement: Promise<T>): Promise<T> {
+  /**
+   * Remember `statement` until it settles; returns it unchanged.
+   *
+   * @param limitMs - the statement's own time limit on the server, when it has one.
+   */
+  track<T>(statement: Promise<T>, limitMs?: number): Promise<T> {
     const settled = statement.then(
       () => undefined,
       () => undefined,
     )
     this.#pending = settled
+    this.#startedAt = Date.now()
+    this.#limitMs = limitMs
     void settled.then(() => {
       if (this.#pending === settled) this.#pending = undefined
     })
     return statement
   }
 
-  /** Run `fn` now when no statement is running, else once the running one has settled. */
-  whenIdle(fn: () => void): void {
+  /**
+   * Run `release` now when no statement is running, else once the running one has settled, or at
+   * the ceiling (see the class notes), after `onOverdue` closed the connection by force. Never
+   * throws and never leaves a rejected promise: a failure in either callback is reported.
+   */
+  whenIdle(release: () => void, onOverdue?: () => void): void {
     const pending = this.#pending
-    if (pending === undefined) fn()
-    else void pending.then(fn)
+    if (pending === undefined) {
+      this.#safely(release)
+      return
+    }
+    const left = Math.max(0, this.#startedAt + (this.#limitMs ?? 0) - Date.now())
+    let done = false
+    const timer = setTimeout(
+      () => {
+        if (done) return
+        done = true
+        this.#report(
+          'A cancelled statement did not end in time; its connection was closed and its pool place given back. The server may still be running it.',
+        )
+        this.#safely(() => onOverdue?.())
+        this.#safely(release)
+      },
+      left + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS,
+    )
+    // Never keeps a process alive on its own.
+    timer.unref()
+    void pending.then(() => {
+      clearTimeout(timer)
+      if (done) return
+      done = true
+      this.#safely(release)
+    })
+  }
+
+  #safely(fn: () => void): void {
+    try {
+      fn()
+    } catch (error) {
+      this.#report('Releasing a database connection failed.', error)
+    }
   }
 }
 

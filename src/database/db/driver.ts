@@ -42,7 +42,9 @@ export interface StatementOptions {
   /**
    * The time left for the statement, in milliseconds. A driver may use it for a server-side
    * backstop that ends the statement even when no cancel reaches the server (MySQL's
-   * `MAX_EXECUTION_TIME`, MariaDB's `max_statement_time`). Never raises a limit the pool sets.
+   * `MAX_EXECUTION_TIME`, MariaDB's `max_statement_time`), and for a client-side bound on how long
+   * it waits. The backstop is never above this value (it is rounded down) and never raises a
+   * limit already in force: the pool's, the session's or the server's default.
    */
   readonly timeoutMs?: number
 }

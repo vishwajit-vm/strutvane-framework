@@ -755,8 +755,11 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * Give this query `ms` milliseconds from now (1 ms to one day; RFC-0014 §3, §4). The deadline
    * cancels it exactly like {@link withSignal} (both can be combined), with `QueryAbortedError`
    * `query_timed_out` (`timedOut: true`). The time left also becomes a server-side limit on each
-   * statement: a transaction-local `statement_timeout` for a PostgreSQL tenant read (never above
-   * the pool's), `MAX_EXECUTION_TIME` on a MySQL `SELECT`, `max_statement_time` on MariaDB.
+   * statement: a transaction-local `statement_timeout` for a PostgreSQL tenant read,
+   * `MAX_EXECUTION_TIME` on a MySQL `SELECT` and `max_statement_time` on MariaDB (rounded down to
+   * a few fixed steps, so a statement may end up to a fifth early, also as `query_timed_out`), plus a
+   * client-side bound on MySQL/MariaDB for statements the hint can't reach. None of these ever
+   * raises a lower limit already in force (the pool's, the session's or the server's default).
    *
    * @example
    * const total = await Invoice.query().timeout(5_000).sum('amount')

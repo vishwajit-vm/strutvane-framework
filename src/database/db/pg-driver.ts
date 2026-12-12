@@ -130,7 +130,7 @@ function typeParsers(builtin: (oid: number, format?: string) => unknown): {
 export function pgDriver(
   settings: PgPoolSettings,
   options: PgDriverOptions = {},
-): Driver & { readonly activeCancels: number } {
+): Driver & { readonly activeCancels: number; readonly orphans: number } {
   let pool: Promise<PgPool> | undefined
   let closed = false
   const max = settings['max']
@@ -138,6 +138,13 @@ export function pgDriver(
     options.cancel === true ? (options.maxCancels ?? DEFAULT_MAX_CANCELS) : 0,
     typeof max === 'number' && Number.isSafeInteger(max) && max > 0 ? max : PG_DEFAULT_MAX,
   )
+  // The pool's own statement_timeout: the server-side limit of a statement without its own.
+  const configured = settings['statement_timeout']
+  const poolStatementTimeout =
+    typeof configured === 'number' && Number.isFinite(configured) && configured > 0
+      ? configured
+      : undefined
+  let orphans = 0
   // A custom transport: the client's host and port are not where its traffic goes.
   const customTransport = ['stream', 'connection', 'Client'].some(
     (key) => settings[key] !== undefined && settings[key] !== null,
@@ -165,6 +172,10 @@ export function pgDriver(
     get activeCancels(): number {
       return gate.active
     },
+    /** Connections closed by force because a cancelled statement did not end in time. */
+    get orphans(): number {
+      return orphans
+    },
     // The acquire signal is not used here: `Pool.connect()` can't be cancelled, and the
     // connection races the wait and gives a late client straight back (rule 2).
     async acquire(_options?: AcquireOptions): Promise<DriverSession> {
@@ -187,7 +198,11 @@ export function pgDriver(
       return {
         async run(sql, params, statement): Promise<QueryResult> {
           const result = await cancellable(
-            () => inFlight.track(client.query(sql, [...params])),
+            () =>
+              inFlight.track(
+                client.query(sql, [...params]),
+                statement?.timeoutMs ?? poolStatementTimeout,
+              ),
             statement?.signal,
             () => {
               poisoned = true
@@ -204,27 +219,37 @@ export function pgDriver(
         release(destroy = false) {
           if (released) return
           released = true
-          // The slot is given back only once the statement has ended on the server.
-          inFlight.whenIdle(() => {
-            const discard =
-              broken ?? (destroy || poisoned ? new Error('connection discarded') : undefined)
-            if (discard === undefined) {
-              client.off('error', onError)
-              client.release(false)
-              return
-            }
-            // `release(err)` destroys the connection, but node-postgres' pool frees its place at
-            // once, before the server has closed the backend, so a new connection could be opened
-            // while the old one still exists. Close it first and release only once the server
-            // closed it (the backend leaves pg_stat_activity before its socket closes), bounded
-            // by CLOSE_TIMEOUT_MS; then the pool's own end() is a no-op.
-            void settleWithin(client.end(), CLOSE_TIMEOUT_MS, () => {
+          // The slot is given back only once the statement has ended on the server, or at the
+          // ceiling (InFlight): then the socket is closed by force first.
+          let overdue = false
+          inFlight.whenIdle(
+            () => {
+              const discard =
+                broken ?? (destroy || poisoned ? new Error('connection discarded') : undefined)
+              if (discard === undefined) {
+                client.off('error', onError)
+                client.release(false)
+                return
+              }
+              // `release(err)` destroys the connection, but node-postgres' pool frees its place at
+              // once, before the server has closed the backend, so a new connection could be opened
+              // while the old one still exists. Close it first and release only once the server
+              // closed it (the backend leaves pg_stat_activity before its socket closes), bounded
+              // by CLOSE_TIMEOUT_MS; then the pool's own end() is a no-op.
+              void settleWithin(client.end(), overdue ? 0 : CLOSE_TIMEOUT_MS, () => {
+                client.connection?.stream?.destroy()
+              }).then(() => {
+                client.off('error', onError)
+                client.release(discard)
+              })
+            },
+            () => {
+              overdue = true
+              orphans++
+              poisoned = true
               client.connection?.stream?.destroy()
-            }).then(() => {
-              client.off('error', onError)
-              client.release(discard)
-            })
-          })
+            },
+          )
         },
       }
     },

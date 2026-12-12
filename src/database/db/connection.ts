@@ -30,7 +30,7 @@ import { abortErrorFor, QueryAbortedError } from '../orm/abort.ts'
 import { TenantMismatchError } from '../orm/errors.ts'
 import type { SqlFragment } from '../sql/fragment.ts'
 import { type Grammar, grammarFor, type RenderedSql } from '../sql/grammar.ts'
-import { StatementCancelledError } from './cancel.ts'
+import { StatementCancelledError, StatementTimeLimitError } from './cancel.ts'
 import type { Driver, DriverSession, QueryResult, StatementOptions } from './driver.ts'
 import { guardStatement } from './guard.ts'
 
@@ -593,26 +593,30 @@ export class Connection {
     const started = performance.now()
     const { signal } = statement
     let result: QueryResult
-    if (signal === undefined)
+    if (signal?.aborted === true) {
+      const error = abortErrorFor(signal, undefined)
+      onAbort?.({ error, inFlight: false })
+      throw error
+    }
+    try {
       result =
-        statement.timeoutMs === undefined
+        signal === undefined && statement.timeoutMs === undefined
           ? await session.run(rendered.sql, rendered.params)
           : await session.run(rendered.sql, rendered.params, statement)
-    else {
-      if (signal.aborted) {
-        const error = abortErrorFor(signal, undefined)
-        onAbort?.({ error, inFlight: false })
+    } catch (cause) {
+      // The driver's own time limit ended the statement (it may do so a little before the
+      // caller's timeout fires): the same `query_timed_out` as a timeout, never retried.
+      if (cause instanceof StatementTimeLimitError) {
+        const error = new QueryAbortedError(undefined, true, cause.cause)
+        // Given up on by the driver (not stopped by the server): the connection may be busy.
+        onAbort?.({ error, inFlight: !cause.serverStopped })
         throw error
       }
-      try {
-        result = await session.run(rendered.sql, rendered.params, statement)
-      } catch (cause) {
-        if (!signal.aborted) throw cause
-        const cancelled = cause instanceof StatementCancelledError
-        const error = abortErrorFor(signal, undefined, cancelled ? undefined : cause)
-        onAbort?.({ error, inFlight: cancelled })
-        throw error
-      }
+      if (signal === undefined || !signal.aborted) throw cause
+      const cancelled = cause instanceof StatementCancelledError
+      const error = abortErrorFor(signal, undefined, cancelled ? undefined : cause)
+      onAbort?.({ error, inFlight: cancelled })
+      throw error
     }
     const event: QueryEvent = {
       sql: rendered.sql,
@@ -688,7 +692,7 @@ export function statementTimeout(ms: number): RenderedSql {
   const whole = Math.min(86_400_000, Math.max(1, Math.ceil(ms)))
   return {
     sql:
-      "SELECT set_config('statement_timeout', $1, true) FROM pg_settings " +
+      "SELECT pg_catalog.set_config('statement_timeout', $1, true) FROM pg_catalog.pg_settings " +
       "WHERE name = 'statement_timeout' AND (setting::bigint = 0 OR setting::bigint > $2::bigint)",
     params: [String(whole), whole],
   }

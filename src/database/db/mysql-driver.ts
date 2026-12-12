@@ -66,6 +66,8 @@ import {
   cancellable,
   DEFAULT_MAX_CANCELS,
   InFlight,
+  RELEASE_GRACE_MS,
+  StatementTimeLimitError,
   settleWithin,
 } from './cancel.ts'
 import type {
@@ -95,6 +97,55 @@ function socketClosed(socket: Socket | undefined): Promise<void> {
   return new Promise<void>((resolve) => {
     socket.once('close', () => resolve())
   })
+}
+
+/** The prepared statements mysql2 keeps per connection (its default, 16 000, is far too many). */
+const MAX_PREPARED_STATEMENTS = 256
+
+/** The session's own statement limit, read once per server connection (`0` = none). */
+const limitsInForce = new WeakMap<object, number>()
+
+/**
+ * The time limit a connection's session already has, in milliseconds: MySQL's
+ * `@@max_execution_time` (SELECT only), MariaDB's `@@max_statement_time` (seconds). Read once per
+ * server connection, on its first statement that needs a backstop, and cached for its lifetime.
+ */
+async function limitInForce(
+  connection: PoolConnection,
+  dialect: 'mysql' | 'mariadb',
+): Promise<number> {
+  const key: unknown = Reflect.get(connection, 'connection')
+  const cacheKey = typeof key === 'object' && key !== null ? key : connection
+  const known = limitsInForce.get(cacheKey)
+  if (known !== undefined) return known
+  const [rows] = await connection.query({
+    sql:
+      dialect === 'mysql'
+        ? 'SELECT @@SESSION.max_execution_time AS v'
+        : 'SELECT @@SESSION.max_statement_time AS v',
+    // Bounded like a cancel: a server that stopped answering must not hold the statement.
+    timeout: CANCEL_TIMEOUT_MS,
+  })
+  const first = Array.isArray(rows) ? rows[0] : undefined
+  const raw = Number(isRow(first) ? first['v'] : 0)
+  const ms =
+    Number.isFinite(raw) && raw > 0 ? Math.round(dialect === 'mysql' ? raw : raw * 1000) : 0
+  limitsInForce.set(cacheKey, ms)
+  return ms
+}
+
+/**
+ * Did a time limit end the statement? `server`: the server stopped it (MySQL 3024
+ * ER_QUERY_TIMEOUT, MariaDB 1969 ER_STATEMENT_TIMEOUT); `client`: mysql2's per-query timeout
+ * gave up on it (the server may still be running it, so the connection is discarded).
+ */
+function timeLimitKind(error: unknown): 'server' | 'client' | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const errno: unknown = Reflect.get(error, 'errno')
+  const code: unknown = Reflect.get(error, 'code')
+  if (errno === 3024 || errno === 1969) return 'server'
+  if (code === 'PROTOCOL_SEQUENCE_TIMEOUT') return 'client'
+  return undefined
 }
 
 /** mysql2's own default pool size, used when the options don't set `connectionLimit`. */
@@ -146,50 +197,85 @@ export const DEFAULT_BACKSTOP_MS = 5_000
 /** The longest backstop: one day, like `timeout(ms)`. */
 const MAX_BACKSTOP_MS = 86_400_000
 
+/** The steps per decade a backstop is rounded down to (the E12-like series 1, 1.2 … 8). */
+const BACKSTOP_STEPS = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8] as const
+
 /**
- * Round a backstop up to the next step of 1, 2, 5, 10, 20, 50 … ms (at most one day).
+ * Round a backstop **down** to the step at or below it: 1, 2, 3 … 10, 12, 15, 20, 25, 30, 40, 50,
+ * 60, 80, 100 … ms (at most one day).
  *
  * **Why steps:** the backstop is written into the statement text, and mysql2 prepares and caches
  * one server-side statement per distinct text. A remaining time to the millisecond would create
- * a new prepared statement for almost every query and could exhaust the server's
- * `max_prepared_stmt_count`. With steps there are at most 25 variants per statement. The caller
- * is still rejected on time by its own signal; the backstop only has to end the statement on the
- * server soon after, so rounding up costs nothing.
+ * a new prepared statement for almost every query; with steps there are at most about 75 variants
+ * per statement (and the pool caps the cache, see `maxPreparedStatements`). **Why down:** the
+ * server must never let a statement run longer than the caller allowed. Ending at most a fifth
+ * earlier is reported as the caller's own timeout (`query_timed_out`).
  *
  * @example
- * backstopStep(300) // 500
- * backstopStep(5_000) // 5000
+ * backstopStep(300) // 300
+ * backstopStep(4_999) // 4000
  */
 export function backstopStep(ms: number): number {
-  if (!Number.isFinite(ms) || ms >= MAX_BACKSTOP_MS) return MAX_BACKSTOP_MS
-  const wanted = Math.max(1, Math.ceil(ms))
-  for (let scale = 1; scale < MAX_BACKSTOP_MS; scale *= 10)
-    for (const step of [1, 2, 5]) if (step * scale >= wanted) return step * scale
-  return MAX_BACKSTOP_MS
+  if (Number.isNaN(ms)) return 1
+  if (ms >= MAX_BACKSTOP_MS) return MAX_BACKSTOP_MS
+  const wanted = Math.max(1, Math.floor(ms))
+  let best = 1
+  for (let scale = 1; scale <= MAX_BACKSTOP_MS; scale *= 10)
+    for (const step of BACKSTOP_STEPS) {
+      const value = Math.round(step * scale)
+      if (value <= wanted && value > best) best = value
+    }
+  return best
 }
 
-/** Statements MariaDB's `SET STATEMENT … FOR` wraps (never transaction control or DDL). */
-const MARIADB_BACKSTOP = /^\s*(SELECT|WITH|INSERT|UPDATE|DELETE|REPLACE)\b/i
-/** The only statements MySQL's `MAX_EXECUTION_TIME` hint applies to. */
-const MYSQL_SELECT = /^\s*SELECT\b/i
-
 /**
- * Add a server-side time limit of `ms` (rounded up by {@link backstopStep}) to a statement:
- * MySQL's `MAX_EXECUTION_TIME` optimizer hint on a `SELECT` (MySQL ignores it elsewhere), or
- * MariaDB's `SET STATEMENT max_statement_time=<seconds> FOR …` on reads and writes. Other
- * statements are returned unchanged. The value is a number this function computed, never text
- * from outside.
+ * What to send for a statement that should end within `wantedMs` on a connection whose session
+ * already has a limit of `inForceMs` (`0` = none): the backstop must never *raise* that limit.
+ * Returns the hint to write (none when the limit in force is already as low) and the limit the
+ * statement really runs under.
  *
  * @example
- * withBackstop('mysql', 'SELECT 1', 300) // 'SELECT /*+ MAX_EXECUTION_TIME(500) *\/ 1'
- * withBackstop('mariadb', 'SELECT 1', 300) // 'SET STATEMENT max_statement_time=0.5 FOR SELECT 1'
+ * planBackstop(60_000, 1_000) // { limitMs: 1000 } (no hint: the session's 1 s stays in force)
+ * planBackstop(300, 0) // { hintMs: 300, limitMs: 300 }
  */
-export function withBackstop(dialect: 'mysql' | 'mariadb', sql: string, ms: number): string {
-  const limit = backstopStep(ms)
+export function planBackstop(
+  wantedMs: number,
+  inForceMs: number,
+): { readonly hintMs?: number; readonly limitMs: number } {
+  const step = backstopStep(wantedMs)
+  if (inForceMs > 0 && inForceMs <= step) return { limitMs: inForceMs }
+  return { hintMs: step, limitMs: step }
+}
+
+/** Comments that may lead a statement (not an optimizer hint `/*+`). */
+const LEADING = String.raw`(?:\s|/\*(?!\+)[\s\S]*?\*/|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$))*`
+/** Statements MariaDB's `SET STATEMENT … FOR` wraps (never transaction control or DDL). */
+const MARIADB_BACKSTOP = new RegExp(
+  `^${LEADING}(?:SELECT|WITH|INSERT|UPDATE|DELETE|REPLACE)\\b`,
+  'i',
+)
+/** The only statements MySQL's `MAX_EXECUTION_TIME` hint applies to (after any comments). */
+const MYSQL_SELECT = new RegExp(`^(${LEADING})SELECT\\b`, 'i')
+
+/**
+ * Add a server-side time limit of `hintMs` (already a step, see {@link planBackstop}) to a
+ * statement: MySQL's `MAX_EXECUTION_TIME` optimizer hint on a `SELECT` (MySQL ignores it
+ * elsewhere; those statements are bounded by the driver's client-side timeout), or MariaDB's
+ * `SET STATEMENT max_statement_time=<seconds> FOR …` on reads and writes. Leading comments are
+ * allowed. Other statements are returned unchanged. The value is a number the driver computed,
+ * never text from outside.
+ *
+ * @example
+ * withBackstop('mysql', 'SELECT 1', 300) // 'SELECT /*+ MAX_EXECUTION_TIME(300) *\/ 1'
+ * withBackstop('mariadb', 'SELECT 1', 300) // 'SET STATEMENT max_statement_time=0.3 FOR SELECT 1'
+ */
+export function withBackstop(dialect: 'mysql' | 'mariadb', sql: string, hintMs: number): string {
+  const limit = backstopStep(hintMs)
   if (dialect === 'mysql')
-    return MYSQL_SELECT.test(sql)
-      ? sql.replace(MYSQL_SELECT, `SELECT /*+ MAX_EXECUTION_TIME(${String(limit)}) */`)
-      : sql
+    return sql.replace(
+      MYSQL_SELECT,
+      (_match, lead: string) => `${lead}SELECT /*+ MAX_EXECUTION_TIME(${String(limit)}) */`,
+    )
   return MARIADB_BACKSTOP.test(sql)
     ? `SET STATEMENT max_statement_time=${String(limit / 1000)} FOR ${sql.trimStart()}`
     : sql
@@ -248,7 +334,7 @@ export function mysqlDriver(
   options: MysqlPoolOptions,
   server: MysqlServer = { dialect: 'mysql' },
   cancel: MysqlCancelOptions = {},
-): Driver & { readonly activeCancels: number } {
+): Driver & { readonly activeCancels: number; readonly orphans: number } {
   let pool: Promise<Pool> | undefined
   let closed = false
   const requested = options.connectionLimit ?? MYSQL_DEFAULT_CONNECTION_LIMIT
@@ -261,6 +347,7 @@ export function mysqlDriver(
   // mysql2 frees a destroyed connection's place at once, before the server has closed it; the
   // driver counts connections itself so a destroyed one keeps its place until its socket closed.
   const slots = new ConnectionSlots(limit)
+  let orphans = 0
   const signalBackstop = cancel.statementTimeoutMs ?? DEFAULT_BACKSTOP_MS
   if (!Number.isSafeInteger(signalBackstop) || signalBackstop < 0)
     throw new RangeError(
@@ -277,6 +364,10 @@ export function mysqlDriver(
     pool ??= loadMysql2().then((mysql) => {
       const created = mysql.createPool({
         connectionLimit: MYSQL_DEFAULT_CONNECTION_LIMIT,
+        // Each distinct statement text is a server-side prepared statement held per connection;
+        // mysql2 keeps 16 000 by default, more than a server allows in total
+        // (max_prepared_stmt_count, 16 382). The least recently used ones are closed past this.
+        maxPreparedStatements: MAX_PREPARED_STATEMENTS,
         ...options,
         timezone: 'Z',
         dateStrings: ['DATE'],
@@ -302,6 +393,10 @@ export function mysqlDriver(
     get activeCancels(): number {
       return gate.active
     },
+    /** Connections closed by force because a cancelled statement did not end in time. */
+    get orphans(): number {
+      return orphans
+    },
     // The acquire signal is not used here: the connection races the pool wait (rule 2).
     async acquire(_options?: AcquireOptions): Promise<DriverSession> {
       if (closed)
@@ -323,13 +418,40 @@ export function mysqlDriver(
       let released = false
       // Set once a statement was aborted mid-flight: destroy on release, whatever happens (rule 3).
       let poisoned = false
+      // Set when the client-side timeout gave up on a statement: close the socket at once.
+      let stuck = false
       const inFlight = new InFlight()
       return {
         run: (sql, params, statement) => {
-          const backstop = backstopFor(statement)
-          const text = backstop === undefined ? sql : withBackstop(server.dialect, sql, backstop)
+          const wanted = backstopFor(statement)
+          const send = async (): Promise<QueryResult> => {
+            if (wanted === undefined) return runOn(connection, sql, params)
+            try {
+              // Never raise the limit the session already has (a global or per-user default).
+              const plan = planBackstop(wanted, await limitInForce(connection, server.dialect))
+              const text =
+                plan.hintMs === undefined ? sql : withBackstop(server.dialect, sql, plan.hintMs)
+              // The client-side timeout bounds what the hint can't reach (MySQL writes, a
+              // server that stopped answering): past it the connection is discarded.
+              return await runOn(
+                connection,
+                text,
+                params,
+                plan.limitMs + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS,
+              )
+            } catch (error) {
+              const kind = timeLimitKind(error)
+              if (kind === undefined) throw error
+              if (kind === 'client') {
+                // The server never answered in time: don't wait for it to close politely either.
+                poisoned = true
+                stuck = true
+              }
+              throw new StatementTimeLimitError(error, kind === 'server')
+            }
+          }
           return cancellable(
-            () => inFlight.track(runOn(connection, text, params)),
+            () => inFlight.track(send(), wanted === undefined ? undefined : backstopStep(wanted)),
             statement?.signal,
             () => {
               poisoned = true
@@ -345,19 +467,31 @@ export function mysqlDriver(
         release(broken = false) {
           if (released) return
           released = true
-          // The slot is given back only once the statement has ended on the server.
-          inFlight.whenIdle(() => {
-            if (!broken && !poisoned) {
-              connection.release()
-              giveBack()
-              return
-            }
-            // destroy() half-closes the socket; it closes once the server has closed its end.
-            const socket = socketOf(connection)
-            const gone = socketClosed(socket)
-            connection.destroy()
-            void settleWithin(gone, CLOSE_TIMEOUT_MS, () => socket?.destroy()).then(giveBack)
-          })
+          // The slot is given back only once the statement has ended on the server, or at the
+          // ceiling (InFlight): then the socket is closed by force first.
+          let overdue = false
+          inFlight.whenIdle(
+            () => {
+              if (!broken && !poisoned) {
+                connection.release()
+                giveBack()
+                return
+              }
+              // destroy() half-closes the socket; it closes once the server has closed its end.
+              const socket = socketOf(connection)
+              const gone = socketClosed(socket)
+              connection.destroy()
+              void settleWithin(gone, overdue || stuck ? 0 : CLOSE_TIMEOUT_MS, () =>
+                socket?.destroy(),
+              ).then(giveBack)
+            },
+            () => {
+              overdue = true
+              orphans++
+              poisoned = true
+              socketOf(connection)?.destroy()
+            },
+          )
         },
       }
     },
@@ -479,13 +613,17 @@ async function runOn(
   connection: PoolConnection,
   sql: string,
   params: readonly unknown[],
+  timeoutMs?: number,
 ): Promise<QueryResult> {
   // Transaction control (BEGIN, SAVEPOINT …) can't be prepared in MySQL's binary protocol.
   if (params.length === 0 && /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(sql)) {
     await connection.query(sql)
     return { rows: [], rowsAffected: 0 }
   }
-  const [result] = await connection.execute(sql, params.map(toMysqlValue))
+  const [result] = await connection.execute(
+    timeoutMs === undefined ? { sql } : { sql, timeout: timeoutMs },
+    params.map(toMysqlValue),
+  )
   if (Array.isArray(result)) {
     const rows: Row[] = []
     for (const item of result) if (isRow(item)) rows.push(item)
