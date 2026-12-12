@@ -93,7 +93,7 @@ builder's own `orderBy` is ignored by `aggregate()`; `orderBy`/`limit` without `
 - `DB_MAX_CANCELS` / `DB_SERVER_CANCEL` (and `DB_<NAME>_…`) wiring through `src/database/config.ts`.
 - Cancel behind PgBouncer (RFC §6.6; needs a PgBouncer container in the test harness), the R4 abort-storm
   **soak** (`vitest.soak.config.ts`, N minutes), TLS-wrapped CancelRequest.
-- S.2 property over relation builders (`hasMany`, the `belongsToMany` pivot join): covered by fixed tests in
+- S.2 property over the `belongsToMany` pivot join (hasMany is in the property): covered by fixed tests in
   `aggregates.test.ts`/`aggregate-grouped.test.ts`, not by the generator yet.
 - Precision fixtures near `10^(p-s)` with a high-precision column, SQLite int64 overflow on a real engine,
   a `double` fixture column.

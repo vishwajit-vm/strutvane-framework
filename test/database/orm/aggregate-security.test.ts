@@ -276,6 +276,19 @@ function suite(engine: Engine): void {
                 ? null
                 : String(rows.reduce((acc, row) => acc + BigInt(row.view_count), 0n)),
           })
+          // A relation builder (hasMany) keeps its foreign-key scope in the aggregate too.
+          const own = await ada.posts().get()
+          expect(
+            await ada.posts().aggregate({ values: { n: count(), views: sum('view_count') } }),
+          ).toEqual([
+            {
+              n: own.length,
+              views:
+                own.length === 0
+                  ? null
+                  : String(own.reduce((acc, row) => acc + BigInt(row.view_count), 0n)),
+            },
+          ])
         },
       ),
       { numRuns: runsFor(engine, 25) },
