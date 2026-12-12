@@ -181,10 +181,38 @@ export function replayMigrations(
       state = after
     } catch (error) {
       if (error instanceof SchemaError) error.migration ??= `${name}.ts`
-      throw error
+      throw withCreator(error, replayed)
     }
   }
   return { migrations: replayed, state }
+}
+
+/**
+ * A `table_exists` error from `schema.create`, with the earlier migration that created the table
+ * named (acceptance J-02: `make:model` on an existing model wrote a second, empty
+ * `create_posts_table`, and every `migrate` then failed with only "The table "posts" already
+ * exists."). Any other error is returned unchanged.
+ */
+function withCreator(error: unknown, earlier: readonly ReplayedStep[]): unknown {
+  if (!(error instanceof SchemaError) || error.code !== 'table_exists') return error
+  const table = error.table
+  if (table === undefined) return error
+  const creator = earlier.findLast((step) =>
+    step.up.some(
+      (op) =>
+        (op.type === 'createTable' && op.table === table) ||
+        (op.type === 'renameTable' && op.to === table),
+    ),
+  )
+  if (creator === undefined) return error
+  const explained = new SchemaError(
+    'table_exists',
+    `The table "${table}" already exists: ${creator.name}.ts creates it.`,
+    `If ${error.migration ?? 'this migration'} is a second copy of that migration (for example an empty one written by make:model), delete it. To change the table, use schema.table('${table}', …) in a new migration.`,
+    { table },
+  )
+  explained.migration = error.migration
+  return explained
 }
 
 /**
@@ -242,7 +270,7 @@ export function replayRecorded(
       state = after
     } catch (error) {
       if (error instanceof SchemaError) error.migration ??= `${name}.ts`
-      throw error
+      throw withCreator(error, steps)
     }
   }
   return { migrations: steps, state }

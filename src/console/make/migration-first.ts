@@ -16,7 +16,7 @@
  *
  * @module
  */
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { modelNameForTable, pascalCase, singularize } from '../../core/inflection.ts'
@@ -330,8 +330,68 @@ export function registerSeederV2(
   return { status: 'registered', content: next.replace(/\n/g, eol) }
 }
 
+/** `schema.create('t')`, `schema.drop('t')`, `schema.dropIfExists('t')`, `schema.rename('a', 'b')`. */
+const SCHEMA_STEP =
+  /schema\s*\.\s*(create|drop|dropIfExists|rename)\s*\(\s*(['"`])([a-z0-9_]+)\2(?:\s*,\s*(['"`])([a-z0-9_]+)\4)?/g
+
+/**
+ * The `up()` part of a migration's source, without comments: from `up(` to `down(` (or the end
+ * when `down` comes first or is missing). Rough, but it is only a guard for generators: the real
+ * check is the replay `migrate` runs.
+ */
+function upSection(source: string): string {
+  const text = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+  const up = text.search(/\bup\s*\(/)
+  if (up === -1) return text
+  const down = text.slice(up).search(/\bdown\s*\(/)
+  return down === -1 ? text.slice(up) : text.slice(up, up + down)
+}
+
+/**
+ * The migration file (`database/migrations/<name>.ts`) whose `up()` creates `table` as the
+ * migrations stand now: the files are read in order and their `schema.create`, `drop`,
+ * `dropIfExists` and `rename` steps followed, so a table that a later migration dropped or renamed
+ * away doesn't count (recreating it is fine). A file named `…_create_<table>_table.ts` whose
+ * `up()` names no table counts as creating it. A second create migration for an existing table
+ * makes every later `migrate` and `migrate:status` fail ("The table … already exists",
+ * acceptance J-02), so generators never write one.
+ *
+ * @example
+ * existingCreateMigration('/srv/app', 'posts') // 'database/migrations/2026_12_12_101500_create_posts_table.ts'
+ */
+export function existingCreateMigration(root: string, table: string): string | undefined {
+  const dir = join(root, 'database', 'migrations')
+  if (!existsSync(dir)) return undefined
+  const creator = new Map<string, string>()
+  for (const file of readdirSync(dir).sort()) {
+    if (!file.endsWith('.ts') || file.endsWith('.d.ts')) continue
+    const path = join(dir, file)
+    if (!statSync(path).isFile()) continue
+    const relative = `database/migrations/${file}`
+    const steps = [...upSection(readFileSync(path, 'utf8')).matchAll(SCHEMA_STEP)]
+    const named = /_create_([a-z0-9_]+?)_table\.ts$/.exec(file)?.[1]
+    if (steps.length === 0 && named !== undefined) creator.set(named, relative)
+    for (const [, step, , name, , to] of steps) {
+      if (name === undefined) continue
+      if (step === 'create') creator.set(name, relative)
+      else if (step === 'rename') {
+        const from = creator.get(name)
+        creator.delete(name)
+        if (to !== undefined && from !== undefined) creator.set(to, from)
+      } else creator.delete(name)
+    }
+  }
+  return creator.get(table)
+}
+
 /** What {@link migrationFirstFiles} produces. */
 export interface MigrationFirstPlan {
+  /**
+   * For `create_<table>_table`: the migration that already creates the table. The new migration
+   * is then left out of {@link files} (callers refuse or say so); the model, factory and seeder
+   * are planned as usual.
+   */
+  readonly existingMigration?: string
   readonly files: readonly GeneratedFile[]
   /** Files that already existed and were kept as they are. */
   readonly kept: readonly string[]
@@ -356,13 +416,21 @@ export function migrationFirstFiles(
     readonly read: (path: string) => string | undefined
   },
 ): MigrationFirstPlan {
-  const files: GeneratedFile[] = [
-    { path: `database/migrations/${migrationFileName(name, at)}`, content: migrationStub(name) },
-  ]
-  const kept: string[] = []
-  const manual: string[] = []
   const intent = inferMigrationIntent(name)
   const table = intent.kind === 'blank' ? undefined : intent.table
+  const existingMigration =
+    intent.kind === 'create' ? existingCreateMigration(root, intent.table) : undefined
+  const files: GeneratedFile[] =
+    existingMigration === undefined
+      ? [
+          {
+            path: `database/migrations/${migrationFileName(name, at)}`,
+            content: migrationStub(name),
+          },
+        ]
+      : []
+  const kept: string[] = []
+  const manual: string[] = []
   const addIfMissing = (path: string, content: string): void => {
     if (existsSync(join(root, path))) kept.push(path)
     else files.push({ path, content })
@@ -382,7 +450,13 @@ export function migrationFirstFiles(
       if (result.status === 'unrecognised') manual.push(...result.manual)
     }
   }
-  return { files, kept, manual, table }
+  return {
+    files,
+    kept,
+    manual,
+    table,
+    ...(existingMigration === undefined ? {} : { existingMigration }),
+  }
 }
 
 /** Input of {@link migrationFirstGenerator}: the planned new files. */
@@ -396,7 +470,7 @@ export const migrationFirstGenerator: Generator<MigrationFirstInput> = defineGen
   inputs: z.object({
     files: z.array(
       z.object({
-        path: z.string().regex(/^(?:database|app)\/[a-z0-9_./-]+\.ts$/),
+        path: z.string().regex(/^(?:database|app|tests\/feature)\/[a-z0-9_./-]+\.ts$/),
         content: z.string(),
       }),
     ),

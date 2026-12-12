@@ -19,6 +19,7 @@ import { existsSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Logger } from '../../contracts/index.ts'
 import { createLogger, type ErrorParams } from '../../core/index.ts'
+import { installerCommands, noInstallerError } from '../commands/packages.ts'
 import {
   envFileOverlay,
   isSafeAppEnv,
@@ -191,7 +192,22 @@ async function execute(
         ? { commands: [], problems: [] }
         : await loadPluginCommands(project, version)
     const own = project === undefined ? [] : await appCommandsOf(project.root)
-    const merged = mergeCommands(options.builtins, [...plugins.commands, ...own])
+    const contributed = [...plugins.commands, ...own]
+    // `install:<name>` for installed packages with an installer, unless a built-in or the package
+    // itself (auth's `install:auth`) already defines that name: those are never shadowed. When
+    // another package or the app defines it, the package's installer is used and mergeCommands
+    // warns about the other one.
+    const builtinNames = new Set(options.builtins.map((c) => c.name))
+    const ownName = new Set(contributed.map((c) => `${c.source}\n${c.command.name}`))
+    const installers =
+      project === undefined
+        ? []
+        : installerCommands(project).filter(
+            (c) =>
+              !builtinNames.has(c.command.name) && !ownName.has(`${c.source}\n${c.command.name}`),
+          )
+    // Installers first: between two packages the first wins, and `install:<name>` belongs to <name>.
+    const merged = mergeCommands(options.builtins, [...installers, ...contributed])
     for (const collision of merged.collisions) out.warn(collision)
     return merged
   }
@@ -226,7 +242,7 @@ async function execute(
         EXIT.OK,
       )
     }
-    throw unresolved(resolution, plugins)
+    throw unresolved(resolution, plugins, project)
   }
 
   // Built-ins first (fast path: no plugin code is loaded), then the merged set. Only an exact
@@ -252,7 +268,7 @@ async function execute(
       EXIT.OK,
     )
   }
-  if (resolution.kind !== 'found') throw unresolved(resolution, plugins)
+  if (resolution.kind !== 'found') throw unresolved(resolution, plugins, project)
 
   const command = resolution.command
   state.command = command.name
@@ -350,6 +366,7 @@ function describe(command: AnyCommand, source: string | undefined): unknown {
 function unresolved(
   resolution: ReturnType<typeof resolveCommand>,
   plugins: PluginCommands | undefined,
+  project: Project | undefined,
 ): CliError {
   if (resolution.kind === 'ambiguous') {
     return usageError('ambiguous_command', {
@@ -358,6 +375,10 @@ function unresolved(
     })
   }
   const input = resolution.kind === 'unknown' ? resolution.input : ''
+  // `install:<name>` with no such command: say why (not installed, no installer…) and what to run.
+  if (input.startsWith('install:') && input.length > 'install:'.length) {
+    return noInstallerError(project, input)
+  }
   const incompatible = (plugins?.problems ?? []).filter((p) => p.kind === 'incompatible')
   if (incompatible.length > 0) {
     return new CliError('incompatible_plugins', {

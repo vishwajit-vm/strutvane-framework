@@ -5,7 +5,10 @@
  * it complete), and `.env` is the local, never-committed copy. Problems:
  * - `missing` (error): in `.env.example` but not in `.env`: the app may fail at boot;
  * - `unknown` (warning, error with `--strict`): in `.env` but not documented;
- * - `empty` (warning, error with `--strict`): defined but empty in `.env`;
+ * - `empty` (warning, error with `--strict`): defined but empty in `.env`. Without `--strict` a key
+ *   that `.env.example` also leaves empty is not reported: the skeleton writes those empty on
+ *   purpose, because an empty value means the default (acceptance J-15: 34 such warnings in a new
+ *   app). One that the example gives a value, and an empty `APP_KEY`, are still reported;
  * - `invalid-key` / `invalid-line` (error): not a usable variable assignment;
  * - `duplicate` (warning): defined twice (the last one wins, which hides mistakes);
  * - `secret-in-example` (error): a secret-looking key has a value in `.env.example`, which is
@@ -61,6 +64,12 @@ export interface EnvCheckOptions {
   /** Treat unknown and empty keys as errors. */
   readonly strict?: boolean
 }
+
+/**
+ * Keys that are empty in `.env.example` (secrets always are) but that the app can't run without,
+ * so an empty one in `.env` is always reported: `node strut key:generate` sets `APP_KEY`.
+ */
+const NEEDS_VALUE: ReadonlySet<string> = new Set(['APP_KEY'])
 
 /** Environment names are plain words, so `--env` can never point outside the project. */
 const ENV_NAME = /^[A-Za-z0-9_-]+$/
@@ -133,7 +142,10 @@ export function checkEnv(root: string, options: EnvCheckOptions = {}): EnvCheckR
         message: `${key} is not documented in ${exampleFile}.`,
       })
     }
-    if (entry.value === '') {
+    // An empty key the example documents empty too keeps its default on purpose (J-15), except
+    // the ones the app can't run without.
+    const documentedEmpty = example?.entries.get(key)?.value === '' && !NEEDS_VALUE.has(key)
+    if (entry.value === '' && (options.strict === true || !documentedEmpty)) {
       problems.push({
         kind: 'empty',
         severity: soft,

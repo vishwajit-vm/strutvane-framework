@@ -18,6 +18,7 @@ import {
   exactOrigin,
   matchesPathPattern,
   resolveCsrf,
+  verifyCsrf,
 } from '../../src/http/csrf.ts'
 import { route } from '../../src/http/route.ts'
 import {
@@ -372,6 +373,111 @@ describe('CSRF: the app’s own pages and non-browser clients still work', () =>
       'sec-fetch-site': 'cross-site',
     })
     expect(res.status).toBe(204)
+  })
+})
+
+describe('CSRF: the Origin header on API writes (J-19, the whole class)', () => {
+  const APP = 'https://app.example.com'
+  const TRUSTED = 'https://admin.example.com'
+  const settings = resolveCsrf(
+    { origins: [TRUSTED] },
+    { appKey: APP_KEY, publicUrl: new URL(APP), cookie: sessionCookieName({ secure: true }) },
+  )
+  /** The request's own origin, as the middlewares compute it from the scheme and `Host`. */
+  const OWN = 'https://localhost:3000'
+  const origins: readonly (readonly [string, string | undefined, boolean])[] = [
+    // [label, Origin header, trusted?]
+    ['no Origin', undefined, true],
+    ['APP_URL', APP, true],
+    ['APP_URL, other case', 'https://APP.example.com', true],
+    ['APP_URL with its default port', 'https://app.example.com:443', true],
+    ['two Origin values', 'https://app.example.com, https://evil.example', false],
+    ['the request own origin', OWN, true],
+    ['csrf.origins', TRUSTED, true],
+    ['another site', 'https://evil.example', false],
+    ['a sibling subdomain', 'https://evil.example.com', false],
+    ['APP_URL over http', 'http://app.example.com', false],
+    ['APP_URL on another port', 'https://app.example.com:8443', false],
+    ['a look-alike host', 'https://app.example.com.evil.test', false],
+    ['null', 'null', false],
+    ['not an origin', 'https://app.example.com/path', false],
+    ['garbage', '%%%', false],
+  ]
+  const fetchSites = [undefined, 'same-origin', 'same-site', 'cross-site', 'none'] as const
+  const methods = ['POST', 'PUT', 'PATCH', 'DELETE'] as const
+
+  it('every unsafe method × Origin × Sec-Fetch-Site × token: only a trusted page with the token passes', async () => {
+    const xsrf = csrfToken(settings.key, SESSION)
+    let checked = 0
+    for (const method of methods)
+      for (const [label, origin, trusted] of origins)
+        for (const fetchSite of fetchSites)
+          for (const withToken of [true, false]) {
+            const headers = new Headers({ cookie: `__Host-strutvane_session=${SESSION}` })
+            if (origin !== undefined) headers.set('origin', origin)
+            if (fetchSite !== undefined) headers.set('sec-fetch-site', fetchSite)
+            if (withToken) headers.set('x-xsrf-token', xsrf)
+            const request = new Request('https://localhost:3000/api/posts', { method, headers })
+            // Without an Origin, the fetch-metadata signal decides; a trusted Origin clears it.
+            const foreignFetch =
+              origin === undefined && (fetchSite === 'cross-site' || fetchSite === 'same-site')
+            const expected = withToken && trusted && !foreignFetch
+            const passes = await verifyCsrf(request, settings, { ownOrigin: OWN })
+            expect(
+              passes,
+              `${method} | ${label} | ${fetchSite ?? 'no Sec-Fetch-Site'} | token ${withToken}`,
+            ).toBe(expected)
+            checked++
+          }
+    expect(checked).toBe(methods.length * origins.length * fetchSites.length * 2)
+    // Safe methods are never checked, whatever the headers say.
+    for (const method of ['GET', 'HEAD', 'OPTIONS'])
+      expect(
+        await verifyCsrf(
+          new Request('https://localhost:3000/api/posts', {
+            method,
+            headers: {
+              cookie: `__Host-strutvane_session=${SESSION}`,
+              origin: 'https://evil.example',
+            },
+          }),
+          settings,
+          { ownOrigin: OWN },
+        ),
+      ).toBe(true)
+  })
+
+  it('a write with the token and a foreign Origin, no Sec-Fetch-Site, is refused and writes nothing', async () => {
+    const app = await boot({ publicUrl: APP })
+    const res = await send(
+      app,
+      'POST',
+      `${BASE}/memos`,
+      {
+        cookie: `__Host-strutvane_session=${SESSION}`,
+        origin: 'https://evil.example',
+        'x-xsrf-token': token(),
+        'content-type': 'application/json',
+      },
+      '{"title":"x"}',
+    )
+    expect(res.status).toBe(419)
+    expect(await problemCode(res)).toBe(CSRF_ERROR_CODE)
+    expect(await app.repository(Memo).count()).toBe(0)
+    // The same request from the app's own page is created.
+    const own = await send(
+      app,
+      'POST',
+      `${BASE}/memos`,
+      {
+        cookie: `__Host-strutvane_session=${SESSION}`,
+        origin: APP,
+        'x-xsrf-token': token(),
+        'content-type': 'application/json',
+      },
+      '{"title":"x"}',
+    )
+    expect(own.status).toBe(201)
   })
 })
 

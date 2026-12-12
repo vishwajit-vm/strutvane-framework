@@ -27,11 +27,13 @@ import {
 import {
   type AnyCommand,
   type CommandContext,
+  type CommandOutcome,
   defineCommand,
   type Project,
 } from '../framework/command.ts'
 import { CliError, usageError } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
+import { printable } from '../framework/printable.ts'
 import { refreshRegistry } from '../make/apply.ts'
 import { channelSpec } from '../project/channel.ts'
 import {
@@ -40,14 +42,17 @@ import {
   pickExport,
   resolveContribution,
 } from '../project/contributions.ts'
+import type { ContributedCommand } from '../project/plugin-commands.ts'
 import {
   dependencyNames,
   detectPackageManager,
   expandPackageName,
+  isContributorName,
   isValidPackageName,
   loadProject,
   packageManagerCommand,
   readInstalledPackage,
+  strutvaneField,
 } from '../project/project.ts'
 import { isStrutvanePackage } from './about.ts'
 
@@ -137,6 +142,38 @@ function summary(name: string, installed: boolean, result: InstallResult | undef
   }
 }
 
+/**
+ * Run the installer of `name`, an installed package (shared by `add` and `install:<name>`): load
+ * and validate it, run it as one devkit transaction, print the result and refresh the registry.
+ */
+async function runPackageInstaller(
+  ctx: CommandContext,
+  project: Project,
+  name: string,
+): Promise<CommandOutcome> {
+  const installer = await loadInstaller(ctx, project, name)
+  if (installer === undefined) {
+    ctx.out.success(`${name} is installed (it has no installer, so there is nothing else to do).`)
+    return { data: summary(name, true, undefined) }
+  }
+  const result = await runInstaller(installer, {
+    projectRoot: project.root,
+    answers: ctx.extraFlags,
+    dryRun: ctx.globals.dryRun,
+    installedPackages: dependencyNames(project.packageJson),
+    mode: 'install',
+    logger: { info: (m) => ctx.out.info(m), warn: (m) => ctx.out.warn(m) },
+  })
+  report(ctx, result)
+  if (!result.dryRun && result.committed) refreshRegistry(ctx, project.root)
+  ctx.out.success(
+    result.dryRun
+      ? `Dry run of ${installer.name}: ${result.changes.length} change(s), nothing written.`
+      : `Added ${name} (${result.changes.length} file(s) changed).`,
+  )
+  return { data: summary(name, true, result) }
+}
+
 export const addCommand: AnyCommand = defineCommand({
   name: 'add',
   description: 'Install a package and run its installer (config, env, routes, migrations…)',
@@ -159,28 +196,7 @@ export const addCommand: AnyCommand = defineCommand({
       }
       await runPackageManager(ctx, project, 'add', [installSpec(name, ctx.version)])
     }
-    const fresh = loadProject(project.root)
-    const installer = await loadInstaller(ctx, fresh, name)
-    if (installer === undefined) {
-      ctx.out.success(`${name} is installed (it has no installer, so there is nothing else to do).`)
-      return { data: summary(name, true, undefined) }
-    }
-    const result = await runInstaller(installer, {
-      projectRoot: project.root,
-      answers: ctx.extraFlags,
-      dryRun: ctx.globals.dryRun,
-      installedPackages: dependencyNames(fresh.packageJson),
-      mode: 'install',
-      logger: { info: (m) => ctx.out.info(m), warn: (m) => ctx.out.warn(m) },
-    })
-    report(ctx, result)
-    if (!result.dryRun && result.committed) refreshRegistry(ctx, project.root)
-    ctx.out.success(
-      result.dryRun
-        ? `Dry run of ${installer.name}: ${result.changes.length} change(s), nothing written.`
-        : `Added ${name} (${result.changes.length} file(s) changed).`,
-    )
-    return { data: summary(name, true, result) }
+    return runPackageInstaller(ctx, loadProject(project.root), name)
   },
 })
 
@@ -227,3 +243,81 @@ export const removeCommand: AnyCommand = defineCommand({
     return { data: summary(name, ctx.flags['keep-package'] === true, result) }
   },
 })
+
+/**
+ * The `install:<name>` command name for a package: `@strutvane/inspector` → `install:inspector`,
+ * `strutvane-plugin-x` → `install:strutvane-plugin-x`. Scoped plugins (`@acme/strutvane-plugin-x`)
+ * have no command-name form; they use `node strut add @acme/strutvane-plugin-x`.
+ */
+export function installCommandName(packageName: string): string | undefined {
+  const short = packageName.startsWith('@strutvane/')
+    ? packageName.slice('@strutvane/'.length)
+    : packageName.startsWith('@')
+      ? undefined
+      : packageName
+  return short === undefined || !/^[a-z0-9][a-z0-9-]*$/.test(short) ? undefined : `install:${short}`
+}
+
+/** Whether an installed package declares an installer (`strutvane.installer` in its package.json). */
+function declaresInstaller(project: Project, name: string): boolean {
+  const pkg = readInstalledPackage(project.root, name)
+  return pkg !== undefined && strutvaneField(pkg.manifest)?.['installer'] !== undefined
+}
+
+/** One `install:<name>` command: `add` for a package that is already installed. */
+function installCommandFor(packageName: string, commandName: string): AnyCommand {
+  return defineCommand({
+    name: commandName,
+    description: `Run the installer of ${packageName} (config, env, routes, migrations…)`,
+    details: `The same as \`node strut add ${commandName.slice('install:'.length)}\` for a package that is already installed. Flags the CLI does not know are passed to the installer.`,
+    allowUnknownFlags: true,
+    examples: [`node strut ${commandName} --dry-run --diff`],
+    async run(ctx) {
+      return runPackageInstaller(ctx, ctx.requireProject(), packageName)
+    },
+  })
+}
+
+/**
+ * `install:<name>` for every installed Strutvane package or plugin whose package.json declares an
+ * installer (ECOSYSTEM §4 rule 3: "installs itself completely with `node strut install:<name>`"),
+ * found from the project's dependencies and never from a list of known names. Only manifests are
+ * read here; the installer module is loaded (with the usual containment and compat checks) when
+ * the command runs. A package that contributes its own `install:<name>` command keeps it: callers
+ * drop the names already taken.
+ */
+export function installerCommands(project: Project): readonly ContributedCommand[] {
+  const commands: ContributedCommand[] = []
+  for (const name of dependencyNames(project.packageJson).filter(isContributorName)) {
+    const commandName = installCommandName(name)
+    if (commandName === undefined) continue
+    try {
+      if (!declaresInstaller(project, name)) continue
+    } catch {
+      // An unreadable package.json: `add` and `doctor` report it; it must not break other commands.
+      continue
+    }
+    commands.push({ command: installCommandFor(name, commandName), source: name })
+  }
+  return commands
+}
+
+/**
+ * The error for `node strut install:<name>` when no such command exists: the package is not
+ * installed, has no installer, or the name is not a package name at all. Each says what to run.
+ */
+export function noInstallerError(project: Project | undefined, input: string): CliError {
+  const short = input.slice('install:'.length)
+  const name = isValidPackageName(expandPackageName(short)) ? expandPackageName(short) : undefined
+  if (name === undefined || project === undefined) {
+    return usageError('unknown_installer', { name: printable(short, 80) })
+  }
+  if (readInstalledPackage(project.root, name) === undefined) {
+    return usageError('installer_package_missing', { name, short })
+  }
+  if (!dependencyNames(project.packageJson).includes(name)) {
+    return usageError('installer_not_dependency', { name, short })
+  }
+  if (declaresInstaller(project, name)) return usageError('installer_use_add', { name })
+  return usageError('no_installer', { name })
+}

@@ -280,7 +280,11 @@ function fullField(
   modelOfTable: ReadonlyMap<string, string>,
 ): FieldDescriptor {
   const target = field.references === undefined ? undefined : modelOfTable.get(field.references)
-  const widget = WIDGETS[field.input]
+  // A key to a table with no resource (an internal one such as `users`, acceptance J-06) has
+  // nothing to pick from: a relation picker without a target renders an empty select, so the
+  // field is a plain number (or text, for a uuid) instead.
+  const widget =
+    field.input === 'relation' && target === undefined ? undefined : WIDGETS[field.input]
   const schema = withDefault(schemaOf(field.cast, field.maxLength, field.options), field.default)
   return {
     name: field.name,
