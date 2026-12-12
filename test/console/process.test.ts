@@ -3,11 +3,11 @@
  * with Ctrl+C, the real spawner (Windows shell rules), prompters, contribution containment and
  * Windows path handling.
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, symlinkSync } from 'node:fs'
 import { join, parse } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, test, vi } from 'vitest'
 import { defineCommand } from '../../src/console/framework/command.ts'
 import { EXIT } from '../../src/console/framework/exit-codes.ts'
@@ -207,6 +207,34 @@ describe('spawning', () => {
       expect(result.code).toBe(0)
       expect(result.stdout).toContain('real 1')
       expect(result.stdout).not.toContain('planted')
+    },
+  )
+
+  test.skipIf(process.platform !== 'win32')(
+    'Windows: a .cmd program gets its arguments, with no DEP0190 warning (J-09)',
+    () => {
+      const bin = tempDir()
+      write(bin, 'pnpm.cmd', '@echo args=%1,%2,%3& exit /b 3')
+      // A fresh process: Node prints a deprecation warning only once per process, so another
+      // test that spawned first would hide it here.
+      const services = pathToFileURL(
+        join(import.meta.dirname, '..', '..', 'src', 'console', 'framework', 'services.ts'),
+      ).href
+      const script = `import { createNodeSpawner } from ${JSON.stringify(services)}
+const spawn = createNodeSpawner('win32', process.execPath, { ...process.env, PATH: ${JSON.stringify(bin)} + ';' + process.env.PATH, PATHEXT: '.CMD;.EXE' })
+const result = await spawn('pnpm', ['add', '@strutvane/inspector', '--save-dev'], { cwd: process.cwd() })
+console.log(JSON.stringify(result))`
+      const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+        encoding: 'utf8',
+        cwd: tempDir(),
+      })
+      expect(run.stderr).not.toContain('DEP0190')
+      const result = JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '{}') as {
+        code?: number
+        stdout?: string
+      }
+      expect(result.code).toBe(3)
+      expect(result.stdout).toContain('args=add,@strutvane/inspector,--save-dev')
     },
   )
 

@@ -9,7 +9,7 @@
  * back alone and retried next time; `db:seed` is remembered too; nothing runs outside
  * development; the bookkeeping table never shows up as schema drift or as an app table.
  */
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -18,6 +18,7 @@ import { type CommandContextLike, commands } from '../../src/commands.ts'
 import { toFailure } from '../../src/console/framework/errors.ts'
 import { EXIT } from '../../src/console/framework/exit-codes.ts'
 import { renderMessages } from '../../src/console/framework/run.ts'
+import { factoryStub, seederStub } from '../../src/console/make/migration-first.ts'
 import { ValidationError } from '../../src/core/index.ts'
 import { databaseSettings, openDatabase } from '../../src/database/config.ts'
 import { configureOrm, registerSchema, UniqueViolationError } from '../../src/database/index.ts'
@@ -447,6 +448,127 @@ describe.each(ENGINES)('seeding is safe to run again on $name (FW-7, SKEL-1)', (
     },
   )
 })
+
+/**
+ * Acceptance J-01, as the README's example builds it: `make:migration create_categories_table`
+ * (no seeder), `make:migration create_posts_table --seeder`, a required `category_id`, then
+ * `migrate`. The posts factory was left with a comment for `category_id`, so PostSeeder failed on
+ * every migrate with "NOT NULL constraint failed: posts.category_id".
+ */
+const ENTRY = `${SRC}/entries/database.ts`
+const J01_FILES: Readonly<Record<string, string>> = {
+  'database/migrations/2026_01_01_000000_create_categories_table.ts': `import { migration } from '@strutvane/framework/schema'
+export default migration({
+  up(schema) {
+    schema.create('categories', (t) => {
+      t.id()
+      t.string('name').unique()
+      t.text('description').nullable()
+      t.timestamps()
+    })
+  },
+  down(schema) { schema.dropIfExists('categories') },
+})
+`,
+  'database/migrations/2026_01_02_000000_create_posts_table.ts': `import { migration } from '@strutvane/framework/schema'
+export default migration({
+  up(schema) {
+    schema.create('posts', (t) => {
+      t.id()
+      t.foreignId('category_id').constrained('categories').cascadeOnDelete()
+      t.string('title')
+      t.text('body')
+      t.timestamps()
+    })
+  },
+  down(schema) { schema.dropIfExists('posts') },
+})
+`,
+  'app/models/category.ts': `import { Model } from '${ENTRY}'
+export class Category extends Model('categories', { fillable: ['name', 'description'] }) {}
+`,
+  'app/models/post.ts': `import { Model } from '${ENTRY}'
+export class Post extends Model('posts', { fillable: ['category_id', 'title', 'body'] }) {}
+`,
+  // Exactly what make:migration --seeder writes (filled in by migrate).
+  'database/factories/post.factory.ts': factoryStub('posts'),
+  'database/seeders/post.seeder.ts': seederStub('posts').replaceAll(
+    '@strutvane/framework/database',
+    ENTRY,
+  ),
+  'database/seeders/database.seeder.ts': `import { defineSeeder } from '${ENTRY}'
+import PostSeeder from './post.seeder.ts'
+export default defineSeeder({
+  async run({ call }) {
+    // strut:seeders:start
+    await call([PostSeeder])
+    // strut:seeders:end
+  },
+})
+`,
+}
+
+async function rowCount(
+  root: string,
+  table: string,
+  database: Readonly<Record<string, string>>,
+): Promise<number> {
+  const connection = await openDatabase(databaseSettings(database, root))
+  try {
+    const { rows } = await connection.run(
+      sql`SELECT COUNT(*) AS ${sql.id('n')} FROM ${sql.id(table)}`,
+    )
+    return Number(rows[0]?.['n'] ?? 0)
+  } finally {
+    await connection.close()
+  }
+}
+
+describe.each(ENGINES.filter((engine) => engine.name === 'sqlite' || engine.name === 'postgres'))(
+  'J-01: a required foreign key gets a factory that makes valid rows on $name',
+  (engine) => {
+    const title = (text: string): string =>
+      engine.skipped === undefined ? text : `${text} (skipped: ${engine.skipped})`
+
+    test.skipIf(engine.skipped !== undefined)(
+      title('migrate creates the parent factory and fills the child; the seeder runs'),
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), 'sv-j01-'))
+        folders.push(root)
+        for (const [path, content] of Object.entries(J01_FILES)) write(root, path, content)
+        const { env, drop } = await engine.database()
+        try {
+          // Outside development, so nothing is seeded yet: the factories are checked first.
+          const migrated = await command('migrate', root, 'testing', {}, env)
+          expect(migrated.lines).toContain(
+            'info Created database/factories/category.factory.ts from its migration: the posts factory needs a categories row for each row it makes',
+          )
+          expect(migrated.lines).toContain(
+            'info Filled database/factories/post.factory.ts from its migration (fake values for each column a row needs)',
+          )
+          const factory = (name: string): string =>
+            readFileSync(join(root, 'database', 'factories', `${name}.factory.ts`), 'utf8')
+          expect(factory('post')).toContain('category_id: CategoryFactory,')
+          expect(factory('post')).not.toContain('needs a categories row')
+          // A test process can't resolve the package name from a temporary folder; point the
+          // generated imports at this repository, as an app's node_modules would.
+          for (const name of ['post', 'category'])
+            write(
+              root,
+              `database/factories/${name}.factory.ts`,
+              factory(name).replaceAll("'@strutvane/framework/database'", `'${ENTRY}'`),
+            )
+          const seeded = await command('db:seed', root, 'local', {}, env)
+          expect(seeded.lines).toContain('ok Seeded PostSeeder')
+          expect(await rowCount(root, 'posts', env)).toBe(10)
+          expect(await rowCount(root, 'categories', env)).toBe(10)
+        } finally {
+          await drop()
+        }
+      },
+    )
+  },
+)
 
 describe('seeder errors', () => {
   test('only ORM errors are wrapped, once, under the seeder that stopped', () => {

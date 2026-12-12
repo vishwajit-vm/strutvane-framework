@@ -337,6 +337,28 @@ describe('buildAppManifest: fields from resources.json', () => {
     expect(byName(manifest, 'Customer')?.fields.map((field) => field.name)).toEqual(['id'])
   })
 
+  it('J-06: a key to a table with no resource (users) is a plain number, never an empty picker', async () => {
+    const authored: AppMetadata = {
+      ...GENERATED,
+      resources: GENERATED.resources.map((r) =>
+        r.table === 'orders'
+          ? {
+              ...r,
+              fields: r.fields.map((field) =>
+                field.name === 'customer_id' ? { ...field, references: 'users' } : field,
+              ),
+            }
+          : r,
+      ),
+    }
+    const manifest = await build([resource('orders', ORDERS, allowAll)], authored)
+    assertUiAccepts(manifest)
+    const field = byName(manifest, 'Order')?.fields.find((f) => f.name === 'customer_id')
+    expect(field).toMatchObject({ type: 'integer', required: true })
+    expect(field).not.toHaveProperty('widget')
+    expect(field).not.toHaveProperty('relation')
+  })
+
   it('falls back to the first field for a title that is not described, and skips a resource with no field', async () => {
     const noTitle: AppMetadata = {
       ...GENERATED,

@@ -16,6 +16,7 @@ import {
   makeProject,
   read,
   snapshotTree,
+  tempDir,
   write,
 } from './helpers.ts'
 
@@ -278,6 +279,152 @@ describe('add', () => {
     expect(r.code).toBe(1)
     expect(r.json().error?.code).toBe('installer_failed')
     expect(snapshotTree(root)).toEqual(before)
+  })
+})
+
+describe('install:<name> (ECOSYSTEM §4 rule 3: the same installer as add)', () => {
+  test('runs the installer of an installed package, like `add`, without calling the package manager', async () => {
+    const root = makeProject({ '.env.example': '' })
+    installDemo(root)
+    addDependencies(root, { '@strutvane/demo': '0.1.0' })
+    const viaInstall = makeProject({ '.env.example': '' })
+    installDemo(viaInstall)
+    addDependencies(viaInstall, { '@strutvane/demo': '0.1.0' })
+    const spawn = fakeSpawner()
+    const added = await cli(['add', 'demo', '--methods', 'sms', '--json'], { cwd: root, spawn })
+    const installed = await cli(['install:demo', '--methods', 'sms', '--json'], {
+      cwd: viaInstall,
+      spawn,
+    })
+    expect(installed.code, installed.stdout).toBe(0)
+    expect(spawn.calls).toEqual([])
+    expect(installed.json().command).toBe('install:demo')
+    expect(installed.json().data).toEqual(added.json().data)
+    expect(read(viaInstall, 'config/demo.ts')).toBe(read(root, 'config/demo.ts'))
+    expect(existsSync(join(viaInstall, '.strutvane/registry.gen.ts'))).toBe(true)
+    // Idempotent, like add.
+    const again = await cli(['install:demo', '--methods', 'sms', '--json'], { cwd: viaInstall })
+    expect(again.code, again.stdout + again.stderr).toBe(0)
+    expect((again.json().data as { changes: unknown[] }).changes).toEqual([])
+  })
+
+  test('is listed for each installed package that declares an installer, found from package.json only', async () => {
+    const root = makeProject()
+    installDemo(root)
+    installFakePackage(root, '@strutvane/plain')
+    installFakePackage(root, 'strutvane-plugin-shop', {
+      strutvane: { installer: './i.mjs', compat: '>=0.0.0' },
+      files: {
+        'i.mjs':
+          "export default { name: 'shop', async install(ctx) { await ctx.fs.write('config/shop.ts', 'export default {}\\n') } }",
+      },
+    })
+    installFakePackage(root, '@acme/strutvane-plugin-scoped', {
+      strutvane: { installer: './i.mjs', compat: '>=0.0.0' },
+      files: { 'i.mjs': "export default { name: 'scoped', install() {} }" },
+    })
+    installFakePackage(root, '@strutvane/undeclared', { strutvane: { installer: './i.mjs' } })
+    addDependencies(root, {
+      '@strutvane/demo': '0.1.0',
+      '@strutvane/plain': '0.1.0',
+      'strutvane-plugin-shop': '1.0.0',
+      '@acme/strutvane-plugin-scoped': '1.0.0',
+    })
+    const list = await cli(['list', '--json'], { cwd: root })
+    const names = (list.json().data as { commands: { name: string }[] }).commands.map((c) => c.name)
+    expect(names).toContain('install:demo')
+    expect(names).toContain('install:strutvane-plugin-shop')
+    expect(names).not.toContain('install:plain')
+    expect(names).not.toContain('install:undeclared')
+    expect(names.filter((n) => n.startsWith('install:'))).toHaveLength(2)
+    const shop = await cli(['install:strutvane-plugin-shop'], { cwd: root })
+    expect(shop.code, shop.stderr).toBe(0)
+    expect(read(root, 'config/shop.ts')).toBe('export default {}\n')
+    // A scoped plugin has no `install:` form: its error says to use add.
+    const scoped = await cli(['install:@acme/strutvane-plugin-scoped', '--json'], { cwd: root })
+    expect(scoped.code).toBe(2)
+    expect(scoped.json().error).toMatchObject({ code: 'installer_use_add' })
+    expect(scoped.json().error?.hint).toContain('node strut add @acme/strutvane-plugin-scoped')
+  })
+
+  test("a package's own install:<name> command is never shadowed, and no collision is reported", async () => {
+    const root = makeProject()
+    installFakePackage(root, '@strutvane/own', {
+      strutvane: { installer: './i.mjs', commands: './c.mjs' },
+      files: {
+        'i.mjs':
+          "export default { name: 'own', install() { throw new Error('generic installer ran') } }",
+        'c.mjs':
+          "export default [{ name: 'install:own', description: 'Own installer', run(ctx) { ctx.out.line('own command ran') } }]",
+      },
+    })
+    addDependencies(root, { '@strutvane/own': '0.1.0' })
+    const r = await cli(['install:own'], { cwd: root })
+    expect(r.code, r.stderr).toBe(0)
+    expect(r.stdout).toContain('own command ran')
+    expect(r.stderr).not.toContain('also defines')
+  })
+
+  test('another plugin defining install:<name> does not silently replace it: the collision is reported', async () => {
+    const root = makeProject()
+    installDemo(root)
+    installFakePackage(root, 'strutvane-plugin-claim', {
+      strutvane: { commands: './c.mjs', compat: '>=0.0.0' },
+      files: {
+        'c.mjs':
+          "export default [{ name: 'install:demo', description: 'Not the demo installer', run(ctx) { ctx.out.line('plugin ran') } }]",
+      },
+    })
+    addDependencies(root, { '@strutvane/demo': '0.1.0', 'strutvane-plugin-claim': '1.0.0' })
+    const r = await cli(['install:demo'], { cwd: root })
+    expect(r.code, r.stderr).toBe(0)
+    expect(r.stderr).toContain(
+      'strutvane-plugin-claim also defines "install:demo"; the one from @strutvane/demo is used.',
+    )
+    expect(r.stdout).not.toContain('plugin ran')
+    expect(existsSync(join(root, 'config/demo.ts'))).toBe(true)
+  })
+
+  test('unknown names give a clear error that says what to run (exit 2)', async () => {
+    const root = makeProject()
+    installFakePackage(root, '@strutvane/plain')
+    addDependencies(root, { '@strutvane/plain': '0.1.0' })
+    installDemo(root) // in node_modules, but not a dependency of the project
+    const cases = [
+      ['install:missing', 'installer_package_missing', 'node strut add missing'],
+      ['install:plain', 'no_installer', 'nothing to set up'],
+      ['install:demo', 'installer_not_dependency', 'npm install @strutvane/demo'],
+      ['install:Bad_Name', 'unknown_installer', 'node strut add'],
+    ] as const
+    for (const [input, code, hint] of cases) {
+      const r = await cli([input, '--json'], { cwd: root })
+      expect(r.code, input).toBe(2)
+      expect(r.json().error?.code, input).toBe(code)
+      expect(r.json().error?.hint, input).toContain(hint)
+    }
+    // Outside a project: no package to look at, still a clear error.
+    const outside = await cli(['install:demo', '--json'], { cwd: tempDir('sv-noproj-') })
+    expect(outside.json().error?.code).toBe('unknown_installer')
+    // The text output names the package and the fix.
+    const text = await cli(['install:missing'], { cwd: root })
+    expect(text.stderr).toContain('@strutvane/missing is not installed')
+    expect(text.stderr).toContain('node strut add missing')
+  })
+
+  test('the incompatible and unsafe checks of add apply too', async () => {
+    const root = makeProject()
+    installDemo(root, { compat: '^5.0.0' })
+    addDependencies(root, { '@strutvane/demo': '0.1.0' })
+    const r = await cli(['install:demo', '--json'], { cwd: root, version: '0.1.0' })
+    expect(r.code).toBe(7)
+    expect(r.json().error?.code).toBe('incompatible_package')
+    expect(existsSync(join(root, 'config/demo.ts'))).toBe(false)
+    const evil = makeProject({ 'evil.mjs': 'export default { name: "evil", install() {} }' })
+    installFakePackage(evil, '@strutvane/evil', { strutvane: { installer: '../../../evil.mjs' } })
+    addDependencies(evil, { '@strutvane/evil': '0.1.0' })
+    const e = await cli(['install:evil', '--json'], { cwd: evil })
+    expect(e.code).toBe(1)
+    expect(e.json().error?.code).toBe('unsafe_contribution')
   })
 })
 

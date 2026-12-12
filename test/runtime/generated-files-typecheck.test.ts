@@ -75,6 +75,40 @@ export default migration({
 })
 `
 
+// Acceptance J-01: a required key to a table whose factory doesn't exist yet (make:migration
+// create_categories_table without --seeder). migrate creates that factory, and both type-check.
+const CATEGORIES = `import { migration } from '@strutvane/framework/schema'
+
+export default migration({
+  up(schema) {
+    schema.create('categories', (t) => {
+      t.id()
+      t.string('name').unique()
+      t.timestamps()
+    })
+  },
+  down(schema) {
+    schema.dropIfExists('categories')
+  },
+})
+`
+const ARTICLES = `import { migration } from '@strutvane/framework/schema'
+
+export default migration({
+  up(schema) {
+    schema.create('articles', (t) => {
+      t.id()
+      t.foreignId('category_id').constrained('categories').cascadeOnDelete()
+      t.string('headline')
+      t.timestamps()
+    })
+  },
+  down(schema) {
+    schema.dropIfExists('articles')
+  },
+})
+`
+
 const folders: string[] = []
 afterAll(() => {
   for (const folder of folders) rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
@@ -131,6 +165,11 @@ describe('generated app files type-check under the app tsconfig (G-06, F-23)', (
       migrationStub('add_subtitle_to_posts_table'),
     )
     write(root, `${migrations}/2026_12_05_000005_tidy_up.ts`, migrationStub('tidy_up'))
+    write(root, `${migrations}/2026_12_05_000010_create_categories_table.ts`, CATEGORIES)
+    write(root, `${migrations}/2026_12_05_000011_create_articles_table.ts`, ARTICLES)
+    write(root, 'app/models/category.ts', modelStub('categories'))
+    write(root, 'app/models/article.ts', modelStub('articles'))
+    write(root, 'database/factories/article.factory.ts', factoryStub('articles'))
     // The framework's own tables (queue:table, cache:table, schedule:table, notifications:table).
     write(root, `${migrations}/2026_12_05_000006_create_queue_tables.ts`, queueTablesMigration())
     write(root, `${migrations}/2026_12_05_000007_create_cache_table.ts`, cacheTablesMigration())
@@ -163,7 +202,12 @@ describe('generated app files type-check under the app tsconfig (G-06, F-23)', (
       expect.arrayContaining([
         'Filled database/factories/post.factory.ts from its migration (fake values for each column a row needs)',
         'Filled database/factories/comment.factory.ts from its migration (fake values for each column a row needs)',
+        'Filled database/factories/article.factory.ts from its migration (fake values for each column a row needs)',
+        'Created database/factories/category.factory.ts from its migration: the articles factory needs a categories row for each row it makes',
       ]),
+    )
+    expect(read(root, 'database/factories/article.factory.ts')).toContain(
+      'category_id: CategoryFactory,',
     )
     // The tags table has only id and timestamps: its factory stays the stub until it has columns.
     expect(read(root, 'database/factories/tag.factory.ts')).toBe(factoryStub('tags'))

@@ -97,6 +97,28 @@ describe('env:check', () => {
     expect(r.stdout).toContain('.env matches .env.example')
   })
 
+  test('J-15: keys the example also leaves empty mean "the default" and are not reported', async () => {
+    const example = 'APP_KEY=\nAPP_NAME=Demo\nDB_PORT=\nREDIS_PASSWORD=\nMAIL_FROM_NAME=Demo\n'
+    const root = makeProject({
+      '.env.example': example,
+      '.env': 'APP_KEY=\nAPP_NAME=Demo\nDB_PORT=\nREDIS_PASSWORD=\nMAIL_FROM_NAME=\n',
+    })
+    const r = await cli(['env:check', '--json'], { cwd: root })
+    expect(r.code).toBe(0)
+    const problems = (r.json().data as ReturnType<typeof checkEnv>).problems
+    // Only APP_KEY (needed to run) and MAIL_FROM_NAME (the example gives it a value).
+    expect(problems.map((p) => [p.kind, p.key])).toEqual([
+      ['empty', 'APP_KEY'],
+      ['empty', 'MAIL_FROM_NAME'],
+    ])
+    // --strict still wants every key filled in.
+    const strict = await cli(['env:check', '--strict', '--json'], { cwd: root })
+    expect(strict.code).toBe(3)
+    expect(
+      (strict.json().data as ReturnType<typeof checkEnv>).problems.map((p) => p.key).sort(),
+    ).toEqual(['APP_KEY', 'DB_PORT', 'MAIL_FROM_NAME', 'REDIS_PASSWORD'])
+  })
+
   test('missing keys are errors (exit 3); unknown and empty keys are warnings; values never printed', async () => {
     const root = makeProject({
       '.env.example': EXAMPLE,
