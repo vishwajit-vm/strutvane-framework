@@ -1,21 +1,27 @@
 /**
- * Server-side cancel of a running statement (RFC-0014 §4), shared by the PostgreSQL and MySQL
- * drivers.
+ * Cancelling a running statement (RFC-0014 §4), shared by the PostgreSQL and MySQL drivers.
  *
  * **What happens when a statement's signal fires mid-statement:**
- * 1. the session is marked *poisoned*: whatever happens next, it is destroyed on release, never
- *    returned to the pool (rule 3: a cancel that arrives late must not hit the next statement);
- * 2. if the pool is under its cap ({@link CancelGate}), a separate cancel connection is opened to
- *    stop the statement on the server (PostgreSQL CancelRequest, MySQL `KILL QUERY`);
- * 3. the statement's promise rejects at once with {@link StatementCancelledError}; the caller does
- *    not wait for the server to confirm. The driver's own late error is swallowed.
+ * 1. the statement's promise rejects at once with {@link StatementCancelledError}; the caller does
+ *    not wait for the server to confirm anything;
+ * 2. the session is marked *poisoned*: it is destroyed on release, never returned to the pool
+ *    (rule 3: a cancel that arrives late must not hit the next statement);
+ * 3. **the pool slot is kept until the statement has really ended** ({@link InFlight}): the
+ *    connection is destroyed only when the driver's own promise settles, after the server stopped
+ *    the statement (a server cancel, the statement's backstop timeout, or its own end). Freeing
+ *    the slot earlier would let the pool open a new connection while the old one still works on
+ *    the server, so aborted statements could take more server connections than the pool size;
+ * 4. only when server-side cancel is turned on for the pool (it is off by default, see the
+ *    drivers), a separate cancel connection is opened to stop the statement on the server
+ *    (PostgreSQL CancelRequest, MySQL `KILL QUERY`), through the pool's {@link CancelGate}.
  *
  * **Failure scenarios, handled deliberately:**
- * - an abort storm: at most `maxCancels` cancel connections per pool at once (default 2); past the
- *   cap the cancel is skipped and the destroyed connection's statement runs until the pool's
- *   `statement_timeout`, so the storm can't exhaust the server's `max_connections`;
+ * - many aborts at once: at most `maxCancels` cancel connections per pool; further cancels wait
+ *   in a queue bounded by the pool size (one per held slot) and are dropped once their statement
+ *   has ended. One pool therefore holds at most *pool size + `maxCancels`* server connections,
+ *   however many statements are aborted;
  * - the cancel connection can't connect, or hangs: it is bounded by {@link CANCEL_TIMEOUT_MS} and
- *   its errors are ignored (the connection is destroyed anyway);
+ *   its errors are ignored (the statement's backstop timeout still ends the statement);
  * - the statement finishes in the same tick the signal fires: the first to settle wins; a result
  *   that arrived first is returned (rule 4).
  *
@@ -30,7 +36,7 @@ export const CANCEL_TIMEOUT_MS = 5_000
 export const DEFAULT_MAX_CANCELS = 2
 
 /** The most concurrent cancel connections a pool may be configured to open. */
-const MAX_MAX_CANCELS = 64
+export const MAX_MAX_CANCELS = 64
 
 /**
  * A statement was cancelled because its `AbortSignal` fired; `cause` is the signal's reason. The
@@ -48,8 +54,8 @@ export class StatementCancelledError extends Error {
 }
 
 /**
- * Check a `maxCancels` setting: a whole number from 0 (never cancel on the server: destroy the
- * connection and rely on the statement timeout) to 64.
+ * Check a `maxCancels` setting: a whole number from 0 (never cancel on the server: the statement
+ * runs until its backstop timeout or its own end) to 64.
  *
  * @example
  * assertMaxCancels(2) // 2
@@ -62,19 +68,42 @@ export function assertMaxCancels(value: number): number {
   return value
 }
 
+/** One cancel waiting for a free cancel slot. */
+interface QueuedCancel {
+  readonly task: () => Promise<void>
+  readonly needed: () => boolean
+}
+
 /**
- * The per-pool cap on concurrent cancel connections (rule 7).
+ * The per-pool cap on concurrent cancel connections (rule 7), with a bounded queue behind it.
+ *
+ * **Why a queue, not a skip:** a skipped cancel leaves its statement running until its backstop
+ * timeout, and its pool slot taken that long too (the slot is held until the statement ends).
+ * Queued, the cancel is sent as soon as a cancel slot frees up. The queue holds at most
+ * `queueLimit` cancels (give it the pool size: each one belongs to a held pool slot), and a queued
+ * cancel whose statement already ended is dropped instead of sent.
  *
  * @example
- * const gate = new CancelGate(2)
- * gate.tryRun(() => sendCancel()) // false when two cancels are already running
+ * const gate = new CancelGate(2, 10)
+ * gate.submit(() => sendCancel(), () => inFlight.busy)
  */
 export class CancelGate {
   readonly #max: number
+  readonly #queueLimit: number
+  readonly #queue: QueuedCancel[] = []
   #active = 0
 
-  constructor(max: number = DEFAULT_MAX_CANCELS) {
+  /**
+   * @param max - concurrent cancel connections, 0–64 (0: never cancel on the server).
+   * @param queueLimit - how many cancels may wait for a slot (the pool size). Default 0: none.
+   */
+  constructor(max: number = DEFAULT_MAX_CANCELS, queueLimit = 0) {
     this.#max = assertMaxCancels(max)
+    if (!Number.isSafeInteger(queueLimit) || queueLimit < 0)
+      throw new RangeError(
+        `The cancel queue limit must be a whole number from 0; got ${String(queueLimit)}.`,
+      )
+    this.#queueLimit = queueLimit
   }
 
   /** How many cancel connections are open right now (for tests and the soak run). */
@@ -82,14 +111,31 @@ export class CancelGate {
     return this.#active
   }
 
+  /** How many cancels wait for a free cancel slot. */
+  get queued(): number {
+    return this.#queue.length
+  }
+
   /**
-   * Start `task` unless the cap is reached. Its failure is ignored: a cancel is best effort, the
-   * connection is destroyed either way.
+   * Start `task` now, or queue it until a cancel slot frees up. Its failure is ignored: a cancel
+   * is best effort, and the statement's backstop timeout still ends the statement.
    *
-   * @returns whether the task was started.
+   * @param needed - checked again before a queued task starts; `false` (the statement already
+   *   ended) drops it.
+   * @returns whether the task was started or queued (`false`: `max` is 0, or the queue is full).
    */
-  tryRun(task: () => Promise<void>): boolean {
-    if (this.#active >= this.#max) return false
+  submit(task: () => Promise<void>, needed: () => boolean = () => true): boolean {
+    if (this.#max === 0) return false
+    if (this.#active < this.#max) {
+      this.#start(task)
+      return true
+    }
+    if (this.#queue.length >= this.#queueLimit) return false
+    this.#queue.push({ task, needed })
+    return true
+  }
+
+  #start(task: () => Promise<void>): void {
     this.#active++
     let settled: Promise<void>
     try {
@@ -97,18 +143,95 @@ export class CancelGate {
     } catch {
       settled = Promise.resolve()
     }
-    settled
+    void settled
       .catch(() => undefined)
       .finally(() => {
         this.#active--
+        this.#next()
       })
-    return true
+  }
+
+  /** Start queued cancels whose statement still runs; drop the ones that ended meanwhile. */
+  #next(): void {
+    while (this.#active < this.#max) {
+      const queued = this.#queue.shift()
+      if (queued === undefined) return
+      if (queued.needed()) this.#start(queued.task)
+    }
   }
 }
 
 /**
+ * The statement a pooled session is running, so the session is given back only once that
+ * statement has really ended on the driver (point 3 of the module notes).
+ *
+ * @example
+ * const inFlight = new InFlight()
+ * const result = await inFlight.track(client.query(sql, params))
+ * inFlight.whenIdle(() => client.release(error))
+ */
+export class InFlight {
+  #pending: Promise<void> | undefined
+
+  /** Is a statement still running on the driver (even if its caller was already rejected)? */
+  get busy(): boolean {
+    return this.#pending !== undefined
+  }
+
+  /** Remember `statement` until it settles; returns it unchanged. */
+  track<T>(statement: Promise<T>): Promise<T> {
+    const settled = statement.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.#pending = settled
+    void settled.then(() => {
+      if (this.#pending === settled) this.#pending = undefined
+    })
+    return statement
+  }
+
+  /** Run `fn` now when no statement is running, else once the running one has settled. */
+  whenIdle(fn: () => void): void {
+    const pending = this.#pending
+    if (pending === undefined) fn()
+    else void pending.then(fn)
+  }
+}
+
+/**
+ * Wait for `work` to settle, but at most `ms`; on timeout `onTimeout` runs (close what the work
+ * opened) and the wait ends. Never rejects: the work's own failure is ignored too.
+ *
+ * @example
+ * await settleWithin(killQuery(), 5_000, () => killer?.destroy())
+ */
+export function settleWithin(
+  work: Promise<unknown>,
+  ms: number,
+  onTimeout: () => void,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      onTimeout()
+      resolve()
+    }, ms)
+    work.then(
+      () => {
+        clearTimeout(timer)
+        resolve()
+      },
+      () => {
+        clearTimeout(timer)
+        resolve()
+      },
+    )
+  })
+}
+
+/**
  * Run a statement that `signal` may cancel. Refuses to send it when the signal already fired;
- * otherwise races it against the signal and calls `onAbort` (poison the session, send the server
+ * otherwise races it against the signal and calls `onAbort` (poison the session, queue the server
  * cancel) when the signal wins.
  *
  * @example
@@ -181,8 +304,8 @@ export interface PgCancelTarget {
 /**
  * Send a CancelRequest on a new connection and wait until the server closes it (it answers
  * nothing). Like node-postgres' own `Client#cancel` and libpq before PostgreSQL 17, the request is
- * sent unencrypted: it carries only the backend's id and its one-time secret, which can do nothing
- * but cancel that backend's current statement. Bounded by {@link CANCEL_TIMEOUT_MS}; never rejects.
+ * sent unencrypted, so the PostgreSQL driver only uses it when the pool itself doesn't use TLS to
+ * another machine (see `pg-driver.ts`). Bounded by {@link CANCEL_TIMEOUT_MS}; never rejects.
  *
  * @example
  * await sendPgCancel({ host: '127.0.0.1', port: 5432, processId, secretKey })

@@ -27,16 +27,24 @@ export interface QueryResult {
  * Options for one statement (RFC-0014 §4).
  *
  * @example
- * await session.run('SELECT pg_sleep(5)', [], { signal: AbortSignal.timeout(100) })
+ * await session.run('SELECT pg_sleep(5)', [], { signal: AbortSignal.timeout(100), timeoutMs: 100 })
  */
 export interface StatementOptions {
   /**
-   * Cancels the statement. A driver that can, cancels it on the server when the signal fires
-   * mid-statement, rejects at once, and destroys the connection on release whatever the outcome
-   * (a late cancel must never hit the next statement on that backend). A driver that ignores it
-   * keeps working: it just can't cancel, and the connection checks the signal around the call.
+   * Cancels the statement. A driver that can rejects at once when the signal fires
+   * mid-statement, destroys the connection on release whatever the outcome (a late cancel must
+   * never hit the next statement on that backend), and gives the pool slot back only once the
+   * statement has ended on the server; where server-side cancel is turned on, it also stops the
+   * statement there. A driver that ignores it keeps working: it just can't cancel, and the
+   * connection checks the signal around the call.
    */
   readonly signal?: AbortSignal
+  /**
+   * The time left for the statement, in milliseconds. A driver may use it for a server-side
+   * backstop that ends the statement even when no cancel reaches the server (MySQL's
+   * `MAX_EXECUTION_TIME`, MariaDB's `max_statement_time`). Never raises a limit the pool sets.
+   */
+  readonly timeoutMs?: number
 }
 
 /**

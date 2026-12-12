@@ -19,9 +19,11 @@
  *
  * **Cancellation (RFC-0014 §4).** A statement run with `options.signal` is refused when the signal
  * already fired, stops waiting for a pooled connection when it fires (a late connection goes back
- * untouched), and is cancelled on the server by drivers that can. Inside `transaction()` or
- * `session()` an aborted statement cancels the whole block: every later statement and the COMMIT
- * are refused with `QueryAbortedError`, and the connection is destroyed when the block ends.
+ * untouched), and rejects at once when it fires mid-statement (the driver keeps the pool slot until
+ * the statement has ended, and cancels it on the server when that is turned on). Inside
+ * `transaction()` or `session()` an aborted statement cancels the whole block: every later
+ * statement and the COMMIT are refused with `QueryAbortedError`, and the connection is destroyed
+ * when the block ends.
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { abortErrorFor, QueryAbortedError } from '../orm/abort.ts'
@@ -29,7 +31,7 @@ import { TenantMismatchError } from '../orm/errors.ts'
 import type { SqlFragment } from '../sql/fragment.ts'
 import { type Grammar, grammarFor, type RenderedSql } from '../sql/grammar.ts'
 import { StatementCancelledError } from './cancel.ts'
-import type { Driver, DriverSession, QueryResult } from './driver.ts'
+import type { Driver, DriverSession, QueryResult, StatementOptions } from './driver.ts'
 import { guardStatement } from './guard.ts'
 
 /**
@@ -60,9 +62,10 @@ export interface RunOptions {
    */
   readonly signal?: AbortSignal
   /**
-   * The time left for the statement, in whole milliseconds. On PostgreSQL, a tenant statement
-   * (which runs in its own short transaction) also gets `SET LOCAL statement_timeout` to this
-   * value: a server-side backstop for when the cancel can't be sent (RFC-0014 §3).
+   * The time left for the statement, in milliseconds: a server-side backstop for when no cancel
+   * reaches the server (RFC-0014 §3). On PostgreSQL a tenant statement (which runs in its own short
+   * transaction) gets a transaction-local `statement_timeout` of this value, only when that lowers
+   * the limit in force; MySQL and MariaDB drivers add it to the statement itself.
    */
   readonly timeoutMs?: number
 }
@@ -281,25 +284,26 @@ export class Connection {
     const state = this.#transactions.getStore()
     if (state !== undefined) {
       await this.#applyTenant(state, options.tenantId)
-      return this.#executeIn(state, rendered, signal)
+      return this.#executeIn(state, rendered, statementOf(options))
     }
     if (options.tenantId !== undefined && this.grammar.dialect === 'postgres') {
       // RLS reads the tenant from a transaction-local setting, so the statement needs a transaction.
       return this.transaction(async () => {
         const own = this.#transactions.getStore()
         // The backstop costs one statement, and only here: this transaction exists for this one
-        // statement, so `SET LOCAL` can't outlive it and slow down someone else's statements.
+        // statement, so the transaction-local setting can't outlive it and slow down someone
+        // else's statements. It only ever lowers the limit the pool (or role) already sets.
         if (own !== undefined && options.timeoutMs !== undefined)
-          await this.#executeIn(own, plain(statementTimeout(options.timeoutMs)))
+          await this.#executeIn(own, statementTimeout(options.timeoutMs))
         return this.run(fragment, options)
       }, options)
     }
     const pinned = this.#pinned.getStore()
-    if (pinned !== undefined) return this.#executePinned(pinned, rendered, signal)
+    if (pinned !== undefined) return this.#executePinned(pinned, rendered, statementOf(options))
     const session = await this.#acquire(signal)
     let broken = false
     try {
-      return await this.#execute(session, rendered, signal)
+      return await this.#execute(session, rendered, statementOf(options))
     } catch (error) {
       // An aborted statement's connection is destroyed (the driver may have sent a cancel).
       broken = isConnectionFailure(error) || error instanceof QueryAbortedError
@@ -483,7 +487,7 @@ export class Connection {
   async #executeIn(
     state: TransactionState,
     rendered: RenderedSql,
-    signal?: AbortSignal,
+    statement: StatementOptions = {},
   ): Promise<QueryResult> {
     if (state.shared.ended) {
       throw new Error(
@@ -492,7 +496,7 @@ export class Connection {
     }
     const cancelled = state.shared.cancelled
     if (cancelled !== undefined) throw repeatAbort(cancelled)
-    return this.#execute(state.session, rendered, signal, (abort) => {
+    return this.#execute(state.session, rendered, statement, (abort) => {
       state.shared.cancelled ??= abort
       // A transaction inside session() runs on the pinned connection: that is cancelled too.
       const pinned = this.#pinned.getStore()
@@ -504,11 +508,11 @@ export class Connection {
   async #executePinned(
     pinned: PinnedSession,
     rendered: RenderedSql,
-    signal: AbortSignal | undefined,
+    statement: StatementOptions,
   ): Promise<QueryResult> {
     const cancelled = pinned.cancelled
     if (cancelled !== undefined) throw repeatAbort(cancelled)
-    return this.#execute(pinned.session, rendered, signal, (abort) => {
+    return this.#execute(pinned.session, rendered, statement, (abort) => {
       pinned.cancelled ??= abort
     })
   }
@@ -575,17 +579,25 @@ export class Connection {
    * Run one statement on a session. With a signal: refused when it already fired; a driver error
    * after the signal fired becomes `QueryAbortedError` (before any transient-error check, so it is
    * never retried: rule 6), and `onAbort` records the cancellation on the transaction or session.
-   * A statement that finished is returned even if the signal fired meanwhile (rule 4).
+   * Its `cause` is the driver's own error when the driver failed on its own (anything but the
+   * driver's `StatementCancelledError`), so the real failure stays visible in the server log; else
+   * the signal's reason. A statement that finished is returned even if the signal fired meanwhile
+   * (rule 4). `statement.timeoutMs` goes to the driver for its server-side backstop.
    */
   async #execute(
     session: DriverSession,
     rendered: RenderedSql,
-    signal?: AbortSignal,
+    statement: StatementOptions = {},
     onAbort?: (abort: Cancelled) => void,
   ): Promise<QueryResult> {
     const started = performance.now()
+    const { signal } = statement
     let result: QueryResult
-    if (signal === undefined) result = await session.run(rendered.sql, rendered.params)
+    if (signal === undefined)
+      result =
+        statement.timeoutMs === undefined
+          ? await session.run(rendered.sql, rendered.params)
+          : await session.run(rendered.sql, rendered.params, statement)
     else {
       if (signal.aborted) {
         const error = abortErrorFor(signal, undefined)
@@ -593,11 +605,12 @@ export class Connection {
         throw error
       }
       try {
-        result = await session.run(rendered.sql, rendered.params, { signal })
+        result = await session.run(rendered.sql, rendered.params, statement)
       } catch (cause) {
         if (!signal.aborted) throw cause
-        const error = abortErrorFor(signal, undefined)
-        onAbort?.({ error, inFlight: cause instanceof StatementCancelledError })
+        const cancelled = cause instanceof StatementCancelledError
+        const error = abortErrorFor(signal, undefined, cancelled ? undefined : cause)
+        onAbort?.({ error, inFlight: cancelled })
         throw error
       }
     }
@@ -655,17 +668,38 @@ function repeatAbort(cancelled: Cancelled): QueryAbortedError {
 }
 
 /**
- * The PostgreSQL backstop statement. The value is written as a literal (`SET` takes no
- * placeholder), so it is forced to a whole number of milliseconds from 1 to one day first.
+ * The PostgreSQL backstop statement: a transaction-local `statement_timeout` of `ms` (a whole
+ * number of milliseconds from 1 to one day), **only when that lowers the limit already in force**.
+ *
+ * **Why it compares on the server:** a time limit longer than the pool's `statement_timeout`
+ * (`timeout(60_000)` on a 5 s pool) must never raise it: the pool's limit is the outer bound
+ * (RFC-0014 §3). The limit in force can come from the pool settings, a role or database default
+ * (`ALTER ROLE … SET statement_timeout`) or a connection-string option, so it is read where it is
+ * known for sure: `pg_settings.setting` is the session's value in milliseconds, `0` = none. The
+ * `WHERE` then makes `set_config(…, true)` (= `SET LOCAL`) run only for a lower value. Both values
+ * are parameters.
  *
  * @example
- * statementTimeout(4_999.2) // 'SET LOCAL statement_timeout = 5000'
+ * statementTimeout(4_999.2).params // ['5000', 5000]
  */
-export function statementTimeout(ms: number): string {
+export function statementTimeout(ms: number): RenderedSql {
   if (!Number.isFinite(ms))
     throw new RangeError(`A statement timeout must be a number of milliseconds; got ${String(ms)}.`)
   const whole = Math.min(86_400_000, Math.max(1, Math.ceil(ms)))
-  return `SET LOCAL statement_timeout = ${String(whole)}`
+  return {
+    sql:
+      "SELECT set_config('statement_timeout', $1, true) FROM pg_settings " +
+      "WHERE name = 'statement_timeout' AND (setting::bigint = 0 OR setting::bigint > $2::bigint)",
+    params: [String(whole), whole],
+  }
+}
+
+/** The per-statement options the driver receives (RFC-0014 §4), without empty keys. */
+function statementOf(options: RunOptions): StatementOptions {
+  return {
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+  }
 }
 
 /** SQL the connection writes itself (transaction control): no values, no identifiers from input. */

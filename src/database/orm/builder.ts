@@ -732,8 +732,10 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * sends, including the eager loads of `with()`:
    * - fired before a statement → `QueryAbortedError` (`query_aborted`, `cause` = the signal's
    *   reason) before any connection is borrowed; while waiting for one → rejected at once;
-   * - fired mid-statement → the statement is cancelled on the server (PostgreSQL CancelRequest,
-   *   MySQL/MariaDB `KILL QUERY`; not possible on SQLite and PGlite) and its connection destroyed;
+   * - fired mid-statement → rejected at once; the connection is destroyed once the statement has
+   *   ended on the server (its server-side time limit ends it; with `DB_QUERY_CANCEL=true` it is
+   *   also cancelled there: PostgreSQL CancelRequest, MySQL/MariaDB `KILL QUERY`; not possible on
+   *   SQLite and PGlite);
    * - inside `transaction()` the whole transaction is cancelled: it can't commit;
    * - a statement that finished first is returned. Never retried.
    *
@@ -752,8 +754,9 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   /**
    * Give this query `ms` milliseconds from now (1 ms to one day; RFC-0014 §3, §4). The deadline
    * cancels it exactly like {@link withSignal} (both can be combined), with `QueryAbortedError`
-   * `query_timed_out` (`timedOut: true`). On PostgreSQL a tenant statement also gets
-   * `SET LOCAL statement_timeout` as a server-side backstop.
+   * `query_timed_out` (`timedOut: true`). The time left also becomes a server-side limit on each
+   * statement: a transaction-local `statement_timeout` for a PostgreSQL tenant read (never above
+   * the pool's), `MAX_EXECUTION_TIME` on a MySQL `SELECT`, `max_statement_time` on MariaDB.
    *
    * @example
    * const total = await Invoice.query().timeout(5_000).sum('amount')
@@ -769,6 +772,10 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * columns of many rows. Hidden columns are refused (a plain object would serialise them), and so
    * are `with()` and `withCount()`. Named `selectRows` because Eloquent's `select()` returns
    * partial *models*; that name stays free for the Laravel behaviour.
+   *
+   * **Never from request input (0.5.0):** the columns must be written in app code, never taken from
+   * a request (`?fields=`): readable-field checks (RFC-0014 §3) arrive later, and only hidden
+   * columns are refused today.
    *
    * @example
    * const slim = await Post.query().selectRows('id', 'title', 'created_at').latest().limit(50).get()
@@ -884,6 +891,9 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * is a `number`. `null` when no row has a value (SQL semantics; write `?? '0'` for Laravel's 0).
    * Scoping is identical to `get()`: tenant, soft deletes and global scopes apply.
    *
+   * **Never from request input (0.5.0)**, like every aggregate column: readable-field checks
+   * (RFC-0014 §3) arrive later, and only hidden columns are refused today.
+   *
    * @example
    * const total = await Project.query().where('name', 'Apollo').sum('budget') // '1250.50' | null
    */
@@ -897,7 +907,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * The average of a number column. For integer and decimal columns it is computed exactly from
    * the database's exact sum and count, with `scale + 4` decimals rounded half away from zero, so
    * every engine returns the identical text (`"312.625000"`); a `double` column gives SQL's `AVG`.
-   * `null` when no row has a value.
+   * `null` when no row has a value. Never from request input (see {@link sum}).
    *
    * @example
    * const average = await Project.query().avg('budget') // '312.625000' | null
@@ -912,6 +922,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * The smallest value of a number, date or timestamp column, read back with the same casts as a
    * row (a `Date` for timestamps, decimal text for decimals). `null` when no row has a value. Text
    * and boolean columns are refused (`not_aggregatable`): text order differs by engine and collation.
+   * Never from request input (see {@link sum}).
    *
    * @example
    * const first = await Post.query().min('created_at') // Date | null
@@ -948,6 +959,10 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * Refused with `invalid_aggregate`: a builder with `limit`, `offset`, `with()` or `withCount()`
    * ("limit 10" would be ambiguous between rows and groups; use the spec's `limit`), ordering by an
    * exact `avg`, and a `limit` above `maxGroups`. The builder's own `orderBy` is ignored.
+   *
+   * **Never from request input (0.5.0):** columns, group keys and buckets must be written in app
+   * code, never taken from a request (`?groupBy=`, `?bucket=`): readable-field checks (RFC-0014
+   * §3) arrive later, and only hidden columns are refused today.
    *
    * @example
    * const rows = await Post.query().aggregate({
