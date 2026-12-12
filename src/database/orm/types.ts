@@ -5,7 +5,14 @@
  * Nothing here exists at runtime except two symbols. Read it top to bottom: model markers, the
  * shapes of a model's attributes, relations, eager-loaded results, and JSON.
  */
-import type { ColumnOf, InsertOf, RowOf, TableName, TableRegistry } from '../schema/registry.ts'
+import type {
+  ColumnKindsOf,
+  ColumnOf,
+  InsertOf,
+  RowOf,
+  TableName,
+  TableRegistry,
+} from '../schema/registry.ts'
 import type { CompareOperator } from '../sql/ast.ts'
 import type { SqlFragment } from '../sql/fragment.ts'
 import type { Builder } from './builder.ts'
@@ -168,32 +175,119 @@ export type ColumnValue<
 > = RowOf<TTable>[TColumn]
 
 /**
- * Columns whose row type is a number or a decimal string: what `sum()`/`avg()` accept at compile
- * time. Dates, booleans and JSON fail to compile; text vs decimal is checked at run time until the
- * generated types carry column kinds (RFC-0014 §1.2).
+ * The kind of one column, from the generated `kinds` shape (`never` when the types have none).
  *
  * @example
- * type Summable = SummableColumnOf<'projects'> // 'budget' | …
+ * type Kind = ColumnKindOf<'posts', 'view_count'> // 'integer'
  */
-export type SummableColumnOf<TTable extends TableName> = {
-  [TColumn in ColumnOf<TTable>]: [NonNullable<RowOf<TTable>[TColumn]>] extends [number | string]
+export type ColumnKindOf<TTable extends TableName, TColumn extends string> =
+  ColumnKindsOf<TTable> extends Readonly<Record<TColumn, infer TKind>> ? TKind : never
+
+/** The columns of a table whose generated kind is one of `TKinds`. */
+type ColumnsOfKind<TTable extends TableName, TKinds> = {
+  [TColumn in ColumnOf<TTable>]: [ColumnKindOf<TTable, TColumn>] extends [TKinds]
+    ? [ColumnKindOf<TTable, TColumn>] extends [never]
+      ? never
+      : TColumn
+    : never
+}[ColumnOf<TTable>]
+
+/** The columns of a table whose row type is assignable to `TType` (types without `kinds`). */
+type ColumnsOfRowType<TTable extends TableName, TType> = {
+  [TColumn in ColumnOf<TTable>]: [NonNullable<RowOf<TTable>[TColumn]>] extends [TType]
     ? TColumn
     : never
 }[ColumnOf<TTable>]
 
+/** Column kinds `sum()`/`avg()` take (RFC-0014 §1.1). */
+export type SummableKind = 'integer' | 'bigInteger' | 'decimal' | 'double'
+/** Column kinds `min()`/`max()` take. */
+export type OrderableKind =
+  | 'id'
+  | 'foreignId'
+  | 'integer'
+  | 'bigInteger'
+  | 'decimal'
+  | 'double'
+  | 'date'
+  | 'timestamp'
+/** Column kinds a plain group key may have (timestamps go through `bucket()`). */
+export type GroupableKind =
+  | 'enum'
+  | 'boolean'
+  | 'string'
+  | 'slug'
+  | 'uuid'
+  | 'id'
+  | 'integer'
+  | 'bigInteger'
+  | 'foreignId'
+  | 'decimal'
+  | 'date'
+
 /**
- * Columns `min()`/`max()` accept at compile time: numbers, decimal or date strings and `Date`s.
+ * What `sum()`/`avg()` accept at compile time: with generated `kinds`, exactly the integer,
+ * decimal and double columns (`sum('title')` fails to compile); without them, columns whose row
+ * type is a number or a string, and text vs decimal is checked at run time.
+ *
+ * @example
+ * type Summable = SummableColumnOf<'projects'> // 'budget' | …
+ */
+export type SummableColumnOf<TTable extends TableName> =
+  ColumnKindsOf<TTable> extends undefined
+    ? ColumnsOfRowType<TTable, number | string>
+    : ColumnsOfKind<TTable, SummableKind>
+
+/**
+ * What `min()`/`max()` accept at compile time: number, decimal, date and timestamp columns
+ * (by kind when the types carry `kinds`, else by row type).
  *
  * @example
  * type Ordered = AggregatableColumnOf<'posts'> // 'created_at' | 'view_count' | …
  */
-export type AggregatableColumnOf<TTable extends TableName> = {
-  [TColumn in ColumnOf<TTable>]: [NonNullable<RowOf<TTable>[TColumn]>] extends [
-    number | string | Date,
-  ]
-    ? TColumn
-    : never
-}[ColumnOf<TTable>]
+export type AggregatableColumnOf<TTable extends TableName> =
+  ColumnKindsOf<TTable> extends undefined
+    ? ColumnsOfRowType<TTable, number | string | Date>
+    : ColumnsOfKind<TTable, OrderableKind>
+
+/**
+ * Plain group-key columns: with `kinds`, the groupable kinds only (no text, JSON, double or raw
+ * timestamp); without them, any column (checked at run time).
+ *
+ * @example
+ * type Keys = GroupableColumnOf<'posts'> // 'status' | 'author_id' | …
+ */
+export type GroupableColumnOf<TTable extends TableName> =
+  ColumnKindsOf<TTable> extends undefined ? ColumnOf<TTable> : ColumnsOfKind<TTable, GroupableKind>
+
+/**
+ * Columns `bucket()` takes with every unit (timestamps), and with day/week/month only (dates).
+ *
+ * @example
+ * type Instants = BucketColumnOf<'posts', 'timestamp'> // 'created_at' | …
+ */
+export type BucketColumnOf<TTable extends TableName, TKind extends 'timestamp' | 'date'> =
+  ColumnKindsOf<TTable> extends undefined
+    ? ColumnsOfRowType<TTable, TKind extends 'timestamp' ? Date : string>
+    : ColumnsOfKind<TTable, TKind>
+
+/**
+ * What `sum()`/`avg()` resolve to for one column: exact text (`string | null`) for integer and
+ * decimal columns, a `number | null` for double columns. Without generated `kinds` a number
+ * column may be either, so the result is `string | number | null`.
+ *
+ * @example
+ * type Budget = SumResultOf<'projects', 'budget'> // string | null
+ */
+export type SumResultOf<TTable extends TableName, TColumn extends ColumnOf<TTable>> = [
+  ColumnKindOf<TTable, TColumn>,
+] extends [never]
+  ? [NonNullable<RowOf<TTable>[TColumn]>] extends [string]
+    ? string | null
+    : string | number | null
+  : ColumnKindOf<TTable, TColumn> extends 'double'
+    ? number | null
+    : string | null
 
 // ---------------------------------------------------------------------------------------------
 // Relations

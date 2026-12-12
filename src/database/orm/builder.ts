@@ -78,7 +78,6 @@ import {
   exactSum,
   isAggregateOverflow,
   type MinMaxResult,
-  type NumericSumResult,
   planAggregate,
   safeCount,
 } from './aggregates.ts'
@@ -114,6 +113,7 @@ import type {
   RelationNames,
   RelationPath,
   SummableColumnOf,
+  SumResultOf,
   TableOf,
   WithCounts,
   WithRelations,
@@ -889,10 +889,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    */
   async sum<TColumn extends SummableColumnOf<TableOf<TClass>>>(
     column: TColumn,
-  ): Promise<NumericSumResult<ColumnValue<TableOf<TClass>, TColumn>>> {
-    return (await this.#scalar('sum', column)) as NumericSumResult<
-      ColumnValue<TableOf<TClass>, TColumn>
-    >
+  ): Promise<SumResultOf<TableOf<TClass>, TColumn>> {
+    return (await this.#scalar('sum', column)) as SumResultOf<TableOf<TClass>, TColumn>
   }
 
   /**
@@ -906,10 +904,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    */
   async avg<TColumn extends SummableColumnOf<TableOf<TClass>>>(
     column: TColumn,
-  ): Promise<NumericSumResult<ColumnValue<TableOf<TClass>, TColumn>>> {
-    return (await this.#scalar('avg', column)) as NumericSumResult<
-      ColumnValue<TableOf<TClass>, TColumn>
-    >
+  ): Promise<SumResultOf<TableOf<TClass>, TColumn>> {
+    return (await this.#scalar('avg', column)) as SumResultOf<TableOf<TClass>, TColumn>
   }
 
   /**

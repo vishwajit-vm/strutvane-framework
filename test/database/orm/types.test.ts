@@ -24,6 +24,7 @@ import {
   sum,
 } from '../../../src/database/index.ts'
 import type { ResourcePresentation } from '../../../src/index.ts'
+import { Order } from './fixtures/app/models/order.ts'
 import { Post, type PostMeta } from './fixtures/app/models/post.ts'
 import { Project } from './fixtures/app/models/project.ts'
 import type { Tag } from './fixtures/app/models/tag.ts'
@@ -200,7 +201,11 @@ async function scalarAggregates(): Promise<void> {
   // RFC-0014 §1: exact sums are text, min/max keep the column's row type.
   expectTypeOf(await Project.query().sum('budget')).toEqualTypeOf<string | null>()
   expectTypeOf(await Project.query().avg('budget')).toEqualTypeOf<string | null>()
-  expectTypeOf(await Post.query().sum('view_count')).toEqualTypeOf<string | number | null>()
+  // With generated kinds (RFC-0014 §1.2) an integer sum is exact text; without them (orders) a
+  // number column could be a double, so the result stays string | number | null.
+  expectTypeOf(await Post.query().sum('view_count')).toEqualTypeOf<string | null>()
+  expectTypeOf(await Order.query().sum('quantity')).toEqualTypeOf<string | number | null>()
+  expectTypeOf(await Order.query().sum('total')).toEqualTypeOf<string | null>()
   expectTypeOf(await Post.query().min('created_at')).toEqualTypeOf<Date | null>()
   expectTypeOf(await Post.query().max('view_count')).toEqualTypeOf<number | null>()
   expectTypeOf(await Post.query().count('category_id')).toEqualTypeOf<number>()
@@ -214,6 +219,14 @@ async function scalarAggregates(): Promise<void> {
   await Post.query().avg('meta')
   // @ts-expect-error: count(column) takes a real column
   await Post.query().count('nowhere')
+  // @ts-expect-error: a string column can't be summed (known from the generated kinds)
+  await Post.query().sum('title')
+  // @ts-expect-error: nor averaged
+  await Project.query().avg('name')
+  // @ts-expect-error: text order differs by engine and collation: no min/max on a string
+  await Post.query().max('title')
+  // Without generated kinds, text vs decimal is only known at run time (this compiles).
+  void Order.query().sum('number')
 }
 
 async function groupedAggregates(): Promise<void> {
@@ -227,7 +240,7 @@ async function groupedAggregates(): Promise<void> {
   const [row] = rows
   expectTypeOf(row?.day).toEqualTypeOf<Date | null | undefined>()
   expectTypeOf(row?.status).toEqualTypeOf<'draft' | 'published' | undefined>()
-  expectTypeOf(row?.views).toEqualTypeOf<string | number | null | undefined>()
+  expectTypeOf(row?.views).toEqualTypeOf<string | null | undefined>()
   expectTypeOf(row?.posts).toEqualTypeOf<number | undefined>()
   expectTypeOf(row?.first).toEqualTypeOf<Date | null | undefined>()
 
@@ -261,6 +274,22 @@ async function groupedAggregates(): Promise<void> {
   })
   // @ts-expect-error: values is required
   await Post.query().aggregate({ by: { status: 'status' } })
+  // @ts-expect-error: a string column is no sum (generated kinds)
+  await Post.query().aggregate({ values: { total: sum('title') } })
+  // @ts-expect-error: an enum column can't be bucketed
+  await Post.query().aggregate({ by: { d: bucket('status', 'day') }, values: { n: count() } })
+  // @ts-expect-error: a text column is no group key
+  await Post.query().aggregate({ by: { b: 'body' }, values: { n: count() } })
+  // @ts-expect-error: a raw timestamp is no group key (use bucket())
+  await Post.query().aggregate({ by: { t: 'created_at' }, values: { n: count() } })
+  // @ts-expect-error: a JSON column is no group key either
+  await Post.query().aggregate({ by: { m: 'meta' }, values: { n: count() } })
+  await Post.query().aggregate({
+    by: { status: 'status' },
+    values: { n: count() },
+    // @ts-expect-error: an alias from another spec is unknown here
+    orderBy: [['views', 'desc']],
+  })
 }
 
 async function plainRows(): Promise<void> {

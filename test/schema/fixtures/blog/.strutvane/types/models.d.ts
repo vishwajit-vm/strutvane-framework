@@ -139,12 +139,24 @@ export interface TagJson {
   position: number
 }
 
-/** Every table, with its four shapes. */
+/** Every table, with its four shapes and the kind of each column (aggregates read it). */
 export interface Tables {
-  users: { row: User; insert: NewUser; update: UserPatch; json: UserJson }
-  posts: { row: Post; insert: NewPost; update: PostPatch; json: PostJson }
-  categories: { row: Category; insert: NewCategory; update: CategoryPatch; json: CategoryJson }
-  tags: { row: Tag; insert: NewTag; update: TagPatch; json: TagJson }
+  users: {
+    row: User; insert: NewUser; update: UserPatch; json: UserJson
+    kinds: { id: 'id'; name: 'string'; email: 'string'; password: 'string'; created_at: 'timestamp'; updated_at: 'timestamp' }
+  }
+  posts: {
+    row: Post; insert: NewPost; update: PostPatch; json: PostJson
+    kinds: { id: 'id'; title: 'string'; slug: 'slug'; content: 'text'; price: 'decimal'; status: 'enum'; author_id: 'foreignId'; featured: 'boolean'; published_on: 'date'; meta: 'json'; created_at: 'timestamp'; updated_at: 'timestamp'; deleted_at: 'timestamp'; subtitle: 'string'; category_id: 'foreignId' }
+  }
+  categories: {
+    row: Category; insert: NewCategory; update: CategoryPatch; json: CategoryJson
+    kinds: { id: 'id'; name: 'string'; slug: 'slug'; created_at: 'timestamp'; updated_at: 'timestamp' }
+  }
+  tags: {
+    row: Tag; insert: NewTag; update: TagPatch; json: TagJson
+    kinds: { id: 'id'; name: 'string'; position: 'integer' }
+  }
 }
 
 declare module "../../../registry.ts" {

@@ -9,9 +9,15 @@
  */
 import type { ColumnOf, RowOf, TableName } from '../schema/registry.ts'
 import type { BucketUnit } from '../sql/ast.ts'
-import type { AggregateFunction, MinMaxResult, NumericSumResult } from './aggregates.ts'
+import type { AggregateFunction, MinMaxResult } from './aggregates.ts'
 import { OrmUsageError } from './errors.ts'
-import type { AggregatableColumnOf, SummableColumnOf } from './types.ts'
+import type {
+  AggregatableColumnOf,
+  BucketColumnOf,
+  GroupableColumnOf,
+  SummableColumnOf,
+  SumResultOf,
+} from './types.ts'
 
 export type { BucketUnit } from '../sql/ast.ts'
 
@@ -121,12 +127,6 @@ export function bucket<const TColumn extends string, const TUnit extends BucketU
 // Types that check a spec against a table
 // ---------------------------------------------------------------------------------------------
 
-type ColumnsWhere<TTable extends TableName, TType> = {
-  [TColumn in ColumnOf<TTable>]: [NonNullable<RowOf<TTable>[TColumn]>] extends [TType]
-    ? TColumn
-    : never
-}[ColumnOf<TTable>]
-
 /**
  * A group key the table accepts: a column name, or a bucket (any unit on a timestamp, no `hour`
  * on a date column).
@@ -135,9 +135,9 @@ type ColumnsWhere<TTable extends TableName, TType> = {
  * const key: GroupSpecOf<'posts'> = 'status'
  */
 export type GroupSpecOf<TTable extends TableName> =
-  | ColumnOf<TTable>
-  | BucketSpec<ColumnsWhere<TTable, Date>, BucketUnit>
-  | BucketSpec<ColumnsWhere<TTable, string>, 'day' | 'week' | 'month'>
+  | GroupableColumnOf<TTable>
+  | BucketSpec<BucketColumnOf<TTable, 'timestamp'>, BucketUnit>
+  | BucketSpec<BucketColumnOf<TTable, 'date'>, 'day' | 'week' | 'month'>
 
 /**
  * An aggregate the table accepts in `values`.
@@ -202,7 +202,7 @@ type ValueResult<TTable extends TableName, TSpec> =
     ? number
     : TSpec extends ValueSpec<'sum' | 'avg', infer TColumn>
       ? TColumn extends ColumnOf<TTable>
-        ? NumericSumResult<RowOf<TTable>[TColumn]>
+        ? SumResultOf<TTable, TColumn>
         : never
       : TSpec extends ValueSpec<'min' | 'max', infer TColumn>
         ? TColumn extends ColumnOf<TTable>
