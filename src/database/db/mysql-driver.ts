@@ -32,6 +32,7 @@
  * MariaDB (`DB_CONNECTION=mariadb`, what XAMPP ships) uses the same driver with its own dialect:
  * pass `{ dialect: 'mariadb' }`, or let {@link connectMysqlFamily} detect it from `VERSION()`.
  */
+import { Socket } from 'node:net'
 import type { Pool, PoolConnection } from 'mysql2/promise'
 
 /**
@@ -75,6 +76,26 @@ import type {
   Row,
   StatementOptions,
 } from './driver.ts'
+import { ConnectionSlots } from './slots.ts'
+
+/** How long closing a discarded connection may take before its socket is closed by force. */
+const CLOSE_TIMEOUT_MS = 5_000
+
+/** The socket under a mysql2 pooled connection (`connection.connection.stream`), when present. */
+function socketOf(connection: PoolConnection): Socket | undefined {
+  const core: unknown = Reflect.get(connection, 'connection')
+  const stream: unknown =
+    typeof core === 'object' && core !== null ? Reflect.get(core, 'stream') : undefined
+  return stream instanceof Socket ? stream : undefined
+}
+
+/** Resolves once `socket` has closed (at once when there is none or it already closed). */
+function socketClosed(socket: Socket | undefined): Promise<void> {
+  if (socket === undefined || socket.closed) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    socket.once('close', () => resolve())
+  })
+}
 
 /** mysql2's own default pool size, used when the options don't set `connectionLimit`. */
 const MYSQL_DEFAULT_CONNECTION_LIMIT = 10
@@ -230,11 +251,16 @@ export function mysqlDriver(
 ): Driver & { readonly activeCancels: number } {
   let pool: Promise<Pool> | undefined
   let closed = false
-  const limit = options.connectionLimit ?? MYSQL_DEFAULT_CONNECTION_LIMIT
+  const requested = options.connectionLimit ?? MYSQL_DEFAULT_CONNECTION_LIMIT
+  const limit =
+    Number.isSafeInteger(requested) && requested > 0 ? requested : MYSQL_DEFAULT_CONNECTION_LIMIT
   const gate = new CancelGate(
     cancel.cancel === true ? (cancel.maxCancels ?? DEFAULT_MAX_CANCELS) : 0,
-    Number.isSafeInteger(limit) && limit > 0 ? limit : MYSQL_DEFAULT_CONNECTION_LIMIT,
+    limit,
   )
+  // mysql2 frees a destroyed connection's place at once, before the server has closed it; the
+  // driver counts connections itself so a destroyed one keeps its place until its socket closed.
+  const slots = new ConnectionSlots(limit)
   const signalBackstop = cancel.statementTimeoutMs ?? DEFAULT_BACKSTOP_MS
   if (!Number.isSafeInteger(signalBackstop) || signalBackstop < 0)
     throw new RangeError(
@@ -282,7 +308,18 @@ export function mysqlDriver(
         throw new Error(
           'This MySQL pool is closed. Create a new connection instead of reusing a closed one.',
         )
-      const connection = await (await open()).getConnection()
+      const giveBack = await slots.take()
+      let connection: PoolConnection
+      try {
+        if (closed)
+          throw new Error(
+            'This MySQL pool is closed. Create a new connection instead of reusing a closed one.',
+          )
+        connection = await (await open()).getConnection()
+      } catch (error) {
+        giveBack()
+        throw error
+      }
       let released = false
       // Set once a statement was aborted mid-flight: destroy on release, whatever happens (rule 3).
       let poisoned = false
@@ -310,8 +347,16 @@ export function mysqlDriver(
           released = true
           // The slot is given back only once the statement has ended on the server.
           inFlight.whenIdle(() => {
-            if (broken || poisoned) connection.destroy()
-            else connection.release()
+            if (!broken && !poisoned) {
+              connection.release()
+              giveBack()
+              return
+            }
+            // destroy() half-closes the socket; it closes once the server has closed its end.
+            const socket = socketOf(connection)
+            const gone = socketClosed(socket)
+            connection.destroy()
+            void settleWithin(gone, CLOSE_TIMEOUT_MS, () => socket?.destroy()).then(giveBack)
           })
         },
       }

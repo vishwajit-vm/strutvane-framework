@@ -39,6 +39,7 @@ import {
   InFlight,
   type PgCancelTarget,
   sendPgCancel,
+  settleWithin,
 } from './cancel.ts'
 import type { AcquireOptions, Driver, DriverSession, QueryResult, Row } from './driver.ts'
 
@@ -48,6 +49,8 @@ export type PgPoolSettings = Readonly<Record<string, unknown>>
 interface PgClient {
   query(sql: string, params: unknown[]): Promise<{ rows: Row[]; rowCount: number | null }>
   release(error?: Error | boolean): void
+  /** Terminate + close; resolves once the server closed the socket (the backend has exited). */
+  end(): Promise<void>
   on(event: 'error', listener: (error: Error) => void): unknown
   off(event: 'error', listener: (error: Error) => void): unknown
   // Set by node-postgres from the connection parameters and the server's BackendKeyData; not
@@ -58,6 +61,8 @@ interface PgClient {
   readonly secretKey?: unknown
   /** The TLS settings the client connected with (`false` without TLS; pg 8.23.1, read 2026-12-13). */
   readonly ssl?: unknown
+  /** The client's protocol connection; its socket is closed by force if a close hangs. */
+  readonly connection?: { readonly stream?: { destroy(): void } }
 }
 
 /**
@@ -92,6 +97,9 @@ interface PgPool {
 const DATE_OID = 1082
 const TIMESTAMP_OID = 1114
 const TIMESTAMPTZ_OID = 1184
+
+/** How long closing a discarded connection may take before its socket is closed by force. */
+const CLOSE_TIMEOUT_MS = 5_000
 
 /** node-postgres' own default pool size, when the settings don't say. */
 const PG_DEFAULT_MAX = 10
@@ -198,11 +206,24 @@ export function pgDriver(
           released = true
           // The slot is given back only once the statement has ended on the server.
           inFlight.whenIdle(() => {
-            client.off('error', onError)
-            // `release(err)` destroys the connection instead of returning it to the pool.
-            client.release(
-              broken ?? (destroy || poisoned ? new Error('connection discarded') : false),
-            )
+            const discard =
+              broken ?? (destroy || poisoned ? new Error('connection discarded') : undefined)
+            if (discard === undefined) {
+              client.off('error', onError)
+              client.release(false)
+              return
+            }
+            // `release(err)` destroys the connection, but node-postgres' pool frees its place at
+            // once, before the server has closed the backend, so a new connection could be opened
+            // while the old one still exists. Close it first and release only once the server
+            // closed it (the backend leaves pg_stat_activity before its socket closes), bounded
+            // by CLOSE_TIMEOUT_MS; then the pool's own end() is a no-op.
+            void settleWithin(client.end(), CLOSE_TIMEOUT_MS, () => {
+              client.connection?.stream?.destroy()
+            }).then(() => {
+              client.off('error', onError)
+              client.release(discard)
+            })
           })
         },
       }
