@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, describe, expect, test } from 'vitest'
 import { type CommandContextLike, commands } from '../../src/commands.ts'
+import { modelStub } from '../../src/console/make/migration-stubs.ts'
 import { Connection, sqliteDriver } from '../../src/database/index.ts'
 import { trustedSql } from '../../src/database/sql/fragment.ts'
 import { isMigrationFirst } from '../../src/runtime/schema-commands.ts'
@@ -25,6 +26,9 @@ const dirs: string[] = []
 afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 })
+
+const read = (root: string, rel: string): string =>
+  readFileSync(join(root, ...rel.split('/')), 'utf8')
 
 function write(root: string, rel: string, content: string): void {
   const file = join(root, ...rel.split('/'))
@@ -180,6 +184,43 @@ describe('migration-first commands', () => {
     expect((await run(root, 'migrate:status')).lines).toContain(
       '2026_01_02_000000_create_posts_table | pending',
     )
+  })
+
+  test('J-06: a belongsTo to users is written once with a note, and never warned about again', async () => {
+    const root = project()
+    // The post model as make:migration writes it: migrate fills it, author() included.
+    write(root, 'app/models/post.ts', modelStub('posts'))
+    const first = await run(root, 'migrate', {}, 'testing')
+    expect(read(root, 'app/models/post.ts')).toContain("return this.belongsTo(User, 'author_id')")
+    expect(first.lines).toContain(
+      'info Post.author() points to users, an internal table: use it in your code (await post.author().first()). It is not includable through the generated API (?include=author), and admin forms show author_id as a plain number.',
+    )
+    const contradiction = (lines: readonly string[]): string[] =>
+      lines.filter((line) => line.includes("can't be included") || line.includes('author()'))
+    expect(contradiction(first.lines.filter((line) => line.startsWith('warn')))).toEqual([])
+    // resources.json still keeps it out of the allow-list (RFC-0009 §2), with the reason.
+    const resources = JSON.parse(read(root, '.strutvane/resources.json')) as {
+      resources: { table: string; relations: { name: string }[]; skippedRelations?: unknown[] }[]
+    }
+    const posts = resources.resources.find((resource) => resource.table === 'posts')
+    expect(posts?.relations.map((relation) => relation.name)).not.toContain('author')
+    expect(posts?.skippedRelations).toEqual([{ name: 'author', reason: 'schema' }])
+    // Every later migrate is quiet about it.
+    write(
+      root,
+      'database/migrations/2026_01_03_000000_add_subtitle_to_posts_table.ts',
+      `import { migration } from '@strutvane/framework/schema'
+export default migration({
+  up(schema) { schema.table('posts', (t) => { t.string('subtitle').nullable() }) },
+  down(schema) { schema.table('posts', (t) => { t.dropColumn('subtitle') }) },
+})
+`,
+    )
+    const second = await run(root, 'migrate', {}, 'testing')
+    expect(second.lines).toContain(
+      'ok Migrated 2026_01_03_000000_add_subtitle_to_posts_table (batch 2)',
+    )
+    expect(contradiction(second.lines)).toEqual([])
   })
 
   test('J-02: make:model on a migrated model leaves migrate and migrate:status working', async () => {
