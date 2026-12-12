@@ -134,6 +134,7 @@ export {
   LoggerToken,
   MessagesToken,
   PermissionProviderToken,
+  ScreenRegistryToken,
 } from './tokens.ts'
 export {
   createUuidV7Generator,

@@ -62,6 +62,8 @@ import {
   IdGeneratorToken,
   LoggerToken,
   MessagesToken,
+  PermissionProviderToken,
+  ScreenRegistryToken,
 } from '../core/tokens.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { runWithConnections } from '../database/db/manager.ts'
@@ -92,6 +94,7 @@ import {
   type ManifestResource,
   readAppMetadata,
 } from '../http/app/manifest.ts'
+import { buildManifestScreens, ScreenFailureLog } from '../http/app/manifest-screens.ts'
 import { MemoryCacheStore } from '../http/app/memory-cache.ts'
 import {
   buildMiddleware,
@@ -217,6 +220,7 @@ import { bindNotifications } from './notifications.ts'
 import { PackageMessages } from './package-messages.ts'
 import { type AnyProvider, isProviderClass, type ServiceProvider } from './provider.ts'
 import { bindNotificationQueue } from './queued-notifications.ts'
+import { AppScreenRegistry } from './screens.ts'
 
 /**
  * A model class route model binding can use: `{post}` → `Post.resolveRouteBinding(value)`, a 404
@@ -449,6 +453,10 @@ export class Application implements CoreApplication<object> {
   readonly basePath: string
   /** Navigation entries from the app and packages, for the sidebar. */
   readonly navigation: NavigationRegistry = new NavigationRegistry()
+  /** Admin screens from add-ons (RFC-0016), bound to `ScreenRegistryToken`. */
+  readonly #screens = new AppScreenRegistry()
+  /** Logs failing screen checks at most once a minute (created on the first manifest). */
+  #screenFailures: ScreenFailureLog | undefined
   /** Listeners (discovered in app/listeners, or from bootstrap/cache/events.json). */
   readonly events: ListenerRegistry
   /** What boot did with each bootstrap cache: used, ignored (stale, other key, tampered) or none. */
@@ -512,7 +520,15 @@ export class Application implements CoreApplication<object> {
     this.#core = createApp({
       config: {},
       providers: [
-        { name: KERNEL, register: () => undefined, boot: () => this.#bootKernel() },
+        {
+          name: KERNEL,
+          // Before every other provider's register(), so each one can reach the screen
+          // registry from register() or boot() with app.make(ScreenRegistryToken) (RFC-0016).
+          register: () => {
+            this.container.value(ScreenRegistryToken, this.#screens)
+          },
+          boot: () => this.#bootKernel(),
+        },
         ...blueprint.providers.map((provider) => this.#adapt(provider)),
         { name: KERNEL_CHECKS, register: () => undefined, boot: () => this.#bootChecks() },
       ],
@@ -1150,8 +1166,53 @@ export class Application implements CoreApplication<object> {
 
   /** The last boot step, after every provider booted: the route checks (unless a route cache vouches). */
   async #bootChecks(): Promise<void> {
+    await this.#checkScreens()
     if (this.cacheStatus.routes === 'used') return
     await this.#checkRoutes()
+  }
+
+  /**
+   * Freeze the screen registry (RFC-0016 §3.3) and check what needs the whole app: label keys
+   * exist in a catalog, and no screen path collides with a route, the API, the manifest or a
+   * resource page (§3.4). The registry must still be the framework's own: a provider that rebinds
+   * `ScreenRegistryToken` would skip every check, so that stops the boot.
+   */
+  async #checkScreens(): Promise<void> {
+    const registry = this.#screens
+    registry.freeze()
+    if (this.make(ScreenRegistryToken) !== registry)
+      throw new BootError(
+        'screen_registry_rebound',
+        'A provider rebound ScreenRegistryToken.',
+        "Don't rebind it: add screens with app.make(ScreenRegistryToken).for('<package>').add(…).",
+      )
+    if (registry.entries().length === 0) return
+    const booted = this.#booted('screen checks')
+    const apiPrefix = booted.apiPrefix.replace(/\/+$/, '').toLowerCase()
+    const resources = await this.#manifestResourcesOnce(booted)
+    const within = (path: string, base: string): boolean =>
+      base !== '' && (path === base || path.startsWith(`${base}/`))
+    registry.check(this.make(MessagesToken), (path) => {
+      const lower = path.toLowerCase()
+      if (within(lower, apiPrefix)) return `is under the API base path ${booted.apiPrefix}`
+      if (within(lower, '/.well-known')) return 'is under /.well-known'
+      for (const resource of resources)
+        if (within(lower, `/${resource.path.toLowerCase()}`))
+          return `is the page of the ${resource.metadata.model} resource (/${resource.path})`
+      // The server answers its own routes first, so the UI would never draw the screen there.
+      const route = matchRoute(booted.routes, 'GET', path)?.route
+      if (route !== undefined) return `is served by the route GET ${route.uri}`
+      return undefined
+    })
+  }
+
+  /** {@link Application.#collectManifestResources}, collected once and shared with the manifest. */
+  #manifestResourcesOnce(booted: BootedState): Promise<ManifestResource[]> {
+    this.#manifestResources ??= this.#collectManifestResources(booted).catch((error: unknown) => {
+      this.#manifestResources = undefined
+      throw error
+    })
+    return this.#manifestResources
   }
 
   /** Bindings every app has. Defaults only fill gaps: a provider's binding wins. */
@@ -1623,11 +1684,7 @@ export class Application implements CoreApplication<object> {
    */
   async #manifest(ctx: Ctx): Promise<Response> {
     const booted = this.#booted('the manifest')
-    this.#manifestResources ??= this.#collectManifestResources(booted).catch((error: unknown) => {
-      this.#manifestResources = undefined
-      throw error
-    })
-    const resources = await this.#manifestResources
+    const resources = await this.#manifestResourcesOnce(booted)
     this.#appMetadata ??= { value: readAppMetadata(this.basePath) }
     const clock = this.make(ClockToken)
     const manifest = await buildAppManifest({
@@ -1642,7 +1699,26 @@ export class Application implements CoreApplication<object> {
       // What the list APIs accept as `page[size]`, so the admin pages links without a 422.
       maxPerPage: maxListPageSize(),
     })
-    return ctx.json(manifest, 200, {
+    // RFC-0016: the screens and sidebar links this actor may see (deny by default).
+    const container = this.container
+    this.#screenFailures ??= new ScreenFailureLog(container.make(LoggerToken), () => clock.now())
+    const screens = await buildManifestScreens({
+      screens: this.#screens.entries(),
+      navigation: this.navigation.items,
+      context: {
+        actor: (ctx.user ?? null) as Actor | null,
+        tenant: ctx.tenant,
+        request: ctx.request,
+        clientAddress: ctx.ip === 'unknown' ? undefined : ctx.ip,
+      },
+      permissions: container.has(PermissionProviderToken)
+        ? container.make(PermissionProviderToken)
+        : undefined,
+      messages: container.make(MessagesToken),
+      locale: ctx.state.locale,
+      failures: this.#screenFailures,
+    })
+    return ctx.json({ ...manifest, ...screens }, 200, {
       'cache-control': 'private, no-store',
       vary: 'Cookie, Authorization',
     })

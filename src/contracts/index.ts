@@ -46,6 +46,7 @@ export type {
   FieldDescriptor,
   FieldTypeName,
   JsonSchema,
+  NavigationLink,
   PivotCapabilities,
   PivotDescriptor,
   RelationDescriptor,
@@ -53,8 +54,21 @@ export type {
   ResourceDescriptor,
   ResourceManifest,
   ResourceRelationDescriptor,
+  ScreenBase,
+  ScreenColumn,
+  ScreenDataKey,
+  ScreenDescriptor,
+  ScreenField,
+  ScreenFilter,
+  ScreenLink,
+  ScreenNav,
+  ScreenTab,
+  ScreenType,
+  ScreenValueFormat,
+  TableTimelineScreen,
+  WidgetGridScreen,
 } from './manifest.ts'
-export { MANIFEST_PATH, MANIFEST_VERSION } from './manifest.ts'
+export { MANIFEST_PATH, MANIFEST_VERSION, SCREENS_VERSION } from './manifest.ts'
 export type { Decision, PermissionProvider, ResourceRef } from './permission.ts'
 export type { IssueParam, Problem, ProblemCode, ValidationIssue } from './problem.ts'
 export { PROBLEM_CODES, PROBLEM_CONTENT_TYPE } from './problem.ts'
@@ -82,6 +96,14 @@ export type {
 } from './query-filter.ts'
 export { FILTER_OPERATORS } from './query-filter.ts'
 export type { PushOptions, QueueDriver, QueueLockStore, ReservedJob } from './queue.ts'
+export type {
+  ScreenAudience,
+  ScreenRegistrar,
+  ScreenRegistration,
+  ScreenRegistry,
+  ScreenText,
+  ScreenVisibilityContext,
+} from './screens.ts'
 export type {
   InferInput,
   InferOutput,
