@@ -3,17 +3,18 @@
  * the migration, the model for `create_*_table`, `--seeder` (seeder + factory, registered between
  * the markers) and `--factory`, never overwriting a file the developer owns.
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, test } from 'vitest'
 import {
   databaseSeederStub,
+  existingCreateMigration,
   isMigrationFirstProject,
   registerSeederV2,
   SEEDERS_END,
   SEEDERS_START,
 } from '../../src/console/make/migration-first.ts'
-import { cleanupTempDirs, cli, makeProject, read, write } from './helpers.ts'
+import { cleanupTempDirs, cli, makeProject, read, snapshotTree, write } from './helpers.ts'
 
 afterAll(cleanupTempDirs)
 
@@ -50,15 +51,22 @@ describe('make:migration (migration-first)', () => {
     expect(database.indexOf(SEEDERS_START)).toBeLessThan(database.indexOf('await call(['))
   })
 
-  test('a second table is appended after the first; a re-run never overwrites owned files', async () => {
+  test('a second table is appended after the first; a re-run is refused and writes nothing (J-02)', async () => {
     const root = v2Project()
     await cli(['make:migration', 'create_users_table', '--seeder'], { cwd: root })
     write(root, 'app/models/user.ts', '// mine\n')
-    const again = await cli(['make:migration', 'create_users_table', '--seeder'], {
+    const before = snapshotTree(root)
+    const again = await cli(['make:migration', 'create_users_table', '--seeder', '--json'], {
       cwd: root,
       now: Date.UTC(2026, 10, 15),
     })
-    expect(again.code).toBe(0)
+    expect(again.code).toBe(4)
+    expect(again.json().error?.code).toBe('migration_exists')
+    expect(again.json().error?.message).toContain(
+      'database/migrations/2026_11_14_093000_create_users_table.ts already creates the users table',
+    )
+    expect(again.json().error?.message).toContain('make:migration add_<column>_to_users_table')
+    expect(snapshotTree(root)).toEqual(before)
     expect(read(root, 'app/models/user.ts')).toBe('// mine\n')
     await cli(['make:migration', 'create_posts_table', '--seeder'], {
       cwd: root,
@@ -164,6 +172,66 @@ describe('make:model, make:factory and make:seeder write v2 shapes (docs agent, 
     expect(policy).not.toMatch(/create\(|update\(|delete\(/)
     for (const path of ['app/models/post.ts', 'database/factories/post.factory.ts'])
       expect(read(root, path)).not.toContain('defineModel')
+  })
+
+  test('J-02: make:model on an existing model and table writes no second create migration', async () => {
+    const root = v2Project()
+    expect(
+      (await cli(['make:migration', 'create_posts_table', '--seeder'], { cwd: root })).code,
+    ).toBe(0)
+    const migrations = (): string[] =>
+      readdirSync(join(root, 'database/migrations')).filter((f) => f.endsWith('.ts'))
+    expect(migrations()).toEqual(['2026_11_14_093000_create_posts_table.ts'])
+    const r = await cli(['make:model', 'Post', '--json'], {
+      cwd: root,
+      now: Date.UTC(2026, 11, 12),
+    })
+    expect(r.code, r.stdout + r.stderr).toBe(0)
+    expect(migrations()).toEqual(['2026_11_14_093000_create_posts_table.ts'])
+    // Only what was missing (the policy) is written; the rest is kept and said so.
+    expect(existsSync(join(root, 'app/policies/post.policy.ts'))).toBe(true)
+    expect(r.json().data).toMatchObject({
+      existingMigration: 'database/migrations/2026_11_14_093000_create_posts_table.ts',
+    })
+    const text = await cli(['make:model', 'Post'], { cwd: root, now: Date.UTC(2026, 11, 13) })
+    expect(text.stdout + text.stderr).toContain(
+      'Kept database/migrations/2026_11_14_093000_create_posts_table.ts: it already creates the posts table, so no new migration was written.',
+    )
+    expect(migrations()).toHaveLength(1)
+  })
+
+  test('J-02: a table created under another file name (schema.create) counts too', async () => {
+    const root = v2Project({
+      'database/migrations/2026_01_01_000000_blog_schema.ts': `import { migration } from '@strutvane/framework/schema'
+export default migration({
+  up(schema) {
+    schema.create("posts", (t) => { t.id() })
+    schema.create( 'post_tags' , (t) => { t.id() })
+  },
+  down(schema) { schema.dropIfExists('post_tags'); schema.dropIfExists('posts') },
+})
+`,
+    })
+    expect(existingCreateMigration(root, 'posts')).toBe(
+      'database/migrations/2026_01_01_000000_blog_schema.ts',
+    )
+    expect(existingCreateMigration(root, 'post_tags')).toBe(
+      'database/migrations/2026_01_01_000000_blog_schema.ts',
+    )
+    expect(existingCreateMigration(root, 'tags')).toBeUndefined()
+    expect(existingCreateMigration(root, 'post')).toBeUndefined()
+    expect(existingCreateMigration(makeProject(), 'posts')).toBeUndefined()
+    const r = await cli(['make:model', 'PostTag'], { cwd: root })
+    expect(r.code, r.stderr).toBe(0)
+    expect(readdirSync(join(root, 'database/migrations'))).toEqual([
+      '2026_01_01_000000_blog_schema.ts',
+    ])
+    expect((await cli(['make:migration', 'create_posts_table'], { cwd: root })).code).toBe(4)
+    // A new table still gets its migration.
+    expect((await cli(['make:model', 'Tag'], { cwd: root })).code).toBe(0)
+    expect(readdirSync(join(root, 'database/migrations'))).toContain(
+      '2026_11_14_093000_create_tags_table.ts',
+    )
   })
 
   test('make:model flags: --no-migration --no-factory --no-seeder --no-policy, --seed', async () => {

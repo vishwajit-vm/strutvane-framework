@@ -13,6 +13,7 @@ import { type CommandContextLike, commands } from '../../src/commands.ts'
 import { Connection, sqliteDriver } from '../../src/database/index.ts'
 import { trustedSql } from '../../src/database/sql/fragment.ts'
 import { isMigrationFirst } from '../../src/runtime/schema-commands.ts'
+import { cli } from '../console/helpers.ts'
 import { type LinkedFolder, linkFolder, removeLinks } from '../helpers/linked-root.ts'
 
 const ENTRY = (name: string): string =>
@@ -178,6 +179,32 @@ describe('migration-first commands', () => {
     expect(rolled.lines).toContain('ok Rolled back 2026_01_02_000000_create_posts_table')
     expect((await run(root, 'migrate:status')).lines).toContain(
       '2026_01_02_000000_create_posts_table | pending',
+    )
+  })
+
+  test('J-02: make:model on a migrated model leaves migrate and migrate:status working', async () => {
+    const root = project()
+    write(root, 'package.json', '{ "name": "j02-app", "private": true, "type": "module" }\n')
+    write(root, 'strut.js', '// the app marker the CLI looks for\n')
+    await run(root, 'migrate')
+    const made = await cli(['make:model', 'Post', '--json'], { cwd: root })
+    expect(made.code, made.stdout + made.stderr).toBe(0)
+    expect(made.json().data).toMatchObject({
+      existingMigration: 'database/migrations/2026_01_02_000000_create_posts_table.ts',
+    })
+    expect(existsSync(join(root, 'app', 'policies', 'post.policy.ts'))).toBe(true)
+    expect((await run(root, 'migrate')).lines).toContain('ok Nothing to migrate.')
+    expect((await run(root, 'migrate:status')).lines).toContain(
+      '2026_01_02_000000_create_posts_table | ran (batch 1)',
+    )
+    // A duplicate written by an older make:model names both files and the fix.
+    write(root, 'database/migrations/2026_12_12_172126_create_posts_table.ts', POSTS)
+    const failed = await run(root, 'migrate').catch((error: unknown) => error)
+    expect(String(failed)).toContain(
+      'The table "posts" already exists: 2026_01_02_000000_create_posts_table.ts creates it.',
+    )
+    expect((failed as { hint?: string }).hint).toContain(
+      'If 2026_12_12_172126_create_posts_table.ts is a second copy of that migration',
     )
   })
 

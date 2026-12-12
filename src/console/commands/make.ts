@@ -61,6 +61,7 @@ import {
 import { paths } from '../make/templates.ts'
 import { analyzeFile } from '../registry/analyze.ts'
 import { CONVENTIONS } from '../registry/conventions.ts'
+import { commandError } from './app/support.ts'
 
 /** Turn a field-spec error into a CLI validation error with the column. */
 export function fieldError(error: FieldSpecError): CliError {
@@ -574,7 +575,21 @@ export const makeModelCommand: AnyCommand = defineCommand({
         plan.files.filter((file) => file.overwrite === true),
         { kept, manual: plan.manual },
       )
-      return { data: { model: n.pascal, table, ...data } }
+      // Acceptance J-02: a second create_<table>_table made every later migrate fail.
+      if (plan.existingMigration !== undefined && ctx.flags.migration)
+        ctx.out.info(
+          `Kept ${plan.existingMigration}: it already creates the ${table} table, so no new migration was written. Change the table with node strut make:migration add_<column>_to_${table}_table.`,
+        )
+      return {
+        data: {
+          model: n.pascal,
+          table,
+          ...data,
+          ...(plan.existingMigration === undefined
+            ? {}
+            : { existingMigration: plan.existingMigration }),
+        },
+      }
     }
     const specs =
       ctx.args.fields.length === 0 && ctx.prompt.interactive
@@ -900,6 +915,16 @@ export const makeMigrationCommand: AnyCommand = defineCommand({
         return existsSync(file) ? readFileSync(file, 'utf8') : undefined
       },
     })
+    // Acceptance J-02: a second migration creating the same table breaks every later migrate.
+    if (plan.existingMigration !== undefined) {
+      const table = plan.table ?? ''
+      throw commandError(
+        'migration_exists',
+        `${plan.existingMigration} already creates the ${table} table, so a second create migration would make every migrate fail ("The table ${table} already exists").`,
+        `Change the table with a new migration: node strut make:migration add_<column>_to_${table}_table. For a seeder or factory of the existing table: node strut make:seeder / make:factory.`,
+        EXIT.CONFLICT,
+      )
+    }
     if ((ctx.flags.seeder === true || ctx.flags.factory === true) && plan.table === undefined) {
       throw usageError('invalid_argument', {
         detail: `Can't tell which table "${name}" is about, so no seeder or factory was written. Name it create_<table>_table or add_<column>_to_<table>_table.`,

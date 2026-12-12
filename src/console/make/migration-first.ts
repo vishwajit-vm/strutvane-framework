@@ -16,7 +16,7 @@
  *
  * @module
  */
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { modelNameForTable, pascalCase, singularize } from '../../core/inflection.ts'
@@ -330,8 +330,44 @@ export function registerSeederV2(
   return { status: 'registered', content: next.replace(/\n/g, eol) }
 }
 
+/** Escape a string for use inside a regular expression. */
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * The migration file (`database/migrations/<name>.ts`) that already creates `table`: one named
+ * `…_create_<table>_table.ts`, or one whose code calls `schema.create('<table>', …)`. A second
+ * create migration for the same table makes every later `migrate` and `migrate:status` fail
+ * ("The table … already exists", acceptance J-02), so generators never write one.
+ *
+ * @example
+ * existingCreateMigration('/srv/app', 'posts') // 'database/migrations/2026_12_12_101500_create_posts_table.ts'
+ */
+export function existingCreateMigration(root: string, table: string): string | undefined {
+  const dir = join(root, 'database', 'migrations')
+  if (!existsSync(dir)) return undefined
+  const byName = `_create_${table}_table.ts`
+  const creates = new RegExp(`schema\\s*\\.\\s*create\\s*\\(\\s*(['"\`])${escapeRegExp(table)}\\1`)
+  for (const file of readdirSync(dir).sort()) {
+    if (!file.endsWith('.ts') || file.endsWith('.d.ts')) continue
+    const path = join(dir, file)
+    if (!statSync(path).isFile()) continue
+    if (file.endsWith(byName) || creates.test(readFileSync(path, 'utf8'))) {
+      return `database/migrations/${file}`
+    }
+  }
+  return undefined
+}
+
 /** What {@link migrationFirstFiles} produces. */
 export interface MigrationFirstPlan {
+  /**
+   * For `create_<table>_table`: the migration that already creates the table. The new migration
+   * is then left out of {@link files} (callers refuse or say so); the model, factory and seeder
+   * are planned as usual.
+   */
+  readonly existingMigration?: string
   readonly files: readonly GeneratedFile[]
   /** Files that already existed and were kept as they are. */
   readonly kept: readonly string[]
@@ -356,13 +392,21 @@ export function migrationFirstFiles(
     readonly read: (path: string) => string | undefined
   },
 ): MigrationFirstPlan {
-  const files: GeneratedFile[] = [
-    { path: `database/migrations/${migrationFileName(name, at)}`, content: migrationStub(name) },
-  ]
-  const kept: string[] = []
-  const manual: string[] = []
   const intent = inferMigrationIntent(name)
   const table = intent.kind === 'blank' ? undefined : intent.table
+  const existingMigration =
+    intent.kind === 'create' ? existingCreateMigration(root, intent.table) : undefined
+  const files: GeneratedFile[] =
+    existingMigration === undefined
+      ? [
+          {
+            path: `database/migrations/${migrationFileName(name, at)}`,
+            content: migrationStub(name),
+          },
+        ]
+      : []
+  const kept: string[] = []
+  const manual: string[] = []
   const addIfMissing = (path: string, content: string): void => {
     if (existsSync(join(root, path))) kept.push(path)
     else files.push({ path, content })
@@ -382,7 +426,13 @@ export function migrationFirstFiles(
       if (result.status === 'unrecognised') manual.push(...result.manual)
     }
   }
-  return { files, kept, manual, table }
+  return {
+    files,
+    kept,
+    manual,
+    table,
+    ...(existingMigration === undefined ? {} : { existingMigration }),
+  }
 }
 
 /** Input of {@link migrationFirstGenerator}: the planned new files. */

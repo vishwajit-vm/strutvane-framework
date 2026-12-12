@@ -15,6 +15,7 @@ import {
   discoverMigrations,
   irreversibleMigrations,
   replayMigrations,
+  replayRecorded,
 } from '../../src/schema/replay.ts'
 import {
   BLOG_ROOT,
@@ -146,6 +147,90 @@ describe('failure cases', () => {
         '[unknown_table] in 2026_01_02_000000_oops.ts: There is no table "post" at this point in the migrations. Hint: Known tables: posts. Check the spelling and the migration order.',
       )
     }
+  })
+
+  test('J-02: a second create of a table names the migration that already creates it', () => {
+    const create = migration({
+      up: (schema) => schema.create('posts', (t) => t.id()),
+      down: (schema) => schema.drop('posts'),
+    })
+    const steps = [
+      { name: '2026_01_01_000000_create_posts_table', migration: create },
+      {
+        name: '2026_01_02_000000_add_title_to_posts_table',
+        migration: migration({
+          up: (schema) => schema.table('posts', (t) => t.string('title').nullable()),
+          down: (schema) => schema.table('posts', (t) => t.dropColumn('title')),
+        }),
+      },
+      { name: '2026_12_12_172126_create_posts_table', migration: create },
+    ]
+    let caught: unknown
+    try {
+      replayMigrations(steps)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(SchemaError)
+    const error = caught as SchemaError
+    expect(error.code).toBe('table_exists')
+    expect(error.table).toBe('posts')
+    expect(error.migration).toBe('2026_12_12_172126_create_posts_table.ts')
+    expect(error.message).toBe(
+      'The table "posts" already exists: 2026_01_01_000000_create_posts_table.ts creates it.',
+    )
+    expect(error.hint).toContain(
+      'If 2026_12_12_172126_create_posts_table.ts is a second copy of that migration',
+    )
+    expect(error.hint).toContain("schema.table('posts', …)")
+    // The sandbox path (operations recorded in a child process) explains it the same way.
+    const recorded = replayMigrations(steps.slice(0, 2)).migrations.map((step) => ({
+      name: step.name,
+      up: JSON.parse(JSON.stringify(step.up)) as unknown,
+      down: JSON.parse(JSON.stringify(step.down)) as unknown,
+    }))
+    const first = recorded[0]
+    if (first === undefined) throw new Error('no recorded steps')
+    expect(() =>
+      replayRecorded([...recorded, { ...first, name: '2026_12_12_172126_create_posts_table' }]),
+    ).toThrow(
+      'The table "posts" already exists: 2026_01_01_000000_create_posts_table.ts creates it.',
+    )
+    // A rename into the name counts as creating it; other table_exists errors keep their text.
+    const renamed = (): unknown =>
+      replayMigrations([
+        {
+          name: '2026_01_01_000000_create_drafts_table',
+          migration: migration({
+            up: (schema) => schema.create('drafts', (t) => t.id()),
+            down: (schema) => schema.drop('drafts'),
+          }),
+        },
+        {
+          name: '2026_01_02_000000_rename_drafts_to_posts',
+          migration: migration({
+            up: (schema) => schema.rename('drafts', 'posts'),
+            down: (schema) => schema.rename('posts', 'drafts'),
+          }),
+        },
+        { name: '2026_01_03_000000_create_posts_table', migration: create },
+      ])
+    expect(renamed).toThrow('2026_01_02_000000_rename_drafts_to_posts.ts creates it')
+    expect(() =>
+      replayMigrations([
+        { name: '2026_01_01_000000_create_posts_table', migration: create },
+        {
+          name: '2026_01_02_000000_again',
+          migration: migration({
+            up: (schema) => {
+              schema.create('drafts', (t) => t.id())
+              schema.rename('drafts', 'posts')
+            },
+            down: () => undefined,
+          }),
+        },
+      ]),
+    ).toThrow(/Can't rename "drafts" to "posts": that table already exists\.$/)
   })
 
   test('the same migration twice is refused', () => {

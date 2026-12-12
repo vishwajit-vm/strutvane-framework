@@ -79,6 +79,7 @@ function createTable(
       'table_exists',
       `The table "${name}" already exists.`,
       `Use schema.table('${name}', …) to change it, or drop it first.`,
+      { table: name },
     )
   }
   for (const action of actions) {
