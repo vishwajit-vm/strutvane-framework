@@ -7,13 +7,14 @@
  * 1. already aborted → thrown before a connection is borrowed;
  * 2. aborted while waiting for a pooled connection → rejected at once, a late connection goes back
  *    untouched (the connection races the wait);
- * 3. aborted while the statement runs → the driver cancels it on the server where it can
- *    (PostgreSQL CancelRequest, MySQL/MariaDB `KILL QUERY`) and the connection is destroyed;
+ * 3. aborted while the statement runs → rejected at once; the connection is destroyed once the
+ *    statement has ended on the server (its server-side time limit, or, with server-side cancel
+ *    turned on, a PostgreSQL CancelRequest / MySQL/MariaDB `KILL QUERY`);
  * 4. a statement that finished before the abort is returned; the next one sees the abort;
  * 5. inside `transaction()`/`session()` the cancelled state refuses every later statement and
  *    COMMIT, and the connection is destroyed when the block ends;
  * 6. never retried: the abort error wins over the driver's "transient" cancel error;
- * 7. cancel connections are capped per pool (`maxCancels`).
+ * 7. cancel connections are capped per pool (`maxCancels`); further cancels are queued.
  *
  * Eager loads (`with()`) run on their own relation builders; they inherit the parent query's
  * state through {@link withInheritedAbort}, so one `withSignal()` covers the whole read.
@@ -105,18 +106,29 @@ export function isTimeoutReason(reason: unknown): boolean {
 
 /**
  * The error for a signal that fired: `query_timed_out` for a timeout reason, else `query_aborted`.
+ * Its `cause` is `driverError` when the driver failed with an error of its own after the signal
+ * fired (kept for the server log), else the signal's reason.
  *
  * @example
  * throw abortErrorFor(signal, 'posts')
  */
-export function abortErrorFor(signal: AbortSignal, table: string | undefined): QueryAbortedError {
-  return new QueryAbortedError(table, isTimeoutReason(signal.reason), signal.reason)
+export function abortErrorFor(
+  signal: AbortSignal,
+  table: string | undefined,
+  driverError?: unknown,
+): QueryAbortedError {
+  return new QueryAbortedError(
+    table,
+    isTimeoutReason(signal.reason),
+    driverError === undefined ? signal.reason : driverError,
+  )
 }
 
 /**
  * What one statement is sent with: the signal that cancels it (the caller's signal and the
  * remaining time, merged) and the remaining time itself (PostgreSQL's `SET LOCAL
- * statement_timeout` backstop, RFC-0014 §3). Both are absent when the query has no cancellation.
+ * statement_timeout` and the MySQL/MariaDB per-statement backstops, RFC-0014 §3). Both are absent
+ * when the query has no cancellation.
  *
  * @example
  * const { signal, timeoutMs } = statementSignal({ deadline: Date.now() + 5_000 }, 'posts')

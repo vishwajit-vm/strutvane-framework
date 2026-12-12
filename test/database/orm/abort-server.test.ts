@@ -1,25 +1,38 @@
 /**
- * Server-side cancel (RFC-0014 §4, rules 2, 3, 5–7) on the real servers: PostgreSQL 18, MySQL 8.4
- * and MariaDB 11.4 in throwaway containers (no SQL mocks).
+ * Cancellation (RFC-0014 §4, rules 2, 3, 5–7) on the real servers: PostgreSQL 18, MySQL 8.4 and
+ * MariaDB 11.4 in throwaway containers (no SQL mocks).
  *
- * For each server: a long sleep aborted after 100 ms rejects with `query_aborted` within a second,
- * the statement is gone from the server's activity list, the connection was destroyed, and the
- * next query works; `timeout()` gives `query_timed_out`; an abort inside a transaction refuses the
- * COMMIT and leaves nothing behind; an abort inside `session()` destroys the pinned connection; an
- * abort while waiting in a full pool rejects at once and the late connection goes back; past
- * `maxCancels` the cancel is skipped (the statement keeps running) but the caller is still freed.
+ * For each server, with server-side cancel turned on: a long sleep aborted after 100 ms rejects
+ * with `query_aborted` within a second, the statement is gone from the server's activity list, the
+ * connection was destroyed, and the next query works; `timeout()` gives `query_timed_out`; an
+ * abort inside a transaction refuses the COMMIT and leaves nothing behind; an abort inside
+ * `session()` destroys the pinned connection. Either way: an abort while waiting in a full pool
+ * rejects at once and the late connection goes back; an aborted statement keeps its pool slot
+ * until it has ended on the server, so aborts in waves never take more server connections than
+ * the pool plus `maxCancels`, and every statement ends by its server-side backstop.
  */
 import { randomUUID } from 'node:crypto'
-import { createServer } from 'node:net'
+import { createServer, Socket } from 'node:net'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { databaseSettings, openDatabase } from '../../../src/database/config.ts'
 import {
   CancelGate,
   cancellable,
+  InFlight,
   pgCancelPacket,
   StatementCancelledError,
   sendPgCancel,
+  settleWithin,
 } from '../../../src/database/db/cancel.ts'
 import { statementTimeout } from '../../../src/database/db/connection.ts'
+import type { DriverSession } from '../../../src/database/db/driver.ts'
+import {
+  backstopStep,
+  type KillerConnection,
+  killQuery,
+  withBackstop,
+} from '../../../src/database/db/mysql-driver.ts'
+import { cancelTarget } from '../../../src/database/db/pg-driver.ts'
 import {
   Connection,
   connectMysqlFamily,
@@ -33,18 +46,38 @@ import { type ServerDatabase, serverDatabase, skipReason } from '../../helpers/s
 
 type ServerEngine = 'postgres' | 'mysql' | 'mariadb'
 
-/** A driver for the engine with the given extra options (pool size, maxCancels). */
+/** Extra driver options for one test. */
+interface DriverChoice {
+  readonly poolSize?: number
+  readonly maxCancels?: number
+  /** Server-side cancel; unset = the driver's default (off). */
+  readonly cancel?: boolean
+  /** PostgreSQL only: the pool's `statement_timeout` (the test pools have none otherwise). */
+  readonly statementTimeoutMs?: number
+  /** PostgreSQL only: a custom transport (`stream`), as cloud connectors configure. */
+  readonly customStream?: boolean
+}
+
+/** A driver for the engine with the given extra options. */
 async function driverFor(
   engine: ServerEngine,
   url: string,
-  options: { readonly poolSize?: number; readonly maxCancels?: number } = {},
+  options: DriverChoice = {},
 ): Promise<Driver & { readonly activeCancels: number }> {
-  const cancel = options.maxCancels === undefined ? {} : { maxCancels: options.maxCancels }
+  const cancel = {
+    ...(options.maxCancels === undefined ? {} : { maxCancels: options.maxCancels }),
+    ...(options.cancel === undefined ? {} : { cancel: options.cancel }),
+  }
   if (engine === 'postgres')
     return pgDriver(
       {
         connectionString: url,
         ...(options.poolSize === undefined ? {} : { max: options.poolSize }),
+        ...(options.statementTimeoutMs === undefined
+          ? {}
+          : { statement_timeout: options.statementTimeoutMs }),
+        // node-postgres calls `connect(port, host)` on what this returns.
+        ...(options.customStream === true ? { stream: () => new Socket() } : {}),
       },
       cancel,
     )
@@ -129,6 +162,112 @@ async function errorOf(attempt: () => Promise<unknown>): Promise<unknown> {
 
 const marker = (): string => `sv_cancel_${randomUUID().replaceAll('-', '').slice(0, 12)}`
 
+/**
+ * Start a sleep of `seconds` and abort it once the server shows it running (a fixed delay is not
+ * enough under load: opening a connection can take longer, and the statement is then never sent).
+ * Returns the abort error, when the statement was sent and when the abort fired. Under load the
+ * observer itself can be slow, so the statement may have run a while before the abort: measure how
+ * long it held its slot from `sentAt` (it can't start earlier), never from the abort.
+ */
+async function abortOnceRunning(
+  engine: ServerEngine,
+  connection: Connection,
+  observer: Connection,
+  seconds: number,
+  name: string,
+): Promise<{ readonly error: unknown; readonly sentAt: number; readonly abortedAt: number }> {
+  const controller = new AbortController()
+  const sentAt = Date.now()
+  const pending = errorOf(() =>
+    connection.run(sleepFor(engine, seconds, name), { signal: controller.signal }),
+  )
+  if (!(await eventually(() => running(engine, observer, name)))) throw new Error('never ran')
+  const abortedAt = Date.now()
+  controller.abort()
+  return { error: await pending, sentAt, abortedAt }
+}
+
+/** The ids of every server connection to this test's database, except the observer's own. */
+async function sessions(
+  engine: ServerEngine,
+  observer: Connection,
+): Promise<ReadonlyMap<number, string>> {
+  const { rows } = await observer.run(
+    engine === 'postgres'
+      ? sql`SELECT pid AS id, CONCAT(state, ' ', LEFT(query, 30)) AS what FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`
+      : sql`SELECT id, CONCAT(command, ' ', COALESCE(state, ''), ' ', COALESCE(LEFT(info, 30), '')) AS what FROM information_schema.processlist WHERE db = DATABASE() AND id <> CONNECTION_ID()`,
+  )
+  return new Map(rows.map((row) => [Number(row['id']), String(row['what'])]))
+}
+
+/**
+ * Watch the server's connections to this database while `work` runs, and return the most that
+ * were open at once that didn't exist before (the pool under test and its cancel connections).
+ */
+async function peakNewSessions(
+  engine: ServerEngine,
+  observer: Connection,
+  work: () => Promise<void>,
+): Promise<{ readonly peak: number; readonly seen: string }> {
+  const before = await sessions(engine, observer)
+  let peak = 0
+  let seen = ''
+  let watching = true
+  const sampling = (async () => {
+    while (watching) {
+      const fresh = [...(await sessions(engine, observer))].filter(([id]) => !before.has(id))
+      if (fresh.length > peak) {
+        peak = fresh.length
+        // What the busiest moment looked like, for the failure message.
+        seen = fresh.map(([id, what]) => `${String(id)}: ${what}`).join(' | ')
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+  })()
+  try {
+    await work()
+  } finally {
+    watching = false
+    await sampling
+  }
+  return { peak, seen }
+}
+
+/**
+ * Aborts in waves: `waves` times, `size` sleeps of `seconds` start at once and are aborted after
+ * `abortMs`; the next wave starts as soon as the previous one was rejected (the pool slots of the
+ * aborted statements are the question). Returns every statement's marker.
+ */
+async function abortWaves(
+  engine: ServerEngine,
+  connection: Connection,
+  options: {
+    readonly waves: number
+    readonly size: number
+    readonly seconds: number
+    readonly abortMs: number
+    readonly timeoutMs?: number
+  },
+): Promise<string[]> {
+  const names: string[] = []
+  for (let wave = 0; wave < options.waves; wave++) {
+    const batch = Array.from({ length: options.size }, () => marker())
+    names.push(...batch)
+    const errors = await Promise.all(
+      batch.map((name) =>
+        errorOf(() =>
+          connection.run(sleepFor(engine, options.seconds, name), {
+            signal: AbortSignal.timeout(options.abortMs),
+            ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+          }),
+        ),
+      ),
+    )
+    for (const error of errors) expect(error).toBeInstanceOf(QueryAbortedError)
+  }
+  return names
+}
+
 function suite(engine: ServerEngine): void {
   let database: ServerDatabase | undefined
   let observer: Connection | undefined
@@ -143,7 +282,7 @@ function suite(engine: ServerEngine): void {
     return observer
   }
   const open = async (
-    options: { readonly poolSize?: number; readonly maxCancels?: number } = {},
+    options: DriverChoice = {},
   ): Promise<{ connection: Connection; driver: Driver & { readonly activeCancels: number } }> => {
     const driver = await driverFor(engine, url(), options)
     const connection = new Connection(driver)
@@ -166,7 +305,7 @@ function suite(engine: ServerEngine): void {
   })
 
   test('an aborted sleep is cancelled on the server; the connection is destroyed; the next query works', async () => {
-    const { connection, driver } = await open()
+    const { connection, driver } = await open({ cancel: true })
     const id = await backendId(engine, connection)
     const name = marker()
     const controller = new AbortController()
@@ -189,7 +328,7 @@ function suite(engine: ServerEngine): void {
   })
 
   test('a timeout signal gives query_timed_out', async () => {
-    const { connection } = await open()
+    const { connection } = await open({ cancel: true })
     const name = marker()
     const error = await errorOf(() =>
       connection.run(sleepFor(engine, 5, name), { signal: AbortSignal.timeout(100) }),
@@ -209,7 +348,7 @@ function suite(engine: ServerEngine): void {
   })
 
   test('an abort inside a transaction refuses later statements and the COMMIT; nothing is kept', async () => {
-    const { connection } = await open()
+    const { connection } = await open({ cancel: true })
     const name = marker()
     const controller = new AbortController()
     const seen: unknown[] = []
@@ -238,7 +377,7 @@ function suite(engine: ServerEngine): void {
   })
 
   test('an abort inside session() destroys the pinned connection', async () => {
-    const { connection } = await open()
+    const { connection } = await open({ cancel: true })
     let pinnedId = 0
     const name = marker()
     await connection.session(async () => {
@@ -280,27 +419,109 @@ function suite(engine: ServerEngine): void {
     expect(await backendId(engine, connection)).toBe(holderId)
   })
 
-  test('past maxCancels the server cancel is skipped, but the caller is freed and the connection destroyed', async () => {
-    const { connection, driver } = await open({ maxCancels: 0 })
+  test('server-side cancel is off by default: the caller is freed at once, the pool slot only when the statement ended', async () => {
+    const { connection, driver } = await open({ poolSize: 1 })
     const id = await backendId(engine, connection)
     const name = marker()
-    const started = Date.now()
-    const error = await errorOf(() =>
-      connection.run(sleepFor(engine, 2, name), { signal: AbortSignal.timeout(100) }),
+    const { error, sentAt, abortedAt } = await abortOnceRunning(
+      engine,
+      connection,
+      watch(),
+      4,
+      name,
     )
     expect(error).toBeInstanceOf(QueryAbortedError)
-    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(Date.now() - abortedAt).toBeLessThan(1_000)
     expect(driver.activeCancels).toBe(0)
     // No cancel was sent: the statement still runs on the server (until it ends on its own).
+    await new Promise((resolve) => setTimeout(resolve, 300))
     expect(await running(engine, watch(), name)).toBe(true)
-    expect(await eventually(async () => !(await running(engine, watch(), name)), 5_000)).toBe(true)
+    // The only slot is still taken by the aborted statement: the next query waits for it to end,
+    // then runs on a new connection (the aborted one was destroyed, never reused).
+    const next = await backendId(engine, connection)
+    expect(Date.now() - sentAt).toBeGreaterThanOrEqual(3_800)
+    expect(next).not.toBe(id)
+    expect(await running(engine, watch(), name)).toBe(false)
     expect(await eventually(async () => !(await backendAlive(engine, watch(), id)), 5_000)).toBe(
       true,
     )
   })
 
+  test('DB_QUERY_CANCEL and DB_MAX_CANCELS reach the driver through openDatabase', async () => {
+    const env = (extra: Record<string, string>) => ({
+      DB_CONNECTION: engine === 'postgres' ? 'pgsql' : engine,
+      DB_URL: url(),
+      APP_ENV: 'local',
+      ...extra,
+    })
+    const outcome = async (extra: Record<string, string>): Promise<boolean> => {
+      const connection = await openDatabase(databaseSettings(env(extra), process.cwd()))
+      opened.push(connection)
+      const name = marker()
+      const { error } = await abortOnceRunning(engine, connection, watch(), 4, name)
+      expect(error).toBeInstanceOf(QueryAbortedError)
+      // Cancelled on the server: gone a moment after the abort (a cancel lands within
+      // milliseconds); without a cancel the 4 s sleep is still running then.
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      return !(await running(engine, watch(), name))
+    }
+    expect(await outcome({ DB_QUERY_CANCEL: 'true' })).toBe(true)
+    expect(await outcome({})).toBe(false)
+    expect(await outcome({ DB_QUERY_CANCEL: 'true', DB_MAX_CANCELS: '0' })).toBe(false)
+  })
+
+  test('aborts in waves never take more server connections than the pool plus maxCancels (server cancel on)', async () => {
+    const poolSize = 3
+    const maxCancels = 1
+    const { connection, driver } = await open({ poolSize, maxCancels, cancel: true })
+    let names: string[] = []
+    const { peak, seen } = await peakNewSessions(engine, watch(), async () => {
+      names = await abortWaves(engine, connection, {
+        waves: 4,
+        size: poolSize,
+        seconds: 5,
+        abortMs: 150,
+      })
+    })
+    expect(peak, seen).toBeLessThanOrEqual(poolSize + maxCancels)
+    // Every cancel was sent (queued past maxCancels, not skipped): all gone long before 5 s.
+    for (const name of names)
+      expect(await eventually(async () => !(await running(engine, watch(), name)), 2_500)).toBe(
+        true,
+      )
+    expect(await eventually(async () => driver.activeCancels === 0)).toBe(true)
+    const { rows } = await connection.run(sql`SELECT 1 AS one`)
+    expect(Number(rows[0]?.['one'])).toBe(1)
+  })
+
+  test('aborts in waves with server cancel off: never more connections than the pool; every statement ends by its backstop', async () => {
+    const poolSize = 3
+    // PostgreSQL's backstop is the pool's statement_timeout; MySQL/MariaDB's is the statement's
+    // own time limit (MAX_EXECUTION_TIME / max_statement_time).
+    const { connection, driver } = await open({ poolSize, statementTimeoutMs: 1_000 })
+    let names: string[] = []
+    const started = Date.now()
+    const { peak, seen } = await peakNewSessions(engine, watch(), async () => {
+      names = await abortWaves(engine, connection, {
+        waves: 3,
+        size: poolSize,
+        seconds: 5,
+        abortMs: 150,
+        timeoutMs: 300,
+      })
+    })
+    expect(peak, seen).toBeLessThanOrEqual(poolSize)
+    expect(driver.activeCancels).toBe(0)
+    for (const name of names)
+      expect(await eventually(async () => !(await running(engine, watch(), name)), 3_000)).toBe(
+        true,
+      )
+    // The 5 s sleeps were ended by their backstops, not by running to the end.
+    expect(Date.now() - started).toBeLessThan(4_500)
+  })
+
   test('an abort storm opens at most maxCancels cancel connections and leaks nothing', async () => {
-    const { connection, driver } = await open({ poolSize: 6, maxCancels: 2 })
+    const { connection, driver } = await open({ poolSize: 6, maxCancels: 2, cancel: true })
     let peak = 0
     const timer = setInterval(() => {
       peak = Math.max(peak, driver.activeCancels)
@@ -329,33 +550,78 @@ function suite(engine: ServerEngine): void {
   })
 
   if (engine === 'postgres') {
-    test('PostgreSQL: a tenant statement gets SET LOCAL statement_timeout as a backstop', async () => {
+    test('PostgreSQL: a tenant statement gets a transaction-local statement_timeout as a backstop', async () => {
       const { connection } = await open()
-      const statements: string[] = []
-      const stop = connection.onQuery((event) => statements.push(event.sql))
-      try {
-        await connection.run(sql`SELECT 1 AS one`, {
-          tenantId: '0193a0b2-0000-7000-8000-00000000000a',
-          timeoutMs: 4_999.2,
-          signal: AbortSignal.timeout(60_000),
-        })
-      } finally {
-        stop()
-      }
-      expect(statements).toContain('SET LOCAL statement_timeout = 5000')
+      const tenant = '0193a0b2-0000-7000-8000-00000000000a'
+      const inside = await connection.run(sql`SHOW statement_timeout`, {
+        tenantId: tenant,
+        timeoutMs: 4_999.2,
+        signal: AbortSignal.timeout(60_000),
+      })
+      expect(String(inside.rows[0]?.['statement_timeout'])).toBe('5s')
       // Only for the connection's own one-statement transaction: it can't outlive it.
       const after = await connection.run(sql`SHOW statement_timeout`)
-      expect(String(after.rows[0]?.['statement_timeout'])).not.toBe('5s')
+      expect(String(after.rows[0]?.['statement_timeout'])).toBe('0')
+    })
+
+    test('PostgreSQL: a longer time limit never raises the pool statement_timeout', async () => {
+      const { connection } = await open({ statementTimeoutMs: 5_000 })
+      const tenant = '0193a0b2-0000-7000-8000-00000000000a'
+      const limit = async (timeoutMs: number): Promise<string> => {
+        const { rows } = await connection.run(sql`SHOW statement_timeout`, {
+          tenantId: tenant,
+          timeoutMs,
+          signal: AbortSignal.timeout(60_000),
+        })
+        return String(rows[0]?.['statement_timeout'])
+      }
+      expect(await limit(60_000)).toBe('5s')
+      expect(await limit(5_000)).toBe('5s')
+      // A shorter one still lowers it.
+      expect(await limit(300)).toBe('300ms')
+      const after = await connection.run(sql`SHOW statement_timeout`)
+      expect(String(after.rows[0]?.['statement_timeout'])).toBe('5s')
+    })
+
+    test('PostgreSQL: no CancelRequest through a custom transport; the statement ends at its timeout', async () => {
+      const { connection, driver } = await open({
+        cancel: true,
+        customStream: true,
+        statementTimeoutMs: 3_000,
+      })
+      // Warm the pool first, and abort only once the statement runs (under load, opening the
+      // connection can take longer than a fixed delay, and an abort then never sends it).
+      await backendId(engine, connection)
+      const name = marker()
+      const { error, sentAt, abortedAt } = await abortOnceRunning(
+        engine,
+        connection,
+        watch(),
+        8,
+        name,
+      )
+      expect(error).toBeInstanceOf(QueryAbortedError)
+      expect(Date.now() - abortedAt).toBeLessThan(1_000)
+      expect(driver.activeCancels).toBe(0)
+      // Not cancelled: still running a moment after the abort (a cancel lands within
+      // milliseconds), then ended by statement_timeout (3 s) well before the 8 s sleep would end.
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      expect(await running(engine, watch(), name)).toBe(true)
+      expect(await eventually(async () => !(await running(engine, watch(), name)), 8_000)).toBe(
+        true,
+      )
+      expect(Date.now() - sentAt).toBeLessThan(7_000)
     })
 
     test('PostgreSQL: the backstop alone stops a statement whose cancel was skipped', async () => {
-      const { connection } = await open({ maxCancels: 0 })
+      const { connection } = await open()
       const name = marker()
       const error = await errorOf(() =>
         connection.run(sleepFor(engine, 5, name), {
           tenantId: '0193a0b2-0000-7000-8000-00000000000a',
-          timeoutMs: 300,
-          signal: AbortSignal.timeout(300),
+          // The signal fires well before the server limit, so the error is always the abort.
+          timeoutMs: 600,
+          signal: AbortSignal.timeout(150),
         }),
       )
       expect(error).toBeInstanceOf(QueryAbortedError)
@@ -391,9 +657,9 @@ describe('cancel helpers (pure)', () => {
     const blocked = new Promise<void>((resolve) => {
       finish = resolve
     })
-    expect(gate.tryRun(() => blocked)).toBe(true)
-    expect(gate.tryRun(() => Promise.reject(new Error('cancel failed')))).toBe(true)
-    expect(gate.tryRun(() => blocked)).toBe(false)
+    expect(gate.submit(() => blocked)).toBe(true)
+    expect(gate.submit(() => Promise.reject(new Error('cancel failed')))).toBe(true)
+    expect(gate.submit(() => blocked)).toBe(false)
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(gate.active).toBe(1)
     finish()
@@ -401,7 +667,7 @@ describe('cancel helpers (pure)', () => {
     expect(gate.active).toBe(0)
     // A task that throws synchronously frees its slot too.
     expect(
-      gate.tryRun(() => {
+      gate.submit(() => {
         throw new Error('sync failure')
       }),
     ).toBe(true)
@@ -410,7 +676,7 @@ describe('cancel helpers (pure)', () => {
     expect(() => new CancelGate(-1)).toThrow(RangeError)
     expect(() => new CancelGate(65)).toThrow(RangeError)
     expect(() => new CancelGate(1.5)).toThrow(RangeError)
-    expect(new CancelGate(0).tryRun(() => Promise.resolve())).toBe(false)
+    expect(new CancelGate(0).submit(() => Promise.resolve())).toBe(false)
   })
 
   test('sendPgCancel writes the packet to the server and resolves when it closes', async () => {
@@ -508,9 +774,300 @@ describe('cancel helpers (pure)', () => {
   })
 
   test('the backstop value is a whole number of milliseconds from 1 to one day', () => {
-    expect(statementTimeout(4_999.2)).toBe('SET LOCAL statement_timeout = 5000')
-    expect(statementTimeout(0)).toBe('SET LOCAL statement_timeout = 1')
-    expect(statementTimeout(1e12)).toBe('SET LOCAL statement_timeout = 86400000')
+    expect(statementTimeout(4_999.2).params).toEqual(['5000', 5000])
+    expect(statementTimeout(0).params).toEqual(['1', 1])
+    expect(statementTimeout(1e12).params).toEqual(['86400000', 86_400_000])
+    // Never interpolated: the values are parameters, and the statement only ever lowers the limit.
+    expect(statementTimeout(5_000).sql).not.toContain('5000')
+    expect(statementTimeout(5_000).sql).toContain('setting::bigint > $2::bigint')
     expect(() => statementTimeout(Number.NaN)).toThrow(RangeError)
+  })
+
+  test('a full gate queues cancels up to its limit, runs them as slots free, and drops ended ones', async () => {
+    const gate = new CancelGate(1, 2)
+    const order: string[] = []
+    let finishFirst: () => void = () => undefined
+    const first = new Promise<void>((resolve) => {
+      finishFirst = resolve
+    })
+    let secondNeeded = true
+    expect(
+      gate.submit(async () => {
+        order.push('first')
+        await first
+      }),
+    ).toBe(true)
+    expect(
+      gate.submit(
+        async () => {
+          order.push('second')
+        },
+        () => secondNeeded,
+      ),
+    ).toBe(true)
+    expect(
+      gate.submit(async () => {
+        order.push('third')
+      }),
+    ).toBe(true)
+    // The queue holds two: a fourth is refused rather than queued without bound.
+    expect(gate.submit(async () => undefined)).toBe(false)
+    expect(gate.active).toBe(1)
+    expect(gate.queued).toBe(2)
+    // The second statement ended meanwhile: its cancel is dropped, the third one is sent.
+    secondNeeded = false
+    finishFirst()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(order).toEqual(['first', 'third'])
+    expect(gate.active).toBe(0)
+    expect(gate.queued).toBe(0)
+    expect(() => new CancelGate(1, -1)).toThrow(RangeError)
+    expect(() => new CancelGate(1, 1.5)).toThrow(RangeError)
+  })
+
+  test('InFlight runs the release only once the running statement has settled', async () => {
+    const inFlight = new InFlight()
+    const released: string[] = []
+    inFlight.whenIdle(() => released.push('idle'))
+    expect(released).toEqual(['idle'])
+    let finish: (value: string) => void = () => undefined
+    const statement = inFlight.track(
+      new Promise<string>((resolve) => {
+        finish = resolve
+      }),
+    )
+    expect(inFlight.busy).toBe(true)
+    inFlight.whenIdle(() => released.push('after'))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(released).toEqual(['idle'])
+    finish('done')
+    expect(await statement).toBe('done')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(released).toEqual(['idle', 'after'])
+    expect(inFlight.busy).toBe(false)
+    // A failing statement counts as settled too, and its rejection stays the caller's.
+    const failing = inFlight.track(Promise.reject(new Error('boom')))
+    await expect(failing).rejects.toThrow('boom')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(inFlight.busy).toBe(false)
+  })
+
+  test('settleWithin waits for the work or the time limit, never rejects', async () => {
+    let late = 0
+    await settleWithin(Promise.reject(new Error('x')), 1_000, () => late++)
+    await settleWithin(new Promise(() => undefined), 20, () => late++)
+    expect(late).toBe(1)
+  })
+
+  test('killQuery: a server that never answers the handshake is dropped at the time limit', async () => {
+    const closed = new Promise<void>((resolve) => {
+      const server = createServer((socket) => {
+        socket.on('error', () => undefined)
+        socket.on('close', () => {
+          server.close()
+          resolve()
+        })
+      })
+      server.listen(0, '127.0.0.1', () => {
+        const address = server.address()
+        if (address === null || typeof address === 'string') throw new Error('no port')
+        void killQuery({ host: '127.0.0.1', port: address.port, user: 'app' }, 42, {
+          timeoutMs: 150,
+        })
+      })
+    })
+    const started = Date.now()
+    await closed
+    expect(Date.now() - started).toBeLessThan(2_000)
+  })
+
+  test('killQuery: a KILL QUERY that never returns is bounded, and its connection destroyed', async () => {
+    let destroyed = 0
+    const stalled: KillerConnection = {
+      query: () => new Promise(() => undefined),
+      destroy: () => {
+        destroyed++
+      },
+    }
+    const started = Date.now()
+    await killQuery({ uri: 'mysql://app@127.0.0.1/app' }, 42, {
+      timeoutMs: 50,
+      connect: async () => stalled,
+    })
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(destroyed).toBeGreaterThanOrEqual(1)
+  })
+
+  test('killQuery: a connection that opens after the time limit is destroyed at once', async () => {
+    let destroyed = 0
+    let queried = 0
+    let open: (connection: KillerConnection) => void = () => undefined
+    const opening = new Promise<KillerConnection>((resolve) => {
+      open = resolve
+    })
+    await killQuery({ uri: 'mysql://app@127.0.0.1/app' }, 42, {
+      timeoutMs: 20,
+      connect: () => opening,
+    })
+    open({
+      query: async () => {
+        queried++
+      },
+      destroy: () => {
+        destroyed++
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(queried).toBe(0)
+    expect(destroyed).toBe(1)
+  })
+
+  test('killQuery sends KILL QUERY with the thread id and never the pool-only options', async () => {
+    const sent: string[] = []
+    let seen: Readonly<Record<string, unknown>> = {}
+    await killQuery({ uri: 'mysql://app@127.0.0.1/app', connectionLimit: 5 }, 42, {
+      connect: async (options) => {
+        seen = options
+        return {
+          query: async (text: string) => {
+            sent.push(text)
+          },
+          destroy: () => undefined,
+        }
+      },
+    })
+    expect(sent).toEqual(['KILL QUERY 42'])
+    expect(seen['connectionLimit']).toBeUndefined()
+    expect(seen['connectTimeout']).toBe(5_000)
+  })
+
+  test('killQuery closes the cancel connection with COM_QUIT and waits for the server to close it', async () => {
+    const steps: string[] = []
+    let onEnd: () => void = () => undefined
+    await killQuery({ uri: 'mysql://app@127.0.0.1/app' }, 42, {
+      connect: async () => ({
+        query: async (text: string) => {
+          steps.push(text)
+        },
+        end: async () => {
+          steps.push('quit')
+          setTimeout(() => {
+            steps.push('closed by the server')
+            onEnd()
+          }, 20)
+        },
+        once: (_event: 'end', listener: () => void) => {
+          onEnd = listener
+        },
+        destroy: () => {
+          steps.push('destroy')
+        },
+      }),
+    })
+    expect(steps).toEqual(['KILL QUERY 42', 'quit', 'closed by the server', 'destroy'])
+  })
+
+  test('the pg CancelRequest is never sent unencrypted to another machine', () => {
+    const keys = { port: 5432, processID: 7, secretKey: 9 }
+    expect(
+      cancelTarget({ ...keys, host: 'db.example.com', ssl: { rejectUnauthorized: true } }),
+    ).toBe(undefined)
+    expect(cancelTarget({ ...keys, host: '10.0.0.5', ssl: true })).toBeUndefined()
+    // TLS to this machine, a socket, or no TLS at all: the request stays where the pool's traffic is.
+    expect(cancelTarget({ ...keys, host: '127.0.0.1', ssl: true })).toEqual({
+      host: '127.0.0.1',
+      port: 5432,
+      processId: 7,
+      secretKey: 9,
+    })
+    expect(cancelTarget({ ...keys, host: '/var/run/postgresql', ssl: true })?.host).toBe(
+      '/var/run/postgresql',
+    )
+    expect(cancelTarget({ ...keys, host: 'db.example.com', ssl: false })?.host).toBe(
+      'db.example.com',
+    )
+    expect(cancelTarget({ ...keys, host: undefined })?.host).toBe('localhost')
+    expect(cancelTarget({ host: 'localhost', port: 5432, processID: null, secretKey: 9 })).toBe(
+      undefined,
+    )
+  })
+
+  test('the MySQL backstop is rounded up to a few steps and only wraps the statements it can', () => {
+    expect(backstopStep(1)).toBe(1)
+    expect(backstopStep(0)).toBe(1)
+    expect(backstopStep(300)).toBe(500)
+    expect(backstopStep(4_999.2)).toBe(5_000)
+    expect(backstopStep(5_001)).toBe(10_000)
+    expect(backstopStep(60_000_000)).toBe(86_400_000)
+    expect(backstopStep(Number.POSITIVE_INFINITY)).toBe(86_400_000)
+    expect(backstopStep(Number.NaN)).toBe(86_400_000)
+    // A bounded number of statement texts (the prepared-statement cache keys).
+    const steps = new Set(Array.from({ length: 2_000 }, (_, i) => backstopStep(i * 43_211)))
+    expect(steps.size).toBeLessThanOrEqual(25)
+    expect(withBackstop('mysql', 'SELECT `id` FROM `posts`', 300)).toBe(
+      'SELECT /*+ MAX_EXECUTION_TIME(500) */ `id` FROM `posts`',
+    )
+    expect(withBackstop('mysql', 'select 1', 20)).toBe('SELECT /*+ MAX_EXECUTION_TIME(20) */ 1')
+    expect(withBackstop('mysql', 'UPDATE `posts` SET `a` = ?', 300)).toBe(
+      'UPDATE `posts` SET `a` = ?',
+    )
+    expect(withBackstop('mariadb', 'SELECT 1', 300)).toBe(
+      'SET STATEMENT max_statement_time=0.5 FOR SELECT 1',
+    )
+    expect(withBackstop('mariadb', 'DELETE FROM `posts`', 86_400_001)).toBe(
+      'SET STATEMENT max_statement_time=86400 FOR DELETE FROM `posts`',
+    )
+    expect(withBackstop('mariadb', 'BEGIN', 300)).toBe('BEGIN')
+    expect(withBackstop('mariadb', 'CREATE TABLE t (a INT)', 300)).toBe('CREATE TABLE t (a INT)')
+  })
+
+  test('a driver error after the abort is kept as the cause of QueryAbortedError', async () => {
+    const driverError = new Error('the server went away')
+    const driverFailing = (cancelled: boolean): Driver => ({
+      dialect: 'sqlite',
+      async acquire(): Promise<DriverSession> {
+        return {
+          run: (_sql, _params, options) =>
+            new Promise((_resolve, reject) => {
+              options?.signal?.addEventListener('abort', () => {
+                reject(
+                  cancelled ? new StatementCancelledError(options.signal?.reason) : driverError,
+                )
+              })
+            }),
+          release: () => undefined,
+        }
+      },
+      async close() {},
+    })
+    const reason = new Error('client went away')
+    for (const cancelled of [false, true]) {
+      const connection = new Connection(driverFailing(cancelled))
+      const controller = new AbortController()
+      setTimeout(() => controller.abort(reason), 10)
+      const error = await errorOf(() =>
+        connection.run(sql`SELECT 1 AS one`, { signal: controller.signal }),
+      )
+      expect(error).toBeInstanceOf(QueryAbortedError)
+      expect((error as Error).cause).toBe(cancelled ? reason : driverError)
+    }
+  })
+
+  test('the MySQL driver refuses a negative or fractional statementTimeoutMs', () => {
+    for (const statementTimeoutMs of [-1, 1.5, Number.NaN])
+      expect(() =>
+        mysqlDriver(
+          { uri: 'mysql://app@127.0.0.1/app' },
+          { dialect: 'mysql' },
+          { statementTimeoutMs },
+        ),
+      ).toThrow(RangeError)
+    expect(
+      mysqlDriver(
+        { uri: 'mysql://app@127.0.0.1/app' },
+        { dialect: 'mysql' },
+        { statementTimeoutMs: 0 },
+      ).dialect,
+    ).toBe('mysql')
   })
 })

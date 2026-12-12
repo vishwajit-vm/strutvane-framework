@@ -8,11 +8,21 @@
  * - every connection gets the pool's `statement_timeout` and a client-side query timeout (the same
  *   settings as v1's `pgPoolOptions`), so one runaway query can't hold a connection forever.
  *
- * **Cancel (RFC-0014 §4).** A statement run with a `signal` that fires mid-statement is cancelled
- * on the server with the protocol's CancelRequest (backend id + secret key, see `cancel.ts`), on a
- * separate short-lived connection, at most `maxCancels` at once per pool; the session is destroyed
- * on release whatever the outcome. There is deliberately no `pg_cancel_backend(pid)` fallback:
- * behind PgBouncer in transaction pooling a backend pid may already serve another client.
+ * **Cancel (RFC-0014 §4).** A statement run with a `signal` that fires mid-statement rejects at
+ * once; its client is destroyed, but only once the statement has ended (the pool slot stays taken
+ * until then, see `cancel.ts`). The statement ends at the pool's `statement_timeout` (or the
+ * `SET LOCAL statement_timeout` the connection gives a tenant read with a time limit) unless
+ * server-side cancel is turned on (`cancel: true`, `DB_QUERY_CANCEL=true`): then the protocol's
+ * CancelRequest (backend id + secret key) is sent on a separate short-lived connection, at most
+ * `maxCancels` at once per pool and the rest queued. It is **off by default**: behind PgBouncer
+ * in transaction pooling, or any proxy, it must stay off until proven there.
+ *
+ * The CancelRequest is skipped, even when turned on, where it could leave this machine
+ * unencrypted or reach the wrong place: when the pool uses TLS to a host that is not this machine,
+ * or when a custom `stream`, `connection` or `Client` is configured (a cloud connector, a tunnel:
+ * the host and port the client reports are not where its traffic goes). The statement then ends
+ * at its timeout. There is deliberately no `pg_cancel_backend(pid)` fallback: behind PgBouncer in
+ * transaction pooling a backend pid may already serve another client.
  *
  * Type parsing is pinned per pool (never through `pg.types`, which is process-global):
  * `DATE` stays the text the server sent (as a JS `Date` it would be local midnight and could show
@@ -21,7 +31,15 @@
  * @module
  */
 import { parsePgTimestamp } from '../drivers.ts'
-import { CancelGate, cancellable, DEFAULT_MAX_CANCELS, sendPgCancel } from './cancel.ts'
+import { isLoopbackHost } from '../loopback.ts'
+import {
+  CancelGate,
+  cancellable,
+  DEFAULT_MAX_CANCELS,
+  InFlight,
+  type PgCancelTarget,
+  sendPgCancel,
+} from './cancel.ts'
 import type { AcquireOptions, Driver, DriverSession, QueryResult, Row } from './driver.ts'
 
 /** The node-postgres pool options this driver passes through (structural, so `pg` stays optional). */
@@ -38,19 +56,28 @@ interface PgClient {
   readonly port?: unknown
   readonly processID?: unknown
   readonly secretKey?: unknown
+  /** The TLS settings the client connected with (`false` without TLS; pg 8.23.1, read 2026-12-13). */
+  readonly ssl?: unknown
 }
 
 /**
  * Options of the driver itself (next to the node-postgres pool settings).
  *
  * @example
- * pgDriver({ connectionString }, { maxCancels: 4 })
+ * pgDriver({ connectionString }, { cancel: true, maxCancels: 4 })
  */
 export interface PgDriverOptions {
   /**
+   * Send a CancelRequest for a statement whose signal fired mid-statement. Default `false`
+   * (`DB_QUERY_CANCEL`): the caller is still rejected at once and the connection destroyed, and
+   * the statement ends at its `statement_timeout`. Keep it off behind PgBouncer in transaction
+   * pooling, or any proxy, until it is proven there.
+   */
+  readonly cancel?: boolean
+  /**
    * Concurrent CancelRequest connections this pool may open (RFC-0014 §4 rule 7), 0–64. Default
-   * 2. `0` never cancels on the server: an aborted statement's connection is destroyed and the
-   * statement runs until `statement_timeout`.
+   * 2 (`DB_MAX_CANCELS`). Further cancels wait in a queue no longer than the pool, so the pool
+   * never holds more than `max + maxCancels` server connections.
    */
   readonly maxCancels?: number
 }
@@ -65,6 +92,9 @@ interface PgPool {
 const DATE_OID = 1082
 const TIMESTAMP_OID = 1114
 const TIMESTAMPTZ_OID = 1184
+
+/** node-postgres' own default pool size, when the settings don't say. */
+const PG_DEFAULT_MAX = 10
 
 /** Per-pool type parsers (see the module notes). */
 function typeParsers(builtin: (oid: number, format?: string) => unknown): {
@@ -95,7 +125,15 @@ export function pgDriver(
 ): Driver & { readonly activeCancels: number } {
   let pool: Promise<PgPool> | undefined
   let closed = false
-  const gate = new CancelGate(options.maxCancels ?? DEFAULT_MAX_CANCELS)
+  const max = settings['max']
+  const gate = new CancelGate(
+    options.cancel === true ? (options.maxCancels ?? DEFAULT_MAX_CANCELS) : 0,
+    typeof max === 'number' && Number.isSafeInteger(max) && max > 0 ? max : PG_DEFAULT_MAX,
+  )
+  // A custom transport: the client's host and port are not where its traffic goes.
+  const customTransport = ['stream', 'connection', 'Client'].some(
+    (key) => settings[key] !== undefined && settings[key] !== null,
+  )
 
   const open = (): Promise<PgPool> => {
     pool ??= import('pg').then((module) => {
@@ -128,6 +166,8 @@ export function pgDriver(
         )
       const client = await (await open()).connect()
       let broken: Error | undefined
+      // Kept until the client is really released: a checked-out client that emits `error` with
+      // no listener would crash the process, and an aborted statement may still be running.
       const onError = (error: Error): void => {
         broken = error
       }
@@ -135,15 +175,20 @@ export function pgDriver(
       let released = false
       // Set once a statement was aborted mid-flight: destroy on release, whatever happens (rule 3).
       let poisoned = false
+      const inFlight = new InFlight()
       return {
         async run(sql, params, statement): Promise<QueryResult> {
           const result = await cancellable(
-            () => client.query(sql, [...params]),
+            () => inFlight.track(client.query(sql, [...params])),
             statement?.signal,
             () => {
               poisoned = true
-              const target = cancelTarget(client)
-              if (target !== undefined) gate.tryRun(() => sendPgCancel(target))
+              const target = customTransport ? undefined : cancelTarget(client)
+              if (target !== undefined)
+                gate.submit(
+                  () => sendPgCancel(target),
+                  () => inFlight.busy,
+                )
             },
           )
           return { rows: result.rows, rowsAffected: result.rowCount ?? result.rows.length }
@@ -151,11 +196,14 @@ export function pgDriver(
         release(destroy = false) {
           if (released) return
           released = true
-          client.off('error', onError)
-          // `release(err)` destroys the connection instead of returning it to the pool.
-          client.release(
-            broken ?? (destroy || poisoned ? new Error('connection discarded') : false),
-          )
+          // The slot is given back only once the statement has ended on the server.
+          inFlight.whenIdle(() => {
+            client.off('error', onError)
+            // `release(err)` destroys the connection instead of returning it to the pool.
+            client.release(
+              broken ?? (destroy || poisoned ? new Error('connection discarded') : false),
+            )
+          })
         },
       }
     },
@@ -168,11 +216,24 @@ export function pgDriver(
 }
 
 /**
- * Where to send a CancelRequest for this client's backend, or `undefined` when node-postgres
- * didn't expose what is needed (then the cancel is skipped and the connection is only destroyed).
+ * Where to send a CancelRequest for this client's backend, or `undefined` when it must not be
+ * sent (then the statement ends at its timeout):
+ * - node-postgres didn't expose what is needed;
+ * - the client uses TLS to a host that is not this machine: the CancelRequest is unencrypted, and
+ *   the pool asked for its traffic to that host to be encrypted.
+ *
+ * @example
+ * cancelTarget({ host: 'localhost', port: 5432, processID: 7, secretKey: 9, ssl: false })
+ * // { host: 'localhost', port: 5432, processId: 7, secretKey: 9 }
  */
-function cancelTarget(client: PgClient): Parameters<typeof sendPgCancel>[0] | undefined {
-  const { host, port, processID, secretKey } = client
+export function cancelTarget(client: {
+  readonly host?: unknown
+  readonly port?: unknown
+  readonly processID?: unknown
+  readonly secretKey?: unknown
+  readonly ssl?: unknown
+}): PgCancelTarget | undefined {
+  const { host, port, processID, secretKey, ssl } = client
   if (
     typeof port !== 'number' ||
     typeof processID !== 'number' ||
@@ -181,10 +242,8 @@ function cancelTarget(client: PgClient): Parameters<typeof sendPgCancel>[0] | un
     !Number.isInteger(secretKey)
   )
     return undefined
-  return {
-    host: typeof host === 'string' && host !== '' ? host : 'localhost',
-    port,
-    processId: processID,
-    secretKey,
-  }
+  const where = typeof host === 'string' && host !== '' ? host : 'localhost'
+  const onThisMachine = where.startsWith('/') || isLoopbackHost(where)
+  if (ssl !== undefined && ssl !== null && ssl !== false && !onThisMachine) return undefined
+  return { host: where, port, processId: processID, secretKey }
 }

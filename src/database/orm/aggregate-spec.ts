@@ -6,6 +6,10 @@
  * The constructors only capture what was asked for (the column as a literal type). Nothing here is
  * trusted: `aggregate()` re-checks every column against the schema snapshot, every unit and time
  * zone against closed lists, and every alias against {@link RESULT_ALIAS}, before any SQL exists.
+ *
+ * **Columns, group keys and buckets must never come from request input in 0.5.0.** Readable-field
+ * checks (RFC-0014 §3: `Model.column(name, { readable })`, `scopedQuery()`) arrive in a later
+ * release; today only hidden columns are refused. Write every column name in app code.
  */
 import type { ColumnOf, RowOf, TableName } from '../schema/registry.ts'
 import type { BucketUnit } from '../sql/ast.ts'
@@ -58,6 +62,10 @@ export const RESULT_ALIAS: RegExp = /^[a-z](?:[a-z0-9]|_(?!_)){0,49}$/
 /**
  * Sum of a column per group: exact decimal text for integer and decimal columns.
  *
+ * **Never from request input (0.5.0):** the column must be written in app code, never taken from
+ * a request (`?sum=`, `?groupBy=`): readable-field checks (RFC-0014 §3) arrive later, and only
+ * hidden columns are refused today.
+ *
  * @example
  * Invoice.query().aggregate({ values: { total: sum('amount') } })
  */
@@ -67,6 +75,10 @@ export function sum<const TColumn extends string>(column: TColumn): ValueSpec<'s
 
 /**
  * Average of a column per group: exact (`scale + 4` decimals) for integer and decimal columns.
+ *
+ * **Never from request input (0.5.0):** the column must be written in app code, never taken from
+ * a request (`?sum=`, `?groupBy=`): readable-field checks (RFC-0014 §3) arrive later, and only
+ * hidden columns are refused today.
  *
  * @example
  * Invoice.query().aggregate({ values: { mean: avg('amount') } })
@@ -78,6 +90,10 @@ export function avg<const TColumn extends string>(column: TColumn): ValueSpec<'a
 /**
  * Smallest value of a number, date or timestamp column per group.
  *
+ * **Never from request input (0.5.0):** the column must be written in app code, never taken from
+ * a request (`?sum=`, `?groupBy=`): readable-field checks (RFC-0014 §3) arrive later, and only
+ * hidden columns are refused today.
+ *
  * @example
  * Invoice.query().aggregate({ values: { first: min('created_at') } })
  */
@@ -88,6 +104,10 @@ export function min<const TColumn extends string>(column: TColumn): ValueSpec<'m
 /**
  * Largest value of a number, date or timestamp column per group.
  *
+ * **Never from request input (0.5.0):** the column must be written in app code, never taken from
+ * a request (`?sum=`, `?groupBy=`): readable-field checks (RFC-0014 §3) arrive later, and only
+ * hidden columns are refused today.
+ *
  * @example
  * Invoice.query().aggregate({ values: { largest: max('amount') } })
  */
@@ -97,6 +117,10 @@ export function max<const TColumn extends string>(column: TColumn): ValueSpec<'m
 
 /**
  * Rows per group (`count()`), or non-NULL values of one column per group (`count('paid_at')`).
+ *
+ * **Never from request input (0.5.0):** the column must be written in app code, never taken from
+ * a request (`?sum=`, `?groupBy=`): readable-field checks (RFC-0014 §3) arrive later, and only
+ * hidden columns are refused today.
  *
  * @example
  * Invoice.query().aggregate({ by: { status: 'status' }, values: { n: count() } })
@@ -111,6 +135,10 @@ export function count(column?: string): ValueSpec<'count', string | undefined> {
  * Group by the UTC start of a time bucket. Timestamps take every unit; date columns take `day`,
  * `week` and `month`. Weeks start on Monday (ISO 8601). Only `'UTC'` is accepted for now (named
  * time zones are RFC-0014 open question 1).
+ *
+ * **Never from request input (0.5.0):** the column must be written in app code, never taken from
+ * a request (`?sum=`, `?groupBy=`): readable-field checks (RFC-0014 §3) arrive later, and only
+ * hidden columns are refused today.
  *
  * @example
  * Invoice.query().aggregate({ by: { day: bucket('created_at', 'day') }, values: { n: count() } })
