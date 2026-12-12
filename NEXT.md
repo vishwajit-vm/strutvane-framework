@@ -1,3 +1,66 @@
+# feat/admin-screens: RFC-0016 step 1, admin screens from the manifest (framework part)
+
+Worktree `packages/_work/fw-screens`, branch `feat/admin-screens` from `release/0.5.0` fc59954. **RFC-0016 is
+ACCEPTED** (decision #148, 2026-12-12, answers in its §8). Target: framework 0.5.0. One minor changeset
+(`.changeset/admin-screens.md`); no PR, no merge, no `changeset version` (the coordinator does those).
+
+## Done
+- **Contract (§3.1)** in `src/contracts/manifest.ts`: `SCREENS_VERSION`, `ScreenType`, `ScreenNav`, `ScreenBase`,
+  `ScreenValueFormat`, `ScreenDataKey`, `ScreenColumn`, `ScreenField`, `ScreenFilter`, `ScreenTab`, `ScreenLink`,
+  `TableTimelineScreen`, `WidgetGridScreen`, `ScreenDescriptor`, `NavigationLink`; `ResourceManifest` gains optional
+  `screensVersion`, `screens`, `navigation`. Label members are typed `TText` (default `string` = served), so one
+  definition serves the manifest (plain text) and registrations (`ScreenText` catalog keys).
+  Registration contract in `src/contracts/screens.ts`: `ScreenText`, `ScreenAudience`, `ScreenRegistration`,
+  `ScreenVisibilityContext`, `ScreenRegistrar`, `ScreenRegistry`. Token `ScreenRegistryToken` in `src/core/tokens.ts`.
+- **Registry (§3.3, §8 answer 1)** `src/foundation/screens.ts` (`AppScreenRegistry`, exported from the main entry):
+  `for(packageName)` → registrar owning the id prefix (last segment of the npm name; two packages on one prefix =
+  `screen_prefix_taken`); duplicate id / path (case-insensitive) throw at the second add naming both packages;
+  `freeze()`; `entries()` sorted by id; `check(messages, conflictOf)`.
+- **Validation (§3.2, §3.3)** `src/foundation/screen-validation.ts`: copy first (`structuredClone`), then validate the
+  copy, then deep-freeze (getter/mutation TOCTOU safe). Same-origin endpoints, ids, params, data keys (no
+  `__proto__`/`constructor`/`prototype`), icons, labels as catalog keys, page size ≤ 100, refresh minimums, unique
+  filter params / tab ids / enum values, tab and link filter rules, known types member by member (unknown members
+  refused), unknown types: common shape + bounded plain JSON with any `endpoint`/`href` still same-origin.
+  Access rule: permission or visible; visible-only only for `audience: 'platform'` (§8 answer 5).
+- **Application** (`src/foundation/application.ts`): the KERNEL provider's `register()` binds the registry (before
+  every other provider registers); `#checkScreens` at the last boot step (also when the route cache is used):
+  freeze, refuse a rebound token (`screen_registry_rebound`), label keys without fallback must exist
+  (`unknown_screen_message`), and `screen_path_conflict` for a path inside a resource page, under the API prefix or
+  `/.well-known`, or matched by a GET route. Resources for that check are collected once and shared with the manifest.
+- **Manifest** (`src/http/app/manifest-screens.ts`): per request and actor, deny by default; audience (tenant =
+  actor.tenantId or a resolved tenant), permission via the bound PermissionProvider (none → deny; memoised per
+  request; 250 ms budget), `visible` (exactly `true`, 250 ms budget, throw/other value/timeout → hidden and logged at
+  most once a minute per screen, error text never logged); labels resolved in the request locale (`has` → `format`,
+  else fallback, else key), control + bidi characters removed, caps 80/200/40/80; links to unseen/uninstalled
+  screens dropped, undeclared link filters dropped; sort group (ungrouped first) → order (none last) → id, code-unit
+  compare. **Navigation (§8 answer 4)** served as `navigation`: permission entries via the provider (none → deny),
+  `permission: null` → signed-in actors only (guests none), off-site paths dropped and logged, icons only when valid.
+- Tests: `test/foundation/screens.test.ts` (95: validation, ownership/spoofing, collisions in both orders, freeze,
+  catalog check, ~40 attack-style endpoint/key/prototype cases, fast-check properties), `test/app/manifest-screens.test.ts`
+  (28: per actor incl. guest/no provider/tenant actor vs platform screen, visible throws/lies/rejects/hangs, locale
+  per request, forged HTML label stays a string, bidi stripped, links pass, 6-permutation boot-order identity, boot
+  errors), `test/contracts/screens.test-d.ts` (9, misuse fails to compile). README "Admin screens (RFC-0016)".
+
+## Deviations from the RFC text (intent kept)
+1. **No unscoped `ScreenRegistry.add`** (§3.3 shows one): §8 answer 1 makes the registry per package, so the
+   interface is `for(packageName).add(…)`; the app's own screens use `for('app')`.
+2. **Labels are `ScreenText` (`{ key, fallback? }`)** in registrations (§8 answer 7); the served shape is unchanged
+   (plain strings). A key that no catalog defines and that has no `fallback` stops the boot.
+3. **Known types refuse unknown members** (typos fail at boot); a newer optional member therefore needs a framework
+   that knows it. Unknown *types* pass their members through (plain JSON, endpoints still checked).
+4. **Permission checks get the same 250 ms budget** as `visible` (RFC only states it for `visible`): fail closed.
+5. **Extra path conflicts**: besides resource pages, a screen path under the API prefix, under `/.well-known` or matched
+   by a `GET` route also stops the boot (the server would answer there, never the UI).
+6. **Navigation `permission: null`** is served to signed-in actors only (the registry's doc said "everyone"): fail closed.
+7. **A rebound `ScreenRegistryToken` stops the boot** (it would skip every check).
+8. The docs/17 row (RFC §9 step 1 "docs/17 row final") lives in the hub; not changed from this branch.
+
+## Next
+- Full gate `STRUTVANE_TEST_DOCKER=require npm.cmd run ci` 3× (only when no other framework gate runs).
+- Then ui (step 2), inspector (3), dashboards (4) per RFC §9.
+
+---
+
 # release/0.5.0: framework 0.5.0 integration branch (coordinator)
 
 Merges `feat/query-aggregates` (RFC-0014) and `feat/manifest-belongs-to-many` (RFC-0011, H-02); next: `fix/0.5-acceptance`, then RFC-0016 screens (framework part). Each branch's own notes follow.
