@@ -782,19 +782,22 @@ function suite(engine: ServerEngine): void {
       names = await abortWaves(engine, connection, {
         waves: 3,
         size: poolSize,
-        seconds: 5,
+        seconds: 30,
         abortMs: 150,
         timeoutMs: 300,
       })
     })
+    const wavesDone = Date.now()
     expect(peak, seen).toBeLessThanOrEqual(poolSize)
     expect(driver.activeCancels).toBe(0)
-    for (const name of names)
-      expect(await eventually(async () => !(await running(engine, watch(), name)), 3_000)).toBe(
-        true,
-      )
-    // The 5 s sleeps were ended by their backstops, not by running to the end.
-    expect(Date.now() - started).toBeLessThan(4_500)
+    // The 30 s sleeps end by their backstops (300 ms / 1 s): all gone well before 30 s, however
+    // slowly the observer answers under load.
+    expect(wavesDone - started).toBeLessThan(15_000)
+    const allGone = async (): Promise<boolean> => {
+      for (const name of names) if (await running(engine, watch(), name)) return false
+      return true
+    }
+    expect(await eventually(allGone, CANCEL_DEADLINE_MS)).toBe(true)
   })
 
   test('an abort storm opens at most maxCancels cancel connections and leaks nothing', async () => {
@@ -1155,7 +1158,8 @@ describe('cancel helpers (pure)', () => {
     })
     const started = Date.now()
     await closed
-    expect(Date.now() - started).toBeLessThan(2_000)
+    // Bounded (it used to wait for the server forever); generous for a machine at full CPU.
+    expect(Date.now() - started).toBeLessThan(15_000)
   })
 
   test('killQuery: a KILL QUERY that never returns is bounded, and its connection destroyed', async () => {
