@@ -19,7 +19,7 @@ import { existsSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Logger } from '../../contracts/index.ts'
 import { createLogger, type ErrorParams } from '../../core/index.ts'
-import { installerCommands, noInstallerError } from '../commands/packages.ts'
+import { installerCommands, noInstallerError, ownedInstallCommands } from '../commands/packages.ts'
 import {
   envFileOverlay,
   isSafeAppEnv,
@@ -206,8 +206,11 @@ async function execute(
             (c) =>
               !builtinNames.has(c.command.name) && !ownName.has(`${c.source}\n${c.command.name}`),
           )
-    // Installers first: between two packages the first wins, and `install:<name>` belongs to <name>.
-    const merged = mergeCommands(options.builtins, [...installers, ...contributed])
+    // `install:<name>` belongs to package <name>: anyone else's is dropped before merging, so load
+    // order (package names) can never let another package win over the owner's command.
+    const owned = ownedInstallCommands([...installers, ...contributed])
+    for (const warning of owned.warnings) out.warn(warning)
+    const merged = mergeCommands(options.builtins, owned.commands)
     for (const collision of merged.collisions) out.warn(collision)
     return merged
   }
@@ -376,7 +379,9 @@ function unresolved(
   }
   const input = resolution.kind === 'unknown' ? resolution.input : ''
   // `install:<name>` with no such command: say why (not installed, no installer…) and what to run.
-  if (input.startsWith('install:') && input.length > 'install:'.length) {
+  // An abbreviation of an existing one (`install:insp`) gets the usual suggestion instead.
+  const abbreviation = resolution.kind === 'unknown' && resolution.exactNameRequired === true
+  if (!abbreviation && input.startsWith('install:') && input.length > 'install:'.length) {
     return noInstallerError(project, input)
   }
   const incompatible = (plugins?.problems ?? []).filter((p) => p.kind === 'incompatible')

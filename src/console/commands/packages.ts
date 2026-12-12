@@ -271,6 +271,7 @@ function installCommandFor(packageName: string, commandName: string): AnyCommand
     description: `Run the installer of ${packageName} (config, env, routes, migrations…)`,
     details: `The same as \`node strut add ${commandName.slice('install:'.length)}\` for a package that is already installed. Flags the CLI does not know are passed to the installer.`,
     allowUnknownFlags: true,
+    exactOnly: true,
     examples: [`node strut ${commandName} --dry-run --diff`],
     async run(ctx) {
       return runPackageInstaller(ctx, ctx.requireProject(), packageName)
@@ -300,6 +301,86 @@ export function installerCommands(project: Project): readonly ContributedCommand
     commands.push({ command: installCommandFor(name, commandName), source: name })
   }
   return commands
+}
+
+/** The `install:` namespace: every name in it belongs to one package's installer. */
+const INSTALL_PREFIX = 'install:'
+
+/** The package an `install:<short>` name belongs to (the inverse of {@link installCommandName}). */
+function installNameOwner(commandName: string): string {
+  return expandPackageName(commandName.slice(INSTALL_PREFIX.length))
+}
+
+/** Contributed commands after {@link ownedInstallCommands}, with a warning for each name dropped. */
+export interface OwnedInstallCommands {
+  readonly commands: readonly ContributedCommand[]
+  readonly warnings: readonly string[]
+}
+
+/**
+ * Enforce that `install:<name>` belongs to package `<name>` (ECOSYSTEM §4 rule 3), before the
+ * commands are merged.
+ *
+ * Why: merging is first-wins by package name, so without this a package whose name sorts first
+ * (`@acme/…` before `@strutvane/…`) could define `install:auth` and run instead of auth's own
+ * installer, or claim the name before the owning package is even installed.
+ *
+ * - A command named `install:<name>` from any source other than `<name>` (another package or the
+ *   app's own commands) is dropped with a warning.
+ * - Aliases in the `install:` namespace are dropped from every command, with a warning: the name
+ *   must be the owner command's canonical name, so that it is always exact-only.
+ * - Every kept `install:<name>` command is marked `exactOnly`, so no abbreviation runs it.
+ *
+ * Callers pass the generated installer commands (whose source is the package itself) together
+ * with every contributed command.
+ */
+export function ownedInstallCommands(
+  contributed: readonly ContributedCommand[],
+): OwnedInstallCommands {
+  const isOwned = ({ command, source }: ContributedCommand): boolean =>
+    installCommandName(source) === command.name
+  const provided = new Set(
+    contributed
+      .filter((c) => c.command.name.startsWith(INSTALL_PREFIX) && isOwned(c))
+      .map((c) => c.command.name),
+  )
+  const commands: ContributedCommand[] = []
+  const warnings: string[] = []
+  for (const entry of contributed) {
+    const { command, source } = entry
+    if (command.name.startsWith(INSTALL_PREFIX)) {
+      if (!isOwned(entry)) {
+        const owner = installNameOwner(command.name)
+        warnings.push(
+          provided.has(command.name)
+            ? `${source} also defines "${command.name}"; the one from ${owner} is used.`
+            : `${source} defines "${command.name}", a name reserved for ${owner}; it is ignored.`,
+        )
+        continue
+      }
+    }
+    const aliases = command.aliases ?? []
+    const kept = aliases.filter((alias) => !alias.startsWith(INSTALL_PREFIX))
+    for (const alias of aliases.filter((a) => a.startsWith(INSTALL_PREFIX))) {
+      warnings.push(
+        `${source} gives "${command.name}" the alias "${alias}"; aliases cannot use the install: namespace, so it is ignored.`,
+      )
+    }
+    const exactOnly = command.name.startsWith(INSTALL_PREFIX) && command.exactOnly !== true
+    commands.push(
+      kept.length === aliases.length && !exactOnly
+        ? entry
+        : {
+            source,
+            command: {
+              ...command,
+              ...(command.aliases === undefined ? {} : { aliases: kept }),
+              ...(exactOnly ? { exactOnly: true } : {}),
+            },
+          },
+    )
+  }
+  return { commands, warnings }
 }
 
 /**

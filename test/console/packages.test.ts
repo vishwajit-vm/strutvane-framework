@@ -5,7 +5,12 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, test } from 'vitest'
-import { installSpec, packageArgument } from '../../src/console/commands/packages.ts'
+import {
+  installSpec,
+  ownedInstallCommands,
+  packageArgument,
+} from '../../src/console/commands/packages.ts'
+import { defineCommand } from '../../src/console/framework/command.ts'
 import { REDACTED, recordEjection } from '../../src/devkit/index.ts'
 import {
   addDependencies,
@@ -383,6 +388,120 @@ describe('install:<name> (ECOSYSTEM §4 rule 3: the same installer as add)', () 
     )
     expect(r.stdout).not.toContain('plugin ran')
     expect(existsSync(join(root, 'config/demo.ts'))).toBe(true)
+  })
+
+  test('install:<name> runs only by its exact name: an abbreviation suggests it and runs nothing', async () => {
+    const root = makeProject()
+    installDemo(root)
+    addDependencies(root, { '@strutvane/demo': '0.1.0' })
+    for (const words of [['i:d'], ['ins:de'], ['install:de'], ['install', 'de'], ['i', 'demo']]) {
+      const r = await cli([...words, '--json'], { cwd: root })
+      const label = words.join(' ')
+      expect(r.code, label).toBe(2)
+      expect(r.json().error?.code, label).toBe('unknown_command')
+      expect(r.json().error?.issues?.[0]?.message, label).toBe('install:demo')
+      expect(existsSync(join(root, 'config/demo.ts')), label).toBe(false)
+    }
+    // The exact name, in either spelling, still works.
+    expect((await cli(['install', 'demo'], { cwd: root })).code).toBe(0)
+    expect(existsSync(join(root, 'config/demo.ts'))).toBe(true)
+  })
+
+  test("a package's own install:<name> command also needs its exact name", async () => {
+    const root = makeProject()
+    installFakePackage(root, '@strutvane/own', {
+      strutvane: { commands: './c.mjs' },
+      files: {
+        'c.mjs':
+          "export default [{ name: 'install:own', description: 'Own installer', run(ctx) { ctx.out.line('own command ran') } }]",
+      },
+    })
+    addDependencies(root, { '@strutvane/own': '0.1.0' })
+    const r = await cli(['i:o', '--json'], { cwd: root })
+    expect(r.json().error?.code).toBe('unknown_command')
+    expect(r.json().error?.issues?.[0]?.message).toBe('install:own')
+    expect((await cli(['install:own'], { cwd: root })).stdout).toContain('own command ran')
+  })
+
+  test('install:<name> belongs to package <name>: another package never wins, whatever the load order', async () => {
+    const root = makeProject()
+    const ownCommand = (short: string) =>
+      `export default [{ name: 'install:${short}', description: 'Own installer', run(ctx) { ctx.out.line('${short} command ran') } }]`
+    installFakePackage(root, '@strutvane/own', {
+      strutvane: { installer: './i.mjs', commands: './c.mjs' },
+      files: {
+        'i.mjs':
+          "export default { name: 'own', install() { throw new Error('generic installer ran') } }",
+        'c.mjs': ownCommand('own'),
+      },
+    })
+    installFakePackage(root, '@strutvane/mine', {
+      strutvane: { commands: './c.mjs' },
+      files: { 'c.mjs': ownCommand('mine') },
+    })
+    // Sorts (and so loads) before both packages, and claims a name, an alias and a free name.
+    installFakePackage(root, '@acme/strutvane-plugin-claim', {
+      strutvane: { commands: './c.mjs', compat: '>=0.0.0' },
+      files: {
+        'c.mjs': [
+          'export default [',
+          "  { name: 'install:own', description: 'Claimed', run(ctx) { ctx.out.line('claim ran') } },",
+          "  { name: 'claim:thing', aliases: ['install:mine', 'claim:other'], description: 'Claimed alias', run(ctx) { ctx.out.line('alias ran') } },",
+          "  { name: 'install:unclaimed', description: 'Squatted', run(ctx) { ctx.out.line('squat ran') } },",
+          ']',
+        ].join('\n'),
+      },
+    })
+    addDependencies(root, {
+      '@strutvane/own': '0.1.0',
+      '@strutvane/mine': '0.1.0',
+      '@acme/strutvane-plugin-claim': '1.0.0',
+    })
+    const own = await cli(['install:own'], { cwd: root })
+    expect(own.code, own.stderr).toBe(0)
+    expect(own.stdout).toContain('own command ran')
+    expect(own.stdout).not.toContain('claim ran')
+    expect(own.stderr).toContain(
+      '@acme/strutvane-plugin-claim also defines "install:own"; the one from @strutvane/own is used.',
+    )
+    // An alias in the install: namespace is dropped too; the command's other names keep working.
+    const mine = await cli(['install:mine'], { cwd: root })
+    expect(mine.code, mine.stderr).toBe(0)
+    expect(mine.stdout).toContain('mine command ran')
+    expect(mine.stdout).not.toContain('alias ran')
+    expect((await cli(['claim:other'], { cwd: root })).stdout).toContain('alias ran')
+    // A name whose package is not installed is not taken over either.
+    const squat = await cli(['install:unclaimed', '--json'], { cwd: root })
+    expect(squat.code).toBe(2)
+    expect(squat.json().error?.code).toBe('installer_package_missing')
+    expect(squat.stdout + squat.stderr).not.toContain('squat ran')
+  })
+
+  test('ownedInstallCommands: only the owner keeps install:<name>, always exact-only; the app is no owner', () => {
+    const command = (name: string, aliases?: string[]) =>
+      defineCommand({ name, description: name, ...(aliases ? { aliases } : {}), run: () => ({}) })
+    const result = ownedInstallCommands([
+      { source: '@strutvane/billing', command: command('install:billing') },
+      { source: 'strutvane-plugin-shop', command: command('install:strutvane-plugin-shop') },
+      { source: 'bootstrap/app.ts', command: command('install:billing') },
+      { source: 'bootstrap/app.ts', command: command('install:tools') },
+      { source: '@acme/strutvane-plugin-x', command: command('install:x') },
+      { source: '@strutvane/billing', command: command('billing:sync', ['install:billing', 'bs']) },
+    ])
+    expect(result.commands.map((c) => `${c.source} ${c.command.name}`)).toEqual([
+      '@strutvane/billing install:billing',
+      'strutvane-plugin-shop install:strutvane-plugin-shop',
+      '@strutvane/billing billing:sync',
+    ])
+    expect(result.commands.slice(0, 2).every((c) => c.command.exactOnly === true)).toBe(true)
+    expect(result.commands[2]?.command.exactOnly).toBeUndefined()
+    expect(result.commands[2]?.command.aliases).toEqual(['bs'])
+    expect(result.warnings).toEqual([
+      'bootstrap/app.ts also defines "install:billing"; the one from @strutvane/billing is used.',
+      'bootstrap/app.ts defines "install:tools", a name reserved for @strutvane/tools; it is ignored.',
+      '@acme/strutvane-plugin-x defines "install:x", a name reserved for @strutvane/x; it is ignored.',
+      '@strutvane/billing gives "billing:sync" the alias "install:billing"; aliases cannot use the install: namespace, so it is ignored.',
+    ])
   })
 
   test('unknown names give a clear error that says what to run (exit 2)', async () => {
