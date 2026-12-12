@@ -71,6 +71,22 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.hint.invalid_package_name':
     'Use a registry package name such as "auth" or "@strutvane/auth". Paths and URLs are refused.',
   'cli.error.package_not_installed': '{name} is not installed in this project.',
+  'cli.error.unknown_installer': 'There is no installer called "{name}".',
+  'cli.hint.unknown_installer':
+    'Use a package name such as `node strut install:auth`, or install and set up a package in one step with `node strut add <package>`.',
+  'cli.error.installer_package_missing':
+    '{name} is not installed, so `install:{short}` has nothing to run.',
+  'cli.hint.installer_package_missing':
+    'Install it and run its installer in one step: node strut add {short}',
+  'cli.error.installer_not_dependency':
+    "{name} is in node_modules but not in this project's package.json, so its installer is not run.",
+  'cli.hint.installer_not_dependency':
+    'Add it as a dependency and run its installer: node strut add {name}',
+  'cli.error.no_installer':
+    '{name} has no installer (its package.json declares no strutvane.installer).',
+  'cli.hint.no_installer': 'There is nothing to set up: import it in your code as its README says.',
+  'cli.error.installer_use_add': '{name} has an installer, but its name has no `install:` form.',
+  'cli.hint.installer_use_add': 'Run it with: node strut add {name}',
   'cli.error.unsafe_contribution':
     '{name} declares strutvane.{key} = "{path}", which resolves outside its package in node_modules.',
   'cli.hint.unsafe_contribution': 'This is refused for safety. Report it to the package author.',
