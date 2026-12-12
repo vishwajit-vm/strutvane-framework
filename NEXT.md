@@ -103,7 +103,9 @@ builder's own `orderBy` is ignored by `aggregate()`; `orderBy`/`limit` without `
 - `test/database/orm/abort-server.test.ts`: 29 passed (real PG 18 / MySQL 8.4 / MariaDB 11.4).
 - `test/database/orm/abort.test.ts`: 28 passed (five engines).
 - `test/database` + `test/http` after the cancel work: 51 files, 1,878 passed, 8 skipped.
-- Gate results: see the bottom of this file (filled in after each run).
+- `aggregate-security.test.ts` + `abort-server.test.ts` + `types.test.ts` + `aggregates.test.ts` +
+  `test/schema`: 18 files, 418 passed.
+- Gate results: see the bottom of this file.
 
 ## How to verify
 ```bash
@@ -114,5 +116,16 @@ npx vitest run test/database/orm/abort-server.test.ts test/database/orm/abort.te
 STRUTVANE_TEST_DOCKER=require npm run ci   # the full gate (30–40 min); never two framework gates at once
 ```
 
-## Gate runs
-(none yet)
+## Gate runs (`STRUTVANE_TEST_DOCKER=require npm.cmd run ci`, at d89cf5b)
+- Run 1 (2026-12-12 23:41–23:53, with other packages' gates and an H-02 framework gate just ending):
+  **red**, 3 files / 4 tests timed out (`resource-generation` ×2 at 60 s, `relations-include` postgres at
+  120 s, `resource-crud` postgres: pg pool "connection timeout" while `migrate` opened a connection);
+  6,531 passed, 38 skipped. The three files re-run alone: 32/32 passed. Load, not a code failure; the
+  tests were not changed.
+- Run 2 (2026-12-12 23:55 → 13 Dec 00:09): **green**, exit 0. 323 files; 6,535 passed, 38 skipped.
+  Coverage 96.29 stmts / 90.93 branches / 97.17 funcs / 97.41 lines. Build + dist smoke OK.
+- Run 3 (00:09 → 00:23): **green**, exit 0. 6,535 passed, 38 skipped. Coverage 96.31 / 90.93 / 97.17 / 97.43.
+- Run 4 (00:23 → 00:36): **green**, exit 0. 6,535 passed, 38 skipped. Coverage 96.30 / 90.94 / 97.17 / 97.43.
+- Runs 2–4: three in a row green, all five engines (MySQL 8.4, MariaDB 11.4, PostgreSQL 18 in throwaway
+  containers, PGlite, SQLite), `STRUTVANE_TEST_DOCKER=require`. The 38 skips are the suite's usual
+  engine-specific tests (e.g. the PGlite-only time-zone session tests on the other engines).
