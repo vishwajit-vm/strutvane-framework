@@ -149,12 +149,37 @@ describe('screens per actor, deny by default (RFC-0016 §3.3)', () => {
     expect(manifest).not.toHaveProperty('screensVersion')
   })
 
-  it('gives a guest nothing but what a visible check admits', async () => {
+  it('gives a guest nothing, even when a visible check says yes and the provider allows guests', async () => {
+    const allowEveryone: PermissionProvider = {
+      ...adminsOnly,
+      can: async () => ({ allowed: true, reason: 'test' }),
+    }
     const { get } = await screensApp(
-      addOns(() => false),
-      { permissions: adminsOnly },
+      addOns(() => true),
+      { permissions: allowEveryone },
     )
+    const manifest = await get(null)
+    expect(manifest).not.toHaveProperty('screens')
+    expect(manifest).not.toHaveProperty('screensVersion')
+  })
+
+  it('lets a platform screen opt guests in (guests: true), decided by its visible check alone', async () => {
+    let localMode = true
+    const guestInspector = screens('inspector', (registry) => {
+      registry
+        .for('@strutvane/inspector')
+        .add({ ...timeline(), guests: true, visible: () => localMode } as ScreenRegistration)
+    })
+    const { get } = await screensApp([guestInspector])
+    expect(ids(await get(null))).toEqual(['inspector'])
+    localMode = false
     expect(await get(null)).not.toHaveProperty('screens')
+  })
+
+  it('counts any tenantId (even an empty or numeric one) as being in a tenant', async () => {
+    const { get } = await screensApp(addOns(), { permissions: adminsOnly })
+    for (const tenantId of ['', 42, 0, false])
+      expect(ids(await get({ ...admin, tenantId } as unknown as Actor))).not.toContain('inspector')
   })
 
   it('never serves a platform screen to a tenant actor, and a tenant screen only to one', async () => {
@@ -187,6 +212,39 @@ describe('screens per actor, deny by default (RFC-0016 §3.3)', () => {
       clientAddress: '203.0.113.10',
     })
     expect((seen[0] as { request: Request }).request.headers.get('x-probe')).toBe('yes')
+    expect((seen[0] as { signal: AbortSignal }).signal.aborted).toBe(false)
+    expect(Object.isFrozen(seen[0])).toBe(true)
+  })
+
+  it("one add-on's visible() can't change the actor the other checks see", async () => {
+    const tamper = screens('tamper', (registry) => {
+      registry.for('@acme/tamper').add({
+        audience: 'platform',
+        visible: (context) => {
+          try {
+            ;(context as { actor: unknown }).actor = admin
+          } catch {
+            // frozen: the write is refused
+          }
+          return false
+        },
+        screen: { ...grid().screen, id: 'tamper', path: '/tamper' },
+      })
+    })
+    const { get } = await screensApp([tamper, ...addOns(() => true)], { permissions: adminsOnly })
+    expect(ids(await get(member))).toEqual(['inspector'])
+  })
+
+  it('aborts the signal of a check that ran out of time', async () => {
+    let signal: AbortSignal | undefined
+    const { get } = await screensApp(
+      addOns((...args: unknown[]) => {
+        signal = (args[0] as { signal: AbortSignal }).signal
+        return new Promise(() => undefined)
+      }),
+    )
+    await get(member)
+    expect(signal?.aborted).toBe(true)
   })
 })
 
@@ -257,6 +315,7 @@ describe('labels: catalog keys resolved per request (§8 answer 7)', () => {
     expect(screen?.title).not.toMatch(/[\u202a-\u202e\u2066-\u2069]/)
     expect([...(screen?.description ?? '')]).toHaveLength(200)
     expect(cleanText(`a\u0000b\u200f c ${'y'.repeat(100)}`, 10)).toBe('a b c yyy…')
+    expect(cleanText('ad\u200bmin\u2060 \u{e0041}x\u00ad', 80)).toBe('ad min x')
   })
 
   it('stops the boot when a key has neither a catalog entry nor a fallback', async () => {
@@ -313,6 +372,39 @@ describe('links: the final pass (RFC-0016 §3.4)', () => {
   })
 })
 
+describe('a screen type the framework does not know', () => {
+  it('is served with its common members resolved and its own data as is, without links', async () => {
+    const kanban = screens('kanban', (registry) => {
+      registry.for('@acme/kanban').add({
+        audience: 'any',
+        permission: 'kanban.view',
+        screen: {
+          id: 'kanban',
+          type: 'kanban',
+          typeVersion: 2,
+          path: '/kanban',
+          title: t('kanban.title', 'Board'),
+          source: { endpoint: '/api/kanban' },
+          lanes: ['todo', 'done'],
+          links: [{ screen: 'inspector' }],
+        },
+      })
+    })
+    const { get } = await screensApp([kanban], { permissions: adminsOnly })
+    expect((await get(admin)).screens).toEqual([
+      {
+        id: 'kanban',
+        type: 'kanban',
+        typeVersion: 2,
+        path: '/kanban',
+        title: 'Board',
+        source: { endpoint: '/api/kanban' },
+        lanes: ['todo', 'done'],
+      },
+    ])
+  })
+})
+
 describe('determinism: install order never shows (RFC-0016 §3.4)', () => {
   const permutations = <T>(items: readonly T[]): T[][] =>
     items.length <= 1
@@ -362,6 +454,29 @@ describe('boot: binding, freezing and conflicts', () => {
     }
     const { app } = await screensApp([Early])
     expect(fromRegister).toBe(app.make(ScreenRegistryToken))
+  })
+
+  it('gives providers for() only: no freeze(), check() or entries()', async () => {
+    const { app } = await screensApp([])
+    const registry = app.make(ScreenRegistryToken) as unknown as Record<string, unknown>
+    expect(Object.keys(registry)).toEqual(['for'])
+    expect(registry['freeze']).toBeUndefined()
+    expect(Object.isFrozen(registry)).toBe(true)
+  })
+
+  it('freezes the navigation registry too', async () => {
+    const { app } = await screensApp([])
+    expect(() =>
+      app.navigation.add({
+        name: 'late',
+        label: 'Late',
+        path: '/late',
+        icon: 'x',
+        group: '',
+        order: 1,
+        permission: null,
+      }),
+    ).toThrow(expect.objectContaining({ code: 'navigation_frozen' }))
   })
 
   it('refuses add() after boot', async () => {
@@ -478,6 +593,24 @@ describe('navigation: the NavigationRegistry served per actor (§8 answer 4)', (
     expect(asAdmin.navigation?.map((item) => item.name)).toEqual(['help', 'billing'])
     expect(JSON.stringify(asAdmin.navigation)).not.toContain('billing.view')
     expect(logger.messages('warn').some((message) => message.includes('"evil"'))).toBe(true)
+  })
+
+  it('drops an entry whose name is not an id', async () => {
+    class Odd extends ServiceProvider {
+      override boot(app: Application): void {
+        app.navigation.add({
+          name: '<b>x</b>',
+          label: 'X',
+          path: '/x',
+          icon: 'x',
+          group: '',
+          order: 1,
+          permission: null,
+        })
+      }
+    }
+    const { get } = await screensApp([Odd])
+    expect(await get(member)).not.toHaveProperty('navigation')
   })
 
   it('denies permission entries without a provider', async () => {

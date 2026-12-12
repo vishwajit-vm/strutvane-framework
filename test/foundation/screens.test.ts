@@ -477,6 +477,66 @@ describe('AppScreenRegistry: invalid entries (attack-style)', () => {
     refused(registration, 'invalid_screen', '@strutvane/dashboards')
   })
 
+  it.each([
+    ['a scheme URL', 'https://evil.example/x'],
+    ['a protocol-relative URL', '//evil.example/x'],
+    ['a javascript: URL', 'JavaScript:alert(1)'],
+    ['a data: URL', ' data:text/html,x'],
+    ['a backslash address', '\\\\evil\\x'],
+  ])('refuses %s under any member of an unknown type', (_name, value) => {
+    refused(
+      {
+        audience: 'any',
+        permission: 'kanban.view',
+        screen: {
+          id: 'kanban',
+          type: 'kanban',
+          typeVersion: 1,
+          path: '/kanban',
+          title: t('k.t'),
+          config: { url: value },
+        },
+      },
+      'invalid_screen',
+      '@acme/kanban',
+    )
+  })
+
+  it('refuses an unknown-type config over 64 KB', () => {
+    refused(
+      {
+        audience: 'any',
+        permission: 'kanban.view',
+        screen: {
+          id: 'kanban',
+          type: 'kanban',
+          typeVersion: 1,
+          path: '/kanban',
+          title: t('k.t'),
+          notes: Array.from({ length: 10 }, () => 'x'.repeat(7000)),
+        },
+      },
+      'invalid_screen',
+      '@acme/kanban',
+    )
+  })
+
+  it('allows guests: true only on a platform screen with a visible check', () => {
+    refused({ ...timeline(), guests: 'yes' }, 'invalid_screen')
+    refused(
+      { ...timeline(), guests: true, audience: 'any', permission: 'inspector.view' },
+      'screen_without_access_rule',
+    )
+    const { visible: _visible, ...withoutVisible } = timeline()
+    refused(
+      { ...withoutVisible, guests: true, permission: 'inspector.view' },
+      'screen_without_access_rule',
+    )
+    const registry = new AppScreenRegistry()
+    registry.for('@strutvane/inspector').add({ ...timeline(), guests: true })
+    expect(registry.entries()[0]?.guests).toBe(true)
+  })
+
   it('refuses a deep or huge unknown-type config', () => {
     let deep: unknown = 'x'
     for (let level = 0; level < 12; level += 1) deep = { deep }

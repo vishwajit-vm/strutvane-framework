@@ -51,6 +51,11 @@ export interface ScreenVisibilityContext {
   readonly request: Request
   /** The directly connected peer, when known (see `HttpRequestHookPayload.clientAddress`). */
   readonly clientAddress: string | undefined
+  /**
+   * Aborted when the check's 250 ms budget runs out: pass it to any I/O the check does, so a
+   * check that lost the race stops working instead of piling up.
+   */
+  readonly signal: AbortSignal
 }
 
 /**
@@ -58,7 +63,12 @@ export interface ScreenVisibilityContext {
  *
  * **Deny by default:** a registration needs a `permission`, a `visible` check, or both. A
  * `visible`-only registration is allowed for `audience: 'platform'` only (RFC-0016 §8 answer 5):
- * a tenant-facing screen always names a permission.
+ * a tenant-facing screen always names a permission. A guest (no actor) never sees a screen unless
+ * the registration opts in with `guests: true` (a platform screen with a `visible` check, for an
+ * add-on's local mode without sign-in).
+ *
+ * `audience: 'platform'` means "outside any tenant context": it is NOT a role. An operator-only
+ * screen still needs a permission or a `visible` check that looks at the actor.
  *
  * @example
  * const sales: ScreenRegistration = {
@@ -86,6 +96,12 @@ export interface ScreenRegistration {
    */
   readonly visible?: (context: ScreenVisibilityContext) => boolean | Promise<boolean>
   readonly audience: ScreenAudience
+  /**
+   * Also decide the screen for guests (requests without an actor). Default `false`: guests get no
+   * screen. Allowed only with `audience: 'platform'` and a `visible` check, which then decides
+   * alone (for example the inspector's local mode, RFC-0012 §6).
+   */
+  readonly guests?: boolean
 }
 
 /**
@@ -107,7 +123,7 @@ export interface ScreenRegistrar {
    * invalid entry, a duplicate id or path, an id outside the package's prefix, or after boot.
    *
    * @example
-   * screens.add({ audience: 'platform', visible: () => true, screen })
+   * screens.add({ audience: 'platform', visible: ({ actor }) => actor?.roles.includes('operator') === true, screen })
    */
   add(registration: ScreenRegistration): void
 }

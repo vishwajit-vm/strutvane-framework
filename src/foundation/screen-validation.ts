@@ -87,6 +87,8 @@ export interface CheckedRegistration {
   readonly permission: Permission | undefined
   readonly visible: ((context: ScreenVisibilityContext) => boolean | Promise<boolean>) | undefined
   readonly audience: ScreenAudience
+  /** Whether guests (no actor) are decided at all (`visible` alone); `false` hides it from them. */
+  readonly guests: boolean
   /** Every label of the entry, for the boot-time catalog check. */
   readonly texts: readonly { readonly member: string; readonly text: ScreenText }[]
   /** The filter params a link to this screen may set (only `table-timeline` declares any). */
@@ -204,11 +206,11 @@ export function checkRegistration(
       'Pass { screen, audience, permission?, visible? } (RFC-0016 §3.3).',
     )
   for (const key of Object.keys(input))
-    if (!['screen', 'permission', 'visible', 'audience'].includes(key))
+    if (!['screen', 'permission', 'visible', 'audience', 'guests'].includes(key))
       throw new BootError(
         'invalid_screen',
         `${where(`registration member "${key.slice(0, 40)}"`)} is unknown.`,
-        'A registration has screen, audience, permission and visible only. Check the spelling.',
+        'A registration has screen, audience, permission, visible and guests only. Check the spelling.',
       )
   const audience = input['audience']
   if (audience !== 'platform' && audience !== 'tenant' && audience !== 'any')
@@ -258,12 +260,26 @@ export function checkRegistration(
       `${packageName} registered the screen "${screen.id}" for audience "${audience}" with only a visible check.`,
       "Tenant-facing screens need a permission (RFC-0016 §8 answer 5); a visible-only screen must use audience: 'platform'.",
     )
+  const guests = input['guests']
+  if (guests !== undefined && typeof guests !== 'boolean')
+    throw new BootError(
+      'invalid_screen',
+      `${packageName} registered the screen "${screen.id}" whose guests is not true or false.`,
+      'Leave guests out (guests never see the screen), or set guests: true.',
+    )
+  if (guests === true && (audience !== 'platform' || visible === undefined))
+    throw new BootError(
+      'screen_without_access_rule',
+      `${packageName} registered the screen "${screen.id}" with guests: true, but guests can only be admitted by a visible check on a platform screen.`,
+      "Use audience: 'platform' with a visible check that decides for guests (for example a local-mode gate), or leave guests out.",
+    )
   return Object.freeze({
     packageName,
     screen: deepFreeze(screen),
     permission: permission as Permission | undefined,
     visible: visible as CheckedRegistration['visible'],
     audience,
+    guests: guests === true,
     texts: Object.freeze(checker.texts),
     filterParams: checker.filterParams,
   })
@@ -439,7 +455,7 @@ class ScreenChecker {
     } else {
       // A type this framework doesn't know: its own members must be plain JSON data, and any
       // endpoint inside them must still be a same-origin path.
-      const budget = { nodes: 0 }
+      const budget = { nodes: 0, characters: 0 }
       for (const [key, inner] of Object.entries(value))
         if (!common.includes(key)) this.json(inner, key, 0, budget)
     }
@@ -686,9 +702,14 @@ class ScreenChecker {
   }
 
   /** Plain JSON data for an unknown type's own members (bounded), with endpoints still checked. */
-  json(value: unknown, member: string, depth: number, budget: { nodes: number }): void {
+  json(
+    value: unknown,
+    member: string,
+    depth: number,
+    budget: { nodes: number; characters: number },
+  ): void {
     budget.nodes += 1
-    if (depth > 8 || budget.nodes > 5000)
+    if (depth > 8 || budget.nodes > 2000 || budget.characters > MAX_UNKNOWN_CHARACTERS)
       this.fail(
         member,
         'it is nested too deeply or too large',
@@ -696,8 +717,21 @@ class ScreenChecker {
       )
     if (value === null || typeof value === 'boolean') return
     if (typeof value === 'string') {
-      if (value.length > 10_000)
-        this.fail(member, 'a string is longer than 10,000 characters', 'Shorten it.')
+      budget.characters += value.length
+      if (budget.characters > MAX_UNKNOWN_CHARACTERS)
+        this.fail(
+          member,
+          'the config is larger than 64 KB',
+          'Keep screen config small: it is sent on every manifest request.',
+        )
+      // Only endpoint and href are checked as paths; any other member that looks like a URL is
+      // refused, so a type this framework can't read can't smuggle another origin either.
+      if (URL_LIKE.test(value))
+        this.fail(
+          member,
+          'a string looks like a URL',
+          "Members that hold addresses are named endpoint or href and are same-origin paths ('/api/x').",
+        )
       return
     }
     if (typeof value === 'number') {
@@ -714,6 +748,7 @@ class ScreenChecker {
     if (!isPlainObject(value))
       this.fail(member, 'it holds a value that is not JSON data', 'Use plain JSON data.')
     for (const [key, inner] of Object.entries(value)) {
+      budget.characters += key.length
       if (FORBIDDEN_KEYS.has(key))
         this.fail(member, `it has a "${key}" member`, 'Rename the member.')
       // Any endpoint, at any depth, is still a same-origin path (RFC-0016 §3.2).
@@ -727,6 +762,13 @@ class ScreenChecker {
     }
   }
 }
+
+/** The most characters (strings and keys) an unknown type's own members may hold: 64 KB. */
+const MAX_UNKNOWN_CHARACTERS = 65_536
+
+/** A scheme URL, a protocol-relative or backslash address, or a script/data scheme. */
+const URL_LIKE =
+  /^\s*(?:[a-z][a-z0-9+.-]*:\/\/|\/\/|\\\\|\/\\|(?:javascript|data|vbscript|file|blob):)/i
 
 /** For unknown types: any `{dataKey}` placeholder segment is allowed (their rowKey is unknown). */
 const ANY_PLACEHOLDER: Pick<ReadonlySet<string>, 'has'> = { has: (key) => isDataKey(key) }

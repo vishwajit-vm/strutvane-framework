@@ -36,6 +36,7 @@ export interface NavigationItem {
  */
 export class NavigationRegistry {
   readonly #items = new Map<string, NavigationItem>()
+  #frozen = false
 
   /**
    * Add an entry. Two entries with the same `name` are a `BootError` (a package and the app
@@ -45,6 +46,12 @@ export class NavigationRegistry {
    * app.navigation.add({ name: 'billing', label: 'Billing', path: '/billing', icon: 'card', group: 'Account', order: 50, permission: null })
    */
   add(item: NavigationItem): void {
+    if (this.#frozen)
+      throw new BootError(
+        'navigation_frozen',
+        `The navigation entry "${String(item.name)}" was added after the app booted.`,
+        "Add navigation entries in a provider's boot() (or register()): the manifest serves them, so they are fixed once the app has booted.",
+      )
     if (this.#items.has(item.name))
       throw new BootError(
         'duplicate_navigation_item',
@@ -58,6 +65,17 @@ export class NavigationRegistry {
         'Pass order: 10 (lower comes first within its group).',
       )
     this.#items.set(item.name, Object.freeze({ ...item }))
+  }
+
+  /**
+   * Refuse every later `add()`. The application calls it at its last boot step, because the
+   * entries are served in the manifest (RFC-0016 §8 answer 4) and must not change per request.
+   *
+   * @example
+   * app.navigation.freeze()
+   */
+  freeze(): void {
+    this.#frozen = true
   }
 
   /**

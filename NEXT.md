@@ -54,10 +54,29 @@ ACCEPTED** (decision #148, 2026-12-12, answers in its §8). Target: framework 0.
 6. **Navigation `permission: null`** is served to signed-in actors only (the registry's doc said "everyone"): fail closed.
 7. **A rebound `ScreenRegistryToken` stops the boot** (it would skip every check).
 8. The docs/17 row (RFC §9 step 1 "docs/17 row final") lives in the hub; not changed from this branch.
+9. **Guests get no screen** unless the registration sets `guests: true` (new optional member; only with
+   `audience: 'platform'` and a `visible` check, which then decides alone). RFC §3.3 would have let a
+   `visible`-only platform screen reach guests; the security review (M1) showed `platform` = "no tenant
+   context" also covers guests and tenant members with no active team. The inspector's local mode sets
+   `guests: true` (RFC-0016 step 3 must do this).
+10. **`ScreenVisibilityContext.signal`** (new member): aborted when the 250 ms budget runs out; each check gets its
+    own frozen context.
+11. **The token is bound to a facade `{ for }`**, not the registry (freeze/check/entries stay private).
+12. **`app.navigation` is frozen at the last boot step** (`navigation_frozen`), since it is now served; entries
+    whose name is not an id are dropped (logged).
+13. **Unknown types**: config capped at 64 KB / 2000 nodes, URL-like strings refused anywhere, and their `links`
+    member is never served (can't be pruned per actor).
+
+## Security review (2026-12-13, security-reviewer agent on 8b9413f + f3f8348)
+No critical/high. M1 (platform audience admitted guests) fixed (deviation 9). Lows fixed: L1 any tenantId counts
+as in-tenant; L2 abort signal + no permission checks for guests; L3 navigation checked concurrently; L4 unknown
+types (caps, URL-like strings, links dropped); L5 facade; L6 navigation frozen + name check; L7 frozen per-check
+context with the actor captured once; L9 `\p{Cc}\p{Cf}` stripped. **L8 (placeholder values `.`/`..`/empty must
+be refused before filling `{rowKey}`) is for ui (step 2)** and the RFC text: the framework only serves templates.
 
 ## Next
 - Full gate `STRUTVANE_TEST_DOCKER=require npm.cmd run ci` 3× (only when no other framework gate runs).
-- Then ui (step 2), inspector (3), dashboards (4) per RFC §9.
+- Then ui (step 2, incl. L8), inspector (3, with `guests: true` for local mode), dashboards (4) per RFC §9.
 
 ---
 

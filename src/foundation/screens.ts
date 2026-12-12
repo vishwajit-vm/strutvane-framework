@@ -42,7 +42,7 @@ export class AppScreenRegistry implements ScreenRegistry {
    *
    * @example
    * const screens = registry.for('@strutvane/inspector')
-   * screens.add({ audience: 'platform', visible: () => true, screen })
+   * screens.add({ audience: 'platform', visible: ({ actor }) => actor?.roles.includes('operator') === true, screen })
    */
   for(packageName: string): ScreenRegistrar {
     const prefix = screenPrefixOf(packageName)

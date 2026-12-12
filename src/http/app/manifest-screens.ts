@@ -49,21 +49,17 @@ import { compareText } from '../../foundation/screens.ts'
 /** How long one `visible` check (or one permission check) may take, in milliseconds. */
 export const SCREEN_CHECK_BUDGET_MS = 250
 
+/** A navigation entry name the manifest serves. */
+const NAVIGATION_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/
+
 /** How often the same screen's failure is logged, at most. */
 const LOG_EVERY_MS = 60_000
 
-/** C0/C1 controls and the Unicode bidi controls that can spoof text (RFC-0016 §6.1). */
-function isUnsafeCharacter(code: number): boolean {
-  return (
-    code <= 0x1f ||
-    (code >= 0x7f && code <= 0x9f) ||
-    code === 0x061c ||
-    code === 0x200e ||
-    code === 0x200f ||
-    (code >= 0x202a && code <= 0x202e) ||
-    (code >= 0x2066 && code <= 0x2069)
-  )
-}
+/**
+ * Control characters (`Cc`) and invisible format characters (`Cf`: bidi overrides and isolates,
+ * zero-width characters, tag characters…), which can spoof text (RFC-0016 §6.1).
+ */
+const UNSAFE_CHARACTERS = /[\p{Cc}\p{Cf}]/gu
 
 /**
  * Logs a hidden screen's failing check at most once a minute per screen and reason, so a broken
@@ -111,7 +107,8 @@ export class ScreenFailureLog {
 export interface ManifestScreensOptions {
   readonly screens: readonly CheckedRegistration[]
   readonly navigation: readonly NavigationItem[]
-  readonly context: ScreenVisibilityContext
+  /** The request as the hooks resolved it (each check gets its own frozen copy with a signal). */
+  readonly context: Omit<ScreenVisibilityContext, 'signal'>
   /** The bound `PermissionProvider`, or `undefined` (then every permission check denies). */
   readonly permissions: PermissionProvider | undefined
   readonly messages: Messages
@@ -141,11 +138,13 @@ export async function buildManifestScreens(
   options: ManifestScreensOptions,
 ): Promise<ManifestScreens> {
   const budget = options.budgetMs ?? SCREEN_CHECK_BUDGET_MS
+  // Captured once: no check can change who the rest of the request is decided for.
+  const request = Object.freeze({ ...options.context })
   const permissionMemo = new Map<string, Promise<Outcome>>()
   const allowedBy = (permission: Permission): Promise<Outcome> => {
     let decision = permissionMemo.get(permission)
     if (decision === undefined) {
-      decision = decidePermission(options.permissions, options.context.actor, permission, budget)
+      decision = decidePermission(options.permissions, request.actor, permission, budget)
       permissionMemo.set(permission, decision)
     }
     return decision
@@ -154,7 +153,7 @@ export async function buildManifestScreens(
   // Concurrently: one slow check must not add up across screens. The output is sorted after.
   const decided = await Promise.all(
     options.screens.map(async (entry) => {
-      const outcome = await decideScreen(entry, options.context, allowedBy, budget)
+      const outcome = await decideScreen(entry, request, allowedBy, budget)
       if (outcome.failure !== undefined)
         options.failures.report(
           `The screen "${entry.screen.id}" (${entry.packageName})`,
@@ -168,7 +167,7 @@ export async function buildManifestScreens(
   const screens = visible
     .map((entry) => serveScreen(entry.screen, resolve, targets))
     .sort(bySidebarPosition)
-  const navigation = await serveNavigation(options, allowedBy)
+  const navigation = await serveNavigation(options, request.actor, allowedBy)
   if (screens.length === 0 && navigation.length === 0) return {}
   return {
     screensVersion: SCREENS_VERSION,
@@ -180,18 +179,25 @@ export async function buildManifestScreens(
 /** Audience, then permission, then `visible` (each only when the previous one passed). */
 async function decideScreen(
   entry: CheckedRegistration,
-  context: ScreenVisibilityContext,
+  request: Omit<ScreenVisibilityContext, 'signal'>,
   allowedBy: (permission: Permission) => Promise<Outcome>,
   budget: number,
 ): Promise<Outcome> {
-  if (!audienceAdmits(entry.audience, context)) return { ok: false }
+  // Guests see nothing unless the registration opted in (then only its visible check decides).
+  if (request.actor === null && !entry.guests) return { ok: false }
+  if (!audienceAdmits(entry.audience, request)) return { ok: false }
   if (entry.permission !== undefined) {
     const decision = await allowedBy(entry.permission)
     if (!decision.ok) return decision
   }
   const visible = entry.visible
   if (visible === undefined) return { ok: true }
-  return bounded(() => visible(context), budget, 'its visible() check')
+  // Each check gets its own frozen context, so one add-on can't change what another one sees.
+  return bounded(
+    (signal) => visible(Object.freeze({ ...request, signal })),
+    budget,
+    'its visible() check',
+  )
 }
 
 /**
@@ -201,11 +207,12 @@ async function decideScreen(
  */
 function audienceAdmits(
   audience: CheckedRegistration['audience'],
-  context: ScreenVisibilityContext,
+  context: Omit<ScreenVisibilityContext, 'signal'>,
 ): boolean {
   if (audience === 'any') return true
   const tenantId: unknown = (context.actor as { readonly tenantId?: unknown } | null)?.tenantId
-  const inTenant = (typeof tenantId === 'string' && tenantId !== '') || context.tenant !== undefined
+  // Any tenantId at all (even '' or a number from a custom identity hook) counts as "in a tenant".
+  const inTenant = (tenantId !== undefined && tenantId !== null) || context.tenant !== undefined
   return audience === 'tenant' ? inTenant : !inTenant
 }
 
@@ -216,7 +223,8 @@ function decidePermission(
   permission: Permission,
   budget: number,
 ): Promise<Outcome> {
-  if (provider === undefined) return Promise.resolve({ ok: false })
+  // No provider, or a guest: nothing to ask (a guest-admitting screen decides by visible alone).
+  if (provider === undefined || actor === null) return Promise.resolve({ ok: false })
   return bounded(
     async () => (await provider.can(actor, permission)).allowed === true,
     budget,
@@ -225,18 +233,24 @@ function decidePermission(
 }
 
 /** Run a check with a time budget; only exactly `true` passes. */
-async function bounded(check: () => unknown, budget: number, what: string): Promise<Outcome> {
+async function bounded(
+  check: (signal: AbortSignal) => unknown,
+  budget: number,
+  what: string,
+): Promise<Outcome> {
+  const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<Outcome>((resolve) => {
-    timer = setTimeout(
-      () => resolve({ ok: false, failure: `${what} took longer than ${budget} ms` }),
-      budget,
-    )
+    timer = setTimeout(() => {
+      // Tell the check it lost, so it can stop its own work.
+      controller.abort(new Error(`${what} took longer than ${budget} ms`))
+      resolve({ ok: false, failure: `${what} took longer than ${budget} ms` })
+    }, budget)
     timer.unref?.()
   })
   const run = (async (): Promise<Outcome> => {
     try {
-      const result = await check()
+      const result = await check(controller.signal)
       if (result === true) return { ok: true }
       if (result === false) return { ok: false }
       return { ok: false, failure: `${what} returned ${typeof result} instead of true or false` }
@@ -267,7 +281,8 @@ function textResolver(messages: Messages, locale: string | undefined): TextResol
 }
 
 /**
- * Plain, single-line, bounded text: controls and bidi overrides removed, whitespace collapsed,
+ * Plain, single-line, bounded text: control and format characters (bidi overrides, zero-width
+ * characters) removed, whitespace collapsed,
  * at most `cap` characters (with `…` when cut). Never HTML-escaped: it is data, and ui draws it as
  * a text node.
  *
@@ -275,11 +290,7 @@ function textResolver(messages: Messages, locale: string | undefined): TextResol
  * cleanText('Sales\u202E report', 80) // 'Sales report'
  */
 export function cleanText(value: string, cap: number): string {
-  const text = [...value]
-    .map((character) => (isUnsafeCharacter(character.codePointAt(0) ?? 0) ? ' ' : character))
-    .join('')
-    .replace(/\s+/g, ' ')
-    .trim()
+  const text = value.replace(UNSAFE_CHARACTERS, ' ').replace(/\s+/g, ' ').trim()
   const characters = [...text]
   return characters.length <= cap ? text : `${characters.slice(0, cap - 1).join('')}…`
 }
@@ -325,7 +336,10 @@ function serveScreen(
     return serveTimeline(screen as TableTimelineScreen<ScreenText>, base, resolve, targets)
   // A type this framework doesn't know: its own members were checked to be plain JSON data at
   // registration, and are passed on as they are (the common members are resolved above).
-  return { ...screen, ...base } as ScreenDescriptor
+  // Its `links`, if any, are dropped: their shape is unknown here, so they can't be pruned for
+  // this actor, and a link must never name a screen the actor can't see.
+  const { links: _links, ...own } = screen as Readonly<Record<string, unknown>>
+  return { ...own, ...base } as ScreenDescriptor
 }
 
 function serveTimeline(
@@ -452,42 +466,47 @@ function bySidebarPosition(a: ScreenDescriptor, b: ScreenDescriptor): number {
  */
 async function serveNavigation(
   options: ManifestScreensOptions,
+  actor: Actor | null,
   allowedBy: (permission: Permission) => Promise<Outcome>,
 ): Promise<NavigationLink[]> {
-  const served: NavigationLink[] = []
-  for (const item of options.navigation) {
-    if (!isSameOriginPath(item.path)) {
-      options.failures.report(
-        `The navigation entry "${item.name}"`,
-        'its path is not a same-origin path such as /billing',
-      )
-      continue
-    }
-    if (item.permission === null) {
-      if (options.context.actor === null) continue
-    } else {
-      const decision = await allowedBy(item.permission as Permission)
-      if (decision.failure !== undefined)
-        options.failures.report(`The navigation entry "${item.name}"`, decision.failure)
-      if (!decision.ok) continue
-    }
-    const group = cleanText(item.group, SCREEN_TEXT_CAPS.group)
-    const badge =
-      typeof item.badge === 'number' && Number.isFinite(item.badge)
-        ? item.badge
-        : typeof item.badge === 'string'
-          ? cleanText(item.badge, 20)
-          : undefined
-    served.push({
-      name: item.name,
-      label: cleanText(item.label, SCREEN_TEXT_CAPS.label),
-      path: item.path,
-      ...(isIconName(item.icon) ? { icon: item.icon } : {}),
-      ...(group === '' ? {} : { group }),
-      order: item.order,
-      ...(badge === undefined || badge === '' ? {} : { badge }),
-    })
-  }
+  // A guest gets no sidebar link at all: the sidebar is behind sign-in.
+  if (actor === null) return []
+  // Concurrently, like screens: N slow permission checks never add up.
+  const decided = await Promise.all(
+    options.navigation.map(async (item): Promise<NavigationLink | undefined> => {
+      const subject = `The navigation entry "${cleanText(String(item.name), 64)}"`
+      if (typeof item.name !== 'string' || !NAVIGATION_NAME.test(item.name)) {
+        options.failures.report(subject, 'its name is not an id such as billing or posts.index')
+        return undefined
+      }
+      if (!isSameOriginPath(item.path)) {
+        options.failures.report(subject, 'its path is not a same-origin path such as /billing')
+        return undefined
+      }
+      if (item.permission !== null) {
+        const decision = await allowedBy(item.permission as Permission)
+        if (decision.failure !== undefined) options.failures.report(subject, decision.failure)
+        if (!decision.ok) return undefined
+      }
+      const group = cleanText(item.group, SCREEN_TEXT_CAPS.group)
+      const badge =
+        typeof item.badge === 'number' && Number.isFinite(item.badge)
+          ? item.badge
+          : typeof item.badge === 'string'
+            ? cleanText(item.badge, 20)
+            : undefined
+      return {
+        name: item.name,
+        label: cleanText(item.label, SCREEN_TEXT_CAPS.label),
+        path: item.path,
+        ...(isIconName(item.icon) ? { icon: item.icon } : {}),
+        ...(group === '' ? {} : { group }),
+        order: item.order,
+        ...(badge === undefined || badge === '' ? {} : { badge }),
+      }
+    }),
+  )
+  const served = decided.filter((item) => item !== undefined)
   return served.sort(
     (a, b) =>
       compareText(a.group ?? '', b.group ?? '') ||

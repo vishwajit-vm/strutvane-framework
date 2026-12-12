@@ -40,6 +40,7 @@ import {
 } from '../contracts/http-hooks.ts'
 import type { Logger } from '../contracts/logger.ts'
 import { MANIFEST_PATH } from '../contracts/manifest.ts'
+import type { ScreenRegistry } from '../contracts/screens.ts'
 import {
   type AppState,
   type Application as CoreApplication,
@@ -455,6 +456,14 @@ export class Application implements CoreApplication<object> {
   readonly navigation: NavigationRegistry = new NavigationRegistry()
   /** Admin screens from add-ons (RFC-0016), bound to `ScreenRegistryToken`. */
   readonly #screens = new AppScreenRegistry()
+  /**
+   * What providers get from `ScreenRegistryToken`: `for()` only. Freezing, checking and reading
+   * the entries stay with the application, so no add-on can freeze the registry early or read
+   * another package's registrations.
+   */
+  readonly #screensFacade: ScreenRegistry = Object.freeze({
+    for: (packageName: string) => this.#screens.for(packageName),
+  })
   /** Logs failing screen checks at most once a minute (created on the first manifest). */
   #screenFailures: ScreenFailureLog | undefined
   /** Listeners (discovered in app/listeners, or from bootstrap/cache/events.json). */
@@ -525,7 +534,7 @@ export class Application implements CoreApplication<object> {
           // Before every other provider's register(), so each one can reach the screen
           // registry from register() or boot() with app.make(ScreenRegistryToken) (RFC-0016).
           register: () => {
-            this.container.value(ScreenRegistryToken, this.#screens)
+            this.container.value(ScreenRegistryToken, this.#screensFacade)
           },
           boot: () => this.#bootKernel(),
         },
@@ -1180,7 +1189,9 @@ export class Application implements CoreApplication<object> {
   async #checkScreens(): Promise<void> {
     const registry = this.#screens
     registry.freeze()
-    if (this.make(ScreenRegistryToken) !== registry)
+    // Served in the manifest too (RFC-0016 §8 answer 4): fixed from here on, like the screens.
+    this.navigation.freeze()
+    if (this.make(ScreenRegistryToken) !== this.#screensFacade)
       throw new BootError(
         'screen_registry_rebound',
         'A provider rebound ScreenRegistryToken.',
