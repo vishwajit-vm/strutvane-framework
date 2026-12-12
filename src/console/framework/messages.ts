@@ -81,7 +81,7 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.installer_not_dependency':
     "{name} is in node_modules but not in this project's package.json, so its installer is not run.",
   'cli.hint.installer_not_dependency':
-    'Add it as a dependency and run its installer: node strut add {name}',
+    'Declare it in package.json first (npm install {name}), then run its installer: node strut install:{short}',
   'cli.error.no_installer':
     '{name} has no installer (its package.json declares no strutvane.installer).',
   'cli.hint.no_installer': 'There is nothing to set up: import it in your code as its README says.',

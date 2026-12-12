@@ -316,7 +316,7 @@ export function noInstallerError(project: Project | undefined, input: string): C
     return usageError('installer_package_missing', { name, short })
   }
   if (!dependencyNames(project.packageJson).includes(name)) {
-    return usageError('installer_not_dependency', { name })
+    return usageError('installer_not_dependency', { name, short })
   }
   if (declaresInstaller(project, name)) return usageError('installer_use_add', { name })
   return usageError('no_installer', { name })

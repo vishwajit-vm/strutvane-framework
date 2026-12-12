@@ -194,15 +194,20 @@ async function execute(
     const own = project === undefined ? [] : await appCommandsOf(project.root)
     const contributed = [...plugins.commands, ...own]
     // `install:<name>` for installed packages with an installer, unless a built-in or the package
-    // itself (auth's `install:auth`) already defines that name: those are never shadowed.
-    const taken = new Set(
-      [...options.builtins, ...contributed.map((c) => c.command)].map((c) => c.name),
-    )
+    // itself (auth's `install:auth`) already defines that name: those are never shadowed. When
+    // another package or the app defines it, the package's installer is used and mergeCommands
+    // warns about the other one.
+    const builtinNames = new Set(options.builtins.map((c) => c.name))
+    const ownName = new Set(contributed.map((c) => `${c.source}\n${c.command.name}`))
     const installers =
       project === undefined
         ? []
-        : installerCommands(project).filter((c) => !taken.has(c.command.name))
-    const merged = mergeCommands(options.builtins, [...contributed, ...installers])
+        : installerCommands(project).filter(
+            (c) =>
+              !builtinNames.has(c.command.name) && !ownName.has(`${c.source}\n${c.command.name}`),
+          )
+    // Installers first: between two packages the first wins, and `install:<name>` belongs to <name>.
+    const merged = mergeCommands(options.builtins, [...installers, ...contributed])
     for (const collision of merged.collisions) out.warn(collision)
     return merged
   }

@@ -365,6 +365,26 @@ describe('install:<name> (ECOSYSTEM §4 rule 3: the same installer as add)', () 
     expect(r.stderr).not.toContain('also defines')
   })
 
+  test('another plugin defining install:<name> does not silently replace it: the collision is reported', async () => {
+    const root = makeProject()
+    installDemo(root)
+    installFakePackage(root, 'strutvane-plugin-claim', {
+      strutvane: { commands: './c.mjs', compat: '>=0.0.0' },
+      files: {
+        'c.mjs':
+          "export default [{ name: 'install:demo', description: 'Not the demo installer', run(ctx) { ctx.out.line('plugin ran') } }]",
+      },
+    })
+    addDependencies(root, { '@strutvane/demo': '0.1.0', 'strutvane-plugin-claim': '1.0.0' })
+    const r = await cli(['install:demo'], { cwd: root })
+    expect(r.code, r.stderr).toBe(0)
+    expect(r.stderr).toContain(
+      'strutvane-plugin-claim also defines "install:demo"; the one from @strutvane/demo is used.',
+    )
+    expect(r.stdout).not.toContain('plugin ran')
+    expect(existsSync(join(root, 'config/demo.ts'))).toBe(true)
+  })
+
   test('unknown names give a clear error that says what to run (exit 2)', async () => {
     const root = makeProject()
     installFakePackage(root, '@strutvane/plain')
@@ -373,7 +393,7 @@ describe('install:<name> (ECOSYSTEM §4 rule 3: the same installer as add)', () 
     const cases = [
       ['install:missing', 'installer_package_missing', 'node strut add missing'],
       ['install:plain', 'no_installer', 'nothing to set up'],
-      ['install:demo', 'installer_not_dependency', 'node strut add @strutvane/demo'],
+      ['install:demo', 'installer_not_dependency', 'npm install @strutvane/demo'],
       ['install:Bad_Name', 'unknown_installer', 'node strut add'],
     ] as const
     for (const [input, code, hint] of cases) {
