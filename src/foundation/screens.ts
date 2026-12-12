@@ -2,9 +2,12 @@
  * The application's screen registry (RFC-0016 §3.3, §3.4): where add-ons register their admin
  * pages at boot, bound to `ScreenRegistryToken` before any provider registers.
  *
- * - **Scoped per package** (§8 answer 1): `registry.for('@strutvane/inspector')` may only add ids
- *   `inspector` and `inspector.*`, and two different packages can't claim one prefix. So one
- *   add-on can't take another's id first, and a collision names the culprit.
+ * - **Namespaced per package** (§8 answer 1): `registry.for('@strutvane/inspector')` may only add
+ *   ids `inspector` and `inspector.*`, and two different package names can't claim one prefix. So
+ *   two add-ons never pick the same id by accident, and a collision names a package. The name is
+ *   the caller's word, not verified: providers are listed by the app and the kernel doesn't know
+ *   which package each came from, so this is **not a trust boundary between add-ons** (every
+ *   provider runs with the app's privileges). Collisions still fail the boot in either order.
  * - **Validated at `add`** (`screen-validation.ts`): a bad entry stops the boot, naming the
  *   package, the screen and the member.
  * - **Collisions fail whatever the order**: a second registration with an id or a path already

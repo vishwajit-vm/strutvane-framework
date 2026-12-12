@@ -107,8 +107,15 @@ export interface ScreenRegistration {
 /**
  * The registry, scoped to one package: every id it adds must be the package's prefix (the last
  * segment of its name: `@strutvane/inspector` → `inspector`) or start with it and a dot
- * (`inspector.queries`). So one add-on can't take another's id first, and a collision names the
- * culprit (RFC-0016 §8 answer 1).
+ * (`inspector.queries`). Ids are namespaced this way so that two add-ons never pick the same id by
+ * accident, and so that a collision names a package (RFC-0016 §8 answer 1).
+ *
+ * **This is not a trust boundary between add-ons.** The package name is whatever the caller
+ * passes to {@link ScreenRegistry.for}: the app lists its providers in `bootstrap/providers.ts`
+ * and the kernel does not know which package a provider came from, so it cannot check the name.
+ * Every provider runs with the app's full privileges and could register screens under any
+ * package's prefix; only install providers you trust. What the registry does guarantee: a second
+ * screen with an id or path already taken stops the boot, whichever provider adds it first.
  *
  * @example
  * app.make(ScreenRegistryToken).for('@strutvane/dashboards').add(sales)
@@ -141,7 +148,8 @@ export interface ScreenRegistrar {
 export interface ScreenRegistry {
   /**
    * The registrar for one package (its npm name, or `app` for the app's own screens). Two
-   * different packages that map to one prefix are a `BootError`.
+   * different packages that map to one prefix are a `BootError`. Pass your own package's name: the
+   * name is a namespace, not a credential, and is not verified (see {@link ScreenRegistrar}).
    *
    * @example
    * const screens = registry.for('@strutvane/inspector') // prefix "inspector"

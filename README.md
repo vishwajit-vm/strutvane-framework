@@ -569,7 +569,7 @@ Add-ons (redis, search, health, log-viewer, social-login, import-export…) depe
 
 ### Admin screens (RFC-0016)
 
-The registry is scoped per package: `registry.for('@strutvane/dashboards')` may only add ids `dashboards` and `dashboards.*`, so one add-on can't take another's id. Labels are **catalog keys**, resolved in each request's locale; register the texts with `app.addMessages`. Types for the entries are in `/contracts` (`TableTimelineScreen`, `WidgetGridScreen`, `ScreenRegistration`, `ScreenText`).
+The registry is namespaced per package: `registry.for('@strutvane/dashboards')` may only add ids `dashboards` and `dashboards.*`, so two add-ons never pick the same id by accident and a collision names a package. Pass your own package's name: it is not verified (the kernel doesn't know which package a provider came from), so it is not a trust boundary between add-ons; every provider runs with the app's privileges. Labels are **catalog keys**, resolved in each request's locale; register the texts with `app.addMessages`. Types for the entries are in `/contracts` (`TableTimelineScreen`, `WidgetGridScreen`, `ScreenRegistration`, `ScreenText`).
 
 ```ts
 import { defineMessages, ScreenRegistryToken } from '@strutvane/framework/core'

@@ -524,6 +524,30 @@ describe('boot: binding, freezing and conflicts', () => {
       await expect(screensApp(order)).rejects.toMatchObject({ code: 'duplicate_screen_path' })
   })
 
+  it("a second provider using the first one's package name shares its namespace (not a trust boundary); a clash still stops the boot", async () => {
+    const owner = screens('dashboards', (registry) => {
+      registry.for('@strutvane/dashboards').add(grid('sales'))
+    })
+    // The name passed to for() is not verified: the kernel can't know where a provider came from.
+    const other = screens('other', (registry) => {
+      registry.for('@strutvane/dashboards').add(grid('extra', { path: '/dashboards/extra' }))
+    })
+    const { app } = await screensApp([owner, other])
+    expect(app.make(ScreenRegistryToken).for('@strutvane/dashboards').prefix).toBe('dashboards')
+    // Taking an id or a path that is already registered fails in either order, naming the package.
+    const clash = screens('clash', (registry) => {
+      registry.for('@strutvane/dashboards').add(grid('sales', { path: '/elsewhere' }))
+    })
+    for (const order of [
+      [owner, clash],
+      [clash, owner],
+    ])
+      await expect(screensApp(order)).rejects.toMatchObject({
+        code: 'duplicate_screen',
+        message: expect.stringContaining('@strutvane/dashboards'),
+      })
+  })
+
   it.each([
     ['inside a resource page', '/posts/stats'],
     ['equal to a resource page (any case)', '/Posts'],
