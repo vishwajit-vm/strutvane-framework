@@ -1,79 +1,57 @@
-# perf/lazy-boot-deps: heavy dependencies off the CLI startup path (issue #35, framework part)
+# fix/0.5-acceptance: framework fixes from the 2026-12-12 acceptance run (for 0.5.0)
 
-Worktree `packages/_work/fw-lazy`, on top of `origin/main` 9e64e68. One patch changeset
-(`.changeset/lazy-boot-deps.md`); `changeset version` NOT run. Not pushed: the coordinator reviews
-and pushes. The auth part of #35 is strutvane-auth#20.
+Worktree `packages/_work/fw-acc5`, branch `fix/0.5-acceptance` from `origin/main` 3d50dd1 (0.4.2).
+Defects: `packages/_work/_acceptance/ACCEPTANCE-2026-12-12.md` (local). One patch changeset per
+item; `changeset version` NOT run, no PR (framework has `RELEASE_ENABLED=true`: version and merge
+only through the release flow).
 
-## Why they were loaded (traced with a `module.registerHooks` resolve/load hook, `list` in a fresh 0.4.1 app)
-Every command module is imported eagerly by `src/console/commands/builtins.ts` (`list` needs each
-command's name and flags), and several of them import helpers that statically imported a heavy
-package at module scope:
-- `diff`, `magicast` (+ `@babel/parser`), `node-diff3`: `builtins → app/index → app/key-rotate →
-  commands/env → src/devkit/index.ts → secret-files.ts / app-patcher.ts (+ config-patcher.ts) /
-  merge/merge.ts`.
-- `oxc-parser` (native binding): `builtins → design → packages → make/apply → registry/compiler →
-  registry/analyze.ts`; also `console/project/package-migrations.ts`, `migrations/sandbox.ts`,
-  `runtime/inverse-relations.ts`, `schema/generate/model-options.ts`.
-- `@clack/prompts`: `builtins → doctor → framework/run.ts → framework/prompter.ts`.
-- `busboy`: the CLI loads the framework's own contribution (`dist/commands.mjs`) to list its
-  commands; `commands.mjs → create-http-app → route → storage/multipart.ts`.
+## Done (one commit per item, plus review follow-ups)
+| Item | Commits | What |
+|---|---|---|
+| J-05 | e519ec9, + review fix | `node strut install:<name>` for every installed dependency (contributor name) whose package.json declares `strutvane.installer`; same code path as `add` (`runPackageInstaller`: compat, containment, answers, `--dry-run --diff`, registry refresh). A package's own `install:<name>` (auth) is kept; another plugin claiming the name loses, with a collision warning. Unknown names: `unknown_installer`, `installer_package_missing`, `installer_not_dependency`, `no_installer`, `installer_use_add` (catalog messages + hints). |
+| J-02 | 0eb8254, d9f38e0 | `make:model` keeps an existing create migration (says so) and writes only missing files; `make:migration create_<t>_table` for an existing table is refused (exit 4 `migration_exists`). "Existing" follows create/drop/rename in each migration's `up()` in order, so a dropped table can be recreated. The replay's `table_exists` now names the creating migration and says to delete a duplicate (`SchemaError.table`, additive). |
+| J-01 | ddf0cd7, fbfdbad | Factory filler creates a missing parent factory (model exists, not internal, no cycle, every required column fakeable; parents of parents too), written before its children; refills a factory still exactly as generated (this version's or 0.4's text), atomically, re-reading first. Notes say exactly what to do; self-references get `.for(model, 'col')`. README updated. |
+| J-06 | 925f99f | Under RFC-0009 §2 (unchanged): manifest gives an FK whose target has no resource no `relation-picker` (plain integer); `migrate` no longer warns on every run about relations to internal tables, and says once, when it writes `author()`, that it works in code but is not includable. |
+| J-19 | 05266b8, + tests | "fix: the CSRF check also compares the Origin header on API writes" (wording kept neutral). Present Origin must be APP_URL's, the request's own, or in `csrf.origins`. |
+| J-09 (low) | e3188a0 | No DEP0190 on Windows `add`/`remove` (shell line built from the already-checked args). |
+| J-14 (low) | a737e4b | `make:model` in an app writes the promised feature test; help/examples are app-first, field specs marked v1-only. |
+| J-15 (low) | 5685602 | `env:check` skips keys the example also leaves empty (except `APP_KEY`); `--strict` unchanged. |
 
-## Done
-- `src/support/lazy.ts` (new, a leaf: imports only `node:module`): `lazy(load)` memoizes a sync
-  loader and forgets a failed load (next call retries); `lazyRequire<T>(specifier)` loads a
-  package with `createRequire(import.meta.url)` on first call. Node >= 24 `require()`s ES modules
-  synchronously and shares the instance with `import` (tested). Sync callers keep their sync
-  signatures, so no public API changes.
-- Lazy now: `oxc-parser` (5 files), `magicast` (2), `diff`, `node-diff3`, `busboy` (loaded before
-  the temp folder and outside the parser's try, so a missing package is a 500, never a "malformed
-  upload" 400), `@clack/prompts` (`await import()` on the first question in
-  `createInteractivePrompter`; tests still inject their own API).
-- Tests: `test/support/lazy.test.ts` (memoization, falsy values, retry after failure, ESM-only and
-  CJS packages, missing package error not cached); `test/support/lazy-boot-deps.test.ts` (source
-  scan: no static value import of the six packages anywhere in `src/`, plus scanner unit cases).
-  `scripts/smoke-dist.mjs` (part of `npm run ci`) now runs the BUILT `strutvane list` under a
-  module-load hook and fails if any of the six loads; verified it fails on the 0.4.1 dist
-  ("loaded @clack/prompts, diff, magicast, node-diff3, oxc-parser") and passes on this build.
+## Not done
+- **J-16 / H-08 (doubled `.env` path in the dev watcher):** the message is printed by Node's own
+  watch mode (`--watch-path` on a file joins the path with the file name; reproduced on Node
+  24.21). The restart is right. Fixing the text needs either piping the watch child's output
+  (loses the TTY for Vite and the app) or our own `.env` watcher that restarts the child (risky on
+  Windows: grandchildren survive a killed watch parent). Left as documented in `src/commands.ts`.
 
-## Results (boot app = fresh 0.4.1 app, `node node_modules/@strutvane/framework/dist/console/bin.mjs list`, Windows, machine under load)
-| | modules | median of 5 (ms) | runs (ms) |
-|---|---|---|---|
-| before (0.4.1 dist) | 753 | 1,858 | 1303, 1688, 1858, 1901, 1957 |
-| after (this branch) | 705 | 1,765 | 1676, 1758, 1765, 1813, 2013 |
-| after, second pair | 705 | 2,106 | 2037, 2102, 2106, 2122, 2525 |
-| before, second pair | 753 | 2,255 | 2183, 2226, 2255, 2336, 2735 |
+## Open question (J-06, needs a decision beyond RFC-0009)
+RFC-0009 §2 says a relation whose related table is internal (`users`) is never listed or
+includable. A usable **author picker** in admin forms and `?include=author` need a new rule, e.g.:
+include `users` only through the users resource that `@strutvane/auth` serves (its policy decides
+`viewAny`/`view`, its visible fields only: never `password`, tokens, 2FA secrets; deny by default),
+and point the manifest's `relation.target` at that resource. That is an RFC change (framework +
+auth + ui), so it is not done here.
 
-After: `diff`, `oxc-parser`, `magicast`, `@babel/parser`, `@clack/prompts`, `busboy`, `node-diff3`
-= 0 modules each. Unchanged: drizzle-orm 136, zod 95, hono 31, `@hono/zod-openapi` +
-`zod-to-openapi`. Timing is noisy (other agents were running); the module count is the
-deterministic number. The boot app's original `dist` was restored after measuring.
+## Review notes (agent reviews 2026-12-13; nothing critical/high)
+- Fixed: drop-then-recreate false positive (J-02); parent-first + atomic refill (J-01); install
+  name collisions and the undeclared-package hint (J-05); extra CSRF cases (default port, two
+  Origin values, kernel path).
+- Kept on purpose: J-19 refuses an untrusted Origin even with `Sec-Fetch-Site: same-origin`
+  (consistent with the auth endpoints, which already refuse it at sign-in, so a misconfigured
+  proxy/`APP_URL` already fails there). A 419 still gives no reason; a warn-level log with the
+  expected/received origin could help (not done).
+- `add` runs the installer of a package that is in node_modules but not in package.json (older
+  behaviour, unchanged here); `install:<name>` refuses it.
+- J-15: empty secrets documented empty (DB_PASSWORD…) are no longer warned about without `--strict`.
 
-## Gate
-Run 1 (`STRUTVANE_TEST_DOCKER=require npm.cmd run ci`, real Postgres/MySQL/MariaDB via Docker,
-quiet machine): exit 0. 317 files, 6,113 passed, 30 skipped; coverage 96.35 / 90.93 / 97.2 /
-97.48; build ok; both dist smoke checks pass *(agent-reported)*. Only one run (usage budget);
-after it, one comment line in `prompter.ts` was re-wrapped (biome check clean). The coordinator's
-3x gate is still needed.
+## Tests (targeted, docker off unless noted; full gate not run yet)
+- `test/console` 22 files: 457 passed (before J-14/J-15); later runs of the touched files all green.
+- runtime/app/schema/console: 81 files, 1,192 passed, 6 skipped.
+- J-01 on SQLite + PostgreSQL (`dev-seeding.test.ts -t J-01`, real PG container): 2 passed.
+- csrf + kernel + protections + notifications http: all green.
 
-## Not done / next (need decisions)
-- **Layering:** `src/devkit/*` now imports `../support/lazy.ts`. CLAUDE.md says devkit imports only
-  `contracts` (and framework modules only `contracts` + `core`); `src/console` already imports
-  `src/support/` today. `support/lazy.ts` is a pure leaf, but the coordinator should confirm
-  `src/support/` as an allowed shared leaf layer, or move the helper into `contracts`/`core`.
-- **Root entry (needs an RFC, out of scope here):** `@hono/zod-openapi` (+ `zod-to-openapi`, the
-  ~305 ms item) is still loaded by `list` because the CLI boots the app
-  (`main → foundation/load.ts → the app's bootstrap → @strutvane/framework` root `index.mjs →
-  create-http-app`). The root entry re-exports the whole HTTP stack. I also tried loading
-  `runtime/server.ts` lazily in `src/commands.ts`: no gain while the root entry pulls it in
-  (713 modules, more chunks), so it was reverted; worth redoing together with the root-entry split.
-- drizzle-orm (136) comes from `runtime/migrations.ts`/`migrations/files.ts`/`repository` in
-  `commands.mjs` and the root entry; zod (95) from `devkit/index.ts` schemas. Both core, left as is.
-- Possible larger win: let `builtins.ts` register command metadata and import each command's
-  implementation on demand (a console-internal change, no public API).
-
-## How to verify
-1. `npx vitest run test/support` (31 tests).
-2. `npx tsdown && node scripts/smoke-dist.mjs` (prints "list starts without …").
-3. Module count: run `list` in a fresh app with a `module.registerHooks` load hook counting
-   `node_modules/<pkg>` URLs, before and after copying this `dist/` into the app.
-4. Gate: `STRUTVANE_TEST_DOCKER=require npm.cmd run ci`.
+## Next
+1. After Sun 13 Dec 14:00 IST: `STRUTVANE_TEST_DOCKER=require npm.cmd run ci`, 3x if time allows;
+   record the numbers here.
+2. Coordinator: review, `changeset version` (0.5.0 with the other 0.5 branches), PR, merge.
+3. Hub: decide the J-06 question (RFC amendment).
