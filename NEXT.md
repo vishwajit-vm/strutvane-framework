@@ -44,14 +44,17 @@ auth + ui), so it is not done here.
   behaviour, unchanged here); `install:<name>` refuses it.
 - J-15: empty secrets documented empty (DB_PASSWORD…) are no longer warned about without `--strict`.
 
-## Tests (targeted, docker off unless noted; full gate not run yet)
+## Full gate (2026-12-13, 3 runs in a row at b3d4863, `STRUTVANE_TEST_DOCKER=require npm.cmd run ci`)
+All 3 exit 0 (02:25, 02:32, 02:42 IST): 317 files, 6,141 passed, 30 skipped each; coverage
+96.36 / 90.97 / 97.21 / 97.49 (statements / branches / functions / lines); build and dist smoke OK.
+Logs: `packages/_work/_test-logs/fw-acc5-gate-{1,2,3}.log`.
+
+## Tests (targeted, docker off unless noted)
 - `test/console` 22 files: 457 passed (before J-14/J-15); later runs of the touched files all green.
 - runtime/app/schema/console: 81 files, 1,192 passed, 6 skipped.
 - J-01 on SQLite + PostgreSQL (`dev-seeding.test.ts -t J-01`, real PG container): 2 passed.
 - csrf + kernel + protections + notifications http: all green.
 
 ## Next
-1. After Sun 13 Dec 14:00 IST: `STRUTVANE_TEST_DOCKER=require npm.cmd run ci`, 3x if time allows;
-   record the numbers here.
-2. Coordinator: review, `changeset version` (0.5.0 with the other 0.5 branches), PR, merge.
-3. Hub: decide the J-06 question (RFC amendment).
+1. Coordinator: review, `changeset version` (0.5.0 with the other 0.5 branches), PR, merge.
+2. Hub: decide the J-06 question (RFC amendment).
