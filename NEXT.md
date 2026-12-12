@@ -1,3 +1,31 @@
+# fix/0.5-review-lows: review follow-ups for 0.5.0 (from `release/0.5.0` 8ad06ec)
+
+Worktree `packages/_work/fw-lows`. No PR, no merge (the coordinator does those).
+
+## Done
+- `install:<name>`: exact name only (new optional `CommandDefinition.exactOnly`, same router rule as
+  destructive commands); only package `<name>` may define it, others and `install:` aliases are
+  dropped with a warning (`ownedInstallCommands`, `src/console/commands/packages.ts`). Changeset:
+  `install-command.md` extended.
+- Screens: id prefixes documented as namespaces, not a trust boundary (the kernel can't know a
+  provider's package: the app lists providers, no discovery); test with two providers on one name.
+- Unknown screen types: strings must be inert (`isInertString`: no backslash, no control
+  character, no `scheme:` or `//` start); `url`, `src`, `link`, `action`, `…Url`, `…Href` checked
+  like `endpoint`; new cases + a property test.
+- TSDoc warnings on `ScreenVisibilityContext.clientAddress` and `ScreenRegistration.guests`
+  (loopback alone is not local; require `APP_ENV=local`). Changeset: `admin-screens.md` extended.
+
+## Verified
+- Full gate `STRUTVANE_TEST_DOCKER=require npm run ci` once, 2026-12-13: exit 0, 328 files,
+  6,814 passed / 38 skipped, coverage 96.34 / 91.06 / 97.26 / 97.47, build + dist smoke OK
+  *(agent-reported until the coordinator re-runs it)*.
+
+## Next
+- Coordinator: gate 3x, merge into `release/0.5.0`.
+- Hub RFC-0016 §8 answer 1 still says ids "belong" to a package; align it with the new wording.
+
+---
+
 # feat/admin-screens: RFC-0016 step 1, admin screens from the manifest (framework part)
 
 Worktree `packages/_work/fw-screens`, branch `feat/admin-screens` from `release/0.5.0` fc59954. **RFC-0016 is
