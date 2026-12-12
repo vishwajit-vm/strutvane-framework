@@ -1,3 +1,69 @@
+# fix/0.5-cancel-load: pool places under load, and the review follow-ups for cancel (from `release/0.5.0` 1a1a0ab, merged with 8ad06ec and 59a479f)
+
+Worktree `packages/_work/fw-cancel2`. No PR, no merge (the coordinator does those).
+
+## The two integration-gate failures: what they were
+1. **PostgreSQL "aborts in waves … cancel off: 4 > 3" was a real over-limit (a).** node-postgres' pool
+   (`pg-pool` `_remove`) drops a discarded client from its count *before* `client.end()` has finished, and
+   mysql2's `destroy()` removes the connection from its pool at once too. A new `connect()` in that window
+   opens another server connection while the old one is still closing (the extra `idle` backend in the
+   failure snapshot). Fixed in the product: the pg driver closes the client itself (Terminate, wait for the
+   socket to close; the backend leaves `pg_stat_activity` before that) and only then releases it; the MySQL
+   driver counts its own connections (`ConnectionSlots`, `src/database/db/slots.ts`) and gives a destroyed
+   one's place back only once its socket has closed (the server closed its end). Bounded by a close timeout.
+   Proof: a TCP proxy test that makes a discarded connection slow to go away (1.5 s): a pool of one opened a
+   second server connection on fc59954/1a1a0ab on all three engines (peak 2) and never does now (peak 1).
+2. **MySQL "an aborted sleep is cancelled on the server … not gone within 3 s" was the test (b).** Opening
+   the cancel connection (TCP + auth + `KILL QUERY`) can take seconds at full CPU, and the 5 s sleep met the
+   MySQL per-statement limit anyway. The tests that prove a server cancel now sleep 30 s with the MySQL
+   per-statement limit off and wait up to 10 s (`CANCEL_DEADLINE_MS`), so "gone before the deadline" still
+   proves the cancel did it. The slot-hold, wiring and custom-transport tests abort once the statement is
+   seen running and measure from when it was sent.
+
+## Review follow-ups (commit fdd570b)
+- **M-1:** MySQL/MariaDB read `@@SESSION.max_execution_time` / `@@SESSION.max_statement_time` once per
+  connection (cached, bounded by the cancel timeout) and never send a per-statement limit above it
+  (`planBackstop`); limits are rounded **down** to an E12-like series (1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8 ×
+  10^k ms), so never above the caller's timeout; a statement the limit ends is `query_timed_out`
+  (`StatementTimeLimitError` → `QueryAbortedError`). TSDoc in `driver.ts` and the builder's `timeout()`
+  updated. Real-server test: a 1 s session limit + `timeout 60 s` on `SLEEP(3)` ends in < 2.5 s.
+- **M-2:** statements with a signal or time limit get mysql2's per-query `timeout` (limit + 5 s + 1 s), which
+  covers writes, `WITH` and anything the hint can't reach; MariaDB's `SET STATEMENT` also wraps writes,
+  `WITH` and statements with leading comments. `InFlight.whenIdle` has a hard ceiling (limit + 5 s + 1 s,
+  from when the statement started): past it the connection is closed by force, a warning is logged and the
+  driver's `orphans` count goes up; pg uses it too (its pool `statement_timeout` is the limit). Tests: a
+  proxy that black-holes an open connection (the place comes back by the ceiling; pg orphans = 1) and an
+  aborted `UPDATE` behind a held row lock with cancel off (place back by the ceiling while the lock is held).
+- **L-1:** `InFlight` reports a throwing release through the framework logger (`src/database/db/report.ts`,
+  `Log.warning`, dropped when no app is booted); never an unhandled rejection. Test with fake timers.
+- **L-7:** mysql2 `maxPreparedStatements: 256` per connection (an app's own option still wins).
+- **Info:** `pg_catalog.set_config` / `pg_catalog.pg_settings`. New `DB_STATEMENT_TIMEOUT_MS` (also
+  `DB_<NAME>_…`; 0–86400000, digits only, anything else refused): PostgreSQL's pool `statement_timeout` and
+  the MySQL/MariaDB limit of a statement with a signal. README, config TSDoc and the changeset updated.
+- Every new test failed on the code before its fix (checked with the drivers/config stashed and the new
+  helper APIs stubbed).
+
+## For the coordinator
+- `.env.example` (skeleton repo) and the installer env list also need `DB_STATEMENT_TIMEOUT_MS`.
+- Hub RFC-0014 implementation notes: the round-down/limit-in-force rule, the ceiling and the orphan count.
+
+## Test results (2026-12-13, *agent-reported*)
+- Commits: c878b64 (pool place kept until the server closed the connection), fdd570b (review follow-ups),
+  bfc2bf8 (timing checks robust at full CPU); merges ff7dca0 (8ad06ec) and 62064f4 (59a479f).
+- Reproduction first: 3 runs of `abort-server.test.ts` on 1a1a0ab under another agent's gate passed (the race
+  is narrow); the slow-close proxy test reproduces it deterministically (peak 2 on all three engines).
+- `abort-server.test.ts` (70 tests) **5x under CPU load** (a parallel `vitest run test/schema test/http
+  test/console` loop plus other agents' gates), logs `packages/_work/_test-logs/fw-cancel2-load-{1..5}.log`:
+  5/5 green, 70 passed each.
+- Full gate (`STRUTVANE_TEST_DOCKER=require npm.cmd run ci`):
+  - gate1 (04:15–04:27, with two other agents' gates at full CPU): red, 5 tests: 3 unrelated files timed
+    out or hit a MySQL lock wait (`crypto-urls`, `queue/batches`, `schema/generation`; 123/123 green re-run
+    alone) and 2 timing checks in `abort-server` (made robust in bfc2bf8).
+  - gate2 at bfc2bf8 (04:31–04:38, no other vitest running): **green, exit 0**, 328 files, 6,838 passed /
+    38 skipped, coverage 96.34 / 91.07 / 97.22 / 97.46, build + dist smoke OK.
+
+---
+
 # fix/0.5-review-lows: review follow-ups for 0.5.0 (from `release/0.5.0` 8ad06ec)
 
 Worktree `packages/_work/fw-lows`. No PR, no merge (the coordinator does those).
