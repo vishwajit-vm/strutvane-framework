@@ -108,6 +108,15 @@ describe('CSRF in every style', () => {
     expect(
       await forgedPost(prepared, '/api/thing', { origin: 'http://admin.example.com', ...token }),
     ).toBe(419)
+    // J-19, the kernel path: an untrusted Origin with the token and no fetch metadata is refused;
+    // the request's own origin passes.
+    const tokenOnly = { 'x-xsrf-token': tokenFor(prepared) }
+    expect(
+      await forgedPost(prepared, '/api/thing', { origin: 'https://evil.example', ...tokenOnly }),
+    ).toBe(419)
+    expect(
+      await forgedPost(prepared, '/api/thing', { origin: 'http://localhost', ...tokenOnly }),
+    ).toBe(200)
   })
 
   it('refuses null, "*" and path-carrying trusted origins at boot, all at once', async () => {

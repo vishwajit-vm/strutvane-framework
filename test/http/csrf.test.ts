@@ -390,6 +390,8 @@ describe('CSRF: the Origin header on API writes (J-19, the whole class)', () => 
     ['no Origin', undefined, true],
     ['APP_URL', APP, true],
     ['APP_URL, other case', 'https://APP.example.com', true],
+    ['APP_URL with its default port', 'https://app.example.com:443', true],
+    ['two Origin values', 'https://app.example.com, https://evil.example', false],
     ['the request own origin', OWN, true],
     ['csrf.origins', TRUSTED, true],
     ['another site', 'https://evil.example', false],
