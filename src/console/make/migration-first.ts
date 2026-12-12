@@ -446,7 +446,7 @@ export const migrationFirstGenerator: Generator<MigrationFirstInput> = defineGen
   inputs: z.object({
     files: z.array(
       z.object({
-        path: z.string().regex(/^(?:database|app)\/[a-z0-9_./-]+\.ts$/),
+        path: z.string().regex(/^(?:database|app|tests\/feature)\/[a-z0-9_./-]+\.ts$/),
         content: z.string(),
       }),
     ),
