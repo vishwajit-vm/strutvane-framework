@@ -42,6 +42,7 @@ import {
   settleWithin,
 } from './cancel.ts'
 import type { AcquireOptions, Driver, DriverSession, QueryResult, Row } from './driver.ts'
+import { reportDriverProblem } from './report.ts'
 
 /** The node-postgres pool options this driver passes through (structural, so `pg` stays optional). */
 export type PgPoolSettings = Readonly<Record<string, unknown>>
@@ -199,10 +200,10 @@ export function pgDriver(
         async run(sql, params, statement): Promise<QueryResult> {
           const result = await cancellable(
             () =>
-              inFlight.track(
-                client.query(sql, [...params]),
-                statement?.timeoutMs ?? poolStatementTimeout,
-              ),
+              // Only the pool's statement_timeout is a limit the server surely applies to this
+              // statement (a statement's own timeoutMs becomes one only for a tenant read); with
+              // none, the place is held until the statement ends (see InFlight).
+              inFlight.track(client.query(sql, [...params]), poolStatementTimeout),
             statement?.signal,
             () => {
               poisoned = true
@@ -239,8 +240,12 @@ export function pgDriver(
               void settleWithin(client.end(), overdue ? 0 : CLOSE_TIMEOUT_MS, () => {
                 client.connection?.stream?.destroy()
               }).then(() => {
-                client.off('error', onError)
-                client.release(discard)
+                try {
+                  client.off('error', onError)
+                  client.release(discard)
+                } catch (error) {
+                  reportDriverProblem('Releasing a PostgreSQL connection failed.', error)
+                }
               })
             },
             () => {

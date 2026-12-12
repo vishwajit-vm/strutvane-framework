@@ -36,6 +36,7 @@ import type { Driver } from './db/driver.ts'
 import { lazyDriver } from './db/lazy-driver.ts'
 import { connectMysqlFamily, type MysqlPoolOptions } from './db/mysql-driver.ts'
 import { pgDriver } from './db/pg-driver.ts'
+import { reportDriverProblem } from './db/report.ts'
 import { sqliteDriver } from './db/sqlite-driver.ts'
 import { isLoopbackHost } from './loopback.ts'
 
@@ -735,6 +736,20 @@ export function tlsReport(settings: DatabaseSettings): {
   }
 }
 
+/**
+ * The warning for a pool whose statements have no server-side limit (`DB_STATEMENT_TIMEOUT_MS=0`),
+ * or `undefined`. Such a pool is for long-running jobs, not for one that serves a public API: a
+ * cancelled statement then keeps its pool place until it really ends, however long that is.
+ *
+ * @example
+ * statementTimeoutWarning({ ...settings, statementTimeoutMs: 0 }) // 'DB_STATEMENT_TIMEOUT_MS=0: …'
+ */
+export function statementTimeoutWarning(settings: DatabaseSettings): string | undefined {
+  if (settings.statementTimeoutMs !== 0 || settings.connection === 'sqlite') return undefined
+  const key = `${settings.prefix ?? 'DB_'}STATEMENT_TIMEOUT_MS`
+  return `${key}=0: statements on this connection have no server-side time limit, so a cancelled statement keeps its pool place until it ends. Use it for long-running jobs, never for a connection that serves a public API.`
+}
+
 /** Options for {@link openDatabase}. */
 export interface OpenDatabaseOptions {
   /**
@@ -757,6 +772,7 @@ export async function openDatabase(
   settings: DatabaseSettings,
   options: OpenDatabaseOptions = {},
 ): Promise<Connection> {
+  if (options.forMigrations === undefined) warnAboutStatementTimeout(settings)
   switch (settings.connection) {
     case 'sqlite':
       return new Connection(sqliteDriver(settings.filename ?? DEFAULT_SQLITE_FILE))
@@ -791,6 +807,7 @@ export function openDatabaseLazily(
 ): Connection {
   const afterOpen = options.afterOpen === undefined ? {} : { afterOpen: options.afterOpen }
   const cancel = cancelOptions(settings)
+  warnAboutStatementTimeout(settings)
   switch (settings.connection) {
     case 'sqlite': {
       const file = settings.filename ?? DEFAULT_SQLITE_FILE
@@ -817,6 +834,12 @@ export function openDatabaseLazily(
       )
     }
   }
+}
+
+/** Log {@link statementTimeoutWarning} when it applies. */
+function warnAboutStatementTimeout(settings: DatabaseSettings): void {
+  const warning = statementTimeoutWarning(settings)
+  if (warning !== undefined) reportDriverProblem(warning)
 }
 
 /**

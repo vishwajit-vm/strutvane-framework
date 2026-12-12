@@ -192,11 +192,16 @@ export const RELEASE_GRACE_MS = 1_000
 
 /**
  * The statement a pooled session is running, so the session is given back only once that
- * statement has really ended on the driver (point 3 of the module notes), but never later than a
- * hard ceiling: the statement's own time limit (when it has one) plus {@link CANCEL_TIMEOUT_MS}
- * and {@link RELEASE_GRACE_MS}. Past the ceiling the driver closes the connection by force
- * (`onOverdue`), the server may still be running the statement (an *orphan*, reported), and the
- * place is given back: a pool place is never held without bound.
+ * statement has really ended on the driver (point 3 of the module notes).
+ *
+ * **The ceiling, and when there is none.** When the server is known to stop the statement by a
+ * time limit of its own (the pool's `statement_timeout`, a hint or `SET STATEMENT` the driver
+ * sent, a session limit that applies), the place is held at most until that limit plus
+ * {@link CANCEL_TIMEOUT_MS} and {@link RELEASE_GRACE_MS}: by then the server has stopped the
+ * statement, and a connection that still hasn't answered is dead. Past it the driver closes the
+ * connection by force (`onOverdue`, reported) and the place is given back. When no server limit
+ * is known, there is **no** ceiling: the place is held until the statement ends, because freeing
+ * it while the server may still be running the statement would let the pool exceed its size.
  *
  * @example
  * const inFlight = new InFlight()
@@ -207,6 +212,16 @@ export class InFlight {
   #pending: Promise<void> | undefined
   #startedAt = 0
   #limitMs: number | undefined
+  /** A release waiting for the running statement (and how to set its ceiling). */
+  #waiting:
+    | {
+        readonly release: () => void
+        readonly onOverdue: (() => void) | undefined
+        finish: () => void
+        arm?: (limit: number) => void
+        armed?: boolean
+      }
+    | undefined
   readonly #report: DriverReport
 
   /** @param report - where a release that throws, or a forced close, is reported. */
@@ -222,7 +237,8 @@ export class InFlight {
   /**
    * Remember `statement` until it settles; returns it unchanged.
    *
-   * @param limitMs - the statement's own time limit on the server, when it has one.
+   * @param limitMs - the time limit the server is known to stop this statement by; `undefined`
+   *   when none is known (then the place is held until the statement ends).
    */
   track<T>(statement: Promise<T>, limitMs?: number): Promise<T> {
     const settled = statement.then(
@@ -232,6 +248,7 @@ export class InFlight {
     this.#pending = settled
     this.#startedAt = Date.now()
     this.#limitMs = limitMs
+    this.#waiting = undefined
     void settled.then(() => {
       if (this.#pending === settled) this.#pending = undefined
     })
@@ -249,28 +266,49 @@ export class InFlight {
       this.#safely(release)
       return
     }
-    const left = Math.max(0, this.#startedAt + (this.#limitMs ?? 0) - Date.now())
     let done = false
-    const timer = setTimeout(
-      () => {
-        if (done) return
-        done = true
-        this.#report(
-          'A cancelled statement did not end in time; its connection was closed and its pool place given back. The server may still be running it.',
-        )
-        this.#safely(() => onOverdue?.())
-        this.#safely(release)
-      },
-      left + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS,
-    )
-    // Never keeps a process alive on its own.
-    timer.unref()
+    this.#waiting = { release, onOverdue, finish: () => undefined }
+    const waiting = this.#waiting
     void pending.then(() => {
-      clearTimeout(timer)
+      waiting.finish()
       if (done) return
       done = true
       this.#safely(release)
     })
+    waiting.arm = (limit: number) => {
+      const left = Math.max(0, this.#startedAt + limit - Date.now())
+      const timer = setTimeout(
+        () => {
+          if (done) return
+          done = true
+          this.#report(
+            'A cancelled statement did not end within its time limit; its connection was closed and its pool place given back.',
+          )
+          this.#safely(() => onOverdue?.())
+          this.#safely(release)
+        },
+        left + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS,
+      )
+      // Never keeps a process alive on its own.
+      timer.unref()
+      waiting.finish = () => clearTimeout(timer)
+    }
+    // No server limit known yet: hold the place until the statement ends, or until the driver
+    // learns the limit ({@link limitKnown}) and the ceiling can be set.
+    if (this.#limitMs !== undefined) this.limitKnown(this.#limitMs)
+  }
+
+  /**
+   * The server limit of the running statement became known after it was tracked (the driver had
+   * to read the session's own limit first): set the ceiling now if a release is waiting.
+   */
+  limitKnown(limitMs: number): void {
+    this.#limitMs = limitMs
+    const waiting = this.#waiting
+    if (waiting?.arm !== undefined && !waiting.armed) {
+      waiting.armed = true
+      waiting.arm(limitMs)
+    }
   }
 
   #safely(fn: () => void): void {
@@ -296,8 +334,13 @@ export function settleWithin(
 ): Promise<void> {
   return new Promise<void>((resolve) => {
     const timer = setTimeout(() => {
-      onTimeout()
-      resolve()
+      try {
+        onTimeout()
+      } catch (error) {
+        reportDriverProblem('Closing a database connection by force failed.', error)
+      } finally {
+        resolve()
+      }
     }, ms)
     work.then(
       () => {

@@ -33,10 +33,13 @@ import {
   backstopStep,
   type KillerConnection,
   killQuery,
+  limitInForce,
   planBackstop,
+  planStatement,
   withBackstop,
 } from '../../../src/database/db/mysql-driver.ts'
 import { cancelTarget } from '../../../src/database/db/pg-driver.ts'
+import { ConnectionSlots } from '../../../src/database/db/slots.ts'
 import {
   Connection,
   connectMysqlFamily,
@@ -684,7 +687,8 @@ function suite(engine: ServerEngine): void {
   test('a held pool place comes back by its ceiling when the network stops answering', async () => {
     const proxy = new SlowProxy(url(), 0)
     await proxy.start()
-    const { connection, driver } = await open({ poolSize: 1, proxy })
+    // PostgreSQL: the pool's statement_timeout is the limit the server stops statements by.
+    const { connection, driver } = await open({ poolSize: 1, proxy, statementTimeoutMs: 500 })
     await backendId(engine, connection)
     proxy.blackHole()
     const error = await errorOf(() =>
@@ -693,17 +697,21 @@ function suite(engine: ServerEngine): void {
     expect(error).toBeInstanceOf(QueryAbortedError)
     const abortedAt = Date.now()
     // The only place is held by a statement that will never answer: it comes back by the ceiling
-    // (its time limit + the cancel timeout + the grace), on a new connection.
+    // (the server's time limit + the cancel timeout + the grace), on a new connection.
     await backendId(engine, connection)
-    expect(Date.now() - abortedAt).toBeLessThan(200 + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS + 3_000)
-    // PostgreSQL relies on the ceiling; MySQL's client-side timeout may give up first.
-    if (engine === 'postgres') expect(driver.orphans).toBe(1)
+    expect(Date.now() - abortedAt).toBeLessThan(500 + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS + 3_000)
+    // Counted (and logged) on every engine: the ceiling on PostgreSQL, the client-side timeout on
+    // MySQL/MariaDB.
+    expect(driver.orphans).toBe(1)
     await connection.close()
     await proxy.stop()
   })
 
-  test('an aborted write behind a held row lock gives its place back by the ceiling', async () => {
-    const { connection } = await open({ poolSize: 1 })
+  test('an aborted write behind a held row lock: its place comes back only when the server stopped it', async () => {
+    // PostgreSQL stops it by the pool's statement_timeout, MariaDB by SET STATEMENT
+    // max_statement_time; MySQL has no limit for writes (MAX_EXECUTION_TIME is SELECT only), so
+    // without server cancel the write runs on until the lock goes, and then commits.
+    const { connection } = await open({ poolSize: 1, statementTimeoutMs: 1_000 })
     await watch().run(
       sql`INSERT INTO ${sql.id('cancel_notes')} (${sql.id('id')}, ${sql.id('body')}) VALUES (${77}, ${'locked'})`,
     )
@@ -729,17 +737,106 @@ function suite(engine: ServerEngine): void {
       )
       expect(error).toBeInstanceOf(QueryAbortedError)
       const abortedAt = Date.now()
-      // The lock is still held: the place comes back by the ceiling, not when the lock goes.
-      await backendId(engine, connection)
-      expect(Date.now() - abortedAt).toBeLessThan(
-        300 + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS + 3_000,
-      )
+      const next = backendId(engine, connection)
+      if (engine === 'mysql') {
+        // The write still runs on the server: its place stays taken while the lock is held.
+        const early = await Promise.race([
+          next.then(() => 'given back'),
+          new Promise((resolve) => setTimeout(() => resolve('held'), 8_000)),
+        ])
+        expect(early).toBe('held')
+        unlock()
+        await next
+        // The aborted write went through once the lock was released.
+        const { rows } = await watch().run(
+          sql`SELECT ${sql.id('body')} AS body FROM ${sql.id('cancel_notes')} WHERE ${sql.id('id')} = ${77}`,
+        )
+        expect(rows[0]?.['body']).toBe('changed')
+      } else {
+        await next
+        expect(Date.now() - abortedAt).toBeLessThan(1_000 + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS)
+      }
     } finally {
       unlock()
       await holding
       await watch().run(sql`DELETE FROM ${sql.id('cancel_notes')} WHERE ${sql.id('id')} = ${77}`)
     }
   })
+
+  test('aborts while the server limit is longer than the ceiling would be: never more connections than the pool', async () => {
+    // The pool's own limit (8 s) is longer than the statements' timeoutMs + 6 s: the places of
+    // aborted statements must stay taken for as long as the server may still run them.
+    const poolSize = 2
+    const { connection } = await open({ poolSize, statementTimeoutMs: 8_000, backstopMs: 8_000 })
+    let names: string[] = []
+    const { peak, seen } = await peakNewSessions(engine, watch(), async () => {
+      names = await abortWaves(engine, connection, {
+        waves: 60,
+        size: poolSize,
+        seconds: 7.5,
+        abortMs: 150,
+        ...(engine === 'postgres' ? { timeoutMs: 300 } : {}),
+      })
+    })
+    expect(peak, seen).toBeLessThanOrEqual(poolSize)
+    const allGone = async (): Promise<boolean> => {
+      for (const name of names) if (await running(engine, watch(), name)) return false
+      return true
+    }
+    expect(await eventually(allGone, 15_000)).toBe(true)
+  })
+
+  if (engine !== 'postgres') {
+    test('a lower session limit set after the limit was read is read again', async () => {
+      const { connection } = await open({ poolSize: 1 })
+      const name = marker()
+      const outcome = await connection.session(async () => {
+        // A first limited statement reads (and caches) the session's limit: none.
+        await connection.run(sql`SELECT 1 AS one`, { signal: AbortSignal.timeout(60_000) })
+        await connection.run(
+          engine === 'mysql'
+            ? sql`SET SESSION max_execution_time = 1000`
+            : sql`SET SESSION max_statement_time = 1`,
+        )
+        const started = Date.now()
+        const error = await errorOf(() =>
+          connection.run(sleepFor(engine, 3, name), {
+            signal: AbortSignal.timeout(60_000),
+            timeoutMs: 60_000,
+          }),
+        )
+        return { error, took: Date.now() - started }
+      })
+      expect(outcome.took).toBeLessThan(2_500)
+    })
+
+    test('a failed release still gives the pool place back', async () => {
+      const { connection } = await open({ poolSize: 1 })
+      await backendId(engine, connection)
+      // The promise wrapper mysql2 hands out for a pooled connection, shared by every connection.
+      const mysql = await import('mysql2/promise')
+      const probe = (mysql.default ?? mysql).createPool({ uri: url(), connectionLimit: 1 })
+      const sample = await probe.getConnection()
+      const prototype: object = Object.getPrototypeOf(sample)
+      sample.release()
+      await probe.end()
+      const original: unknown = Reflect.get(prototype, 'release')
+      Reflect.set(prototype, 'release', () => {
+        throw new Error('release failed')
+      })
+      try {
+        await backendId(engine, connection)
+      } finally {
+        Reflect.set(prototype, 'release', original)
+      }
+      // The first release threw; the only place came back anyway.
+      const next = await Promise.race([
+        backendId(engine, connection).then(() => 'given back'),
+        new Promise((resolve) => setTimeout(() => resolve('lost'), 5_000)),
+      ])
+      expect(next).toBe('given back')
+    })
+  }
 
   if (engine !== 'postgres') {
     test('a time limit never raises the lower limit the session already has', async () => {
@@ -1457,5 +1554,144 @@ describe('cancel helpers (pure)', () => {
         { statementTimeoutMs: 0 },
       ).dialect,
     ).toBe('mysql')
+  })
+
+  test('which statements a server limit is known for (MySQL: SELECT only; MariaDB: all)', () => {
+    expect(planStatement('mysql', 'SELECT 1', 300, 0)).toEqual({ hintMs: 300, serverLimitMs: 300 })
+    expect(planStatement('mysql', 'SELECT 1', 60_000, 1_000)).toEqual({ serverLimitMs: 1_000 })
+    // MySQL's MAX_EXECUTION_TIME (hint or session) never covers a write.
+    expect(planStatement('mysql', 'UPDATE t SET a = 1', 300, 0)).toEqual({})
+    expect(planStatement('mysql', 'UPDATE t SET a = 1', 300, 1_000)).toEqual({})
+    expect(planStatement('mariadb', 'UPDATE t SET a = 1', 300, 0)).toEqual({
+      hintMs: 300,
+      serverLimitMs: 300,
+    })
+    // MariaDB's session limit covers what SET STATEMENT can't wrap.
+    expect(planStatement('mariadb', 'CALL p()', 300, 2_000)).toEqual({ serverLimitMs: 2_000 })
+    expect(planStatement('mariadb', 'CALL p()', 300, 0)).toEqual({})
+    // An unknown session limit: no hint, no known limit.
+    expect(planStatement('mariadb', 'SELECT 1', 300, undefined)).toEqual({})
+  })
+
+  test('a session limit the server won\'t report is "unknown": cached, warned once, no hint', async () => {
+    let reads = 0
+    const refused = {
+      connection: {},
+      query: async () => {
+        reads++
+        throw Object.assign(new Error('Unknown system variable'), { errno: 1193 })
+      },
+    }
+    const warnings: unknown[] = []
+    for (let i = 0; i < 3; i++)
+      expect(
+        await limitInForce(refused as never, 'mysql', (error) => warnings.push(error)),
+      ).toBeUndefined()
+    expect(reads).toBe(1)
+    expect(warnings).toHaveLength(1)
+    // A server that never answers is not "unknown": it is the statement's own failure.
+    const silent = {
+      connection: {},
+      query: async () => {
+        throw Object.assign(new Error('Query inactivity timeout'), {
+          code: 'PROTOCOL_SEQUENCE_TIMEOUT',
+        })
+      },
+    }
+    await expect(limitInForce(silent as never, 'mysql', () => undefined)).rejects.toThrow(
+      'inactivity',
+    )
+  })
+
+  test('leading comments are matched in linear time', () => {
+    // 26 comments and a statement the hint doesn't apply to: exponential before, instant now.
+    const few = `${'/* x */'.repeat(26)} UPDATE t`
+    let started = performance.now()
+    expect(withBackstop('mysql', few, 300)).toBe(few)
+    expect(performance.now() - started).toBeLessThan(100)
+    const many = `${'/* x */'.repeat(5_000)} ${'/*'.repeat(5_000)} UPDATE t`
+    started = performance.now()
+    expect(withBackstop('mysql', many, 300)).toBe(many)
+    expect(withBackstop('mariadb', many, 300)).toBe(many)
+    expect(performance.now() - started).toBeLessThan(200)
+  })
+
+  test("the pool places keep mysql2's waitForConnections and queueLimit; an aborted waiter leaves", async () => {
+    const strict = new ConnectionSlots(1, { wait: false })
+    const held = await strict.take()
+    await expect(strict.take()).rejects.toThrow('No connections available.')
+    held()
+    const queued = new ConnectionSlots(1, { queueLimit: 1 })
+    const first = await queued.take()
+    const second = queued.take()
+    await expect(queued.take()).rejects.toThrow('Queue limit reached.')
+    first()
+    ;(await second)()
+    const leaving = new ConnectionSlots(1)
+    const only = await leaving.take()
+    const controller = new AbortController()
+    const waiter = leaving.take(controller.signal)
+    expect(leaving.waiting).toBe(1)
+    controller.abort(new Error('caller left'))
+    await expect(waiter).rejects.toThrow('caller left')
+    expect(leaving.waiting).toBe(0)
+    only()
+    expect(leaving.free).toBe(1)
+    expect(() => new ConnectionSlots(1, { queueLimit: -1 })).toThrow(RangeError)
+  })
+
+  test('InFlight: no ceiling while no server limit is known; one once it is', async () => {
+    vi.useFakeTimers()
+    try {
+      const inFlight = new InFlight(() => undefined)
+      let finish: () => void = () => undefined
+      void inFlight.track(
+        new Promise<void>((resolve) => {
+          finish = resolve
+        }),
+      )
+      const steps: string[] = []
+      inFlight.whenIdle(
+        () => steps.push('release'),
+        () => steps.push('close by force'),
+      )
+      // Far past any ceiling: still held, because the server may still be running it.
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(steps).toEqual([])
+      finish()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(steps).toEqual(['release'])
+      // Learned after the release began waiting: the ceiling starts to count then.
+      const later = new InFlight(() => undefined)
+      void later.track(new Promise(() => undefined))
+      const laterSteps: string[] = []
+      later.whenIdle(
+        () => laterSteps.push('release'),
+        () => laterSteps.push('close by force'),
+      )
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(laterSteps).toEqual([])
+      later.limitKnown(100)
+      await vi.advanceTimersByTimeAsync(CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS)
+      expect(laterSteps).toEqual(['close by force', 'release'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('settleWithin: a failing time-out callback is reported and the wait still ends', async () => {
+    const unhandled: unknown[] = []
+    const onUncaught = (error: unknown): void => {
+      unhandled.push(error)
+    }
+    process.on('uncaughtException', onUncaught)
+    try {
+      await settleWithin(new Promise(() => undefined), 10, () => {
+        throw new Error('close failed')
+      })
+    } finally {
+      process.off('uncaughtException', onUncaught)
+    }
+    expect(unhandled).toEqual([])
   })
 })

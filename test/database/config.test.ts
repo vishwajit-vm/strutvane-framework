@@ -12,6 +12,7 @@ import {
   databaseSettings,
   describeDatabase,
   openDatabase,
+  statementTimeoutWarning,
 } from '../../src/database/config.ts'
 import { trustedSql } from '../../src/database/sql/fragment.ts'
 import { serverDatabase, skipReason } from '../helpers/server-database.ts'
@@ -161,6 +162,29 @@ describe('query cancel keys (RFC-0014 §4)', () => {
       expect(problems({ ...pg, DB_STATEMENT_TIMEOUT_MS: raw })).toEqual(['DB_STATEMENT_TIMEOUT_MS'])
     },
   )
+
+  test('DB_STATEMENT_TIMEOUT_MS=0 is warned about (not for a pool that serves a public API)', () => {
+    expect(
+      statementTimeoutWarning(databaseSettings({ ...pg, DB_STATEMENT_TIMEOUT_MS: '0' }, root)),
+    ).toMatch(/^DB_STATEMENT_TIMEOUT_MS=0: .*public API/)
+    expect(statementTimeoutWarning(databaseSettings(pg, root))).toBeUndefined()
+    expect(
+      statementTimeoutWarning(databaseSettings({ ...pg, DB_STATEMENT_TIMEOUT_MS: '5000' }, root)),
+    ).toBeUndefined()
+    expect(
+      statementTimeoutWarning(
+        databaseSettings(
+          {
+            DB_REPORTS_DRIVER: 'mysql',
+            DB_REPORTS_DATABASE: 'r',
+            DB_REPORTS_STATEMENT_TIMEOUT_MS: '0',
+          },
+          root,
+          { prefix: 'DB_REPORTS_', driverKey: 'DB_REPORTS_DRIVER', environment: 'local' },
+        ),
+      ),
+    ).toMatch(/^DB_REPORTS_STATEMENT_TIMEOUT_MS=0/)
+  })
 
   test('an extra connection reads its own prefixed keys', () => {
     const settings = databaseSettings(
