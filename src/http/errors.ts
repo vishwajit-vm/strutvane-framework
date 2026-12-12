@@ -20,6 +20,11 @@ import {
   ValidationError,
 } from '../core/index.ts'
 import { humanize, singularize } from '../core/inflection.ts'
+import { QueryAbortedError } from '../database/orm/abort.ts'
+import {
+  AggregateOutOfRangeError,
+  AggregateTooManyGroupsError,
+} from '../database/orm/aggregates.ts'
 import {
   ReferenceViolationError,
   UniqueViolationError,
@@ -134,6 +139,9 @@ export function normalizeError(raw: unknown, where: 'query' | 'body' = 'query'):
  * | `TenantRequiredError` | 403 `tenant_required` |
  * | `OrmUsageError` on a request-shaped value (`unknown_column`, a bad page, page size, cursor, sort direction, operator or filter, too many `in` values, a search or sort that is too long) | 400 `bad_request` |
  * | `OrmUsageError` `invalid_tenant_id` | 400 `invalid_tenant_id` (a tenant id that isn't a UUID) |
+ * | `AggregateTooManyGroupsError` | 422 `aggregate_too_many_groups`, `params.max` = the group limit (RFC-0014 §3) |
+ * | `AggregateOutOfRangeError` | 500 `aggregate_out_of_range` (a count past 2^53, an engine overflow) |
+ * | `QueryAbortedError` | 503 `query_aborted`, or `query_timed_out` when `timeout(ms)` fired (RFC-0014 §4); never the transient 503 |
  *
  * The problem never carries the ORM's message: it can name real columns ("Did you mean …?"),
  * which a client has no business learning. The message stays in the cause, for the server log.
@@ -239,6 +247,18 @@ function ormProblem(error: unknown): StrutvaneError | undefined {
     return new StrutvaneError('bad_request', { status: 400, ...options })
   if (error instanceof OrmUsageError && error.code === 'invalid_tenant_id')
     return new StrutvaneError('invalid_tenant_id', { status: 400, ...options })
+  if (error instanceof AggregateTooManyGroupsError)
+    return new StrutvaneError('aggregate_too_many_groups', {
+      status: 422,
+      params: { max: error.maxGroups },
+      ...options,
+    })
+  if (error instanceof AggregateOutOfRangeError)
+    return new StrutvaneError('aggregate_out_of_range', { status: 500, ...options })
+  // Checked before the transient-error mapping (normalizeError calls this first): a cancelled
+  // statement's driver error (PostgreSQL 57014) is "transient", but it must never invite a retry.
+  if (error instanceof QueryAbortedError)
+    return new StrutvaneError(error.code, { status: 503, ...options })
   return undefined
 }
 

@@ -13,6 +13,11 @@ import {
   UniqueViolationError,
   ValueViolationError,
 } from '../../src/database/index.ts'
+import { QueryAbortedError } from '../../src/database/orm/abort.ts'
+import {
+  AggregateOutOfRangeError,
+  AggregateTooManyGroupsError,
+} from '../../src/database/orm/aggregates.ts'
 import { translateConstraintError } from '../../src/database/orm/constraint-errors.ts'
 import {
   CastError,
@@ -135,6 +140,32 @@ const CASES: readonly {
     status: 400,
     code: 'bad_request',
   })),
+  // RFC-0014: aggregates and cancellation.
+  {
+    name: 'too-many-groups',
+    error: () => new AggregateTooManyGroupsError('invoices', 5_000),
+    status: 422,
+    code: 'aggregate_too_many_groups',
+  },
+  {
+    name: 'out-of-range',
+    error: () =>
+      new AggregateOutOfRangeError('invoices', 'amount', 'SQLite reported an integer overflow.'),
+    status: 500,
+    code: 'aggregate_out_of_range',
+  },
+  {
+    name: 'aborted',
+    error: () => new QueryAbortedError('invoices', false, new Error('client went away')),
+    status: 503,
+    code: 'query_aborted',
+  },
+  {
+    name: 'timed-out',
+    error: () => new QueryAbortedError('invoices', true, undefined),
+    status: 503,
+    code: 'query_timed_out',
+  },
   {
     name: 'invalid-tenant',
     error: () => {
@@ -207,6 +238,46 @@ describe('ORM errors as problems', () => {
   test('an ORM error that only a bug can cause stays a 500', async () => {
     ;(await testClient(app()).getJson('/api/lazy')).assertProblem(500, 'internal_error')
     for (const code of ['no_connection', 'unknown_relation', 'raw_sql_not_template', 'not_a_model'])
+      expect(normalizeError(new OrmUsageError(code, 'x'))).toBeInstanceOf(OrmUsageError)
+  })
+})
+
+describe('aggregate and cancellation problems (RFC-0014 §4)', () => {
+  test('every code renders its catalog message; too many groups names the limit', async () => {
+    const client = testClient(app())
+    const groups = await client.getJson('/api/too-many-groups')
+    response(groups).toMatchObject({
+      title: 'Too many groups',
+      detail:
+        'This request would produce more than 5,000 groups. Narrow the period, the filters or the grouping.',
+    })
+    response(await client.getJson('/api/out-of-range')).toMatchObject({
+      title: 'Result out of range',
+      detail: 'A total in this request is too large to be computed exactly.',
+    })
+    response(await client.getJson('/api/aborted')).toMatchObject({
+      title: 'Request cancelled',
+      detail: 'The request was cancelled before its data could be read.',
+    })
+    response(await client.getJson('/api/timed-out')).toMatchObject({
+      title: 'Request took too long',
+    })
+  })
+
+  test('a cancelled statement is never the retryable transient 503 (rule 6)', async () => {
+    // PostgreSQL 57014 (query_canceled) is transient on its own; wrapped as an abort it is not.
+    const canceled = Object.assign(new Error('canceling statement due to user request'), {
+      code: '57014',
+    })
+    const aborted = new QueryAbortedError('invoices', false, undefined)
+    aborted.cause = canceled
+    const problem = normalizeError(aborted)
+    expect(problem).toMatchObject({ code: 'query_aborted', status: 503 })
+    expect((problem as { headers: Record<string, string> }).headers).toEqual({})
+  })
+
+  test('developer errors of the aggregate API stay a 500 (invalid_aggregate, invalid_select)', () => {
+    for (const code of ['invalid_aggregate', 'invalid_select', 'aggregate_format'])
       expect(normalizeError(new OrmUsageError(code, 'x'))).toBeInstanceOf(OrmUsageError)
   })
 })
