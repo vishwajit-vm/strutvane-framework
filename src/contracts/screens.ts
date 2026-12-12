@@ -49,7 +49,19 @@ export interface ScreenVisibilityContext {
   readonly actor: Actor | null
   readonly tenant: TenantContext | undefined
   readonly request: Request
-  /** The directly connected peer, when known (see `HttpRequestHookPayload.clientAddress`). */
+  /**
+   * The directly connected peer, when known (see `HttpRequestHookPayload.clientAddress`).
+   *
+   * **Warning:** never decide a local or guest mode on a loopback address (`127.0.0.1`, `::1`)
+   * alone. Behind a reverse proxy on the same host, and without `trustProxy`, every request
+   * arrives from loopback, so such a check would admit the whole internet. Also require the app
+   * environment to be local (`APP_ENV=local`, config `app.env`), read when the provider boots.
+   *
+   * @example
+   * const local = app.config('app.env') === 'local' // read once, in the provider's boot()
+   * const visible = ({ clientAddress }: ScreenVisibilityContext): boolean =>
+   *   local && (clientAddress === '127.0.0.1' || clientAddress === '::1')
+   */
   readonly clientAddress: string | undefined
   /**
    * Aborted when the check's 250 ms budget runs out: pass it to any I/O the check does, so a
@@ -100,6 +112,10 @@ export interface ScreenRegistration {
    * Also decide the screen for guests (requests without an actor). Default `false`: guests get no
    * screen. Allowed only with `audience: 'platform'` and a `visible` check, which then decides
    * alone (for example the inspector's local mode, RFC-0012 §6).
+   *
+   * **Warning:** the `visible` check of a guest screen must not admit guests on a loopback
+   * {@link ScreenVisibilityContext.clientAddress} alone: behind a same-host reverse proxy without
+   * `trustProxy` every request looks local. Require `APP_ENV=local` too (see `clientAddress`).
    */
   readonly guests?: boolean
 }
