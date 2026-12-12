@@ -4,6 +4,70 @@ Merges `feat/query-aggregates` (RFC-0014) and `feat/manifest-belongs-to-many` (R
 
 ---
 
+# fix/0.5-cancel: query cancel and aggregates review follow-ups (from `release/0.5.0` fc59954)
+
+Worktree `packages/_work/fw-cancel`. No PR, no merge, no `changeset version` (the coordinator does those).
+
+## Done (each with tests that failed on fc59954 and pass here)
+1. **Keep the pool slot until a cancelled statement has ended.** The caller is still rejected at once, but
+   the pg and MySQL drivers release (destroy) the session only when the driver's own query promise settles
+   (`InFlight` in `cancel.ts`). Cancels past `maxCancels` are **queued** (`CancelGate`, queue bounded by the
+   pool size; a queued cancel whose statement already ended is dropped), not skipped. MySQL/MariaDB
+   per-statement backstop when a statement has a signal or a time limit: `/*+ MAX_EXECUTION_TIME(n) */` on a
+   MySQL `SELECT`, `SET STATEMENT max_statement_time=s FOR …` on MariaDB reads/writes; the value is the time
+   limit (or the driver's `statementTimeoutMs`, default 5 s, for a signal alone), rounded up to 1-2-5 steps
+   so mysql2's prepared-statement cache sees at most 25 variants per statement. The `cancel.ts` module notes
+   were corrected. Tests (real PG 18 / MySQL 8.4 / MariaDB 11.4): aborts in waves with cancel on never take
+   more than pool + `maxCancels` new server connections and every cancel lands; with cancel off never more
+   than the pool and every 5 s sleep ends at its backstop; a pool of 1 makes the next query wait until the
+   aborted statement ended.
+2. **Server-side cancel is opt-in.** Drivers default `cancel: false` (pg gained a `cancel` option). New keys
+   `DB_QUERY_CANCEL` (`true`/`1`/`false`/`0`/empty, anything else refused) and `DB_MAX_CANCELS` (0–64,
+   anything else refused), also `DB_<NAME>_…`, read by `databaseSettings` and passed by `openDatabase` /
+   `openDatabaseLazily`. Docs: `config.ts` key table and TSDoc, README (settings line + Cancellation bullet,
+   PgBouncer/proxy warning). Tests: `test/database/config.test.ts` (parsing, fail closed, prefixed keys) and
+   a real-server wiring test through `openDatabase` on all three engines.
+3. **The PostgreSQL backstop never raises the limit in force.** `statementTimeout()` is now a parameterised
+   `set_config('statement_timeout', $1, true)` guarded by `pg_settings` (runs only when the session's value
+   is 0 or larger), so pool settings, role defaults and connection-string options all count. Test: a 5 s
+   pool with `timeoutMs` 60 000 stays `5s`; 300 lowers it to `300ms`; nothing outlives the transaction.
+4. **Readable fields are not in 0.5.0:** warnings in the README aggregates section (blockquote), the TSDoc
+   of `aggregate()`, `selectRows()`, `sum()`/`avg()`/`min()` and every spec helper (`aggregate-spec.ts`),
+   the changeset; `src/http/errors.ts` comment reworded (the 400 mapping stays, request input is not
+   supported). Readable fields themselves are NOT implemented (RFC-0014 follow-up).
+5. **Lows:** `killQuery` races connect + `KILL QUERY` + close against the cancel timeout and destroys the
+   killer connection (also one that opens late) — tests with a silent TCP server and a stand-in connection;
+   the pg CancelRequest is skipped for TLS to a non-loopback host (`cancelTarget`, unit test) and for a
+   custom `stream`/`connection`/`Client` (real-server test); a driver error after an abort is kept as the
+   `QueryAbortedError` `cause` (fake-driver test).
+- Changeset `.changeset/query-aggregates.md` extended (cancel bullet rewritten, opt-in bullet, warning).
+
+## Not done / for the coordinator
+- `.env.example` lives in the **skeleton** repo (`template/.env.example`), and its key list
+  (`test/framework-env-keys.ts`) must gain `DB_QUERY_CANCEL` and `DB_MAX_CANCELS` (and the `QUERY_CANCEL` /
+  `MAX_CANCELS` suffixes): suggested lines, commented as "off by default; keep off behind PgBouncer
+  transaction pooling or a MySQL proxy": `DB_QUERY_CANCEL=false`, `DB_MAX_CANCELS=2`. Also the installer's
+  env list and the docs site.
+- Hub RFC-0014 "Implementation notes" item 6 and the follow-up list (keys now exist; cancel opt-in; slot held
+  until the statement ends; MySQL/MariaDB backstops adopted for open question 4).
+- Still open from before: readable fields, cancel behind PgBouncer (needs the container), TLS-wrapped
+  CancelRequest, the R4 abort-storm soak.
+
+## Test results (this worktree, 2026-12-13, *agent-reported*)
+- Commits: e449ef9 (fix: slot held until the statement ended, cancel opt-in, backstops, lows), f3a1e28 (docs:
+  request-input warning, README, changeset), 8e85ab0 (test: timing measured from send, robust under load).
+- `test/database/orm/abort-server.test.ts` 55 passed, `abort.test.ts` + `config.test.ts` included: 116 passed.
+- The new tests were run against fc59954 (copy with the new APIs stubbed): waves (both), slot hold, DB_QUERY_CANCEL
+  wiring, the 60 s vs 5 s pool limit, the custom transport, the cause and every new helper failed there.
+- Gate (`STRUTVANE_TEST_DOCKER=require npm.cmd run ci`, logs `packages/_work/_test-logs/fw-cancel-gate{1..4}.log`):
+  - run 1 (8e85ab0's parent, e449ef9 + f3a1e28): red, 1 test (mariadb slot-hold test measured from the abort; a slow
+    observer saw the statement late). Fixed in 8e85ab0 (measure from send).
+  - runs 2, 3, 4 at 8e85ab0 (01:51 → 02:11): **green, exit 0**, 325 files, 6,612 passed / 38 skipped, coverage
+    96.34 / 91.02–91.03 / 97.2 / 97.46, build + dist smoke OK. No other vitest process ran meanwhile.
+- One earlier non-gate run (whole `test/database` + `test/http` under other agents' load) saw the MySQL waves
+  test count 5 > 4 once; the cancel connection is now closed with COM_QUIT (waits for the server), and the
+  test prints the busiest processlist snapshot if it ever fails again.
+
 # feat/query-aggregates: query aggregates, buckets, selectRows and cancellation (RFC-0014, issue #41)
 
 Worktree `packages/_work/fw-agg2`, from `main` 3d50dd1 (0.4.2). **RFC-0014 is ACCEPTED** (decision #145,
