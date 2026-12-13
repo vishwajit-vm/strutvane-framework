@@ -4,7 +4,7 @@
 
 **The backend & database core of Strutvane: declare models as fields and types, get migrations, a secured CRUD API with OpenAPI docs, tenant isolation, storage and safe uploads.**
 
-[![Status: 0.1.0-next](https://img.shields.io/badge/status-0.1.0--next-orange)](https://github.com/vishwajit-vm/strutvane/blob/main/docs/14-roadmap.md)
+[![npm](https://img.shields.io/npm/v/@strutvane/framework)](https://www.npmjs.com/package/@strutvane/framework)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Part of Strutvane](https://img.shields.io/badge/ecosystem-Strutvane-1f3a5f)](https://github.com/vishwajit-vm/strutvane)
@@ -12,7 +12,7 @@
 </div>
 
 > [!NOTE]
-> **Status: `0.1.0-next.0`, implemented and tested, but not yet released to npm.** It follows the [package spec](https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md), ADR-0003/0004/0007/0008/0009/0011, [RFC-0002](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0002-file-storage-and-uploads.md) (storage core) and [RFC-0003](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0003-errors-and-messages.md) (errors). The API may still change before `0.1.0`. Parts of mail and notifications and MySQL in the v1 runtime are not implemented yet (see [What's deferred](#whats-deferred)).
+> **Status: released on npm as plain `0.x`** (see the badge for the current version). Before 1.0 a minor version can still change public APIs; each change is listed in the [CHANGELOG](CHANGELOG.md). It follows the [package spec](https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md) and the accepted ADRs and RFCs in the [hub](https://github.com/vishwajit-vm/strutvane/tree/main/docs). Items not implemented yet are listed under [What's deferred](#whats-deferred).
 
 ## What it is
 
@@ -707,7 +707,7 @@ Validation issues also carry `field`, the dotted path (`items.0.title`), next to
 
 | Item | Status |
 |---|---|
-| Queued mailables, mail views, API mail drivers, a realtime broadcaster | Not implemented (coming in 0.3.x). Queues are in (see Queues); the cache is complete (memory, file and database stores; Redis through `@strutvane/redis`); mail sends now through `smtp`, `log` and `array`; notifications deliver through `mail`, `database` and (with an add-on) `broadcast`; queued notifications run on the queue (job `strutvane.notification.send`). Queued mailables (`Mail.queue()`) need a mailable registry first. |
+| Queued mailables, mail views, API mail drivers, a realtime broadcaster | Not implemented yet. Queues are in (see Queues); the cache is complete (memory, file and database stores; Redis through `@strutvane/redis`); mail sends now through `smtp`, `log` and `array`; notifications deliver through `mail`, `database` and (with an add-on) `broadcast`; queued notifications run on the queue (job `strutvane.notification.send`). Queued mailables (`Mail.queue()`) need a mailable registry first. |
 | MySQL in the v1 runtime | v1's `connectDatabase({ driver: 'mysql' })` throws `NotImplementedError`; migration-first apps use MySQL through the ORM (`DB_CONNECTION=mysql`). |
 | Azure Entra ID (passwordless) Postgres | `auth: { kind: 'azure-entra' }` is part of the config shape and throws `NotImplementedError` for now. |
 | Relation paths in filters (`customer.name`), sparse fieldsets, bulk, export, `PUT` | Rejected clearly (`relation_path_unsupported`, `unknown_parameter`) or not routed. |
@@ -716,7 +716,7 @@ Validation issues also carry `field`, the dotted path (`items.0.title`), next to
 | Rollback for v1 migrations | v1's hand-written migrations (`.sql`, `defineMigration`) have no rollback; migration-first apps have the Schema builder and `migrate:rollback`. |
 | Custom routes in OpenAPI | Custom routes are served but not documented in `/openapi.json` yet. |
 
-## Installation (once released)
+## Installation
 
 ```bash
 npm install @strutvane/framework
