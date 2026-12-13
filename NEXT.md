@@ -3,6 +3,22 @@
 Worktree `packages/_work/fw-051`. One patch changeset (`.changeset/database-hardening-0-5-1.md`). No PR, no
 merge, no `changeset version` (the coordinator does those).
 
+## README split for 0.5.1 (2026-12-13, docs only, after c72d217)
+npm keeps only about the first 64 KB of a README (0.5.0's page stopped mid-Cache). README.md is now
+~23 KB (limit for this repo: under 60,000 bytes): what it is, install, quick start, **Adding packages**
+(`node strut add` / `install:<name>`), a short tour with one example per area, and links. The reference
+moved verbatim into `docs/*.md` (database, orm, crud-api, http, security, queues, cache, storage, mail,
+notifications, scheduler, logging, package-authors, model-dsl, deferred, development); `docs/` is not
+in package.json `files`, so the tarball is unchanged (`npm pack --dry-run`: 0 `docs/` files). Stale
+lines fixed: `Hash` (throws `facade_not_available`), `@strutvane/logs` → `@strutvane/log-viewer`,
+"goes away in 0.3"/"0.3 removes them" → a later release, `sv` → `node strut`, the generated API prefix
+`/api/v1` → `/api`. `test/readme.test.ts` now points at `docs/model-dsl.md`. No changeset (the branch is
+already versioned 0.5.1; the README ships with it).
+Gate (*agent-reported*, `STRUTVANE_TEST_DOCKER=require npm.cmd run ci`): run 1 exit 1 under 100% CPU
+from other work (2 timing tests + 2 vitest worker-start timeouts; those 4 files then passed alone,
+200/200); run 2 exit 0: 328 files, 6,884 passed, 38 skipped, coverage 96.26 / 90.99 / 97.21 / 97.41,
+build and dist smoke OK.
+
 ## Done (each with a test that failed before its fix; checked by turning each fix off in turn)
 1. **PostgreSQL, a statement the server keeps running after its client left (L1).** Chosen: give every
    pool connection `client_connection_check_interval` (default 1000 ms), **plus** count the orphans that

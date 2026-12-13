@@ -1,6 +1,8 @@
 /**
- * The README examples, executed (only the database URL differs: in-memory instead of a file).
- * Update this file and README.md together.
+ * The model DSL examples, executed (only the database URL differs: in-memory instead of a file).
+ * They live in docs/model-dsl.md (Quick start, Listing, Testing), moved there from README.md in
+ * 0.5.1 so npm shows the whole README; README.md keeps the testing example. Update this file,
+ * docs/model-dsl.md and README.md together.
  */
 
 import { describe, expect, it } from 'vitest'
@@ -43,7 +45,7 @@ const Invoice = defineModel(
 
 const tenantId = '0190a000-0000-7000-8000-0000000000aa'
 
-describe('README', () => {
+describe('README and docs/model-dsl.md', () => {
   it('quick start: boots, migrates and serves the API', async () => {
     const app = createApp({
       config: {},
