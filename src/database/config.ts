@@ -12,6 +12,8 @@
  * | `DB_QUERY_CANCEL` | `true` cancels an aborted statement on the server too (default `false`; keep it off behind PgBouncer transaction pooling or a MySQL proxy until proven there) |
  * | `DB_MAX_CANCELS` | concurrent server-cancel connections per pool, 0–64 (default 2); further cancels queue |
  * | `DB_STATEMENT_TIMEOUT_MS` | server-side limit of a statement without its own `timeout(ms)`, 0–86400000 ms (default 5000; 0 = none): PostgreSQL's pool `statement_timeout`, MySQL/MariaDB's limit for a statement with a signal |
+ * | `DB_CLIENT_CHECK_INTERVAL_MS` | PostgreSQL 14+ only: `client_connection_check_interval` for each connection, 0–86400000 ms (default 1000; 0 = leave the server's setting): a busy backend stops a statement whose connection was closed |
+ * | `DB_RELEASE_CEILING_MS` | the longest a released connection waits for its aborted statement, 0–86400000 ms (default 0 = none); past it the connection is closed and counted as an orphan |
  *
  * For SQLite, `DB_DATABASE` is the file (default `database/database.sqlite`, #96), relative to the
  * project root, or `:memory:`.
@@ -30,7 +32,7 @@ import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import { type EnvProblem, type EnvSource, EnvValidationError } from '../core/index.ts'
 import { pgPoolOptions } from './connect.ts'
-import { MAX_MAX_CANCELS } from './db/cancel.ts'
+import { MAX_MAX_CANCELS, MAX_RELEASE_CEILING_MS } from './db/cancel.ts'
 import { Connection } from './db/connection.ts'
 import type { Driver } from './db/driver.ts'
 import { lazyDriver } from './db/lazy-driver.ts'
@@ -101,6 +103,17 @@ export interface DatabaseSettings {
    * on MySQL/MariaDB the limit of a statement that has a signal. Raise it for long jobs.
    */
   readonly statementTimeoutMs?: number
+  /**
+   * `DB_CLIENT_CHECK_INTERVAL_MS` (PostgreSQL 14+ only): how often a busy backend checks that its
+   * client is still connected, in milliseconds (default 1000; 0 = the server's own setting).
+   */
+  readonly clientCheckIntervalMs?: number
+  /**
+   * `DB_RELEASE_CEILING_MS`: the longest a released connection waits for its aborted statement to
+   * end, in milliseconds (default none). Past it the connection is closed by force and counted as
+   * an orphan: the pool place comes back, but the server may still be running the statement.
+   */
+  readonly releaseCeilingMs?: number
 }
 
 /**
@@ -358,6 +371,15 @@ const MAX_STATEMENT_TIMEOUT_MS = 86_400_000
  * server connection the proxy may have handed to someone else. `DB_MAX_CANCELS` (0–64, default 2)
  * caps the cancel connections per pool; anything else is a problem.
  *
+ * **Statements the server keeps running.** An aborted statement keeps its pool place until it has
+ * ended on the server, so a pool never holds more server connections than its size. On PostgreSQL
+ * 14+ each connection gets `client_connection_check_interval` (`DB_CLIENT_CHECK_INTERVAL_MS`,
+ * default 1 s), so a statement whose connection was closed stops on the server too.
+ * `DB_RELEASE_CEILING_MS` (off by default) bounds how long a place is held for an aborted
+ * statement with no known server limit (a MySQL write without server cancel, a half-open TCP
+ * connection): past it the connection is closed and counted as an orphan, trading the pool bound
+ * for a bounded wait. Prefer server limits (`DB_STATEMENT_TIMEOUT_MS`) or `DB_QUERY_CANCEL`.
+ *
  * @example
  * databaseSettings({ DB_CONNECTION: 'pgsql', DB_DATABASE: 'app' }, '/srv/app').port // 5432
  * databaseSettings({ DB_REPORTS_DRIVER: 'sqlite', DB_REPORTS_DATABASE: 'r.sqlite' }, root, {
@@ -450,6 +472,18 @@ export function databaseSettings(
     MAX_STATEMENT_TIMEOUT_MS,
     problems,
   )
+  const clientCheckIntervalMs = wholeNumberOf(
+    env,
+    key('CLIENT_CHECK_INTERVAL_MS'),
+    MAX_STATEMENT_TIMEOUT_MS,
+    problems,
+  )
+  const releaseCeilingMs = wholeNumberOf(
+    env,
+    key('RELEASE_CEILING_MS'),
+    MAX_RELEASE_CEILING_MS,
+    problems,
+  )
 
   const socket = value(env, key('SOCKET'))
   const host = value(env, key('HOST')) ?? '127.0.0.1'
@@ -505,6 +539,8 @@ export function databaseSettings(
     ...(queryCancel ? { queryCancel } : {}),
     ...(maxCancels !== undefined ? { maxCancels } : {}),
     ...(statementTimeoutMs !== undefined ? { statementTimeoutMs } : {}),
+    ...(clientCheckIntervalMs !== undefined ? { clientCheckIntervalMs } : {}),
+    ...(releaseCeilingMs !== undefined && releaseCeilingMs > 0 ? { releaseCeilingMs } : {}),
   }
   if (connection !== 'sqlite') return base
   const file = database ?? DEFAULT_SQLITE_FILE
@@ -747,7 +783,11 @@ export function tlsReport(settings: DatabaseSettings): {
 export function statementTimeoutWarning(settings: DatabaseSettings): string | undefined {
   if (settings.statementTimeoutMs !== 0 || settings.connection === 'sqlite') return undefined
   const key = `${settings.prefix ?? 'DB_'}STATEMENT_TIMEOUT_MS`
-  return `${key}=0: statements on this connection have no server-side time limit, so a cancelled statement can keep running on the server (on PostgreSQL the client gives up after its query timeout). Use it for long-running jobs, never for a connection that serves a public API.`
+  const pg =
+    settings.connection === 'pgsql'
+      ? ' On PostgreSQL the client gives up after its query timeout and closes the connection, but the server stops the statement only if it checks for closed connections (PostgreSQL 14+, DB_CLIENT_CHECK_INTERVAL_MS); otherwise it runs to its end.'
+      : ''
+  return `${key}=0: statements on this connection have no server-side time limit, so a cancelled statement keeps its pool place, and keeps running on the server, until it ends.${pg} Use it for long-running jobs, never for a connection that serves a public API.`
 }
 
 /** Options for {@link openDatabase}. */
@@ -844,12 +884,15 @@ function warnAboutStatementTimeout(settings: DatabaseSettings): void {
 
 /**
  * The drivers' cancel options for the settings: server-side cancel only with
- * `DB_QUERY_CANCEL=true` (off by default), and `DB_MAX_CANCELS` when set.
+ * `DB_QUERY_CANCEL=true` (off by default), and `DB_MAX_CANCELS`, `DB_STATEMENT_TIMEOUT_MS`,
+ * `DB_CLIENT_CHECK_INTERVAL_MS` and `DB_RELEASE_CEILING_MS` when set.
  */
 function cancelOptions(settings: DatabaseSettings): {
   readonly cancel: boolean
   readonly maxCancels?: number
   readonly statementTimeoutMs?: number
+  readonly clientCheckIntervalMs?: number
+  readonly releaseCeilingMs?: number
 } {
   return {
     cancel: settings.queryCancel === true,
@@ -857,6 +900,12 @@ function cancelOptions(settings: DatabaseSettings): {
     ...(settings.statementTimeoutMs === undefined
       ? {}
       : { statementTimeoutMs: settings.statementTimeoutMs }),
+    ...(settings.clientCheckIntervalMs === undefined
+      ? {}
+      : { clientCheckIntervalMs: settings.clientCheckIntervalMs }),
+    ...(settings.releaseCeilingMs === undefined
+      ? {}
+      : { releaseCeilingMs: settings.releaseCeilingMs }),
   }
 }
 

@@ -163,10 +163,53 @@ describe('query cancel keys (RFC-0014 §4)', () => {
     },
   )
 
+  test.each([
+    ['0', 0],
+    ['1000', 1_000],
+    ['86400000', 86_400_000],
+  ])('DB_CLIENT_CHECK_INTERVAL_MS=%s', (raw, expected) => {
+    expect(
+      databaseSettings({ ...pg, DB_CLIENT_CHECK_INTERVAL_MS: raw }, root).clientCheckIntervalMs,
+    ).toBe(expected)
+  })
+
+  test.each([
+    ['0', undefined],
+    ['', undefined],
+    ['30000', 30_000],
+    ['86400000', 86_400_000],
+  ])('DB_RELEASE_CEILING_MS=%s', (raw, expected) => {
+    expect(databaseSettings({ ...pg, DB_RELEASE_CEILING_MS: raw }, root).releaseCeilingMs).toBe(
+      expected,
+    )
+  })
+
+  test.each(['86400001', '-1', '1.5', '30s', 'off', '1e3'])(
+    'DB_CLIENT_CHECK_INTERVAL_MS and DB_RELEASE_CEILING_MS=%s are refused (fail closed)',
+    (raw) => {
+      expect(problems({ ...pg, DB_CLIENT_CHECK_INTERVAL_MS: raw })).toEqual([
+        'DB_CLIENT_CHECK_INTERVAL_MS',
+      ])
+      expect(problems({ ...pg, DB_RELEASE_CEILING_MS: raw })).toEqual(['DB_RELEASE_CEILING_MS'])
+      // An extra connection's own key is named in the problem.
+      expect(() =>
+        databaseSettings({ DB_REPORTS_DRIVER: 'mysql', DB_REPORTS_RELEASE_CEILING_MS: raw }, root, {
+          prefix: 'DB_REPORTS_',
+          driverKey: 'DB_REPORTS_DRIVER',
+          environment: 'local',
+        }),
+      ).toThrow(/DB_REPORTS_RELEASE_CEILING_MS/)
+    },
+  )
+
   test('DB_STATEMENT_TIMEOUT_MS=0 is warned about (not for a pool that serves a public API)', () => {
     expect(
       statementTimeoutWarning(databaseSettings({ ...pg, DB_STATEMENT_TIMEOUT_MS: '0' }, root)),
     ).toMatch(/^DB_STATEMENT_TIMEOUT_MS=0: .*public API/)
+    // It says what really happens on PostgreSQL: the client gives up, the server may not.
+    expect(
+      statementTimeoutWarning(databaseSettings({ ...pg, DB_STATEMENT_TIMEOUT_MS: '0' }, root)),
+    ).toMatch(/keeps running on the server.*DB_CLIENT_CHECK_INTERVAL_MS/)
     expect(statementTimeoutWarning(databaseSettings(pg, root))).toBeUndefined()
     expect(
       statementTimeoutWarning(databaseSettings({ ...pg, DB_STATEMENT_TIMEOUT_MS: '5000' }, root)),

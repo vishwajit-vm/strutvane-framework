@@ -28,9 +28,10 @@ import {
   settleWithin,
 } from '../../../src/database/db/cancel.ts'
 import { statementTimeout } from '../../../src/database/db/connection.ts'
-import type { DriverSession } from '../../../src/database/db/driver.ts'
+import type { DriverSession, Row } from '../../../src/database/db/driver.ts'
 import {
   backstopStep,
+  DEFAULT_KEEP_ALIVE_INITIAL_DELAY_MS,
   type KillerConnection,
   killQuery,
   limitInForce,
@@ -38,7 +39,7 @@ import {
   planStatement,
   withBackstop,
 } from '../../../src/database/db/mysql-driver.ts'
-import { cancelTarget } from '../../../src/database/db/pg-driver.ts'
+import { cancelTarget, checkClientConnection } from '../../../src/database/db/pg-driver.ts'
 import { ConnectionSlots } from '../../../src/database/db/slots.ts'
 import {
   Connection,
@@ -71,6 +72,12 @@ interface DriverChoice {
   readonly backstopMs?: number
   /** Connect through this proxy (see {@link SlowProxy}). */
   readonly proxy?: SlowProxy
+  /** PostgreSQL only: node-postgres' client-side `query_timeout` (none otherwise). */
+  readonly queryTimeoutMs?: number
+  /** PostgreSQL only: the driver's `clientCheckIntervalMs` (unset = its default). */
+  readonly clientCheckIntervalMs?: number
+  /** The driver's `releaseCeilingMs` (unset = none). */
+  readonly releaseCeilingMs?: number
 }
 
 /**
@@ -210,6 +217,9 @@ async function driverFor(
     ...(options.maxCancels === undefined ? {} : { maxCancels: options.maxCancels }),
     ...(options.cancel === undefined ? {} : { cancel: options.cancel }),
     ...(options.backstopMs === undefined ? {} : { statementTimeoutMs: options.backstopMs }),
+    ...(options.releaseCeilingMs === undefined
+      ? {}
+      : { releaseCeilingMs: options.releaseCeilingMs }),
   }
   const url = options.proxy?.url() ?? serverUrl
   if (engine === 'postgres')
@@ -220,10 +230,16 @@ async function driverFor(
         ...(options.statementTimeoutMs === undefined
           ? {}
           : { statement_timeout: options.statementTimeoutMs }),
+        ...(options.queryTimeoutMs === undefined ? {} : { query_timeout: options.queryTimeoutMs }),
         // node-postgres calls `connect(port, host)` on what this returns.
         ...(options.customStream === true ? { stream: () => new Socket() } : {}),
       },
-      cancel,
+      {
+        ...cancel,
+        ...(options.clientCheckIntervalMs === undefined
+          ? {}
+          : { clientCheckIntervalMs: options.clientCheckIntervalMs }),
+      },
     )
   const pool = {
     uri: url,
@@ -689,7 +705,9 @@ function suite(engine: ServerEngine): void {
     await proxy.start()
     // PostgreSQL: the pool's statement_timeout is the limit the server stops statements by.
     const { connection, driver } = await open({ poolSize: 1, proxy, statementTimeoutMs: 500 })
-    await backendId(engine, connection)
+    // A limited statement first: MySQL/MariaDB read (and cache) the session's own limit then, so
+    // below it is the statement itself that gets no answer.
+    await connection.run(sql`SELECT 1 AS one`, { signal: AbortSignal.timeout(60_000) })
     proxy.blackHole()
     const error = await errorOf(() =>
       connection.run(sql`SELECT 1 AS one`, { signal: AbortSignal.timeout(200), timeoutMs: 200 }),
@@ -706,6 +724,116 @@ function suite(engine: ServerEngine): void {
     await connection.close()
     await proxy.stop()
   })
+
+  if (engine !== 'postgres')
+    test('a connection that stops answering before the statement was sent is closed, not counted as an orphan', async () => {
+      const proxy = new SlowProxy(url(), 0)
+      await proxy.start()
+      const { connection, driver } = await open({ poolSize: 1, proxy })
+      await backendId(engine, connection)
+      // The first limited statement reads the session's limit first; that read gets no answer.
+      proxy.blackHole()
+      const error = await errorOf(() =>
+        connection.run(sql`SELECT 1 AS one`, { signal: AbortSignal.timeout(200), timeoutMs: 200 }),
+      )
+      expect(error).toBeInstanceOf(QueryAbortedError)
+      const abortedAt = Date.now()
+      await backendId(engine, connection)
+      expect(Date.now() - abortedAt).toBeLessThan(CANCEL_TIMEOUT_MS + 3_000)
+      // Nothing of the caller's reached the server, so nothing can still run there.
+      expect(driver.orphans).toBe(0)
+      await connection.close()
+      await proxy.stop()
+    })
+
+  test('DB_RELEASE_CEILING_MS: an aborted statement with no known server limit keeps its place at most that long, counted as an orphan', async () => {
+    // No server limit at all: PostgreSQL without statement_timeout, MySQL/MariaDB without a
+    // backstop. Without a release ceiling the place would be held until the 8 s sleep ends.
+    const { connection, driver } = await open({
+      poolSize: 1,
+      backstopMs: 0,
+      releaseCeilingMs: 1_000,
+    })
+    await backendId(engine, connection)
+    const name = marker()
+    const { error, abortedAt } = await abortOnceRunning(engine, connection, watch(), 8, name)
+    expect(error).toBeInstanceOf(QueryAbortedError)
+    await backendId(engine, connection)
+    expect(Date.now() - abortedAt).toBeLessThan(4_000)
+    expect(driver.orphans).toBe(1)
+    // Whatever the server still runs ends with its 8 s sleep (or, on PostgreSQL, once it sees the
+    // closed connection); either way before the database is dropped.
+    expect(await eventually(async () => !(await running(engine, watch(), name)), 10_000)).toBe(true)
+  })
+
+  if (engine === 'postgres') {
+    test('PostgreSQL: with no server limit, a statement whose client gave up stops on the server', async () => {
+      // The client-side query_timeout (1 s here, 30 s by default) gives up on the 30 s sleep; the
+      // connection is closed, and client_connection_check_interval makes the backend notice.
+      const { connection, driver } = await open({ poolSize: 1, queryTimeoutMs: 1_000 })
+      const { rows } = await connection.run(sql`SHOW client_connection_check_interval`)
+      expect(String(rows[0]?.['client_connection_check_interval'])).toBe('1s')
+      const name = marker()
+      const { error, abortedAt } = await abortOnceRunning(engine, connection, watch(), 30, name)
+      expect(error).toBeInstanceOf(QueryAbortedError)
+      expect(await eventually(async () => !(await running(engine, watch(), name)), 6_000)).toBe(
+        true,
+      )
+      expect(Date.now() - abortedAt).toBeLessThan(6_000)
+      // The server closed the connection itself: nothing was given up on.
+      await backendId(engine, connection)
+      expect(driver.orphans).toBe(0)
+    })
+
+    test('PostgreSQL: with the check turned off, a close the server does not finish is counted as an orphan', async () => {
+      const { connection, driver } = await open({
+        poolSize: 1,
+        queryTimeoutMs: 1_000,
+        clientCheckIntervalMs: 0,
+      })
+      const { rows } = await connection.run(sql`SHOW client_connection_check_interval`)
+      expect(String(rows[0]?.['client_connection_check_interval'])).toBe('0')
+      const name = marker()
+      const { error } = await abortOnceRunning(engine, connection, watch(), 30, name)
+      expect(error).toBeInstanceOf(QueryAbortedError)
+      // The place comes back after the query timeout and the close timeout (5 s) ...
+      await backendId(engine, connection)
+      // ... while the server still runs the statement: counted, never silent.
+      expect(driver.orphans).toBe(1)
+      expect(await running(engine, watch(), name)).toBe(true)
+      await watch().run(
+        sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE ${`%${name}%`} AND pid <> pg_backend_pid()`,
+      )
+    })
+  }
+
+  if (engine !== 'postgres')
+    test('mysql2 keep-alive starts after 30 s of silence unless the app says otherwise', async () => {
+      const delays: unknown[] = []
+      const original = Socket.prototype.setKeepAlive
+      const spy = vi.spyOn(Socket.prototype, 'setKeepAlive').mockImplementation(function (
+        this: Socket,
+        enable?: boolean,
+        delay?: number,
+      ) {
+        delays.push(delay)
+        return original.call(this, enable, delay)
+      })
+      try {
+        for (const options of [{}, { keepAliveInitialDelay: 5_000 }]) {
+          const driver = mysqlDriver(
+            { uri: url(), connectionLimit: 1, ...options },
+            { dialect: engine },
+          )
+          const connection = new Connection(driver)
+          opened.push(connection)
+          await backendId(engine, connection)
+        }
+      } finally {
+        spy.mockRestore()
+      }
+      expect(delays).toEqual([DEFAULT_KEEP_ALIVE_INITIAL_DELAY_MS, 5_000])
+    })
 
   test('an aborted write behind a held row lock: its place comes back only when the server stopped it', async () => {
     // PostgreSQL stops it by the pool's statement_timeout, MariaDB by SET STATEMENT
@@ -1684,6 +1812,188 @@ describe('cancel helpers (pure)', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  test('InFlight follows every statement on a session, not only the last', async () => {
+    vi.useFakeTimers()
+    try {
+      const inFlight = new InFlight(() => undefined)
+      let finishFirst: () => void = () => undefined
+      void inFlight.track(
+        new Promise<void>((resolve) => {
+          finishFirst = resolve
+        }),
+      )
+      let finishSecond: () => void = () => undefined
+      void inFlight.track(
+        new Promise<void>((resolve) => {
+          finishSecond = resolve
+        }),
+        100,
+      )
+      const steps: string[] = []
+      inFlight.whenIdle(
+        () => steps.push('release'),
+        () => steps.push('close by force'),
+      )
+      finishSecond()
+      await vi.advanceTimersByTimeAsync(0)
+      // The first statement (no known limit) still runs: no release, and no ceiling either.
+      expect(inFlight.busy).toBe(true)
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(steps).toEqual([])
+      finishFirst()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(steps).toEqual(['release'])
+      expect(inFlight.busy).toBe(false)
+      // With limits known for both, the ceiling is the later one.
+      const both = new InFlight(() => undefined)
+      void both.track(new Promise(() => undefined), 100)
+      const later = both.open()
+      void later.track(new Promise(() => undefined))
+      const bothSteps: string[] = []
+      both.whenIdle(
+        () => bothSteps.push('release'),
+        () => bothSteps.push('close by force'),
+      )
+      later.limitKnown(2_000)
+      await vi.advanceTimersByTimeAsync(2_000 + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS - 1)
+      expect(bothSteps).toEqual([])
+      await vi.advanceTimersByTimeAsync(1)
+      expect(bothSteps).toEqual(['close by force', 'release'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('InFlight: the release ceiling bounds the wait even with no known server limit', async () => {
+    vi.useFakeTimers()
+    try {
+      const reports: string[] = []
+      const inFlight = new InFlight((message) => reports.push(message), { releaseCeilingMs: 1_500 })
+      void inFlight.track(new Promise(() => undefined))
+      const steps: string[] = []
+      inFlight.whenIdle(
+        () => steps.push('release'),
+        () => steps.push('close by force'),
+      )
+      await vi.advanceTimersByTimeAsync(1_499)
+      expect(steps).toEqual([])
+      await vi.advanceTimersByTimeAsync(1)
+      expect(steps).toEqual(['close by force', 'release'])
+      expect(reports).toHaveLength(1)
+      // Idle sessions are released at once; a statement that ends first wins over the ceiling.
+      const quick = new InFlight(() => undefined, { releaseCeilingMs: 1_500 })
+      let finish: () => void = () => undefined
+      void quick.track(
+        new Promise<void>((resolve) => {
+          finish = resolve
+        }),
+      )
+      const quickSteps: string[] = []
+      quick.whenIdle(
+        () => quickSteps.push('release'),
+        () => quickSteps.push('close by force'),
+      )
+      finish()
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(quickSteps).toEqual(['release'])
+      for (const bad of [-1, 1.5, Number.NaN, 86_400_001])
+        expect(() => new InFlight(() => undefined, { releaseCeilingMs: bad })).toThrow(RangeError)
+      expect(() => pgDriver({}, { releaseCeilingMs: -1 })).toThrow(RangeError)
+      expect(() => mysqlDriver({}, { dialect: 'mysql' }, { releaseCeilingMs: -1 })).toThrow(
+        RangeError,
+      )
+      expect(() => pgDriver({}, { clientCheckIntervalMs: 1.5 })).toThrow(RangeError)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('an executable comment is never taken for a SELECT, nor stripped as a leading comment', () => {
+    for (const lead of [
+      '/*!50000 UPDATE t SET a = 1 */',
+      '/*! STRAIGHT_JOIN */',
+      '/*M!100500 x */',
+    ]) {
+      const text = `${lead} SELECT 1`
+      expect(withBackstop('mysql', text, 300)).toBe(text)
+      expect(withBackstop('mariadb', text, 300)).toBe(text)
+      expect(planStatement('mysql', text, 300, 0)).toEqual({})
+      expect(planStatement('mariadb', text, 300, 0)).toEqual({})
+    }
+    // Ordinary comments still lead a SELECT.
+    expect(planStatement('mysql', '/* report */ SELECT 1', 300, 0)).toEqual({
+      hintMs: 300,
+      serverLimitMs: 300,
+    })
+  })
+
+  test('a session-limit read: only "unknown variable" or "access denied" is cached as unknown', async () => {
+    const failing = (error: object) => {
+      let reads = 0
+      return {
+        get reads() {
+          return reads
+        },
+        connection: {},
+        query: async () => {
+          reads++
+          throw Object.assign(new Error('refused'), error)
+        },
+      }
+    }
+    for (const errno of [1193, 1238, 1044, 1142, 1227]) {
+      const server = failing({ errno })
+      const warnings: unknown[] = []
+      expect(
+        await limitInForce(server as never, 'mysql', (error) => warnings.push(error)),
+      ).toBeUndefined()
+      expect(
+        await limitInForce(server as never, 'mysql', (error) => warnings.push(error)),
+      ).toBeUndefined()
+      expect(server.reads).toBe(1)
+      expect(warnings).toHaveLength(1)
+    }
+    // Interrupted (KILL QUERY), fatal, or anything else: the statement's own failure, not cached.
+    for (const error of [
+      { errno: 1317 },
+      { errno: 1193, fatal: true },
+      { code: 'ECONNRESET', fatal: true },
+      { errno: 1064 },
+    ]) {
+      const server = failing(error)
+      const warnings: unknown[] = []
+      await expect(
+        limitInForce(server as never, 'mariadb', (failure) => warnings.push(failure)),
+      ).rejects.toThrow('refused')
+      await expect(
+        limitInForce(server as never, 'mariadb', (failure) => warnings.push(failure)),
+      ).rejects.toThrow('refused')
+      expect(server.reads).toBe(2)
+      expect(warnings).toEqual([])
+    }
+  })
+
+  test('client_connection_check_interval is set only where the server has it, never fatally', async () => {
+    const sent: unknown[][] = []
+    const answering = (rows: Row[]) => ({
+      query: async (_sql: string, params: unknown[]) => {
+        sent.push(params)
+        return { rows }
+      },
+    })
+    expect(await checkClientConnection(answering([{ v: '1s' }]), 1_000)).toBe('set')
+    // PostgreSQL 13 and older: the setting isn't listed, so set_config never runs.
+    expect(await checkClientConnection(answering([]), 1_000)).toBe('unavailable')
+    expect(sent).toEqual([['1000'], ['1000']])
+    // A platform without the kernel support refuses a non-zero value: the connection still works.
+    const refusing = {
+      query: async () => {
+        throw new Error('client_connection_check_interval must be set to 0 on this platform')
+      },
+    }
+    expect(await checkClientConnection(refusing, 1_000)).toBe('refused')
   })
 
   test('settleWithin: a failing time-out callback is reported and the wait still ends', async () => {
