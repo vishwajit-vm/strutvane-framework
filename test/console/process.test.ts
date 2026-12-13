@@ -5,7 +5,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, symlinkSync } from 'node:fs'
+import { mkdirSync, statSync, symlinkSync } from 'node:fs'
 import { join, parse } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, test, vi } from 'vitest'
@@ -29,6 +29,7 @@ import { main } from '../../src/console/main.ts'
 import {
   type BoundaryFacts,
   declaresCli,
+  isAllowedOwner,
   isForbiddenProjectDir,
   isOwnedByCurrentUser,
   processBoundary,
@@ -498,6 +499,54 @@ describe('contribution containment and Windows paths', () => {
     expect(findProjectRoot(join(home, 'bom'), facts)).toBe(join(home, 'bom'))
     expect(processBoundary().home).toBeTruthy()
   })
+
+  // Regression: on Windows (and macOS) Docker Desktop shows a bind-mounted project as owned by
+  // root, while the app container runs as uid 1000. The CLI then found no project and loaded no
+  // package commands, so `node strut auth:migration` was "unknown" during setup.
+  test('isAllowedOwner: root-owned folders count only inside the Strutvane dev container', () => {
+    const facts = { home: '/home/node', temp: '/tmp', uid: 1000 }
+    expect(isAllowedOwner(1000, facts)).toBe(true)
+    // On a host, root's folder may be shared and writable by everyone: refused.
+    expect(isAllowedOwner(0, facts)).toBe(false)
+    expect(isAllowedOwner(0, { ...facts, inContainer: false })).toBe(false)
+    // Inside the dev container a root-owned bind mount is the project.
+    expect(isAllowedOwner(0, { ...facts, inContainer: true })).toBe(true)
+    // Another (non-root) user's folder is refused everywhere, the container included.
+    expect(isAllowedOwner(1001, { ...facts, inContainer: true })).toBe(false)
+    expect(isAllowedOwner(65_534, { ...facts, inContainer: true })).toBe(false)
+    // Root running the CLI keeps its own folders.
+    expect(isAllowedOwner(0, { ...facts, uid: 0 })).toBe(true)
+    // Without a uid (Windows hosts) ownership is not checked.
+    expect(isAllowedOwner(1001, { ...facts, uid: undefined })).toBe(true)
+  })
+
+  test('processBoundary reads the dev container marker exactly', () => {
+    const before = process.env['STRUTVANE_IN_CONTAINER']
+    try {
+      process.env['STRUTVANE_IN_CONTAINER'] = '1'
+      expect(processBoundary().inContainer).toBe(true)
+      for (const value of ['0', 'true', 'yes', ' 1', '']) {
+        process.env['STRUTVANE_IN_CONTAINER'] = value
+        expect(processBoundary().inContainer).toBe(false)
+      }
+      delete process.env['STRUTVANE_IN_CONTAINER']
+      expect(processBoundary().inContainer).toBe(false)
+    } finally {
+      if (before === undefined) delete process.env['STRUTVANE_IN_CONTAINER']
+      else process.env['STRUTVANE_IN_CONTAINER'] = before
+    }
+  })
+
+  test.skipIf(process.platform === 'win32')(
+    'isOwnedByCurrentUser: a real root-owned folder counts only in the dev container (POSIX)',
+    () => {
+      // `/usr` is owned by root on Linux and macOS; ownership is the only rule tested here.
+      expect(statSync('/usr').uid).toBe(0)
+      const facts = { home: '/nonexistent-home', temp: '/nonexistent-temp', uid: 1000 }
+      expect(isOwnedByCurrentUser('/usr', facts)).toBe(false)
+      expect(isOwnedByCurrentUser('/usr', { ...facts, inContainer: true })).toBe(true)
+    },
+  )
 
   test('the runner treats an unqualified folder as no project (plugins are never loaded)', async () => {
     const { home } = sandbox()
