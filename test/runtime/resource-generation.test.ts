@@ -194,6 +194,48 @@ describe('migrate generates the CRUD API (FW-4)', () => {
     )
   })
 
+  test('a pivot table without a unique index on its keys is warned about until it has one', async () => {
+    const root = appFolder()
+    write(
+      root,
+      'database/migrations/2026_01_03_000000_create_tags_table.ts',
+      migration(`    schema.create('tags', (t) => {
+      t.id()
+      t.string('name', 40)
+    })`),
+    )
+    write(
+      root,
+      'database/migrations/2026_01_04_000000_create_customer_tag_table.ts',
+      migration(`    schema.create('customer_tag', (t) => {
+      t.id()
+      t.foreignId('customer_id').constrained()
+      t.foreignId('tag_id').constrained()
+    })`),
+    )
+    write(root, 'app/models/tag.ts', model('Tag', 'tags'))
+    write(root, 'app/models/customer-tag.ts', model('CustomerTag', 'customer_tag'))
+    const first = await migrate(root)
+    expect(first.success).toContain(
+      'registered: API /api/customer-tag (pivot table: no screen or menu entry)',
+    )
+    const warned = (output: Output): string[] =>
+      output.warn.filter((line) => line.startsWith('customer_tag is a pivot table'))
+    expect(warned(first)).toEqual([
+      "customer_tag is a pivot table without a unique index on its two keys, so two requests that store the same link at the same moment can both succeed. Add one in a new migration (remove duplicate links first): schema.table('customer_tag', (t) => { t.unique(['customer_id', 'tag_id']) })",
+    ])
+    // Still said on the next migrate, until the index exists.
+    expect(warned(await migrate(root))).toHaveLength(1)
+    write(
+      root,
+      'database/migrations/2026_01_05_000000_add_unique_link_to_customer_tag_table.ts',
+      migration(`    schema.table('customer_tag', (t) => {
+      t.unique(['customer_id', 'tag_id'])
+    })`),
+    )
+    expect(warned(await migrate(root))).toEqual([])
+  })
+
   test("the developer's files win: own controller, opt-out, and a removed link stays removed", async () => {
     const root = appFolder()
     write(

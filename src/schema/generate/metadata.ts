@@ -586,6 +586,40 @@ export function isPurePivot(state: SchemaState, table: TableState): boolean {
 }
 
 /**
+ * The migration line that makes each link of a pure pivot unique, when no unique index does yet
+ * (`undefined` for a table that isn't a pure pivot, or whose links already are unique).
+ *
+ * **Why it matters:** the API checks for an existing link before it stores one, but two requests
+ * that store the same link at the same moment both pass that check. Only a unique index makes the
+ * second one fail (and the API answers it like the check would: 422 `unique_combination`). A
+ * unique index over the two keys counts, and so does one over a part of them or with the tenant
+ * column added (tenant tables get tenant-prefixed unique indexes anyway).
+ *
+ * A pure pivot never has soft deletes (`deleted_at` makes it an entity of its own,
+ * {@link isPurePivot}), so there are no trashed links: removing a link deletes its row, and the
+ * same link can be stored again afterwards.
+ *
+ * @example
+ * pivotUniqueLinkHint(state, productTag) // "t.unique(['product_id', 'tag_id'])" (no index yet)
+ */
+export function pivotUniqueLinkHint(state: SchemaState, table: TableState): string | undefined {
+  if (!isPurePivot(state, table)) return undefined
+  const keys = table.columns.filter((column) => column.references !== undefined)
+  const link = new Set([
+    ...keys.map((key) => key.name),
+    ...table.columns.filter((column) => column.tenant === true).map((column) => column.name),
+  ])
+  const unique = table.indexes.some(
+    (index) =>
+      index.unique &&
+      index.columns.every((column) => link.has(column)) &&
+      keys.some((key) => index.columns.includes(key.name)),
+  )
+  if (unique) return undefined
+  return `t.unique([${keys.map((key) => `'${key.name}'`).join(', ')}])`
+}
+
+/**
  * The name of the `hasMany` from a parent to `childTable` through `column`: the child table in
  * camelCase (`order_items` → `orderItems`, `orders` → `orders`). When the child has two keys to the
  * same parent (`author_id`, `editor_id`), both would be `posts`, so each gets its key's name:
