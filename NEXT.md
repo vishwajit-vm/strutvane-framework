@@ -78,6 +78,16 @@ startup option; poisoning fails closed + `query_timeout` → `query_timed_out` +
 sentence qualified. Not changed: new env keys in a patch changeset (additive; coordinator to confirm the
 bump) and the RFC note below.
 
+## Gate (*agent-reported* until the coordinator re-runs it)
+`STRUTVANE_TEST_DOCKER=require npm.cmd run ci` at **1e101e8**, 3 runs in a row, all exit 0 (2026-12-13
+09:23–09:48 IST, no other gate in this worktree): 328 files, **6,884 passed / 38 skipped** each; coverage
+96.26–96.27 / 90.98 / 97.2–97.21 / 97.42; build and both dist smoke checks OK. Logs
+`packages/_work/_test-logs/fw-051-gate{1,2,3}.log`. Earlier: a sanity run before the first commit
+(6,881 passed, green); a run at 88fd9ee failed once in `test/database/orm-types.test.ts` (index-signature
+access in the new test, fixed in 1e101e8; log `fw-051-gate1-88fd9ee.log`); a run at 5dced50 was stopped
+for the review follow-ups. That stopped run left its throwaway test containers (suffix `-24740-`) running:
+not removed (the brief says never remove containers).
+
 ## For the coordinator
 - New public surface (env keys `DB_CLIENT_CHECK_INTERVAL_MS`, `DB_RELEASE_CEILING_MS`; `clientCheckIntervalMs`,
   `releaseCeilingMs`, `probeClientCheck`, `withClientCheck`, `InFlight.open`): additive, shipped as a patch;
