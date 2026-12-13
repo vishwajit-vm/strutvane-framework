@@ -1,5 +1,11 @@
 # @strutvane/framework
 
+## 0.5.2
+
+### Patch Changes
+
+- Docker apps on Windows and macOS now find their project inside the app container. Docker Desktop shows a bind-mounted project as owned by root, while the container runs as the `node` user, so the CLI found no project there and loaded no package commands (`node strut auth:migration` was "unknown" during setup). Inside the Strutvane dev container (`STRUTVANE_IN_CONTAINER=1`) a root-owned project folder is now accepted; everywhere else the folder must still belong to the user running the command.
+
 ## 0.5.1
 
 ### Patch Changes

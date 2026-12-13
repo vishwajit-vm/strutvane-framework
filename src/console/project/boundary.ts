@@ -8,7 +8,13 @@
  * - it is not a file-system or drive root, not the OS temp directory itself and not a folder above
  *   the user's home directory: anyone able to write there (other users, extracted archives) could
  *   otherwise plant a project that applies to every folder below it;
- * - on POSIX, it is owned by the current user.
+ * - on POSIX, it is owned by the current user. One exception: inside the Strutvane dev container
+ *   (`STRUTVANE_IN_CONTAINER=1`, set by the app's `docker/compose.yaml`) a folder owned by root is
+ *   accepted too. Docker Desktop on Windows and macOS shows a bind-mounted project as owned by
+ *   root, and that cannot be changed, while the container runs as the unprivileged `node` user.
+ *   A container has no other users who could plant a project, so the planting risk this rule
+ *   guards against does not exist there. Outside the container a root-owned folder is still
+ *   refused: on a shared Linux host it may be writable by everyone.
  *
  * The `strutvane` launcher applies the same rules before delegating (its `launcher.ts`; it has no
  * dependencies, so the rules are mirrored there rather than imported). Keep the two in step.
@@ -25,6 +31,11 @@ export interface BoundaryFacts {
   readonly temp: string
   /** The current uid on POSIX; `undefined` where ownership is not checked (Windows). */
   readonly uid: number | undefined
+  /**
+   * Whether this process runs inside the Strutvane dev container (`STRUTVANE_IN_CONTAINER=1`).
+   * Only then is a root-owned project folder accepted (see the module comment).
+   */
+  readonly inContainer?: boolean
 }
 
 /** The boundary facts of this process. */
@@ -33,6 +44,7 @@ export function processBoundary(): BoundaryFacts {
     home: homedir(),
     temp: tmpdir(),
     uid: typeof process.getuid === 'function' ? process.getuid() : undefined,
+    inContainer: process.env['STRUTVANE_IN_CONTAINER'] === '1',
   }
 }
 
@@ -67,11 +79,29 @@ export function isForbiddenProjectDir(dir: string, facts: BoundaryFacts): boolea
   return false
 }
 
-/** POSIX only: whether `dir` is owned by the current user (always `true` without a uid). */
+/**
+ * Whether a folder owned by `ownerUid` may be treated as this user's project: it is the current
+ * user's, or it is root's and this process runs inside the Strutvane dev container (where Docker
+ * Desktop shows every bind-mounted file as owned by root).
+ *
+ * @example
+ * ```ts
+ * isAllowedOwner(1000, { home, temp, uid: 1000 })                   // true
+ * isAllowedOwner(0, { home, temp, uid: 1000 })                      // false: root's, on a host
+ * isAllowedOwner(0, { home, temp, uid: 1000, inContainer: true })   // true: a bind mount
+ * ```
+ */
+export function isAllowedOwner(ownerUid: number, facts: BoundaryFacts): boolean {
+  if (facts.uid === undefined) return true
+  if (ownerUid === facts.uid) return true
+  return ownerUid === 0 && facts.inContainer === true
+}
+
+/** POSIX only: whether `dir` is owned by an allowed user (always `true` without a uid). */
 export function isOwnedByCurrentUser(dir: string, facts: BoundaryFacts): boolean {
   if (facts.uid === undefined) return true
   try {
-    return statSync(dir).uid === facts.uid
+    return isAllowedOwner(statSync(dir).uid, facts)
   } catch {
     return false
   }
