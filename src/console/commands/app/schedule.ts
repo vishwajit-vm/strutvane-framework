@@ -307,12 +307,15 @@ export function scheduleCommands(deps: ScheduleCommandDeps): readonly AnyCommand
                 for (const result of report.results) printResult(ctx.out, result)
               },
             })
-            ctx.out.info(
-              `Running ${scheduler.tasks.length} scheduled task(s) every minute. Press Ctrl+C to stop.`,
-            )
+            // Listen for SIGTERM/SIGINT before saying we're running: a signal that arrived between
+            // the banner and the listener (a container stopped right after start) used the default
+            // action and killed the process without draining (exit code null instead of 0).
             const unlisten = (deps.onStopSignal ?? processSignals)(() => worker.stop())
             let result: Awaited<ReturnType<ScheduleWorker['run']>>
             try {
+              ctx.out.info(
+                `Running ${scheduler.tasks.length} scheduled task(s) every minute. Press Ctrl+C to stop.`,
+              )
               result = await worker.run()
             } finally {
               unlisten()
