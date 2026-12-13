@@ -194,6 +194,9 @@ export class MiddlewareConfig {
    * App-wide CSRF exceptions and extra trusted origins, Laravel 11's `validateCsrfTokens()`.
    * Patterns match the **full path** without the leading slash (`api/webhooks/*`); `*` matches
    * anything. A pattern that matches no route logs a warning at boot (CONSISTENCY #18).
+   * `origins` are exact origins (`https://spa.example.com`); `*`, `null`, a path or credentials
+   * stop the boot. Settings in `config/session.ts` `csrf` are added to these, so either place
+   * works and neither overrides the other.
    *
    * @example
    * m.validateCsrfTokens({ except: ['api/webhooks/*'] })

@@ -1094,12 +1094,17 @@ export class Application implements CoreApplication<object> {
         `config('app.trustProxy') is ${JSON.stringify(trustProxy)}, not a number of proxies.`,
         'Set TRUST_PROXY in .env to how many proxies run in front of the app (0 to 32; 0 = none), read with env.integer() in config/app.ts.',
       )
+    // config/session.ts `csrf` ({ except, origins }), the place the changelogs and SessionConfig
+    // document: merged with withMiddleware's validateCsrfTokens(), checked (and refused when
+    // malformed) by the security settings. Before 0.5.1 it was ignored here.
+    const configuredCsrf = config.has('session.csrf') ? config.get('session.csrf') : undefined
     const security = this.#middleware.security.resolve({
       appUrl,
       environment,
       keyring,
       sessionCookie,
       ...(trustProxy === undefined ? {} : { configuredProxyHops: trustProxy }),
+      ...(configuredCsrf === undefined ? {} : { configuredCsrf }),
     })
     container.value(SecurityToken, security)
     const errors = container.make(ErrorRegistryToken)
