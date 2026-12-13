@@ -163,13 +163,20 @@ export function createNodeSpawner(
     }
     return new Promise((resolve, reject) => {
       // A quoted absolute path: cmd.exe runs exactly that file, whatever the working directory.
-      const child = spawn(shell ? `"${program}"` : program, [...args], {
-        cwd: options.cwd,
-        stdio: options.stdio === 'inherit' ? 'inherit' : ['ignore', 'pipe', 'pipe'],
-        env,
-        shell,
-        windowsHide: true,
-      })
+      // With a shell, the line is built here from the checked (SHELL_SAFE) arguments, which is
+      // what Node would do, without its DEP0190 warning about args next to `shell: true`
+      // (acceptance J-09: printed on every `node strut add` / `remove`).
+      const child = spawn(
+        shell ? [`"${program}"`, ...args].join(' ') : program,
+        shell ? [] : [...args],
+        {
+          cwd: options.cwd,
+          stdio: options.stdio === 'inherit' ? 'inherit' : ['ignore', 'pipe', 'pipe'],
+          env,
+          shell,
+          windowsHide: true,
+        },
+      )
       let stdout = ''
       let stderr = ''
       child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {

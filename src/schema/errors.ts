@@ -46,13 +46,21 @@ export class SchemaError extends Error {
   readonly hint: string
   /** The migration file this happened in, once known (filled in by the replayer). */
   migration: string | undefined
+  /** The table the problem is about, when one is (`table_exists` from `schema.create`). */
+  readonly table: string | undefined
 
-  constructor(code: SchemaErrorCode, message: string, hint: string) {
+  constructor(
+    code: SchemaErrorCode,
+    message: string,
+    hint: string,
+    options: { readonly table?: string } = {},
+  ) {
     super(message)
     this.name = 'SchemaError'
     this.code = code
     this.hint = hint
     this.migration = undefined
+    this.table = options.table
   }
 
   /**

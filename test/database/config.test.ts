@@ -12,6 +12,7 @@ import {
   databaseSettings,
   describeDatabase,
   openDatabase,
+  statementTimeoutWarning,
 } from '../../src/database/config.ts'
 import { trustedSql } from '../../src/database/sql/fragment.ts'
 import { serverDatabase, skipReason } from '../helpers/server-database.ts'
@@ -102,6 +103,122 @@ describe('databaseSettings', () => {
         databaseSettings({ DB_CONNECTION: 'sqlite', DB_DATABASE: ':memory:' }, root),
       ),
     ).toBe('sqlite::memory:')
+  })
+})
+
+describe('query cancel keys (RFC-0014 §4)', () => {
+  const pg = { DB_CONNECTION: 'pgsql', DB_DATABASE: 'app', APP_ENV: 'local' }
+
+  test('server-side cancel is off by default; DB_MAX_CANCELS is unset by default', () => {
+    const settings = databaseSettings(pg, root)
+    expect(settings.queryCancel).toBeUndefined()
+    expect(settings.maxCancels).toBeUndefined()
+  })
+
+  test.each([
+    ['true', true],
+    ['1', true],
+    ['TRUE', true],
+    ['false', undefined],
+    ['0', undefined],
+    ['', undefined],
+  ])('DB_QUERY_CANCEL=%s', (raw, expected) => {
+    expect(databaseSettings({ ...pg, DB_QUERY_CANCEL: raw }, root).queryCancel).toBe(expected)
+  })
+
+  test.each(['yes', 'on', 'tru', '2'])('DB_QUERY_CANCEL=%s is refused (fail closed)', (raw) => {
+    expect(problems({ ...pg, DB_QUERY_CANCEL: raw })).toEqual(['DB_QUERY_CANCEL'])
+  })
+
+  test.each([
+    ['0', 0],
+    ['2', 2],
+    ['64', 64],
+    [' 8 ', 8],
+  ])('DB_MAX_CANCELS=%s', (raw, expected) => {
+    expect(databaseSettings({ ...pg, DB_MAX_CANCELS: raw }, root).maxCancels).toBe(expected)
+  })
+
+  test.each(['65', '-1', '1.5', 'two', '1e1', '0x2', '100'])(
+    'DB_MAX_CANCELS=%s is refused (fail closed)',
+    (raw) => {
+      expect(problems({ ...pg, DB_MAX_CANCELS: raw })).toEqual(['DB_MAX_CANCELS'])
+    },
+  )
+
+  test.each([
+    ['0', 0],
+    ['5000', 5_000],
+    ['86400000', 86_400_000],
+  ])('DB_STATEMENT_TIMEOUT_MS=%s', (raw, expected) => {
+    expect(databaseSettings({ ...pg, DB_STATEMENT_TIMEOUT_MS: raw }, root).statementTimeoutMs).toBe(
+      expected,
+    )
+  })
+
+  test.each(['86400001', '-1', '1.5', '5s', 'five', '1e3'])(
+    'DB_STATEMENT_TIMEOUT_MS=%s is refused (fail closed)',
+    (raw) => {
+      expect(problems({ ...pg, DB_STATEMENT_TIMEOUT_MS: raw })).toEqual(['DB_STATEMENT_TIMEOUT_MS'])
+    },
+  )
+
+  test('DB_STATEMENT_TIMEOUT_MS=0 is warned about (not for a pool that serves a public API)', () => {
+    expect(
+      statementTimeoutWarning(databaseSettings({ ...pg, DB_STATEMENT_TIMEOUT_MS: '0' }, root)),
+    ).toMatch(/^DB_STATEMENT_TIMEOUT_MS=0: .*public API/)
+    expect(statementTimeoutWarning(databaseSettings(pg, root))).toBeUndefined()
+    expect(
+      statementTimeoutWarning(databaseSettings({ ...pg, DB_STATEMENT_TIMEOUT_MS: '5000' }, root)),
+    ).toBeUndefined()
+    expect(
+      statementTimeoutWarning(
+        databaseSettings(
+          {
+            DB_REPORTS_DRIVER: 'mysql',
+            DB_REPORTS_DATABASE: 'r',
+            DB_REPORTS_STATEMENT_TIMEOUT_MS: '0',
+          },
+          root,
+          { prefix: 'DB_REPORTS_', driverKey: 'DB_REPORTS_DRIVER', environment: 'local' },
+        ),
+      ),
+    ).toMatch(/^DB_REPORTS_STATEMENT_TIMEOUT_MS=0/)
+  })
+
+  test('an extra connection reads its own prefixed keys', () => {
+    const settings = databaseSettings(
+      {
+        DB_REPORTS_DRIVER: 'pgsql',
+        DB_REPORTS_DATABASE: 'reports',
+        DB_REPORTS_QUERY_CANCEL: 'true',
+        DB_REPORTS_MAX_CANCELS: '4',
+        DB_QUERY_CANCEL: 'true',
+        APP_ENV: 'local',
+      },
+      root,
+      { prefix: 'DB_REPORTS_', driverKey: 'DB_REPORTS_DRIVER' },
+    )
+    expect(settings.queryCancel).toBe(true)
+    expect(settings.maxCancels).toBe(4)
+    const other = databaseSettings(
+      { DB_REPORTS_DRIVER: 'pgsql', DB_REPORTS_DATABASE: 'r', DB_QUERY_CANCEL: 'true' },
+      root,
+      { prefix: 'DB_REPORTS_', driverKey: 'DB_REPORTS_DRIVER', environment: 'local' },
+    )
+    // The default connection's key never turns it on for another connection.
+    expect(other.queryCancel).toBeUndefined()
+    let keys: string[] = []
+    try {
+      databaseSettings(
+        { DB_REPORTS_DRIVER: 'pgsql', DB_REPORTS_DATABASE: 'r', DB_REPORTS_MAX_CANCELS: 'x' },
+        root,
+        { prefix: 'DB_REPORTS_', driverKey: 'DB_REPORTS_DRIVER', environment: 'local' },
+      )
+    } catch (error) {
+      if (error instanceof EnvValidationError) keys = error.problems.map((p) => p.key)
+    }
+    expect(keys).toEqual(['DB_REPORTS_MAX_CANCELS'])
   })
 })
 

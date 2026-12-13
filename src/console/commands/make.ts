@@ -61,6 +61,7 @@ import {
 import { paths } from '../make/templates.ts'
 import { analyzeFile } from '../registry/analyze.ts'
 import { CONVENTIONS } from '../registry/conventions.ts'
+import { commandError } from './app/support.ts'
 
 /** Turn a field-spec error into a CLI validation error with the column. */
 export function fieldError(error: FieldSpecError): CliError {
@@ -191,15 +192,39 @@ export function fieldSyntaxDetails(platform: NodeJS.Platform): string {
   ].join('\n')
 }
 
-/** `node strut help make:model` examples: the cmd-safe spelling first on Windows. */
+/**
+ * `node strut help make:model`: what it does in an app (migration-first, the default since 0.2),
+ * then the field syntax, which only v1 projects (`strutvane.config.ts`) accept (acceptance J-14:
+ * the help led with field specs that an app refuses).
+ */
+export function makeModelDetails(platform: NodeJS.Platform): string {
+  return [
+    'In an app (bootstrap/app.ts; migration-first): node strut make:model Post writes app/models/post.ts,',
+    'the create_posts_table migration (none when a migration already creates the table), the factory',
+    'and seeder (registered in database/seeders/database.seeder.ts), a deny-by-default policy and a',
+    'feature test (tests/feature/post.test.ts). Existing files are kept. The columns go in the',
+    "migration (t.string('title'), …), not on the command line: node strut migrate then fills the",
+    'model and the factory from them. --no-migration, --no-factory, --no-seeder, --no-policy and',
+    '--no-test leave a file out.',
+    '',
+    'v1 projects (strutvane.config.ts) take the fields on the command line instead.',
+    fieldSyntaxDetails(platform),
+  ].join('\n')
+}
+
+/**
+ * `node strut help make:model` examples: an app's first, then a v1 project's field specs (the
+ * cmd-safe spelling first on Windows).
+ */
 export function makeModelExamples(platform: NodeJS.Platform): string[] {
   const brackets =
     'node strut make:model Invoice number:string:unique amount:decimal[12,2]:min[0] customer:belongsTo[Customer]'
   const parens =
     "node strut make:model Invoice number:string:unique 'amount:decimal(12,2):min(0)' 'customer:belongsTo(Customer)'"
   return [
+    'node strut make:model Post',
+    'node strut make:model Tag --no-seeder --no-test --dry-run --diff',
     ...(platform === 'win32' ? [brackets, parens] : [parens, brackets]),
-    'node strut make model Tag name:string:required --no-seeder --dry-run --diff',
   ]
 }
 
@@ -457,6 +482,15 @@ async function makeAppTest(
   return applyGenerator(ctx, appTestGenerator, { path: appTestPath(n, kind), content }, 'npm test')
 }
 
+/** Whether `app/models/<name>.ts` exists and default-exports its class (a new stub doesn't). */
+function modelHasDefaultExport(root: string, n: Names): boolean {
+  const file = join(root, 'app', 'models', `${n.kebab}.ts`)
+  return (
+    existsSync(file) &&
+    new RegExp(`export\\s+default\\s+class\\s+${n.pascal}\\b`).test(readFileSync(file, 'utf8'))
+  )
+}
+
 /** Add the seeder to database.seeder.ts (or say how), like make:migration --seeder. */
 function planV2Registration(
   read: (path: string) => string | undefined,
@@ -489,10 +523,10 @@ export function tenantOption(flag: boolean | undefined, root: string): { tenant?
 export const makeModelCommand: AnyCommand = defineCommand({
   name: 'make:model',
   description: 'Create a model with its policy, factory, seeder and feature test',
-  details: fieldSyntaxDetails(process.platform),
+  details: makeModelDetails(process.platform),
   args: {
     name: { required: true, description: 'Model name, e.g. Invoice or invoice-line' },
-    fields: { variadic: true, description: 'Field specs' },
+    fields: { variadic: true, description: 'Field specs (v1 projects only)' },
   },
   flags: {
     all: { type: 'boolean', description: 'Also create the resource (API/UI behaviour) file' },
@@ -568,13 +602,46 @@ export const makeModelCommand: AnyCommand = defineCommand({
         if (existsSync(join(projectRoot, policyPath))) kept.push(policyPath)
         else files.push({ path: policyPath, content: policyStub(table) })
       }
+      // The feature test `--test` (default on) promises (acceptance J-14: none was written).
+      const testPath = appTestPath(n, 'feature')
+      if (ctx.flags.test) {
+        if (existsSync(join(projectRoot, testPath))) kept.push(testPath)
+        else
+          files.push({
+            path: testPath,
+            content: appTestStub(n, {
+              kind: 'feature',
+              model: {
+                names: n,
+                file: `${n.kebab}.ts`,
+                defaultExport: modelHasDefaultExport(projectRoot, n),
+              },
+              testDatabaseHelper: existsSync(join(projectRoot, TEST_DATABASE_HELPER)),
+              generatedBy: `node strut make:model ${n.pascal}`,
+            }),
+          })
+      }
       const data = await writeV2Files(
         ctx,
         files,
         plan.files.filter((file) => file.overwrite === true),
         { kept, manual: plan.manual },
       )
-      return { data: { model: n.pascal, table, ...data } }
+      // Acceptance J-02: a second create_<table>_table made every later migrate fail.
+      if (plan.existingMigration !== undefined && ctx.flags.migration)
+        ctx.out.info(
+          `Kept ${plan.existingMigration}: it already creates the ${table} table, so no new migration was written. Change the table with node strut make:migration add_<column>_to_${table}_table.`,
+        )
+      return {
+        data: {
+          model: n.pascal,
+          table,
+          ...data,
+          ...(plan.existingMigration === undefined
+            ? {}
+            : { existingMigration: plan.existingMigration }),
+        },
+      }
     }
     const specs =
       ctx.args.fields.length === 0 && ctx.prompt.interactive
@@ -900,6 +967,16 @@ export const makeMigrationCommand: AnyCommand = defineCommand({
         return existsSync(file) ? readFileSync(file, 'utf8') : undefined
       },
     })
+    // Acceptance J-02: a second migration creating the same table breaks every later migrate.
+    if (plan.existingMigration !== undefined) {
+      const table = plan.table ?? ''
+      throw commandError(
+        'migration_exists',
+        `${plan.existingMigration} already creates the ${table} table, so a second create migration would make every migrate fail ("The table ${table} already exists").`,
+        `Change the table with a new migration: node strut make:migration add_<column>_to_${table}_table. For a seeder or factory of the existing table: node strut make:seeder / make:factory.`,
+        EXIT.CONFLICT,
+      )
+    }
     if ((ctx.flags.seeder === true || ctx.flags.factory === true) && plan.table === undefined) {
       throw usageError('invalid_argument', {
         detail: `Can't tell which table "${name}" is about, so no seeder or factory was written. Name it create_<table>_table or add_<column>_to_<table>_table.`,

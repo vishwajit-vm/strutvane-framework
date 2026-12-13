@@ -174,6 +174,7 @@ export type {
   RouteRegistry,
   UserRegistry,
 } from './foundation/registry.ts'
+export { AppScreenRegistry } from './foundation/screens.ts'
 export { defer, type HttpContext } from './http/app/context.ts'
 export { ResponseError } from './http/app/errors.ts'
 export { MaintenanceCheckToken } from './http/app/kernel.ts'

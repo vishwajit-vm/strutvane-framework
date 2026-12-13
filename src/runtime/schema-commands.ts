@@ -36,6 +36,7 @@ import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { CommandContextLike, ContributedCommand } from '../commands.ts'
 import { ValidationError } from '../core/index.ts'
+import { camelCase } from '../core/inflection.ts'
 import {
   type DatabaseSettings,
   databaseSettings,
@@ -87,8 +88,8 @@ import {
 import { replayInSandbox } from '../migrations/sandbox.ts'
 import { EMPTY_SCHEMA, type SchemaState } from '../schema/columns.ts'
 import { buildArtifacts, writeArtifacts } from '../schema/generate/artifacts.ts'
-import { readAppModels } from '../schema/generate/model-options.ts'
-import { withInternalTables } from '../schema/internal-tables.ts'
+import { type ModelOptions, readAppModels } from '../schema/generate/model-options.ts'
+import { isInternalTable, withInternalTables } from '../schema/internal-tables.ts'
 import type { Replay } from '../schema/replay.ts'
 import { schemaSnapshot } from '../schema/snapshot.ts'
 import { realRoot } from '../support/real-path.ts'
@@ -96,7 +97,7 @@ import { firstAppEnv } from './app-env.ts'
 import { fillNewFactories } from './factory-generation.ts'
 import { addInverseRelations } from './inverse-relations.ts'
 import { migrationLockTimeoutMs, migrationReplayTimeoutMs } from './migrations.ts'
-import { fillModelStubs } from './model-generation.ts'
+import { fillModelStubs, type GeneratedModel } from './model-generation.ts'
 import { importDefault, loadDotEnv } from './project.ts'
 import {
   apiPrefixOf,
@@ -237,8 +238,54 @@ export function syncArtifacts(
   const models = readAppModels(root)
   for (const problem of models.problems) warn(problem)
   const artifacts = buildArtifacts(replay, {}, { models: models.tables })
-  for (const problem of schemaSkipped(artifacts.get('.strutvane/resources.json'))) warn(problem)
+  const quiet = relationsToInternalTables(replay.state, models.tables)
+  for (const problem of schemaSkipped(artifacts.get('.strutvane/resources.json'), quiet))
+    warn(problem)
   return writeArtifacts(root, artifacts)
+}
+
+/** A table the generated API never serves: flagged `{ internal: true }`, or on the safety net. */
+function isInternalIn(state: SchemaState, name: string): boolean {
+  return (
+    isInternalTable(name) ||
+    state.tables.some((table) => table.name === name && table.internal === true)
+  )
+}
+
+/**
+ * `Model.method` for each declared relation whose related table (or pivot) is internal, such as
+ * `Post.author()` → `users` (acceptance J-06). RFC-0009 §2 keeps them out of the allow-list on
+ * purpose, and `migrate` writes the `belongsTo` itself (it is what checks a written `author_id`),
+ * so warning about it on every run contradicted migrate's own output. `migrate` says it once,
+ * when it writes the method ({@link internalRelationNotes}).
+ */
+function relationsToInternalTables(
+  state: SchemaState,
+  models: ReadonlyMap<string, ModelOptions>,
+): ReadonlySet<string> {
+  const names = new Set<string>()
+  for (const options of models.values())
+    for (const relation of options.relations ?? [])
+      if (
+        isInternalIn(state, relation.table) ||
+        (relation.pivot !== undefined && isInternalIn(state, relation.pivot.table))
+      )
+        names.add(`${options.model}.${relation.name}`)
+  return names
+}
+
+/**
+ * What `migrate` says once about a `belongsTo` it just wrote to an internal table (acceptance
+ * J-06): usable in code, never included through the generated API (RFC-0009 §2), and the form
+ * field is a plain number, since the manifest has no resource to pick from.
+ */
+function internalRelationNotes(state: SchemaState, generated: GeneratedModel): string[] {
+  return generated.relations
+    .filter((relation) => isInternalIn(state, relation.parentTable))
+    .map(
+      (relation) =>
+        `${generated.model}.${relation.name}() points to ${relation.parentTable}, an internal table: use it in your code (await ${camelCase(generated.model)}.${relation.name}().first()). It is not includable through the generated API (?include=${relation.name}), and admin forms show ${relation.column} as a plain number.`,
+    )
 }
 
 /**
@@ -246,7 +293,10 @@ export function syncArtifacts(
  * the reason `schema`, RFC-0009 §3): the syntax tree can't see that, only the generated metadata
  * can, so `migrate` says it here. The other reasons were already reported by `readAppModels`.
  */
-function schemaSkipped(resourcesJson: string | undefined): string[] {
+function schemaSkipped(
+  resourcesJson: string | undefined,
+  quiet: ReadonlySet<string> = new Set(),
+): string[] {
   if (resourcesJson === undefined) return []
   const parsed: unknown = JSON.parse(resourcesJson)
   const resources = isRecord(parsed) ? parsed['resources'] : undefined
@@ -256,7 +306,12 @@ function schemaSkipped(resourcesJson: string | undefined): string[] {
     if (!isRecord(resource) || !Array.isArray(resource['skippedRelations'])) continue
     const model = typeof resource['model'] === 'string' ? resource['model'] : resource['table']
     for (const entry of resource['skippedRelations'])
-      if (isRecord(entry) && entry['reason'] === 'schema' && typeof entry['name'] === 'string')
+      if (
+        isRecord(entry) &&
+        entry['reason'] === 'schema' &&
+        typeof entry['name'] === 'string' &&
+        !quiet.has(`${String(model)}.${entry['name']}`)
+      )
         lines.push(
           `${String(model)}.${entry['name']}() is not in .strutvane/resources.json and can't be included: ${SKIPPED_REASONS.schema}.`,
         )
@@ -472,8 +527,10 @@ function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void
         `Did not fill ${file} from its migration: ${reason}. Close the program holding it or make it writable, then run node strut migrate again.`,
       ),
   })
-  for (const model of filled)
+  for (const model of filled) {
     ctx.out.info(`Filled ${model.file} from its migration (fillable and belongsTo relations)`)
+    for (const note of internalRelationNotes(replay.state, model)) ctx.out.info(note)
+  }
   const inverse = addInverseRelations(root, replay.state, filled)
   for (const added of inverse.added)
     ctx.out.info(
@@ -493,8 +550,12 @@ function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void
     )
   }
   // After the models, so a seeder that runs in this migrate finds a factory with values.
-  for (const file of fillNewFactories(root, replay.state))
-    ctx.out.info(`Filled ${file} from its migration (fake values for each column a row needs)`)
+  for (const write of fillNewFactories(root, replay.state))
+    ctx.out.info(
+      write.kind === 'created'
+        ? `Created ${write.file} from its migration: the ${write.for ?? ''} factory needs a ${write.table} row for each row it makes`
+        : `Filled ${write.file} from its migration (fake values for each column a row needs)`,
+    )
 }
 
 /** After a schema change: regenerate `.strutvane/` and compare the database with the replay. */

@@ -99,6 +99,27 @@ describe('router', () => {
     expect(resolveCommand(table, ['secret']).kind).toBe('unknown')
   })
 
+  test('exact-only commands are never reached by a prefix, only by their exact name or alias', () => {
+    const t = createCommandTable([
+      cmd('install:inspector', { exactOnly: true, aliases: ['inspector:setup'] }),
+      cmd('inbox:list'),
+    ])
+    for (const words of [['i:i'], ['install:insp'], ['install', 'i'], ['in:in'], ['ins:s']]) {
+      const r = resolveCommand(t, words)
+      if (r.kind === 'ambiguous') continue // never a guess either way
+      expect(r, words.join(' ')).toMatchObject({ kind: 'unknown', exactNameRequired: true })
+      expect(r.kind === 'unknown' && r.suggestions, words.join(' ')).toEqual(['install:inspector'])
+    }
+    expect(resolveCommand(t, ['i:i']).kind).toBe('unknown')
+    for (const words of [['install:inspector'], ['install', 'inspector'], ['inspector:setup']]) {
+      const r = resolveCommand(t, words)
+      expect(r.kind === 'found' && r.command.name, words.join(' ')).toBe('install:inspector')
+    }
+    // Ordinary commands keep their prefixes.
+    const inbox = resolveCommand(t, ['inb:l'])
+    expect(inbox.kind === 'found' && inbox.command.name).toBe('inbox:list')
+  })
+
   test('unknown commands get "did you mean" suggestions', () => {
     const r = resolveCommand(table, ['mgirate'])
     expect(r).toMatchObject({ kind: 'unknown', input: 'mgirate' })

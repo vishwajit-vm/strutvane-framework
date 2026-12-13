@@ -308,11 +308,64 @@ export interface NewCategoryProduct {
 
 /** Every table, with its four shapes. */
 export interface Tables {
-  users: { row: User; insert: NewUser; update: Partial<NewUser>; json: UserJson }
-  posts: { row: Post; insert: NewPost; update: Partial<NewPost>; json: object }
+  // RFC-0014 §1.2: generated types carry each column's kind; orders and the other tables below
+  // are left without it on purpose, to keep the fallback (row-type checks) under test.
+  users: {
+    row: User
+    insert: NewUser
+    update: Partial<NewUser>
+    json: UserJson
+    kinds: {
+      id: 'id'
+      name: 'string'
+      email: 'string'
+      password: 'string'
+      is_admin: 'boolean'
+      api_token: 'string'
+      backup_phrase: 'string'
+      internal_note: 'text'
+      created_at: 'timestamp'
+      updated_at: 'timestamp'
+    }
+  }
+  posts: {
+    row: Post
+    insert: NewPost
+    update: Partial<NewPost>
+    json: object
+    kinds: {
+      id: 'id'
+      title: 'string'
+      slug: 'slug'
+      body: 'text'
+      status: 'enum'
+      author_id: 'foreignId'
+      category_id: 'foreignId'
+      published_on: 'date'
+      meta: 'json'
+      view_count: 'integer'
+      created_at: 'timestamp'
+      updated_at: 'timestamp'
+      deleted_at: 'timestamp'
+    }
+  }
   tags: { row: Tag; insert: NewTag; update: Partial<NewTag>; json: object }
   post_tag: { row: PostTag; insert: NewPostTag; update: Partial<NewPostTag>; json: object }
-  projects: { row: Project; insert: NewProject; update: Partial<NewProject>; json: object }
+  projects: {
+    row: Project
+    insert: NewProject
+    update: Partial<NewProject>
+    json: object
+    kinds: {
+      id: 'uuid'
+      tenant_id: 'uuid'
+      name: 'string'
+      slug: 'slug'
+      budget: 'decimal'
+      created_at: 'timestamp'
+      updated_at: 'timestamp'
+    }
+  }
   labels: { row: Label; insert: NewLabel; update: Partial<NewLabel>; json: object }
   project_label: {
     row: ProjectLabel

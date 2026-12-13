@@ -53,11 +53,18 @@ export function generateModelTypes(
     '',
   ]
   for (const table of state.tables) lines.push(...tableTypes(table), '')
-  lines.push('/** Every table, with its four shapes. */', 'export interface Tables {')
+  lines.push(
+    '/** Every table, with its four shapes and the kind of each column (aggregates read it). */',
+    'export interface Tables {',
+  )
   for (const table of state.tables) {
     const model = modelNameForTable(table.name)
     lines.push(
-      `  ${table.name}: { row: ${model}; insert: New${model}; update: ${model}Patch; json: ${model}Json }`,
+      `  ${table.name}: {`,
+      `    row: ${model}; insert: New${model}; update: ${model}Patch; json: ${model}Json`,
+      // RFC-0014 §1.2: `sum('title')` fails to compile, and a double's sum is typed `number`.
+      `    kinds: { ${table.columns.map((column) => `${column.name}: '${column.kind}'`).join('; ')} }`,
+      '  }',
     )
   }
   lines.push('}', '')

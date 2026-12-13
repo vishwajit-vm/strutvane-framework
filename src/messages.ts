@@ -79,6 +79,18 @@ export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'errors.csrf_token_mismatch.title': 'Page expired',
   'errors.csrf_token_mismatch.detail':
     'This request could not be verified as coming from this site. Reload the page and try again.',
+  // RFC-0014: query aggregates and cancellation.
+  'errors.aggregate_too_many_groups.title': 'Too many groups',
+  'errors.aggregate_too_many_groups.detail':
+    'This request would produce more than {max} groups. Narrow the period, the filters or the grouping.',
+  'errors.aggregate_out_of_range.title': 'Result out of range',
+  'errors.aggregate_out_of_range.detail':
+    'A total in this request is too large to be computed exactly.',
+  'errors.query_aborted.title': 'Request cancelled',
+  'errors.query_aborted.detail': 'The request was cancelled before its data could be read.',
+  'errors.query_timed_out.title': 'Request took too long',
+  'errors.query_timed_out.detail':
+    'Reading the data for this request took too long. Narrow the request, or try again later.',
 })
 
 /** Error codes the framework registers (status + default title). */
@@ -101,6 +113,13 @@ export const FRAMEWORK_ERRORS: readonly ErrorDefinition[] = Object.freeze(
       ['idempotency_key_invalid', 400, 'Invalid idempotency key'],
       ['idempotency_in_progress', 409, 'Request in progress'],
       ['idempotency_key_reused', 422, 'Idempotency key reused'],
+      // RFC-0014 §4: a grouped aggregate past maxGroups is refused (narrow the request), an exact
+      // result past what can be represented is the server's problem, and a cancelled or timed-out
+      // query is a 503 (normally the aborting caller handles it; this is the escape hatch).
+      ['aggregate_too_many_groups', 422, 'Too many groups'],
+      ['aggregate_out_of_range', 500, 'Result out of range'],
+      ['query_aborted', 503, 'Request cancelled'],
+      ['query_timed_out', 503, 'Request took too long'],
     ] as const
   ).map(([code, status, title]) =>
     Object.freeze({ code, status, title, owner: '@strutvane/framework' }),

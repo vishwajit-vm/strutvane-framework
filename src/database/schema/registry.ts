@@ -25,6 +25,12 @@ export interface TableShapes {
   readonly insert: object
   readonly update: object
   readonly json: object
+  /**
+   * Each column's kind (`{ amount: 'decimal'; title: 'string' }`), written by the type generator
+   * since RFC-0014 §1.2, so aggregates can tell a decimal from a text column at compile time.
+   * Types generated before that have no `kinds`; aggregates then check the kind at run time only.
+   */
+  readonly kinds?: object
 }
 
 export type { TableRegistry }
@@ -60,6 +66,19 @@ export type InsertOf<TTable extends TableName> = TableRegistry[TTable] extends {
 }
   ? TInsert
   : never
+
+/**
+ * The column kinds of a table (`{ amount: 'decimal'; … }`), or `undefined` for types generated
+ * before RFC-0014 §1.2.
+ *
+ * @example
+ * type PostKinds = ColumnKindsOf<'posts'> // { view_count: 'integer'; … }
+ */
+export type ColumnKindsOf<TTable extends TableName> = TableRegistry[TTable] extends {
+  readonly kinds: infer TKinds
+}
+  ? TKinds
+  : undefined
 
 /**
  * A column name of a table.

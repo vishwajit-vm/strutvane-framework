@@ -9,10 +9,11 @@
  *    (security model: CSRF tokens for every unsafe method; blueprint §5.2: "a plain form post
  *    without a token is rejected"). A same-origin `Origin` or `Sec-Fetch-Site` is not enough on
  *    its own: any other page on the same origin sends them too;
- * 2. no browser signal that it comes from elsewhere: `Sec-Fetch-Site: cross-site` or `same-site`
- *    (a sibling subdomain), an `Origin` of `null` or a malformed one are refused even with a
- *    valid token, unless the `Origin` is the app's own (`APP_URL`, or the request's allowlisted
- *    host) or a configured trusted origin.
+ * 2. no browser signal that it comes from elsewhere: an `Origin` header that is present must be
+ *    the app's own (`APP_URL`, or the request's allowlisted host) or a configured trusted origin
+ *    (`csrf.origins`), the same origins the auth endpoints accept; without an `Origin`,
+ *    `Sec-Fetch-Site: cross-site` or `same-site` (a sibling subdomain) is refused. Either is
+ *    refused even with a valid token.
  *
  * Otherwise the answer is 419 with problem code `csrf_token_mismatch` (CONSISTENCY #30).
  *
@@ -286,13 +287,17 @@ function excepted(settings: ResolvedCsrf, path: string): boolean {
 
 /**
  * `true` when the browser itself says the request comes from somewhere else, which refuses it even
- * with a valid token: `Sec-Fetch-Site: cross-site` or `same-site` (a sibling subdomain), or an
- * `Origin` of `null` (sandboxed frames, `data:` URLs) or one that isn't an origin at all. An
- * `Origin` the app trusts (its own, `APP_URL`, `csrf.origins`) clears those signals. A request
- * without these headers (an older browser, a non-browser client) is decided by the token alone.
+ * with a valid token:
+ * - an `Origin` header that is not one the app trusts (its own, `APP_URL`, `csrf.origins`):
+ *   another site, a sibling subdomain, another scheme or port, `null` (sandboxed frames,
+ *   `data:` URLs) or a value that isn't an origin at all. This is the rule the auth endpoints
+ *   apply to sign-in and sign-out, so every cookie-authenticated write follows one rule;
+ * - without an `Origin`: `Sec-Fetch-Site: cross-site` or `same-site`.
  *
- * A different but well-formed `Origin` without fetch metadata is left to the token too, so a dev
- * proxy that rewrites `Host` doesn't break the app; a page on another site can't read the token.
+ * A trusted `Origin` clears the fetch-metadata signal (a configured admin origin on a sibling
+ * subdomain is `same-site`). A request without these headers (an older browser, a non-browser
+ * client) is decided by the token alone. Behind a proxy that rewrites `Host`, set `APP_URL` to
+ * the address the browser uses, or list it in `csrf.origins`.
  */
 function foreignSignals(
   headers: Headers,
@@ -300,13 +305,13 @@ function foreignSignals(
   ownOrigin: string | undefined,
 ): boolean {
   const origin = headers.get('origin')
-  const normalised = origin === null ? undefined : exactOrigin(origin)
-  if (
-    normalised !== undefined &&
-    (settings.origins.includes(normalised) || normalised === ownOrigin)
-  )
-    return false
-  if (origin !== null && normalised === undefined) return true
+  if (origin !== null) {
+    const normalised = exactOrigin(origin)
+    return !(
+      normalised !== undefined &&
+      (settings.origins.includes(normalised) || normalised === ownOrigin)
+    )
+  }
   const fetchSite = headers.get('sec-fetch-site')
   return fetchSite === 'cross-site' || fetchSite === 'same-site'
 }

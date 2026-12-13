@@ -7,18 +7,24 @@
  */
 import { describe, expectTypeOf, test } from 'vitest'
 import {
+  avg,
   type BelongsTo,
+  bucket,
   type Connection,
   configureOrm,
+  count,
   db,
   type HasMany,
   type JsonOf,
   Model,
+  min,
   type Page,
   type RelationKind,
   type RelationShape,
+  sum,
 } from '../../../src/database/index.ts'
 import type { ResourcePresentation } from '../../../src/index.ts'
+import { Order } from './fixtures/app/models/order.ts'
 import { Post, type PostMeta } from './fixtures/app/models/post.ts'
 import { Project } from './fixtures/app/models/project.ts'
 import type { Tag } from './fixtures/app/models/tag.ts'
@@ -191,6 +197,115 @@ async function relationIntrospection(): Promise<void> {
   void hasOne
 }
 
+async function scalarAggregates(): Promise<void> {
+  // RFC-0014 §1: exact sums are text, min/max keep the column's row type.
+  expectTypeOf(await Project.query().sum('budget')).toEqualTypeOf<string | null>()
+  expectTypeOf(await Project.query().avg('budget')).toEqualTypeOf<string | null>()
+  // With generated kinds (RFC-0014 §1.2) an integer sum is exact text; without them (orders) a
+  // number column could be a double, so the result stays string | number | null.
+  expectTypeOf(await Post.query().sum('view_count')).toEqualTypeOf<string | null>()
+  expectTypeOf(await Order.query().sum('quantity')).toEqualTypeOf<string | number | null>()
+  expectTypeOf(await Order.query().sum('total')).toEqualTypeOf<string | null>()
+  expectTypeOf(await Post.query().min('created_at')).toEqualTypeOf<Date | null>()
+  expectTypeOf(await Post.query().max('view_count')).toEqualTypeOf<number | null>()
+  expectTypeOf(await Post.query().count('category_id')).toEqualTypeOf<number>()
+  // @ts-expect-error: no column "view_cuont" (typo)
+  await Post.query().sum('view_cuont')
+  // @ts-expect-error: a timestamp can't be summed
+  await Post.query().sum('created_at')
+  // @ts-expect-error: a boolean has no min (PostgreSQL has no min(boolean))
+  await User.query().min('is_admin')
+  // @ts-expect-error: JSON can't be averaged
+  await Post.query().avg('meta')
+  // @ts-expect-error: count(column) takes a real column
+  await Post.query().count('nowhere')
+  // @ts-expect-error: a string column can't be summed (known from the generated kinds)
+  await Post.query().sum('title')
+  // @ts-expect-error: nor averaged
+  await Project.query().avg('name')
+  // @ts-expect-error: text order differs by engine and collation: no min/max on a string
+  await Post.query().max('title')
+  // Without generated kinds, text vs decimal is only known at run time (this compiles).
+  void Order.query().sum('number')
+}
+
+async function groupedAggregates(): Promise<void> {
+  // RFC-0014 §1: specs are checked against the table; rows are typed from the columns.
+  const rows = await Post.query().aggregate({
+    by: { day: bucket('created_at', 'day', { timeZone: 'UTC' }), status: 'status' },
+    values: { views: sum('view_count'), posts: count(), first: min('created_at') },
+    orderBy: [['views', 'desc']],
+    limit: 10,
+  })
+  const [row] = rows
+  expectTypeOf(row?.day).toEqualTypeOf<Date | null | undefined>()
+  expectTypeOf(row?.status).toEqualTypeOf<'draft' | 'published' | undefined>()
+  expectTypeOf(row?.views).toEqualTypeOf<string | null | undefined>()
+  expectTypeOf(row?.posts).toEqualTypeOf<number | undefined>()
+  expectTypeOf(row?.first).toEqualTypeOf<Date | null | undefined>()
+
+  const [kpi] = await Project.query().aggregate({
+    values: { total: sum('budget'), mean: avg('budget') },
+  })
+  expectTypeOf(kpi?.total).toEqualTypeOf<string | null | undefined>()
+  const weeks = await Post.query().aggregate({
+    by: { week: bucket('published_on', 'week') },
+    values: { n: count() },
+  })
+  expectTypeOf(weeks[0]?.week).toEqualTypeOf<string | null | undefined>()
+  // @ts-expect-error: no column "amont" (typo)
+  await Post.query().aggregate({ values: { total: sum('amont') } })
+  // @ts-expect-error: a timestamp can't be summed
+  await Post.query().aggregate({ values: { total: sum('created_at') } })
+  await Post.query().aggregate({
+    // @ts-expect-error: a date column has no hour bucket
+    by: { h: bucket('published_on', 'hour') },
+    values: { n: count() },
+  })
+  // @ts-expect-error: a number column can't be bucketed
+  await Post.query().aggregate({ by: { h: bucket('view_count', 'day') }, values: { n: count() } })
+  // @ts-expect-error: only UTC buckets for now
+  bucket('created_at', 'day', { timeZone: 'Europe/Berlin' })
+  await Post.query().aggregate({
+    by: { status: 'status' },
+    values: { n: count() },
+    // @ts-expect-error: "nope" is not a by or values key
+    orderBy: [['nope', 'asc']],
+  })
+  // @ts-expect-error: values is required
+  await Post.query().aggregate({ by: { status: 'status' } })
+  // @ts-expect-error: a string column is no sum (generated kinds)
+  await Post.query().aggregate({ values: { total: sum('title') } })
+  // @ts-expect-error: an enum column can't be bucketed
+  await Post.query().aggregate({ by: { d: bucket('status', 'day') }, values: { n: count() } })
+  // @ts-expect-error: a text column is no group key
+  await Post.query().aggregate({ by: { b: 'body' }, values: { n: count() } })
+  // @ts-expect-error: a raw timestamp is no group key (use bucket())
+  await Post.query().aggregate({ by: { t: 'created_at' }, values: { n: count() } })
+  // @ts-expect-error: a JSON column is no group key either
+  await Post.query().aggregate({ by: { m: 'meta' }, values: { n: count() } })
+  await Post.query().aggregate({
+    by: { status: 'status' },
+    values: { n: count() },
+    // @ts-expect-error: an alias from another spec is unknown here
+    orderBy: [['views', 'desc']],
+  })
+}
+
+async function plainRows(): Promise<void> {
+  // RFC-0014 §1: selectRows() returns read-only rows of exactly the asked columns.
+  const rows = await Post.query().selectRows('id', 'title', 'created_at').latest().limit(5).get()
+  expectTypeOf(rows).toEqualTypeOf<
+    Readonly<{ id: number; title: string; created_at: Date | null }>[]
+  >()
+  const first = await Post.query().selectRows('status').first()
+  expectTypeOf(first).toEqualTypeOf<Readonly<{ status: 'draft' | 'published' }> | undefined>()
+  // @ts-expect-error: no column "titel" (typo)
+  Post.query().selectRows('titel')
+  // @ts-expect-error: plain rows are read-only
+  if (rows[0] !== undefined) rows[0].title = 'changed'
+}
+
 describe('types', () => {
   test('the checks in this file compiled (tsc runs before vitest in npm test)', () => {
     expectTypeOf(columnsAndValues).toBeFunction()
@@ -201,5 +316,8 @@ describe('types', () => {
     expectTypeOf(serialization).toBeFunction()
     expectTypeOf(namedConnections).toBeFunction()
     expectTypeOf(relationIntrospection).toBeFunction()
+    expectTypeOf(scalarAggregates).toBeFunction()
+    expectTypeOf(groupedAggregates).toBeFunction()
+    expectTypeOf(plainRows).toBeFunction()
   })
 })

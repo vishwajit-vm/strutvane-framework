@@ -25,14 +25,19 @@
 import type { Actor, QueryFilter } from '../../contracts/index.ts'
 import { bindFilter } from '../../query/bind.ts'
 import { tableQueryFields } from '../../query/table-fields.ts'
-import type { Row } from '../db/driver.ts'
-import type { ColumnOf } from '../schema/registry.ts'
+import type { RunOptions } from '../db/connection.ts'
+import type { QueryResult, Row } from '../db/driver.ts'
+import type { ColumnOf, RowOf } from '../schema/registry.ts'
 import { tableState } from '../schema/registry.ts'
 import type { ColumnDef } from '../schema/snapshot.ts'
 import type {
+  AggregateItem,
+  AggregateOrderNode,
+  BucketUnit,
   ColumnRef,
   CompareOperator,
   Conjunction,
+  GroupKeyNode,
   JoinNode,
   OrderNode,
   SelectAst,
@@ -42,8 +47,42 @@ import type {
 import { columnSql, compileSelect } from '../sql/compile.ts'
 import { concat, SqlFragment, text, value } from '../sql/fragment.ts'
 import type { RenderedSql } from '../sql/grammar.ts'
-import { applyCast, toDatabase } from './casts.ts'
-import { ormConfig } from './config.ts'
+import {
+  type AbortState,
+  assertTimeout,
+  effectiveAbort,
+  QueryAbortedError,
+  statementSignal,
+  withInheritedAbort,
+} from './abort.ts'
+import {
+  type AggregateOptions,
+  type AggregateRow,
+  type AggregateSpec,
+  assertResultAlias,
+  BUCKET_UNITS,
+  GROUPABLE_KINDS,
+  type GroupSpecOf,
+  invalidAggregate,
+  isBucketSpec,
+  isValueSpec,
+  readBucket,
+  type ValueSpecOf,
+} from './aggregate-spec.ts'
+import {
+  type AggregateFunction,
+  AggregateOutOfRangeError,
+  AggregateTooManyGroupsError,
+  doubleValue,
+  exactAverage,
+  exactSum,
+  isAggregateOverflow,
+  type MinMaxResult,
+  planAggregate,
+  safeCount,
+} from './aggregates.ts'
+import { applyCast, fromDatabase, toDatabase } from './casts.ts'
+import { MAX_AGGREGATE_GROUPS, ormConfig } from './config.ts'
 import { CastError, ModelNotFoundError, OrmUsageError } from './errors.ts'
 import type { ModelBase } from './model.ts'
 import {
@@ -64,6 +103,7 @@ import {
   tenantMode,
 } from './tenant-scope.ts'
 import type {
+  AggregatableColumnOf,
   AnyModelClass,
   ColumnValue,
   InstanceOf,
@@ -72,6 +112,8 @@ import type {
   RelatedQuery,
   RelationNames,
   RelationPath,
+  SummableColumnOf,
+  SumResultOf,
   TableOf,
   WithCounts,
   WithRelations,
@@ -137,6 +179,10 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   #limit: number | undefined
   #offset: number | undefined
   #eager: EagerTree = new Map()
+  /** `withSignal()` / `timeout()`: checked before every statement this builder sends. */
+  #abort: AbortState = {}
+  /** `selectRows()`: the columns of plain rows, or `undefined` for models. */
+  #rowColumns: readonly string[] | undefined
   #counts: { readonly name: string; readonly constrain: StoredCallback | undefined }[] = []
   #withoutScopes = new Set<string>()
   #trashed: 'without' | 'with' | 'only' = 'without'
@@ -575,6 +621,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     constraints: { readonly [TKey in TName]: (query: RelatedQuery<TResult, TKey>) => void },
   ): QueryBuilder<TClass, WithRelations<TResult, TName>>
   with(...args: readonly unknown[]): unknown {
+    this.#refuseWithRows('with()')
     const [first] = args
     if (typeof first === 'object' && first !== null) {
       for (const [name, constrain] of Object.entries(first)) {
@@ -607,6 +654,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   withCount<TName extends RelationNames<InstanceOf<TClass>>>(
     ...names: TName[]
   ): QueryBuilder<TClass, WithCounts<TResult, TName>> {
+    this.#refuseWithRows('withCount()')
     for (const name of names) {
       // Resolve now so a typo fails here, with a suggestion, rather than at execution.
       this.#model.relation(name)
@@ -679,12 +727,92 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   // -------------------------------------------------------------------------------------------
 
   /**
+   * Cancel this query when `signal` fires (RFC-0014 §4), for example the request's signal, so a
+   * client that went away stops holding a pooled connection. Covers every statement the query
+   * sends, including the eager loads of `with()`:
+   * - fired before a statement → `QueryAbortedError` (`query_aborted`, `cause` = the signal's
+   *   reason) before any connection is borrowed; while waiting for one → rejected at once;
+   * - fired mid-statement → rejected at once; the connection is destroyed once the statement has
+   *   ended on the server (its server-side time limit ends it; with `DB_QUERY_CANCEL=true` it is
+   *   also cancelled there: PostgreSQL CancelRequest, MySQL/MariaDB `KILL QUERY`; not possible on
+   *   SQLite and PGlite);
+   * - inside `transaction()` the whole transaction is cancelled: it can't commit;
+   * - a statement that finished first is returned. Never retried.
+   *
+   * @example
+   * const rows = await Post.query().withSignal(request.signal).get()
+   */
+  withSignal(signal: AbortSignal): this {
+    if (!(signal instanceof AbortSignal))
+      throw new TypeError(
+        'withSignal() takes an AbortSignal, e.g. request.signal or controller.signal.',
+      )
+    this.#abort = { ...this.#abort, signal }
+    return this
+  }
+
+  /**
+   * Give this query `ms` milliseconds from now (1 ms to one day; RFC-0014 §3, §4). The deadline
+   * cancels it exactly like {@link withSignal} (both can be combined), with `QueryAbortedError`
+   * `query_timed_out` (`timedOut: true`). The time left also becomes a server-side limit on each
+   * statement: a transaction-local `statement_timeout` for a PostgreSQL tenant read,
+   * `MAX_EXECUTION_TIME` on a MySQL `SELECT` and `max_statement_time` on MariaDB (rounded down to
+   * a few fixed steps, so a statement may end up to a fifth early, also as `query_timed_out`), plus a
+   * client-side bound on MySQL/MariaDB for statements the hint can't reach. None of these ever
+   * raises a lower limit already in force (the pool's, the session's or the server's default).
+   *
+   * @example
+   * const total = await Invoice.query().timeout(5_000).sum('amount')
+   */
+  timeout(ms: number): this {
+    this.#abort = { ...this.#abort, deadline: Date.now() + assertTimeout(ms) }
+    return this
+  }
+
+  /**
+   * Read only these columns, as plain, frozen rows instead of models (RFC-0014 §1): no instances,
+   * no relations, the same casts as a model's attributes. For lists and charts that need a few
+   * columns of many rows. Hidden columns are refused (a plain object would serialise them), and so
+   * are `with()` and `withCount()`. Named `selectRows` because Eloquent's `select()` returns
+   * partial *models*; that name stays free for the Laravel behaviour.
+   *
+   * **Never from request input (0.5.0):** the columns must be written in app code, never taken from
+   * a request (`?fields=`): readable-field checks (RFC-0014 §3) arrive later, and only hidden
+   * columns are refused today.
+   *
+   * @example
+   * const slim = await Post.query().selectRows('id', 'title', 'created_at').latest().limit(50).get()
+   * // readonly { id: number; title: string; created_at: Date | null }[]
+   */
+  selectRows<const TColumns extends readonly ColumnOf<TableOf<TClass>>[]>(
+    ...columns: TColumns
+  ): QueryBuilder<TClass, Readonly<Pick<RowOf<TableOf<TClass>>, TColumns[number]>>> {
+    if (this.#eager.size > 0 || this.#counts.length > 0)
+      throw new OrmUsageError(
+        'invalid_select',
+        "selectRows() can't follow with() or withCount(): plain rows carry no relations.",
+      )
+    if (columns.length === 0)
+      throw new OrmUsageError('invalid_select', 'selectRows() needs at least one column.')
+    const names: string[] = []
+    for (const column of columns) {
+      // Hidden columns answer like missing ones, whoever calls (no oracle).
+      this.#requestColumn(column)
+      if (!names.includes(column)) names.push(column)
+    }
+    this.#rowColumns = names
+    return this.#retype<Readonly<Pick<RowOf<TableOf<TClass>>, TColumns[number]>>>()
+  }
+
+  /**
    * Run the query and return every row as a model.
    *
    * @example
    * const posts = await Post.query().where('status', 'published').get()
    */
   async get(): Promise<TResult[]> {
+    if (this.#rowColumns !== undefined)
+      return (await this.#plainRows(this.#rowColumns)) as TResult[]
     const fetched = await this.fetchWithRows()
     return this.#asResults(fetched.map((item) => item.model))
   }
@@ -750,12 +878,113 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * @example
    * const drafts = await Post.query().where('status', 'draft').count()
    */
-  async count(): Promise<number> {
+  async count(column?: ColumnOf<TableOf<TClass>>): Promise<number> {
+    // count('col') counts non-NULL values of one column (RFC-0014), through the scalar path.
+    if (column !== undefined)
+      return safeCount(await this.#scalar('count', column), this.#model.table, column)
     const ast: SelectAst = { ...this.#ast([{ kind: 'count', as: 'aggregate' }]), orderBy: [] }
-    const { rows } = await this.#model
-      .connection()
-      .run(this.#compile(withoutPaging(ast)), this.#runOptions())
+    const { rows } = await this.#send(this.#compile(withoutPaging(ast)))
     return Number(rows[0]?.['aggregate'] ?? 0)
+  }
+
+  /**
+   * The sum of a number column over the matching rows (ignores order, limit and offset, like
+   * {@link count}). Integer and decimal sums are **exact decimal text** at the column's scale
+   * (`"1250.50"`), so money never rounds through a JavaScript `number`; a `double` column's sum
+   * is a `number`. `null` when no row has a value (SQL semantics; write `?? '0'` for Laravel's 0).
+   * Scoping is identical to `get()`: tenant, soft deletes and global scopes apply.
+   *
+   * **Never from request input (0.5.0)**, like every aggregate column: readable-field checks
+   * (RFC-0014 §3) arrive later, and only hidden columns are refused today.
+   *
+   * @example
+   * const total = await Project.query().where('name', 'Apollo').sum('budget') // '1250.50' | null
+   */
+  async sum<TColumn extends SummableColumnOf<TableOf<TClass>>>(
+    column: TColumn,
+  ): Promise<SumResultOf<TableOf<TClass>, TColumn>> {
+    return (await this.#scalar('sum', column)) as SumResultOf<TableOf<TClass>, TColumn>
+  }
+
+  /**
+   * The average of a number column. For integer and decimal columns it is computed exactly from
+   * the database's exact sum and count, with `scale + 4` decimals rounded half away from zero, so
+   * every engine returns the identical text (`"312.625000"`); a `double` column gives SQL's `AVG`.
+   * `null` when no row has a value. Never from request input (see {@link sum}).
+   *
+   * @example
+   * const average = await Project.query().avg('budget') // '312.625000' | null
+   */
+  async avg<TColumn extends SummableColumnOf<TableOf<TClass>>>(
+    column: TColumn,
+  ): Promise<SumResultOf<TableOf<TClass>, TColumn>> {
+    return (await this.#scalar('avg', column)) as SumResultOf<TableOf<TClass>, TColumn>
+  }
+
+  /**
+   * The smallest value of a number, date or timestamp column, read back with the same casts as a
+   * row (a `Date` for timestamps, decimal text for decimals). `null` when no row has a value. Text
+   * and boolean columns are refused (`not_aggregatable`): text order differs by engine and collation.
+   * Never from request input (see {@link sum}).
+   *
+   * @example
+   * const first = await Post.query().min('created_at') // Date | null
+   */
+  async min<TColumn extends AggregatableColumnOf<TableOf<TClass>>>(
+    column: TColumn,
+  ): Promise<MinMaxResult<ColumnValue<TableOf<TClass>, TColumn>>> {
+    return (await this.#scalar('min', column)) as MinMaxResult<
+      ColumnValue<TableOf<TClass>, TColumn>
+    >
+  }
+
+  /**
+   * The largest value of a number, date or timestamp column (see `min()`).
+   *
+   * @example
+   * const latest = await Post.query().max('created_at') // Date | null
+   */
+  async max<TColumn extends AggregatableColumnOf<TableOf<TClass>>>(
+    column: TColumn,
+  ): Promise<MinMaxResult<ColumnValue<TableOf<TClass>, TColumn>>> {
+    return (await this.#scalar('max', column)) as MinMaxResult<
+      ColumnValue<TableOf<TClass>, TColumn>
+    >
+  }
+
+  /**
+   * Grouped aggregates in one statement (RFC-0014): group by columns and UTC time buckets, compute
+   * `sum`/`avg`/`min`/`max`/`count` per group, optionally ordered and cut to a top N. Scoped exactly
+   * like `get()` (same WHERE and JOIN tree: tenant, soft deletes, global scopes, relation joins).
+   * More than `maxGroups` groups are refused with `aggregate_too_many_groups`, never truncated.
+   * Without `by` it returns exactly one row, also on an empty set.
+   *
+   * Refused with `invalid_aggregate`: a builder with `limit`, `offset`, `with()` or `withCount()`
+   * ("limit 10" would be ambiguous between rows and groups; use the spec's `limit`), ordering by an
+   * exact `avg`, and a `limit` above `maxGroups`. The builder's own `orderBy` is ignored.
+   *
+   * **Never from request input (0.5.0):** columns, group keys and buckets must be written in app
+   * code, never taken from a request (`?groupBy=`, `?bucket=`): readable-field checks (RFC-0014
+   * §3) arrive later, and only hidden columns are refused today.
+   *
+   * @example
+   * const rows = await Post.query().aggregate({
+   *   by: { day: bucket('created_at', 'day'), status: 'status' },
+   *   values: { views: sum('view_count'), posts: count() },
+   *   orderBy: [['views', 'desc']],
+   *   limit: 10,
+   * })
+   * // readonly { day: Date; status: 'draft' | 'published'; views: string | number | null; posts: number }[]
+   */
+  async aggregate<
+    TBy extends Readonly<Record<string, GroupSpecOf<TableOf<TClass>>>> = Record<never, never>,
+    TValues extends Readonly<Record<string, ValueSpecOf<TableOf<TClass>>>> = Record<never, never>,
+  >(
+    spec: AggregateSpec<TableOf<TClass>, TBy, TValues>,
+    options: AggregateOptions = {},
+  ): Promise<readonly AggregateRow<TableOf<TClass>, TBy, TValues>[]> {
+    const rows = await this.#aggregate(spec, options)
+    return rows as readonly AggregateRow<TableOf<TClass>, TBy, TValues>[]
   }
 
   /**
@@ -808,6 +1037,11 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     cursor?: string,
   ): Promise<CursorPage<TResult>> {
     assertPageSize(perPage)
+    if (this.#rowColumns !== undefined)
+      throw new OrmUsageError(
+        'invalid_select',
+        'cursorPaginate() is not available after selectRows() yet: use paginate(), or read models.',
+      )
     const orders = this.#cursorOrders()
     const fingerprint = `${this.#model.table}:${orders.map((order) => `${order.column.column}:${order.direction}`).join(',')}`
     const query = this.clone()
@@ -858,6 +1092,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     copy.#offset = this.#offset
     copy.#eager = this.#eager
     copy.#counts = [...this.#counts]
+    copy.#rowColumns = this.#rowColumns
+    copy.#abort = this.#abort
     copy.#withoutScopes = new Set(this.#withoutScopes)
     copy.#trashed = this.#trashed
     copy.#tenancy = this.#tenancy
@@ -900,14 +1136,17 @@ export class Builder<TClass extends AnyModelClass, TResult> {
 
   /** @internal Run the query and keep each raw row next to its model (for pivot keys). */
   async fetchWithRows(): Promise<{ readonly model: ModelBase; readonly row: Row }[]> {
-    const connection = this.#model.connection()
-    const { rows } = await connection.run(this.#compile(this.#ast()), this.#runOptions())
+    const { rows } = await this.#send(this.#compile(this.#ast()))
     // Models that arrive together are remembered as "from a list", for lazy-loading detection.
     const fromList = rows.length > 1
     const fetched = rows.map((row) => ({ model: this.#hydrate(row, fromList), row }))
-    await loadRelations(
-      fetched.map((item) => item.model),
-      this.#eager,
+    // Eager loads run on their own relation builders; they inherit this query's signal and
+    // deadline (RFC-0014 §4), so one withSignal() covers the whole read.
+    await withInheritedAbort(effectiveAbort(this.#abort), () =>
+      loadRelations(
+        fetched.map((item) => item.model),
+        this.#eager,
+      ),
     )
     return fetched
   }
@@ -923,6 +1162,337 @@ export class Builder<TClass extends AnyModelClass, TResult> {
       setLoaded(model, `${name}_count`, Number(row[`${name}_count`] ?? 0))
     }
     return model
+  }
+
+  /**
+   * Run one scalar aggregate through the single AST path (`#ast` → `#compile`), so it is scoped
+   * exactly like `get()`. Hidden columns answer like missing ones (no oracle, RFC-0014 §3).
+   */
+  async #scalar(fn: AggregateFunction, name: string): Promise<unknown> {
+    const ref = this.#requestColumn(name)
+    const column = this.#definition(name)
+    const connection = this.#model.connection()
+    const dialect = connection.grammar.dialect
+    const plan = planAggregate(this.#model.table, column, fn, dialect)
+    const items: SelectItem[] = []
+    if (plan.mode === 'exact') {
+      items.push({
+        kind: 'aggregate',
+        fn: 'sum',
+        column: ref,
+        asText: true,
+        ...(plan.scaleFactor === undefined ? {} : { scaleFactor: plan.scaleFactor }),
+        as: 'aggregate',
+      })
+      // The exact average divides in JS, so it needs the non-NULL count too.
+      if (fn === 'avg')
+        items.push({
+          kind: 'aggregate',
+          fn: 'count',
+          column: ref,
+          asText: false,
+          as: 'aggregate_count',
+        })
+    } else {
+      items.push({ kind: 'aggregate', fn, column: ref, asText: false, as: 'aggregate' })
+    }
+    const ast: SelectAst = withoutPaging({ ...this.#ast(items), orderBy: [] })
+    let rows: readonly Row[]
+    try {
+      rows = (await this.#send(this.#compile(ast))).rows
+    } catch (error) {
+      if (isAggregateOverflow(error, dialect))
+        throw new AggregateOutOfRangeError(
+          this.#model.table,
+          name,
+          'the database reported an overflow.',
+        )
+      throw error
+    }
+    const raw = rows[0]?.['aggregate']
+    switch (plan.mode) {
+      case 'count':
+        return raw
+      case 'double':
+        return doubleValue(raw)
+      case 'value':
+        return this.#readColumn(column, raw)
+      case 'exact': {
+        const sum = exactSum(raw, plan.scale, plan.scaleFactor !== undefined)
+        if (fn !== 'avg') return sum
+        const count = safeCount(rows[0]?.['aggregate_count'], this.#model.table, name)
+        return exactAverage(sum, count, plan.scale)
+      }
+    }
+  }
+
+  async #aggregate(
+    spec: {
+      readonly by?: Readonly<Record<string, unknown>>
+      readonly values: Readonly<Record<string, unknown>>
+      readonly orderBy?: readonly (readonly [string, string])[]
+      readonly limit?: number
+    },
+    options: AggregateOptions,
+  ): Promise<readonly Readonly<Record<string, unknown>>[]> {
+    const table = this.#model.table
+    if (this.#limit !== undefined || this.#offset !== undefined)
+      throw invalidAggregate(
+        'aggregate() can\'t follow limit() or offset(): pass the spec\'s own "limit" for a top N.',
+      )
+    if (this.#rowColumns !== undefined)
+      throw invalidAggregate("aggregate() can't follow selectRows(): it returns groups, not rows.")
+    if (this.#eager.size > 0 || this.#counts.length > 0)
+      throw invalidAggregate(
+        "aggregate() can't follow with() or withCount(): it returns groups, not models.",
+      )
+    if (
+      typeof spec !== 'object' ||
+      spec === null ||
+      typeof spec.values !== 'object' ||
+      spec.values === null
+    )
+      throw invalidAggregate(
+        'aggregate() needs a spec with "values", e.g. { values: { n: count() } }.',
+      )
+    const dialect = this.#model.connection().grammar.dialect
+    const maxGroups = options.maxGroups ?? ormConfig().maxAggregateGroups
+    if (!Number.isSafeInteger(maxGroups) || maxGroups < 1 || maxGroups > MAX_AGGREGATE_GROUPS)
+      throw invalidAggregate(
+        `maxGroups must be a whole number from 1 to 1,000,000; got ${String(maxGroups)}.`,
+      )
+    const seen = new Set<string>()
+    const select: SelectItem[] = []
+    const groupBy: GroupKeyNode[] = []
+    const readers: ((row: Row) => unknown)[] = []
+    const aliases: string[] = []
+    /** Each alias → its ORDER BY expression, or a reason it can't be ordered by. */
+    const orderable = new Map<string, AggregateOrderNode['expression'] | string>()
+
+    for (const [alias, key] of Object.entries(spec.by ?? {})) {
+      assertResultAlias(alias, seen)
+      const { node, read } = this.#groupKey(key)
+      select.push({ kind: 'groupKey', key: node, as: alias })
+      groupBy.push(node)
+      orderable.set(alias, node)
+      aliases.push(alias)
+      readers.push((row) => read(row[alias]))
+    }
+    const keyAliases = [...aliases]
+    const entries = Object.entries(spec.values)
+    if (entries.length === 0)
+      throw invalidAggregate('aggregate() needs at least one entry in "values".')
+    for (const [alias, value] of entries) {
+      assertResultAlias(alias, seen)
+      aliases.push(alias)
+      if (!isValueSpec(value))
+        throw invalidAggregate(`"${alias}" must be an aggregate such as sum('amount') or count().`)
+      if (value.fn === 'count' && value.column === undefined) {
+        select.push({ kind: 'count', as: alias })
+        orderable.set(alias, { kind: 'countAll' })
+        readers.push((row) => safeCount(row[alias], table, '*'))
+        continue
+      }
+      if (typeof value.column !== 'string')
+        throw invalidAggregate(`"${alias}" needs a column name.`)
+      const name = value.column
+      const ref = this.#requestColumn(name)
+      const column = this.#definition(name)
+      const plan = planAggregate(table, column, value.fn, dialect)
+      if (plan.mode === 'exact') {
+        const item: AggregateItem = {
+          kind: 'aggregate',
+          fn: 'sum',
+          column: ref,
+          asText: true,
+          ...(plan.scaleFactor === undefined ? {} : { scaleFactor: plan.scaleFactor }),
+          as: alias,
+        }
+        select.push(item)
+        const scaled = plan.scaleFactor !== undefined
+        if (value.fn === 'avg') {
+          // Helper alias with "__": user aliases can't contain a double underscore.
+          const countAlias = `${alias}__count`
+          select.push({
+            kind: 'aggregate',
+            fn: 'count',
+            column: ref,
+            asText: false,
+            as: countAlias,
+          })
+          orderable.set(
+            alias,
+            `ordering by an exact avg ("${alias}") isn't supported; fetch the groups without limit and sort them in JS.`,
+          )
+          readers.push((row) =>
+            exactAverage(
+              exactSum(row[alias], plan.scale, scaled),
+              safeCount(row[countAlias], table, name),
+              plan.scale,
+            ),
+          )
+        } else {
+          orderable.set(alias, item)
+          readers.push((row) => exactSum(row[alias], plan.scale, scaled))
+        }
+        continue
+      }
+      const item: AggregateItem = {
+        kind: 'aggregate',
+        fn: value.fn,
+        column: ref,
+        asText: false,
+        as: alias,
+      }
+      select.push(item)
+      orderable.set(alias, item)
+      readers.push(
+        plan.mode === 'count'
+          ? (row) => safeCount(row[alias], table, name)
+          : plan.mode === 'double'
+            ? (row) => doubleValue(row[alias])
+            : (row) => this.#readColumn(column, row[alias]),
+      )
+    }
+
+    const grouped = groupBy.length > 0
+    let limit: number | undefined
+    if (spec.limit !== undefined) {
+      if (!grouped)
+        throw invalidAggregate('A "limit" needs "by": an aggregate without groups is one row.')
+      limit = assertCount('limit', spec.limit)
+      if (limit > maxGroups)
+        throw invalidAggregate(
+          `"limit" (${String(limit)}) can't exceed maxGroups (${String(maxGroups)}).`,
+        )
+    }
+    const aggregateOrder: AggregateOrderNode[] = []
+    const ordered = new Set<string>()
+    if (!grouped && (spec.orderBy?.length ?? 0) > 0)
+      throw invalidAggregate('An "orderBy" needs "by": an aggregate without groups is one row.')
+    for (const term of spec.orderBy ?? []) {
+      const [alias, direction] = Array.isArray(term) ? term : []
+      const expression = typeof alias === 'string' ? orderable.get(alias) : undefined
+      if (expression === undefined || typeof alias !== 'string')
+        throw invalidAggregate(`orderBy names "${String(alias)}", which is not a by or values key.`)
+      if (typeof expression === 'string') throw invalidAggregate(expression)
+      if (direction !== 'asc' && direction !== 'desc')
+        throw invalidAggregate(
+          `An orderBy direction is "asc" or "desc"; got "${String(direction)}".`,
+        )
+      if (ordered.has(alias)) continue
+      ordered.add(alias)
+      aggregateOrder.push({
+        expression,
+        direction,
+        ...(keyAliases.includes(alias) ? { alias } : {}),
+      })
+    }
+    // Default order and tie-breaks: every by key ascending, NULLs last.
+    for (const alias of keyAliases) {
+      const expression = orderable.get(alias)
+      if (ordered.has(alias) || expression === undefined || typeof expression === 'string') continue
+      aggregateOrder.push({ expression, direction: 'asc', alias })
+    }
+    const base = withoutPaging({ ...this.#ast(select), orderBy: [] })
+    const ast: SelectAst = grouped
+      ? { ...base, groupBy, aggregateOrder, limit: limit ?? maxGroups + 1 }
+      : base
+    let rows: readonly Row[]
+    try {
+      rows = (await this.#send(this.#compile(ast))).rows
+    } catch (error) {
+      if (isAggregateOverflow(error, dialect))
+        throw new AggregateOutOfRangeError(
+          table,
+          aliases.join(', '),
+          'the database reported an overflow.',
+        )
+      throw error
+    }
+    if (grouped && limit === undefined && rows.length > maxGroups)
+      throw new AggregateTooManyGroupsError(table, maxGroups)
+    return rows.map((row) =>
+      Object.freeze(
+        Object.fromEntries(aliases.map((alias, index) => [alias, readers[index]?.(row)])),
+      ),
+    )
+  }
+
+  /** `selectRows()`: run the query and return frozen plain rows, read with the model's casts. */
+  async #plainRows(columns: readonly string[]): Promise<Readonly<Record<string, unknown>>[]> {
+    const { rows } = await this.#send(this.#compile(this.#ast()))
+    const definitions = columns.map((name) => [name, this.#definition(name)] as const)
+    return rows.map((row) =>
+      Object.freeze(
+        Object.fromEntries(
+          definitions.map(([name, column]) => [name, this.#readColumn(column, row[name])]),
+        ),
+      ),
+    )
+  }
+
+  /** A stored value as the model would expose it: the row cast, then the model's own cast. */
+  #readColumn(column: ColumnDef, raw: unknown): unknown {
+    const stored = fromDatabase(column, raw, this.#model.connection().grammar.dialect)
+    const cast = this.#model.settings().casts.get(column.name)
+    return cast === undefined || stored === null ? stored : cast.get(stored)
+  }
+
+  #refuseWithRows(what: string): void {
+    if (this.#rowColumns !== undefined)
+      throw new OrmUsageError(
+        'invalid_select',
+        `${what} can't follow selectRows(): plain rows carry no relations.`,
+      )
+  }
+
+  /** One `by` entry: a plain column of a groupable kind, or a validated bucket. */
+  #groupKey(key: unknown): { node: GroupKeyNode; read: (raw: unknown) => unknown } {
+    const table = this.#model.table
+    if (typeof key === 'string') {
+      const ref = this.#requestColumn(key)
+      const column = this.#definition(key)
+      if (!GROUPABLE_KINDS.has(column.kind))
+        throw new OrmUsageError(
+          'not_aggregatable',
+          `${table}.${key} is a ${column.kind} column and can't be a group key. Group by enum, boolean, string, id, number or date columns; use bucket() for timestamps.`,
+        )
+      return {
+        node: { kind: 'column', column: ref },
+        read: (raw) => this.#readColumn(column, raw),
+      }
+    }
+    if (!isBucketSpec(key))
+      throw invalidAggregate('A "by" entry is a column name or bucket(column, unit).')
+    if (!BUCKET_UNITS.has(key.unit))
+      throw new OrmUsageError(
+        'invalid_bucket',
+        `"${String(key.unit).slice(0, 20)}" is not a bucket unit. Use "hour", "day", "week" or "month".`,
+      )
+    if (key.timeZone !== 'UTC')
+      throw new OrmUsageError(
+        'invalid_bucket',
+        'Buckets are computed in UTC only for now; pass { timeZone: "UTC" } (named time zones are planned).',
+      )
+    const ref = this.#requestColumn(key.column)
+    const column = this.#definition(key.column)
+    const unit = key.unit as BucketUnit
+    if (column.kind !== 'timestamp' && column.kind !== 'date')
+      throw new OrmUsageError(
+        'invalid_bucket',
+        `bucket() needs a timestamp or date column; ${table}.${key.column} is a ${column.kind} column.`,
+      )
+    if (column.kind === 'date' && unit === 'hour')
+      throw new OrmUsageError(
+        'invalid_bucket',
+        `${table}.${key.column} is a date column, which has no hours. Use "day", "week" or "month".`,
+      )
+    const source = column.kind
+    return {
+      node: { kind: 'bucket', column: ref, unit, source },
+      read: (raw) => readBucket(raw, unit, source),
+    }
   }
 
   #push(node: WhereNode): this {
@@ -1117,7 +1687,15 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     return {
       table: this.#model.table,
       alias: this.#alias,
-      select: select ?? [{ kind: 'all', alias: this.#alias }, ...this.#extraSelect, ...counts],
+      select:
+        select ??
+        (this.#rowColumns === undefined
+          ? [{ kind: 'all', alias: this.#alias }, ...this.#extraSelect, ...counts]
+          : this.#rowColumns.map((column) => ({
+              kind: 'column' as const,
+              column: { alias: this.#alias, column },
+              as: column,
+            }))),
       joins: this.#joins,
       where: [...this.#fixed, ...own, ...scopes],
       orderBy: this.#orderBy,
@@ -1126,12 +1704,28 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     }
   }
 
-  /** Tenant statements tell the connection their tenant, so Postgres can set it for RLS. */
-  #runOptions(): { readonly tenantId?: string } {
+  /**
+   * Send one compiled statement: the single place every statement of this builder goes through.
+   * Tenant statements tell the connection their tenant, so Postgres can set it for RLS; the
+   * cancellation state becomes the statement's signal (RFC-0014 §4), checked here first (rule 1),
+   * and an abort reported by the connection is re-thrown naming this query's table.
+   */
+  async #send(fragment: SqlFragment): Promise<QueryResult> {
+    const table = this.#model.table
+    const { signal, timeoutMs } = statementSignal(effectiveAbort(this.#abort), table)
     const tenant = currentTenant()
-    return tenantMode(this.#model.table) === 'scoped' && tenant !== undefined
-      ? { tenantId: tenant }
-      : {}
+    const options: RunOptions = {
+      ...(tenantMode(table) === 'scoped' && tenant !== undefined ? { tenantId: tenant } : {}),
+      ...(signal === undefined ? {} : { signal }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    }
+    try {
+      return await this.#model.connection().run(fragment, options)
+    } catch (error) {
+      if (error instanceof QueryAbortedError)
+        throw new QueryAbortedError(table, error.timedOut, error.cause)
+      throw error
+    }
   }
 
   /** The single exit to SQL: check every tenant reference in the tree, then compile. */

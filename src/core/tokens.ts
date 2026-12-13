@@ -5,7 +5,7 @@
  *
  * @module
  */
-import type { Logger, PermissionProvider } from '../contracts/index.ts'
+import type { Logger, PermissionProvider, ScreenRegistry } from '../contracts/index.ts'
 import type { Clock } from './clock.ts'
 import { type Token, token } from './container.ts'
 import type { ErrorRegistry } from './errors/registry.ts'
@@ -33,3 +33,11 @@ export const HooksToken: Token<HookRegistry<Record<string, unknown>>> =
 /** Decides permissions. Provided by `@strutvane/auth`; absent otherwise (see the integration map). */
 export const PermissionProviderToken: Token<PermissionProvider> =
   token<PermissionProvider>('strutvane.permissions')
+/**
+ * The admin screen registry (RFC-0016). The v2 application binds it before any provider registers;
+ * the v1 runtime doesn't, so an add-on checks `container.has(ScreenRegistryToken)` first.
+ *
+ * @example
+ * app.make(ScreenRegistryToken).for('@strutvane/inspector').add(registration)
+ */
+export const ScreenRegistryToken: Token<ScreenRegistry> = token<ScreenRegistry>('strutvane.screens')

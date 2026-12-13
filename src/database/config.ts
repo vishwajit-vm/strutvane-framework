@@ -9,6 +9,9 @@
  * | `DB_SOCKET` | a Unix socket (MySQL/MariaDB socket file, or the PostgreSQL socket directory) |
  * | `DB_SSLMODE` | `disable`, `prefer`, `require`, `verify-ca` or `verify-full` (libpq's names) |
  * | `DB_SSL_CA` | path to the CA certificate that signs the server's certificate |
+ * | `DB_QUERY_CANCEL` | `true` cancels an aborted statement on the server too (default `false`; keep it off behind PgBouncer transaction pooling or a MySQL proxy until proven there) |
+ * | `DB_MAX_CANCELS` | concurrent server-cancel connections per pool, 0–64 (default 2); further cancels queue |
+ * | `DB_STATEMENT_TIMEOUT_MS` | server-side limit of a statement without its own `timeout(ms)`, 0–86400000 ms (default 5000; 0 = none): PostgreSQL's pool `statement_timeout`, MySQL/MariaDB's limit for a statement with a signal |
  *
  * For SQLite, `DB_DATABASE` is the file (default `database/database.sqlite`, #96), relative to the
  * project root, or `:memory:`.
@@ -27,12 +30,15 @@ import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import { type EnvProblem, type EnvSource, EnvValidationError } from '../core/index.ts'
 import { pgPoolOptions } from './connect.ts'
+import { MAX_MAX_CANCELS } from './db/cancel.ts'
 import { Connection } from './db/connection.ts'
 import type { Driver } from './db/driver.ts'
 import { lazyDriver } from './db/lazy-driver.ts'
 import { connectMysqlFamily, type MysqlPoolOptions } from './db/mysql-driver.ts'
 import { pgDriver } from './db/pg-driver.ts'
+import { reportDriverProblem } from './db/report.ts'
 import { sqliteDriver } from './db/sqlite-driver.ts'
+import { isLoopbackHost } from './loopback.ts'
 
 /** The `DB_CONNECTION` values (Laravel's names). */
 export type DatabaseConnectionName = 'mysql' | 'mariadb' | 'pgsql' | 'sqlite'
@@ -81,6 +87,20 @@ export interface DatabaseSettings {
   readonly unsafePrivilegedRole?: boolean
   /** The owner credentials for migrations and seeders (`DB_MIGRATION_*`), when set. */
   readonly migration?: DatabaseMigrationCredentials
+  /**
+   * `DB_QUERY_CANCEL=true`: a statement whose signal fires mid-statement is also cancelled on the
+   * server (PostgreSQL CancelRequest, MySQL/MariaDB `KILL QUERY`). Off by default; see
+   * {@link databaseSettings}.
+   */
+  readonly queryCancel?: boolean
+  /** `DB_MAX_CANCELS`: concurrent server-cancel connections per pool, 0–64 (default 2). */
+  readonly maxCancels?: number
+  /**
+   * `DB_STATEMENT_TIMEOUT_MS`: the server-side limit, in milliseconds, of a statement without a
+   * `timeout(ms)` of its own (0 = none; default 5 s): PostgreSQL's pool `statement_timeout`, and
+   * on MySQL/MariaDB the limit of a statement that has a signal. Raise it for long jobs.
+   */
+  readonly statementTimeoutMs?: number
 }
 
 /**
@@ -186,20 +206,7 @@ export interface DatabaseKeys {
   readonly environment?: string
 }
 
-/** Hosts that are this machine: plaintext never leaves it. */
-const LOOPBACK = /^(localhost|127(\.\d{1,3}){3}|::1|\[::1\]|0:0:0:0:0:0:0:1)$/i
-
-/**
- * Is `host` this machine (`localhost`, `127.x.x.x`, `::1`)? A Docker service name such as `db`
- * is not: it is reached over a network.
- *
- * @example
- * isLoopbackHost('127.0.0.1') // true
- * isLoopbackHost('db.internal') // false
- */
-export function isLoopbackHost(host: string): boolean {
-  return LOOPBACK.test(host.trim())
-}
+export { isLoopbackHost }
 
 /** MySQL's `ssl-mode` names → libpq's. */
 const MYSQL_SSL_MODES: Readonly<Record<string, DatabaseSslMode>> = {
@@ -303,6 +310,28 @@ function flag(env: EnvSource, key: string, problems: EnvProblem[]): boolean {
 }
 
 /**
+ * A whole-number key (`DB_MAX_CANCELS`, `DB_STATEMENT_TIMEOUT_MS`): empty → `undefined` (the
+ * default), digits from 0 to `max` → that number, anything else is a problem (never silently the
+ * default).
+ */
+function wholeNumberOf(
+  env: EnvSource,
+  key: string,
+  max: number,
+  problems: EnvProblem[],
+): number | undefined {
+  const raw = value(env, key)
+  if (raw === undefined) return undefined
+  const parsed = /^\d{1,9}$/.test(raw) ? Number(raw) : Number.NaN
+  if (Number.isSafeInteger(parsed) && parsed <= max) return parsed
+  problems.push({ key, message: `must be a whole number from 0 to ${String(max)}` })
+  return undefined
+}
+
+/** The longest `DB_STATEMENT_TIMEOUT_MS`: one day, like `timeout(ms)`. */
+const MAX_STATEMENT_TIMEOUT_MS = 86_400_000
+
+/**
  * Read the `DB_*` keys (or another connection's prefixed keys, see {@link DatabaseKeys}). Throws
  * an `EnvValidationError` listing every problem, without echoing secret values.
  *
@@ -320,6 +349,14 @@ function flag(env: EnvSource, key: string, problems: EnvProblem[]): boolean {
  * machine in production) and `DB_UNSAFE_PRIVILEGED_ROLE=true` (a PostgreSQL runtime role that is
  * a superuser, has `BYPASSRLS` or owns tenant tables, in production). Anything but `true`/`1`,
  * `false`/`0` or empty is a problem: a typo must never read as yes.
+ *
+ * **Query cancel** (RFC-0014 §4): `DB_QUERY_CANCEL=true` turns on server-side cancel of a
+ * statement whose `withSignal()`/`timeout()` fires mid-statement; it is off by default. Off, the
+ * caller is still rejected at once, a statement is never sent after its signal fired, and the
+ * statement ends at its server-side timeout. Behind PgBouncer in transaction pooling, or a MySQL
+ * proxy (ProxySQL, a managed proxy), keep it off until it is proven there: the cancel addresses a
+ * server connection the proxy may have handed to someone else. `DB_MAX_CANCELS` (0–64, default 2)
+ * caps the cancel connections per pool; anything else is a problem.
  *
  * @example
  * databaseSettings({ DB_CONNECTION: 'pgsql', DB_DATABASE: 'app' }, '/srv/app').port // 5432
@@ -405,6 +442,14 @@ export function databaseSettings(
   }
   const unsafeNoTls = flag(env, key('UNSAFE_NO_TLS'), problems)
   const unsafePrivilegedRole = flag(env, key('UNSAFE_PRIVILEGED_ROLE'), problems)
+  const queryCancel = flag(env, key('QUERY_CANCEL'), problems)
+  const maxCancels = wholeNumberOf(env, key('MAX_CANCELS'), MAX_MAX_CANCELS, problems)
+  const statementTimeoutMs = wholeNumberOf(
+    env,
+    key('STATEMENT_TIMEOUT_MS'),
+    MAX_STATEMENT_TIMEOUT_MS,
+    problems,
+  )
 
   const socket = value(env, key('SOCKET'))
   const host = value(env, key('HOST')) ?? '127.0.0.1'
@@ -457,6 +502,9 @@ export function databaseSettings(
     ...(unsafeNoTls ? { unsafeNoTls } : {}),
     ...(unsafePrivilegedRole ? { unsafePrivilegedRole } : {}),
     ...(migration !== undefined ? { migration } : {}),
+    ...(queryCancel ? { queryCancel } : {}),
+    ...(maxCancels !== undefined ? { maxCancels } : {}),
+    ...(statementTimeoutMs !== undefined ? { statementTimeoutMs } : {}),
   }
   if (connection !== 'sqlite') return base
   const file = database ?? DEFAULT_SQLITE_FILE
@@ -688,6 +736,20 @@ export function tlsReport(settings: DatabaseSettings): {
   }
 }
 
+/**
+ * The warning for a pool whose statements have no server-side limit (`DB_STATEMENT_TIMEOUT_MS=0`),
+ * or `undefined`. Such a pool is for long-running jobs, not for one that serves a public API: a
+ * cancelled statement then keeps its pool place until it really ends, however long that is.
+ *
+ * @example
+ * statementTimeoutWarning({ ...settings, statementTimeoutMs: 0 }) // 'DB_STATEMENT_TIMEOUT_MS=0: …'
+ */
+export function statementTimeoutWarning(settings: DatabaseSettings): string | undefined {
+  if (settings.statementTimeoutMs !== 0 || settings.connection === 'sqlite') return undefined
+  const key = `${settings.prefix ?? 'DB_'}STATEMENT_TIMEOUT_MS`
+  return `${key}=0: statements on this connection have no server-side time limit, so a cancelled statement can keep running on the server (on PostgreSQL the client gives up after its query timeout). Use it for long-running jobs, never for a connection that serves a public API.`
+}
+
 /** Options for {@link openDatabase}. */
 export interface OpenDatabaseOptions {
   /**
@@ -710,14 +772,17 @@ export async function openDatabase(
   settings: DatabaseSettings,
   options: OpenDatabaseOptions = {},
 ): Promise<Connection> {
+  if (options.forMigrations === undefined) warnAboutStatementTimeout(settings)
   switch (settings.connection) {
     case 'sqlite':
       return new Connection(sqliteDriver(settings.filename ?? DEFAULT_SQLITE_FILE))
     case 'pgsql':
-      return new Connection(pgDriver(pgOptions(settings, options)))
+      return new Connection(pgDriver(pgOptions(settings, options), cancelOptions(settings)))
     case 'mysql':
     case 'mariadb':
-      return new Connection(await connectMysqlFamily(mysqlOptions(settings, options)))
+      return new Connection(
+        await connectMysqlFamily(mysqlOptions(settings, options), cancelOptions(settings)),
+      )
   }
 }
 
@@ -741,6 +806,8 @@ export function openDatabaseLazily(
   options: LazyDatabaseOptions = {},
 ): Connection {
   const afterOpen = options.afterOpen === undefined ? {} : { afterOpen: options.afterOpen }
+  const cancel = cancelOptions(settings)
+  warnAboutStatementTimeout(settings)
   switch (settings.connection) {
     case 'sqlite': {
       const file = settings.filename ?? DEFAULT_SQLITE_FILE
@@ -751,7 +818,7 @@ export function openDatabaseLazily(
     case 'pgsql': {
       const pool = pgOptions(settings, {})
       return new Connection(
-        lazyDriver({ dialect: 'postgres', open: async () => pgDriver(pool), ...afterOpen }),
+        lazyDriver({ dialect: 'postgres', open: async () => pgDriver(pool, cancel), ...afterOpen }),
       )
     }
     case 'mysql':
@@ -761,11 +828,35 @@ export function openDatabaseLazily(
         lazyDriver({
           dialect: settings.connection,
           insertReturning: false,
-          open: () => connectMysqlFamily(pool),
+          open: () => connectMysqlFamily(pool, cancel),
           ...afterOpen,
         }),
       )
     }
+  }
+}
+
+/** Log {@link statementTimeoutWarning} when it applies. */
+function warnAboutStatementTimeout(settings: DatabaseSettings): void {
+  const warning = statementTimeoutWarning(settings)
+  if (warning !== undefined) reportDriverProblem(warning)
+}
+
+/**
+ * The drivers' cancel options for the settings: server-side cancel only with
+ * `DB_QUERY_CANCEL=true` (off by default), and `DB_MAX_CANCELS` when set.
+ */
+function cancelOptions(settings: DatabaseSettings): {
+  readonly cancel: boolean
+  readonly maxCancels?: number
+  readonly statementTimeoutMs?: number
+} {
+  return {
+    cancel: settings.queryCancel === true,
+    ...(settings.maxCancels === undefined ? {} : { maxCancels: settings.maxCancels }),
+    ...(settings.statementTimeoutMs === undefined
+      ? {}
+      : { statementTimeoutMs: settings.statementTimeoutMs }),
   }
 }
 
@@ -797,7 +888,9 @@ function pgOptions(
             lockTimeoutMs: migrations.lockTimeoutMs,
           },
         }
-      : {}),
+      : settings.statementTimeoutMs !== undefined
+        ? { pool: { statementTimeoutMs: settings.statementTimeoutMs } }
+        : {}),
   })
 }
 

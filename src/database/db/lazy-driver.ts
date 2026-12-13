@@ -20,7 +20,7 @@
  * @module
  */
 import type { Dialect } from '../sql/grammar.ts'
-import type { Driver, DriverSession } from './driver.ts'
+import type { AcquireOptions, Driver, DriverSession } from './driver.ts'
 
 /**
  * What a lazy driver needs: the dialect it will speak, and how to open the real engine.
@@ -86,7 +86,7 @@ export function lazyDriver(options: LazyDriverOptions): Driver & { readonly open
     get opened(): boolean {
       return opened !== undefined
     },
-    async acquire(): Promise<DriverSession> {
+    async acquire(acquireOptions?: AcquireOptions): Promise<DriverSession> {
       if (closed)
         throw new Error(
           'This database connection was closed (the application shut down). Boot the application again instead of reusing a closed one.',
@@ -97,7 +97,7 @@ export function lazyDriver(options: LazyDriverOptions): Driver & { readonly open
         await driver.close()
         throw new Error('This database connection was closed while it was opening.')
       }
-      return driver.acquire()
+      return acquireOptions === undefined ? driver.acquire() : driver.acquire(acquireOptions)
     },
     async close(): Promise<void> {
       if (closed) return

@@ -4,13 +4,22 @@
  *
  * @module
  */
+
+export { StatementCancelledError } from './db/cancel.ts'
 export {
   type AfterCommitCallback,
   type AfterCommitOptions,
   Connection,
   type QueryEvent,
 } from './db/connection.ts'
-export type { Driver, DriverSession, QueryResult, Row } from './db/driver.ts'
+export type {
+  AcquireOptions,
+  Driver,
+  DriverSession,
+  QueryResult,
+  Row,
+  StatementOptions,
+} from './db/driver.ts'
 export {
   afterCommit,
   type ConnectionResolver,
@@ -29,13 +38,37 @@ export {
 export {
   connectMysqlFamily,
   detectMysqlServer,
+  type MysqlCancelOptions,
   type MysqlPoolOptions,
   type MysqlServer,
   mysqlDriver,
 } from './db/mysql-driver.ts'
-export { type PgPoolSettings, pgDriver } from './db/pg-driver.ts'
+export { type PgDriverOptions, type PgPoolSettings, pgDriver } from './db/pg-driver.ts'
 export { pgliteDriver } from './db/pglite-driver.ts'
 export { sqliteDriver } from './db/sqlite-driver.ts'
+export { QueryAbortedError } from './orm/abort.ts'
+export {
+  type AggregateOptions,
+  type AggregateRow,
+  type AggregateSpec,
+  avg,
+  type BucketSpec,
+  type BucketUnit,
+  bucket,
+  count,
+  type GroupSpecOf,
+  max,
+  min,
+  sum,
+  type ValueSpec,
+  type ValueSpecOf,
+} from './orm/aggregate-spec.ts'
+export {
+  AggregateOutOfRangeError,
+  AggregateTooManyGroupsError,
+  type MinMaxResult,
+  type NumericSumResult,
+} from './orm/aggregates.ts'
 export { Builder, type FilterOperator } from './orm/builder.ts'
 export { type Cast, cast, json } from './orm/casts.ts'
 export { configureOrm, type OrmConfig, type UnsafeTenancyEvent } from './orm/config.ts'
@@ -75,11 +108,13 @@ export type { RelationContract, RelationShape } from './orm/runtime.ts'
 export { currentTenant, runWithTenant } from './orm/tenancy.ts'
 export { runWithoutTenant, TenantScopeMissingError, unsafeRaw } from './orm/tenant-scope.ts'
 export type {
+  AggregatableColumnOf,
   JsonOf,
   QueryBuilder,
   RelationPath,
   ScopeQuery,
   Scopes,
+  SummableColumnOf,
   WithCounts,
   WithRelations,
 } from './orm/types.ts'

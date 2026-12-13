@@ -16,12 +16,22 @@
  * Tenancy on Postgres (ADR-0007): a statement on a tenant table runs inside a transaction that
  * first calls `set_config('app.tenant_id', …, true)`, transaction-locally, so row-level security
  * enforces the same boundary as the ORM's tenant scope even if app code removes that scope.
+ *
+ * **Cancellation (RFC-0014 §4).** A statement run with `options.signal` is refused when the signal
+ * already fired, stops waiting for a pooled connection when it fires (a late connection goes back
+ * untouched), and rejects at once when it fires mid-statement (the driver keeps the pool slot until
+ * the statement has ended, and cancels it on the server when that is turned on). Inside
+ * `transaction()` or `session()` an aborted statement cancels the whole block: every later
+ * statement and the COMMIT are refused with `QueryAbortedError`, and the connection is destroyed
+ * when the block ends.
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { abortErrorFor, QueryAbortedError } from '../orm/abort.ts'
 import { TenantMismatchError } from '../orm/errors.ts'
 import type { SqlFragment } from '../sql/fragment.ts'
 import { type Grammar, grammarFor, type RenderedSql } from '../sql/grammar.ts'
-import type { Driver, DriverSession, QueryResult } from './driver.ts'
+import { StatementCancelledError, StatementTimeLimitError } from './cancel.ts'
+import type { Driver, DriverSession, QueryResult, StatementOptions } from './driver.ts'
 import { guardStatement } from './guard.ts'
 
 /**
@@ -46,6 +56,38 @@ export interface QueryEvent {
 export interface RunOptions {
   /** The tenant this statement belongs to; Postgres sets it for row-level security. */
   readonly tenantId?: string
+  /**
+   * Cancels the statement (RFC-0014 §4): `QueryAbortedError` (`query_aborted`, or
+   * `query_timed_out` for a timeout reason), never retried. See the module notes for the rules.
+   */
+  readonly signal?: AbortSignal
+  /**
+   * The time left for the statement, in milliseconds: a server-side backstop for when no cancel
+   * reaches the server (RFC-0014 §3). On PostgreSQL a tenant statement (which runs in its own short
+   * transaction) gets a transaction-local `statement_timeout` of this value, only when that lowers
+   * the limit in force; the MySQL driver adds it to a `SELECT` as a `MAX_EXECUTION_TIME` hint and
+   * MariaDB to any statement through `SET STATEMENT`. A MySQL write with only `timeoutMs` (no signal)
+   * has no server-side bound.
+   */
+  readonly timeoutMs?: number
+}
+
+/** Why a transaction or pinned session was cancelled (RFC-0014 §4 rule 5). */
+interface Cancelled {
+  /** The abort that cancelled it; later statements get the same code and cause. */
+  readonly error: QueryAbortedError
+  /**
+   * The statement was cancelled while it ran (the driver sent a server cancel or gave up on it):
+   * the connection may still be busy, so no ROLLBACK is sent; destroying the connection rolls the
+   * transaction back on the server instead of waiting behind the cancelled statement.
+   */
+  readonly inFlight: boolean
+}
+
+/** A driver session pinned by `session()`, and whether a statement on it was cancelled. */
+interface PinnedSession {
+  readonly session: DriverSession
+  cancelled: Cancelled | undefined
 }
 
 /**
@@ -83,6 +125,8 @@ interface TransactionState {
   readonly shared: {
     tenantId: string | undefined
     ended: boolean
+    /** Set when a statement in it was aborted: later statements and COMMIT are refused. */
+    cancelled: Cancelled | undefined
     /**
      * Callbacks for after the outermost COMMIT, in registration order (see
      * Connection.afterCommit). Each remembers its level, so a savepoint rollback drops its own.
@@ -131,7 +175,7 @@ export class Connection {
   readonly #driver: Driver
   readonly #transactions = new AsyncLocalStorage<TransactionState>()
   /** A driver session pinned by {@link Connection.session} for the current async call chain. */
-  readonly #pinned = new AsyncLocalStorage<DriverSession>()
+  readonly #pinned = new AsyncLocalStorage<PinnedSession>()
   readonly #listeners = new Set<(event: QueryEvent) => void>()
   /** The dialect's grammar, used by the compiler. */
   readonly grammar: Grammar
@@ -236,23 +280,35 @@ export class Connection {
     // Every statement passes the guard first (the ORM's tenant check lives there).
     guardStatement(fragment)
     const rendered = this.grammar.render(fragment)
+    const { signal } = options
+    // Rule 1: a fired signal is refused before any connection is borrowed.
+    if (signal?.aborted === true) throw abortErrorFor(signal, undefined)
     const state = this.#transactions.getStore()
     if (state !== undefined) {
       await this.#applyTenant(state, options.tenantId)
-      return this.#executeIn(state, rendered)
+      return this.#executeIn(state, rendered, statementOf(options))
     }
     if (options.tenantId !== undefined && this.grammar.dialect === 'postgres') {
       // RLS reads the tenant from a transaction-local setting, so the statement needs a transaction.
-      return this.transaction(() => this.run(fragment, options), options)
+      return this.transaction(async () => {
+        const own = this.#transactions.getStore()
+        // The backstop costs one statement, and only here: this transaction exists for this one
+        // statement, so the transaction-local setting can't outlive it and slow down someone
+        // else's statements. It only ever lowers the limit the pool (or role) already sets.
+        if (own !== undefined && options.timeoutMs !== undefined)
+          await this.#executeIn(own, statementTimeout(options.timeoutMs))
+        return this.run(fragment, options)
+      }, options)
     }
     const pinned = this.#pinned.getStore()
-    if (pinned !== undefined) return this.#execute(pinned, rendered)
-    const session = await this.#driver.acquire()
+    if (pinned !== undefined) return this.#executePinned(pinned, rendered, statementOf(options))
+    const session = await this.#acquire(signal)
     let broken = false
     try {
-      return await this.#execute(session, rendered)
+      return await this.#execute(session, rendered, statementOf(options))
     } catch (error) {
-      broken = isConnectionFailure(error)
+      // An aborted statement's connection is destroyed (the driver may have sent a cancel).
+      broken = isConnectionFailure(error) || error instanceof QueryAbortedError
       throw error
     } finally {
       session.release(broken)
@@ -273,11 +329,11 @@ export class Connection {
     if (current !== undefined) return this.#savepoint(current, fn, options)
     // Inside session(): the transaction runs on the pinned connection, which session() releases.
     const pinned = this.#pinned.getStore()
-    const session = pinned ?? (await this.#driver.acquire())
+    const session = pinned?.session ?? (await this.#acquire(options.signal))
     const state: TransactionState = {
       session,
       depth: 1,
-      shared: { tenantId: undefined, ended: false, afterCommit: [] },
+      shared: { tenantId: undefined, ended: false, cancelled: undefined, afterCommit: [] },
       childOpen: false,
       level: { undone: false, parent: undefined },
     }
@@ -292,10 +348,19 @@ export class Connection {
       // Mark the end *before* COMMIT/ROLLBACK: work still running inside (an un-awaited promise,
       // a sibling in Promise.all) must not slip in after them and run in autocommit mode.
       state.shared.ended = true
+      // Rule 5: work that caught an abort and carried on must not commit what is left.
+      const cancelled = state.shared.cancelled
+      if (cancelled !== undefined) throw repeatAbort(cancelled)
       await this.#execute(session, plain('COMMIT'))
     } catch (error) {
       state.shared.ended = true
-      broken = await this.#rollback(session)
+      const cancelled = state.shared.cancelled
+      // A statement cancelled mid-flight may still hold the connection: don't queue a ROLLBACK
+      // behind it; destroying the connection rolls the transaction back on the server.
+      broken =
+        cancelled?.inFlight === true
+          ? true
+          : (await this.#rollback(session)) || cancelled !== undefined
       failed = true
       failure = error
     } finally {
@@ -330,14 +395,16 @@ export class Connection {
     if (this.#transactions.getStore() !== undefined || this.#pinned.getStore() !== undefined)
       return fn()
     const session = await this.#driver.acquire()
+    const pinned: PinnedSession = { session, cancelled: undefined }
     let broken = false
     try {
-      return await this.#pinned.run(session, fn)
+      return await this.#pinned.run(pinned, fn)
     } catch (error) {
       broken = isConnectionFailure(error)
       throw error
     } finally {
-      session.release(broken)
+      // Rule 5: a session in which a statement was cancelled is destroyed, never reused.
+      session.release(broken || pinned.cancelled !== undefined)
     }
   }
 
@@ -383,6 +450,16 @@ export class Connection {
         // The savepoint's callbacks stay in the shared list: its work now belongs to the parent.
         return result
       } catch (error) {
+        // A cancelled transaction runs nothing more (rule 5): the whole transaction is rolled
+        // back (or its connection destroyed) when it ends, so the original error goes up as is.
+        if (parent.shared.cancelled !== undefined) {
+          child.level.undone = true
+          const all = parent.shared.afterCommit
+          const dropped = all.filter((entry) => levelWithin(entry.level, child.level))
+          all.splice(0, all.length, ...all.filter((entry) => !dropped.includes(entry)))
+          await runRollbackHooks(dropped)
+          throw error
+        }
         // Callbacks registered inside this savepoint (at any depth) belong to undone work: drop
         // them. Callbacks of the levels around it stay, even if they were registered later.
         // Marked before the ROLLBACK statement, so a failing rollback can't leave them queued.
@@ -409,13 +486,66 @@ export class Connection {
    * back while a is still running; without this check a's remaining statements ran in
    * autocommit mode on a connection already handed back to the pool.
    */
-  async #executeIn(state: TransactionState, rendered: RenderedSql): Promise<QueryResult> {
+  async #executeIn(
+    state: TransactionState,
+    rendered: RenderedSql,
+    statement: StatementOptions = {},
+  ): Promise<QueryResult> {
     if (state.shared.ended) {
       throw new Error(
         'This transaction has already finished (committed or rolled back), so this statement was not run. Await all work inside transaction(…) before it returns.',
       )
     }
-    return this.#execute(state.session, rendered)
+    const cancelled = state.shared.cancelled
+    if (cancelled !== undefined) throw repeatAbort(cancelled)
+    return this.#execute(state.session, rendered, statement, (abort) => {
+      state.shared.cancelled ??= abort
+      // A transaction inside session() runs on the pinned connection: that is cancelled too.
+      const pinned = this.#pinned.getStore()
+      if (pinned !== undefined && pinned.session === state.session) pinned.cancelled ??= abort
+    })
+  }
+
+  /** A statement on the connection `session()` pinned (outside any transaction). */
+  async #executePinned(
+    pinned: PinnedSession,
+    rendered: RenderedSql,
+    statement: StatementOptions,
+  ): Promise<QueryResult> {
+    const cancelled = pinned.cancelled
+    if (cancelled !== undefined) throw repeatAbort(cancelled)
+    return this.#execute(pinned.session, rendered, statement, (abort) => {
+      pinned.cancelled ??= abort
+    })
+  }
+
+  /**
+   * Borrow a connection; with a signal, stop waiting when it fires (rule 2). `Pool.connect()`
+   * can't be cancelled, so the wait is raced: a connection that arrives after the abort goes back
+   * untouched.
+   */
+  async #acquire(signal: AbortSignal | undefined): Promise<DriverSession> {
+    if (signal === undefined) return this.#driver.acquire()
+    if (signal.aborted) throw abortErrorFor(signal, undefined)
+    const acquiring = this.#driver.acquire({ signal })
+    return new Promise<DriverSession>((resolve, reject) => {
+      const onAbort = (): void => {
+        reject(abortErrorFor(signal, undefined))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      acquiring.then(
+        (session) => {
+          signal.removeEventListener('abort', onAbort)
+          // Too late: the caller already got the abort. Give the connection back as it came.
+          if (signal.aborted) session.release()
+          else resolve(session)
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort)
+          reject(error)
+        },
+      )
+    })
   }
 
   /** Set the tenant once per transaction; refuse a second, different tenant. */
@@ -447,9 +577,49 @@ export class Connection {
     }
   }
 
-  async #execute(session: DriverSession, rendered: RenderedSql): Promise<QueryResult> {
+  /**
+   * Run one statement on a session. With a signal: refused when it already fired; a driver error
+   * after the signal fired becomes `QueryAbortedError` (before any transient-error check, so it is
+   * never retried: rule 6), and `onAbort` records the cancellation on the transaction or session.
+   * Its `cause` is the driver's own error when the driver failed on its own (anything but the
+   * driver's `StatementCancelledError`), so the real failure stays visible in the server log; else
+   * the signal's reason. A statement that finished is returned even if the signal fired meanwhile
+   * (rule 4). `statement.timeoutMs` goes to the driver for its server-side backstop.
+   */
+  async #execute(
+    session: DriverSession,
+    rendered: RenderedSql,
+    statement: StatementOptions = {},
+    onAbort?: (abort: Cancelled) => void,
+  ): Promise<QueryResult> {
     const started = performance.now()
-    const result = await session.run(rendered.sql, rendered.params)
+    const { signal } = statement
+    let result: QueryResult
+    if (signal?.aborted === true) {
+      const error = abortErrorFor(signal, undefined)
+      onAbort?.({ error, inFlight: false })
+      throw error
+    }
+    try {
+      result =
+        signal === undefined && statement.timeoutMs === undefined
+          ? await session.run(rendered.sql, rendered.params)
+          : await session.run(rendered.sql, rendered.params, statement)
+    } catch (cause) {
+      // The driver's own time limit ended the statement (it may do so a little before the
+      // caller's timeout fires): the same `query_timed_out` as a timeout, never retried.
+      if (cause instanceof StatementTimeLimitError) {
+        const error = new QueryAbortedError(undefined, true, cause.cause)
+        // Given up on by the driver (not stopped by the server): the connection may be busy.
+        onAbort?.({ error, inFlight: !cause.serverStopped })
+        throw error
+      }
+      if (signal === undefined || !signal.aborted) throw cause
+      const cancelled = cause instanceof StatementCancelledError
+      const error = abortErrorFor(signal, undefined, cancelled ? undefined : cause)
+      onAbort?.({ error, inFlight: cancelled })
+      throw error
+    }
     const event: QueryEvent = {
       sql: rendered.sql,
       params: rendered.params,
@@ -495,6 +665,46 @@ async function runRollbackHooks(entries: readonly AfterCommitEntry[]): Promise<v
     } catch {
       // Ignored by design (see above): hooks report their own errors (the queue logs them).
     }
+  }
+}
+
+/** A new error for a statement refused because its transaction or session was cancelled. */
+function repeatAbort(cancelled: Cancelled): QueryAbortedError {
+  return new QueryAbortedError(undefined, cancelled.error.timedOut, cancelled.error.cause)
+}
+
+/**
+ * The PostgreSQL backstop statement: a transaction-local `statement_timeout` of `ms` (a whole
+ * number of milliseconds from 1 to one day), **only when that lowers the limit already in force**.
+ *
+ * **Why it compares on the server:** a time limit longer than the pool's `statement_timeout`
+ * (`timeout(60_000)` on a 5 s pool) must never raise it: the pool's limit is the outer bound
+ * (RFC-0014 §3). The limit in force can come from the pool settings, a role or database default
+ * (`ALTER ROLE … SET statement_timeout`) or a connection-string option, so it is read where it is
+ * known for sure: `pg_settings.setting` is the session's value in milliseconds, `0` = none. The
+ * `WHERE` then makes `set_config(…, true)` (= `SET LOCAL`) run only for a lower value. Both values
+ * are parameters.
+ *
+ * @example
+ * statementTimeout(4_999.2).params // ['5000', 5000]
+ */
+export function statementTimeout(ms: number): RenderedSql {
+  if (!Number.isFinite(ms))
+    throw new RangeError(`A statement timeout must be a number of milliseconds; got ${String(ms)}.`)
+  const whole = Math.min(86_400_000, Math.max(1, Math.ceil(ms)))
+  return {
+    sql:
+      "SELECT pg_catalog.set_config('statement_timeout', $1, true) FROM pg_catalog.pg_settings " +
+      "WHERE name = 'statement_timeout' AND (setting::bigint = 0 OR setting::bigint > $2::bigint)",
+    params: [String(whole), whole],
+  }
+}
+
+/** The per-statement options the driver receives (RFC-0014 §4), without empty keys. */
+function statementOf(options: RunOptions): StatementOptions {
+  return {
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
   }
 }
 
