@@ -68,7 +68,11 @@ describe('SMTP transport (scripted server)', () => {
     // The encoder already turns a leading "." into =2E; the transport dot-stuffs on top of that.
     expect(body).toContain('=2Estarts with a dot\r\n')
     expect(body).not.toMatch(/(^|\r\n)\.(?!\.)/)
-    expect(body.toLowerCase()).not.toContain('bcc')
+    // Bcc must never reach the message itself: no Bcc header and no hidden address in the
+    // data. Checking the bare letters "bcc" was flaky, because a random Message-ID or MIME
+    // boundary (hex) can contain them by chance.
+    expect(body).not.toMatch(/(^|\r\n)bcc:/i)
+    expect(body).not.toContain('hidden@example.com')
   })
 
   it('omits SIZE= when the server does not know the extension, and falls back to HELO', async () => {
