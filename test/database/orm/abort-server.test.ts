@@ -2084,7 +2084,7 @@ describe('cancel helpers (pure)', () => {
       max: 2,
       options: '-c client_connection_check_interval=1000',
     })
-    expect(withClientCheck({ options: '-c lock_timeout=10000' }, 500).options).toBe(
+    expect(withClientCheck({ options: '-c lock_timeout=10000' }, 500)['options']).toBe(
       '-c lock_timeout=10000 -c client_connection_check_interval=500',
     )
     // node-postgres lets a URL's own options parameter win: the setting goes there.
@@ -2094,7 +2094,7 @@ describe('cancel helpers (pure)', () => {
     expect(new URL(String(merged['connectionString'])).searchParams.get('options')).toBe(
       '-c statement_timeout=0 -c client_connection_check_interval=1000',
     )
-    expect(withClientCheck({ connectionString: 'postgres://u@h/app' }, 1_000).options).toBe(
+    expect(withClientCheck({ connectionString: 'postgres://u@h/app' }, 1_000)['options']).toBe(
       '-c client_connection_check_interval=1000',
     )
   })
