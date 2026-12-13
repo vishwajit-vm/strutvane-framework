@@ -31,7 +31,7 @@ import {
   defineConfig,
   loadConfig,
 } from '../../src/foundation/config.ts'
-import { loadEnvSource } from '../../src/foundation/env.ts'
+import { containerEnvWarning, loadEnvSource, shadowedEnvKeys } from '../../src/foundation/env.ts'
 import { config, app as currentApp, now } from '../../src/foundation/helpers.ts'
 import { isListenerList } from '../../src/foundation/listeners.ts'
 import { loadApplication } from '../../src/foundation/load.ts'
@@ -164,6 +164,24 @@ describe('env and config', () => {
       APP_KEY: 'override',
     })
     expect(loadEnvSource(scratch(), { A: '1' })).toEqual({ A: '1' })
+  })
+
+  it('names the .env keys the real environment overrides, never their values (D-06)', () => {
+    const folder = scratch()
+    writeFileSync(
+      join(folder, '.env'),
+      'APP_NAME=New\nAPP_KEY=secret-file\nDB_HOST=db\nONLY_FILE=1\n',
+    )
+    const environment = { APP_NAME: 'Old', APP_KEY: 'secret-env', DB_HOST: 'db', OTHER: 'x' }
+    // The real environment still wins (Laravel's rule); only the disagreement is reported.
+    expect(loadEnvSource(folder, environment)).toMatchObject({ APP_NAME: 'Old' })
+    const keys = shadowedEnvKeys(folder, environment)
+    expect(keys).toEqual(['APP_KEY', 'APP_NAME'])
+    const warning = containerEnvWarning(keys)
+    expect(warning).toContain('APP_KEY, APP_NAME')
+    expect(warning).toContain('node strut services:down, then node strut services:up')
+    expect(warning).not.toMatch(/secret|Old|New/)
+    expect(shadowedEnvKeys(scratch(), environment)).toEqual([])
   })
 })
 

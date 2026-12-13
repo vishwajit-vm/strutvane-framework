@@ -207,7 +207,14 @@ export async function startApplication(
   const viteReady = devVite?.status === 'ready' ? devVite : undefined
   if (viteReady !== undefined) app.serveUi({ fallthrough: true })
   else if (web !== undefined) app.serveUi({ files: web })
-  await app.boot()
+  try {
+    await app.boot()
+  } catch (error) {
+    // Close what the providers that did boot opened, so a failed start exits instead of hanging
+    // on an open pool or timer (acceptance N-13).
+    await app.shutdown().catch(() => undefined)
+    throw error
+  }
   const logger = app.make(LoggerToken)
   reportDevVite(devVite, options.root, logger)
   const configured = app.configRepository.has('app.port')

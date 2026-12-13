@@ -98,7 +98,11 @@ import { firstAppEnv } from './app-env.ts'
 import { fillNewFactories } from './factory-generation.ts'
 import { addInverseRelations } from './inverse-relations.ts'
 import { migrationLockTimeoutMs, migrationReplayTimeoutMs } from './migrations.ts'
-import { fillModelStubs, type GeneratedModel } from './model-generation.ts'
+import {
+  fillModelStubs,
+  type GeneratedModel,
+  unsettableRequiredColumns,
+} from './model-generation.ts'
 import { importDefault, loadDotEnv } from './project.ts'
 import {
   apiPrefixOf,
@@ -531,6 +535,13 @@ function fillModels(ctx: CommandContextLike, root: string, replay: Replay): void
   for (const model of filled) {
     ctx.out.info(`Filled ${model.file} from its migration (fillable and belongsTo relations)`)
     for (const note of internalRelationNotes(replay.state, model)) ctx.out.info(note)
+    const table = replay.state.tables.find((candidate) => candidate.name === model.table)
+    // A required column nobody can set makes every create fail (N-01): say so now, not at the
+    // first POST.
+    for (const blocked of table === undefined ? [] : unsettableRequiredColumns(table, model))
+      ctx.out.warn(
+        `${model.table}.${blocked.column} is required (NOT NULL, no default) but a request may not send it (${blocked.reason}), so every create through the generated API fails. Give it a default or make it nullable in a new migration, or set it in your own controller's prepareForStore (node strut make:controller ${model.model}Controller --resource).`,
+      )
   }
   const inverse = addInverseRelations(root, replay.state, filled)
   for (const added of inverse.added)

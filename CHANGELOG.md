@@ -1,5 +1,18 @@
 # @strutvane/framework
 
+## 0.5.3
+
+### Patch Changes
+
+- `node strut dev` restarts the server in Docker mode (acceptance D-03). With `STRUT_WATCH_POLLING=1` (set by the generated compose file) it polls the watched folders instead of relying on Node's `--watch-path`, whose file events never cross a Docker Desktop bind mount; edits and the files `migrate` writes restart it, one restart per burst.
+- In a container (`STRUTVANE_IN_CONTAINER=1`), `node strut dev` names the `.env` keys whose value the container's environment overrides, and how to apply the edits (acceptance D-06). Real environment variables still win over `.env`, as in Laravel.
+- A required `user_id`/`owner_id` foreign key to `users` no longer makes every create through the generated API fail (acceptance N-01). The generated controller sets it to the signed-in user on create (a client still can't send it: 422 `unknown_field`), `migrate` explains it in the model's comment and warns about any other required column a request may not send, and a NOT NULL violation is now a 422 `validation_failed` naming the column on SQLite, PostgreSQL and MySQL instead of a 500.
+- A fresh app with no resources typechecks again (acceptance N-05): `routes/resources.gen.ts` no longer imports `Route` when it lists nothing (TS6133 under `noUnusedLocals`). A test now compiles everything `migrate` writes under the skeleton's tsconfig with none, one and many resources.
+- `node strut doctor` no longer says an add-on's provider is not registered when `bootstrap/providers.ts` registers it through a wrapper in the app (`app/providers/charts.provider.ts`, what `install:charts` writes; acceptance N-10 / D-18). It follows the app's own relative imports a few levels deep, never outside the app.
+- `node strut doctor` no longer warns about "different release trains" on every app with add-ons (acceptance N-11): add-ons have their own version lines. It now warns only when the installed framework is outside the range an add-on declares (`peerDependencies['@strutvane/framework']` or `strutvane.compat`), naming the add-on and the fix.
+- `node strut add` with no name lists the catalogue (the `@strutvane` packages on npm, installed ones marked) instead of failing with a missing argument (acceptance N-12). Offline or on a registry error it exits 0 and says where to look.
+- A boot failure no longer leaves the process hanging (acceptance N-13: `route:list` took over a minute to exit). `route:list` and the other commands that boot the app, `doctor`, `security:check` and `node strut dev`'s server now shut down the providers that did boot when a later one fails, closing their pools and timers.
+
 ## 0.5.2
 
 ### Patch Changes

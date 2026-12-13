@@ -46,6 +46,7 @@ import {
 } from '../../core/errors/errors.ts'
 import { camelCase } from '../../core/inflection.ts'
 import { ReferenceViolationError } from '../../database/orm/constraint-errors.ts'
+import { tableState } from '../../database/schema/registry.ts'
 import { BootError } from '../../foundation/boot-error.ts'
 import { currentApplication } from '../../foundation/current.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
@@ -53,6 +54,7 @@ import { UrlGeneratorToken } from '../../routing/url.ts'
 import type { FormRequest } from '../../validation/form-request.ts'
 import { MetadataRequest } from '../../validation/from-metadata.ts'
 import { uniqueCombinationIssue } from '../errors.ts'
+import { actorOwnedColumns, ownerValue } from './actor-owner.ts'
 import type { HttpContext } from './context.ts'
 import type {
   Constraint,
@@ -871,6 +873,23 @@ export function resourceController<TModel extends ResourceModel<ResourceRecord>>
     protected readonly model: TModel = model
     override fallbackPolicy(): Policy<RecordOf<TModel>> {
       return ADMIN_ONLY
+    }
+
+    /**
+     * A required `user_id`/`owner_id` → `users` that the client may not send is the signed-in
+     * user (acceptance N-01; rules in `actor-owner.ts`). Without it, every create failed.
+     */
+    protected override prepareForStore(
+      values: Record<string, unknown>,
+      ctx: HttpContext,
+    ): Record<string, unknown> {
+      const owner = ownerValue(ctx.user)
+      if (owner === undefined) return values
+      const columns = tableState(model.metadata().table).columns
+      const stamped = { ...values }
+      for (const column of actorOwnedColumns(columns, model.fillable))
+        if (!(column in stamped)) stamped[column] = owner
+      return stamped
     }
   }
   // `CustomerController` in route:list, boot errors and logs, as if it were written by hand.

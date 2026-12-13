@@ -8,8 +8,8 @@
  * - FW-14 / INST-2: the installer and `config/ui.ts` tell people to run `node strut design:use`,
  *   which did not exist.
  */
-import { readFileSync, rmSync, symlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { appModels } from '../../src/console/commands/app/inspect.ts'
 import { cli, fakeSpawner } from '../console/helpers.ts'
@@ -303,6 +303,34 @@ describe('doctor and registry:build on an application (FW-11)', () => {
         "import auth from '@strutvane/auth/provider'\nexport default [auth]\n",
     })
     expect((await checksOf()).some((check) => check.id === 'providers')).toBe(false)
+
+    // N-10 / D-18: registered through a wrapper the app owns (what install:charts writes) is
+    // registered too, however deep the app's own files go (within reason).
+    writeFiles(root, {
+      'bootstrap/providers.ts':
+        "import authProvider from '../app/providers/auth.provider.ts'\nexport default [authProvider]\n",
+      'app/providers/auth.provider.ts':
+        "import { options } from './auth/options.ts'\nexport default options\n",
+      'app/providers/auth/options.ts':
+        "import auth from '@strutvane/auth/provider'\nexport const options = auth\n",
+    })
+    expect((await checksOf()).some((check) => check.id === 'providers')).toBe(false)
+    // A wrapper that doesn't import the add-on's provider is still reported.
+    writeFiles(root, {
+      'app/providers/auth/options.ts': 'export const options = {}\n',
+    })
+    expect((await checksOf()).some((check) => check.id === 'providers')).toBe(true)
+    // A relative import that climbs out of the app is never followed.
+    const outside = join(root, '..', `${basename(root)}-outside.provider.ts`)
+    writeFileSync(outside, "import auth from '@strutvane/auth/provider'\nexport default auth\n")
+    try {
+      writeFiles(root, {
+        'bootstrap/providers.ts': `import outside from '../../${basename(outside)}'\nexport default [outside]\n`,
+      })
+      expect((await checksOf()).some((check) => check.id === 'providers')).toBe(true)
+    } finally {
+      rmSync(outside, { force: true })
+    }
   })
 
   it('registry:build explains that an application has no registry', async () => {

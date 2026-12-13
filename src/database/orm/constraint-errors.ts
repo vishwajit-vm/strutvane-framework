@@ -84,8 +84,8 @@ export class ReferenceViolationError extends OrmError {
 }
 
 /**
- * The engine refused a value itself: a `CHECK` constraint, a number out of the column's range, or
- * text too long for it. The ORM's casts refuse these first, so this is the safety net for values
+ * The engine refused a value itself: a `CHECK` constraint, a number out of the column's range, text
+ * too long for it, or no value for a NOT NULL column without a default. The ORM's casts refuse these first, so this is the safety net for values
  * written past them (raw SQL, a cast the app wrote): a request can still cause one, so it must be a
  * 422 problem, never a 500 (acceptance F-06, 2026-12-01). `columns` are the columns the engine
  * named; empty when it did not say.
@@ -103,7 +103,7 @@ export class ValueViolationError extends OrmError {
   constructor(table: string, columns: readonly string[], options: { readonly cause: unknown }) {
     super(
       'value_violation',
-      `The database refused a value for "${table}"${columns.length === 0 ? '' : ` (${columns.join(', ')})`}: it is out of the column's range or breaks one of its checks. Send a value the column can hold.`,
+      `The database refused a value for "${table}"${columns.length === 0 ? '' : ` (${columns.join(', ')})`}: it is missing, out of the column's range or breaks one of its checks. Send a value the column can hold.`,
     )
     this.table = table
     this.columns = Object.freeze([...columns])
@@ -113,9 +113,12 @@ export class ValueViolationError extends OrmError {
 
 /**
  * MySQL/MariaDB errors that refuse a value: out of range (1264), too long (1406), truncated (1265),
- * wrong type (1366), a CHECK constraint (3819, MySQL; 4025, MariaDB).
+ * wrong type (1366), a CHECK constraint (3819, MySQL; 4025, MariaDB), a NULL for a NOT NULL column
+ * (1048) or a missing value for one without a default (1364, strict mode).
  */
-const MYSQL_VALUE_ERRNOS: ReadonlySet<number> = new Set([1264, 1265, 1366, 1406, 3819, 4025])
+const MYSQL_VALUE_ERRNOS: ReadonlySet<number> = new Set([
+  1048, 1264, 1265, 1364, 1366, 1406, 3819, 4025,
+])
 
 /**
  * PostgreSQL SQLSTATEs that refuse a value: CHECK (23514), numeric out of range (22003), text too
@@ -176,6 +179,22 @@ export function translateConstraintError(
     return operation === 'delete'
       ? new ReferenceViolationError(table, 'in_use', [], { cause: error })
       : new ReferenceViolationError(table, 'missing', soleForeignKey(state), { cause: error })
+  // A missing value for a NOT NULL column without a default (acceptance N-01: a 500 before).
+  const sqliteNotNull = /NOT NULL constraint failed: (.+)$/m.exec(message)?.[1]
+  if (sqliteNotNull !== undefined)
+    return new ValueViolationError(
+      table,
+      namedColumns(state, sqliteNotNull.replace(`${table}.`, '')),
+      { cause: error },
+    )
+  if (code === '23502')
+    return new ValueViolationError(
+      table,
+      namedColumns(state, stringProperty(error, 'column') ?? ''),
+      {
+        cause: error,
+      },
+    )
   const sqliteCheck = /CHECK constraint failed: (.+)$/m.exec(message)?.[1]
   if (sqliteCheck !== undefined)
     return new ValueViolationError(table, namedColumns(state, sqliteCheck), { cause: error })
@@ -196,7 +215,8 @@ export function translateConstraintError(
   if (typeof errno === 'number' && MYSQL_VALUE_ERRNOS.has(errno))
     return new ValueViolationError(
       table,
-      namedColumns(state, /column '([^']+)'/.exec(message)?.[1] ?? ''),
+      // "for column 'x'" (1264/1406), "Column 'x' cannot be null" (1048), "Field 'x' doesn't …" (1364).
+      namedColumns(state, /(?:column|field) '([^']+)'/i.exec(message)?.[1] ?? ''),
       { cause: error },
     )
   return undefined

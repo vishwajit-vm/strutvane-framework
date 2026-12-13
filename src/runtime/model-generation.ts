@@ -13,7 +13,10 @@
  * on its own: never a key, the tenant column, a managed timestamp, a secret or `.hidden()` column
  * (`password`, `*_token`, …), nor a privilege-like name (`is_*`, `*_at`, `*_by`, `role`, `plan`,
  * `owner_id`, `user_id`: the ORM refuses those in `fillable` without `allowSensitive`). Those are
- * listed in a comment instead, so the developer sees what was left out and why.
+ * listed in a comment instead, so the developer sees what was left out and why. A required
+ * `user_id`/`owner_id` → `users` is the owner: the generated API sets it from the signed-in user
+ * (`http/app/actor-owner.ts`, N-01). Any other required column left out is warned about by
+ * `migrate` ({@link unsettableRequiredColumns}), because every create would fail without it.
  *
  * **Relations:** every `foreignId('x_id').constrained()` column gets `x()` returning
  * `this.belongsTo(<Model of the parent table>, 'x_id')`, named like the column: exactly what the
@@ -31,6 +34,7 @@ import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:
 import { join, posix } from 'node:path'
 import { camelCase, modelNameForTable, singularize } from '../core/inflection.ts'
 import { ModelBase } from '../database/orm/model.ts'
+import { actorOwnedColumns } from '../http/app/actor-owner.ts'
 import {
   type ColumnDef,
   isHiddenColumn,
@@ -39,7 +43,7 @@ import {
   type TableState,
 } from '../schema/columns.ts'
 import type { AppModels, ModelOptions } from '../schema/generate/model-options.ts'
-import { isFillable } from '../schema/generate/semantics.ts'
+import { isFillable, isRequiredOnCreate } from '../schema/generate/semantics.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
 import { writeFailureReason, writeFileAtomic } from '../support/atomic-write.ts'
 
@@ -225,10 +229,31 @@ function fillableRefusal(
 ): string | undefined {
   if (isHiddenColumn(column)) return 'hidden: set it in your code'
   if (column.name === 'tenant_id') return 'the tenant column: the framework sets it'
+  if (actorOwnedColumns([column], undefined).length > 0)
+    return 'the owner: the generated API sets it to the signed-in user on create (never from the request)'
   if (isPrivilegeColumn(column.name))
     return 'privilege-like: set it in code, or list it here and in allowSensitive'
   if (typeof relation === 'string') return relation
   return undefined
+}
+
+/**
+ * The columns of a filled model that every create needs (NOT NULL, no default) but that a request
+ * may not send and the generated API does not set: with one of these, each `POST` through the
+ * generated API fails (acceptance N-01). `migrate` warns about each, naming the fix.
+ *
+ * @example
+ * unsettableRequiredColumns(projectsTable, generated) // [{ column: 'approved_by', reason: 'privilege-like: …' }]
+ */
+export function unsettableRequiredColumns(
+  table: TableState,
+  generated: GeneratedModel,
+): { readonly column: string; readonly reason: string }[] {
+  const owned = new Set(actorOwnedColumns(table.columns, generated.fillable))
+  return generated.leftOut.filter((entry) => {
+    const column = table.columns.find((candidate) => candidate.name === entry.column)
+    return column !== undefined && isRequiredOnCreate(column) && !owned.has(column.name)
+  })
 }
 
 function isManaged(column: ColumnDef): boolean {

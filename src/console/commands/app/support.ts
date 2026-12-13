@@ -138,8 +138,23 @@ export async function withBootedApp<TResult>(
     await app.boot()
     return await work(app)
   } finally {
-    if (app.state === 'booted') await app.shutdown()
+    await releaseApp(app)
   }
+}
+
+/**
+ * Shut the app down if it may hold anything open: it booted, or its boot failed or stalled part
+ * way. A failed boot used to be left as it was, so a connection pool or timer that an earlier
+ * provider had opened kept `node strut route:list` alive for over a minute after printing the
+ * error (acceptance N-13, 2026-12-13). Shutdown runs the providers that did boot, in reverse,
+ * then disposes the container; a shutdown error never hides the command's own result or error.
+ *
+ * @example
+ * try { await app.boot() } finally { await releaseApp(app) }
+ */
+export async function releaseApp(app: Pick<Application, 'state' | 'shutdown'>): Promise<void> {
+  if (app.state === 'booted' || app.state === 'failed' || app.state === 'booting')
+    await app.shutdown().catch(() => undefined)
 }
 
 /**

@@ -16,7 +16,7 @@
  * @module
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { PolicyRegistryToken, policyFile } from '../../../auth/policies.ts'
 import type { Application } from '../../../foundation/application.ts'
 import { isBootError } from '../../../foundation/boot-error.ts'
@@ -25,7 +25,7 @@ import type { AppMetadata } from '../../../schema/generate/metadata.ts'
 import { kebabCase } from '../../../support/str.ts'
 import type { CommandContext } from '../../framework/command.ts'
 import { EXIT } from '../../framework/exit-codes.ts'
-import { type AppCommandDeps, commandError } from './support.ts'
+import { type AppCommandDeps, commandError, releaseApp } from './support.ts'
 
 /** One model, as `node strut models` reports it. */
 export interface AppModelRow {
@@ -305,6 +305,42 @@ export function httpsProxyCheck(app: Application): AppDoctorCheck | undefined {
 }
 
 /** `@strutvane/social-login` → `socialLogin` (the import name the hint suggests). */
+/** How many relative imports deep {@link providerSources} follows from `bootstrap/providers.ts`. */
+const PROVIDER_IMPORT_DEPTH = 3
+
+/**
+ * The text of `bootstrap/providers.ts` and of the app files it imports by relative path (a few
+ * levels deep, inside the app only). An add-on's installer may register its provider through a
+ * wrapper the app owns (`app/providers/charts.provider.ts` calling `createChartsProvider(…)` from
+ * `@strutvane/charts/provider`), so looking only at providers.ts called a registered provider
+ * missing (acceptance N-10 / D-18, 2026-12-13). Files are read as text, never run.
+ */
+function providerSources(root: string): string {
+  const appRoot = resolve(root)
+  const seen = new Set<string>()
+  const texts: string[] = []
+  const visit = (file: string, depth: number): void => {
+    if (seen.has(file) || !existsSync(file)) return
+    seen.add(file)
+    const text = readFileSync(file, 'utf8')
+    texts.push(text)
+    if (depth >= PROVIDER_IMPORT_DEPTH) return
+    for (const match of text.matchAll(/\bfrom\s+['"](\.{1,2}\/[^'"]+)['"]/g)) {
+      const target = resolve(dirname(file), match[1] ?? '')
+      // Only the app's own files: a path that climbs out of the app is not followed.
+      if (!isInside(appRoot, target)) continue
+      visit(target, depth + 1)
+    }
+  }
+  visit(join(appRoot, 'bootstrap', 'providers.ts'), 0)
+  return texts.join('\n')
+}
+
+function isInside(root: string, file: string): boolean {
+  const path = relative(root, file)
+  return path !== '' && !path.startsWith('..') && !isAbsolute(path)
+}
+
 function importName(name: string): string {
   return name
     .slice('@strutvane/'.length)
@@ -352,7 +388,7 @@ export async function appDoctorChecks(
           },
     )
   } finally {
-    if (app?.state === 'booted') await app.shutdown()
+    if (app !== undefined) await releaseApp(app)
   }
   checks.push(
     readAppMetadata(root) === undefined
@@ -364,8 +400,7 @@ export async function appDoctorChecks(
         }
       : { id: 'resources', status: 'ok', message: '.strutvane/resources.json is present' },
   )
-  const providersFile = join(root, 'bootstrap', 'providers.ts')
-  const providers = existsSync(providersFile) ? readFileSync(providersFile, 'utf8') : ''
+  const providers = providerSources(root)
   for (const name of providerPackages(root, dependencies)) {
     const specifier = `${name}/provider`
     if (providers.includes(`'${specifier}'`) || providers.includes(`"${specifier}"`)) continue

@@ -358,13 +358,64 @@ describe('doctor', () => {
       'cli-local': 'warn',
       absorbed: 'fail',
       installed: 'fail',
-      'release-train': 'warn',
       env: 'fail',
       'env-ignored': 'fail',
     })
     const human = await cli(['doctor'], { cwd: root })
     expect(human.stdout).toContain('✖ .env is missing')
     expect(human.stderr).toContain('check')
+  })
+
+  test('add-ons on their own version lines are fine; only a framework outside their range warns (N-11)', async () => {
+    const addOn = (name: string, version: string, extra: Record<string, unknown>) => ({
+      version,
+      files: { 'package.json': JSON.stringify({ name, version, type: 'module', ...extra }) },
+    })
+    const root = makeProject(
+      {},
+      {
+        dependencies: {
+          '@strutvane/framework': '^0.5.2',
+          '@strutvane/charts': '^0.1.0',
+          '@strutvane/auth': '^0.5.0',
+          '@strutvane/legacy': '^0.3.0',
+          '@strutvane/quiet': '^0.2.0',
+        },
+      },
+    )
+    installFakePackage(root, '@strutvane/framework', { version: '0.5.2' })
+    // A fresh app's add-ons: other numbers, but each made for this framework.
+    installFakePackage(
+      root,
+      '@strutvane/charts',
+      addOn('@strutvane/charts', '0.1.0', {
+        peerDependencies: { '@strutvane/framework': '>=0.4.0 <0.6.0' },
+      }),
+    )
+    installFakePackage(
+      root,
+      '@strutvane/auth',
+      addOn('@strutvane/auth', '0.5.0', { strutvane: { compat: '^0.5.0' } }),
+    )
+    // Declares no range: not judged.
+    installFakePackage(root, '@strutvane/quiet', addOn('@strutvane/quiet', '0.2.0', {}))
+    // Made for an older framework: the one real incompatibility.
+    installFakePackage(
+      root,
+      '@strutvane/legacy',
+      addOn('@strutvane/legacy', '0.3.0', {
+        peerDependencies: { '@strutvane/framework': '^0.3.0' },
+      }),
+    )
+    const r = await cli(['doctor', '--json'], { cwd: root })
+    const checks = (r.json().data as { checks: { id: string; message: string; hint?: string }[] })
+      .checks
+    expect(checks.some((c) => c.id === 'release-train')).toBe(false)
+    const ranges = checks.filter((c) => c.id === 'framework-range')
+    expect(ranges.map((c) => c.message)).toEqual([
+      '@strutvane/legacy@0.3.0 supports @strutvane/framework ^0.3.0, but 0.5.2 is installed',
+    ])
+    expect(ranges[0]?.hint).toContain('npm install @strutvane/legacy@latest')
   })
 
   test('the install hint for a missing framework names the release channel and the project PM', async () => {
