@@ -15,6 +15,7 @@ import { hasConflictMarkers, nodeIo, readLock } from '../../devkit/index.ts'
 import { type AnyCommand, defineCommand, type Project } from '../framework/command.ts'
 import { CliError, toFailure } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
+import { printable } from '../framework/printable.ts'
 import { renderMessages } from '../framework/run.ts'
 import { ABSORBED_PACKAGES, isAbsorbedPackage } from '../project/absorbed.ts'
 import { channelSpec } from '../project/channel.ts'
@@ -28,8 +29,9 @@ import {
   isApplicationRoot,
   packageManagerCommand,
   readInstalledPackage,
+  strutvaneField,
 } from '../project/project.ts'
-import { compareVersions, compatRangeFor, parseVersion } from '../project/semver.ts'
+import { compareVersions, compatRangeFor, parseVersion, satisfies } from '../project/semver.ts'
 import { RegistryCompiler } from '../registry/compiler.ts'
 import { verifyContentHash } from '../registry/emit.ts'
 import { CLI_PACKAGE } from '../version.ts'
@@ -156,26 +158,48 @@ function checkPackages(project: Project): DoctorCheck[] {
   } else if (names.length > 0) {
     checks.push(ok('installed', `${names.length} Strutvane package(s) installed`))
   }
-  // Core packages share a release train (major.minor); mixing trains is a common upgrade mistake.
-  const trains = new Map<string, string[]>()
+  checks.push(...checkFrameworkRanges(project, names))
+  return checks
+}
+
+/**
+ * Each installed add-on against the installed framework: a warning only for a real
+ * incompatibility, when the framework version is outside the range the add-on declares (its
+ * `peerDependencies['@strutvane/framework']`, else its `strutvane.compat`).
+ *
+ * Add-ons have their own version lines (charts 0.1, auth 0.5, …), so comparing their numbers
+ * with the framework's warned on every new app with add-ons, and `node strut upgrade` could not
+ * "align" them (acceptance N-11, 2026-12-13). An add-on that declares no range is not judged.
+ */
+function checkFrameworkRanges(project: Project, names: readonly string[]): DoctorCheck[] {
+  const framework = readInstalledPackage(project.root, CLI_PACKAGE)?.version
+  if (framework === undefined || parseVersion(framework) === undefined) return []
+  const checks: DoctorCheck[] = []
   for (const name of names) {
-    const version = readInstalledPackage(project.root, name)?.version
-    const parsed = version === undefined ? undefined : parseVersion(version)
-    if (parsed === undefined) continue
-    const train = `${parsed.major}.${parsed.minor}`
-    trains.set(train, [...(trains.get(train) ?? []), name])
-  }
-  if (trains.size > 1) {
-    const detail = [...trains].map(([train, pkgs]) => `${train}.x: ${pkgs.join(', ')}`).join('; ')
+    if (name === CLI_PACKAGE) continue
+    const pkg = readInstalledPackage(project.root, name)
+    if (pkg === undefined) continue
+    const range = frameworkRange(pkg.manifest)
+    if (range === undefined || satisfies(framework, range, { includePrerelease: true })) continue
     checks.push(
       warn(
-        'release-train',
-        `Strutvane packages are on different release trains (${detail})`,
-        'Run `node strut upgrade` to align them.',
+        'framework-range',
+        `${name}@${pkg.version} supports ${CLI_PACKAGE} ${range}, but ${framework} is installed`,
+        `Install a ${name} release made for ${CLI_PACKAGE} ${framework} (npm install ${name}@latest), or a framework version in ${range}.`,
       ),
     )
   }
   return checks
+}
+
+/** The framework versions a package says it works with, printable; `undefined` when it says none. */
+function frameworkRange(manifest: Readonly<Record<string, unknown>>): string | undefined {
+  const peers = manifest['peerDependencies']
+  const peer =
+    typeof peers === 'object' && peers !== null ? Reflect.get(peers, CLI_PACKAGE) : undefined
+  const compat = strutvaneField(manifest)?.['compat']
+  const range = typeof peer === 'string' ? peer : typeof compat === 'string' ? compat : undefined
+  return range === undefined ? undefined : printable(range, 64)
 }
 
 function checkEnvFiles(project: Project): DoctorCheck[] {

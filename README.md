@@ -32,6 +32,8 @@ cd my-app
 npm run dev        # API + UI on one port
 ```
 
+`npm run dev` restarts the server when `app/`, `bootstrap/`, `config/`, `routes/`, `.strutvane/` or `.env` change. Where file events don't arrive (a Docker Desktop bind mount from Windows or macOS), `STRUT_WATCH_POLLING=1` makes it poll instead; the generated Docker setup sets it. In a container, `.env` was copied into the container's environment when it was created and that copy wins (real environment variables always win over `.env`, as in Laravel): `npm run dev` names the keys that differ, and `node strut services:down` then `services:up` applies the edits.
+
 Or add the framework to an existing project (Node 24.3 or later):
 
 ```bash
@@ -97,6 +99,7 @@ The generated API at `/api/posts` lists, shows, creates, updates and deletes pos
 Add-ons (auth, ui, redis, health, log-viewer, …) install themselves completely: config, `.env` and `.env.example` entries, migrations, routes and screens.
 
 ```bash
+node strut add                               # lists the catalogue (the @strutvane packages on npm)
 node strut add auth                          # installs @strutvane/auth, then runs its installer
 node strut add auth --dry-run --diff         # preview every file change first
 node strut install:inspector                 # new in 0.5: the installer of a package already in package.json
@@ -144,7 +147,7 @@ const perDay = await Invoice.query().aggregate({
 
 ### The generated CRUD API
 
-`node strut migrate` gives every table with a model a CRUD API through `ResourceController` (`routes/resources.gen.ts`, machine-owned; your own controller wins). It is deny by default: a resource without a policy serves admins only, lists show exactly what `view` allows, writes are re-checked after the fact, foreign keys must point at rows the caller may see, and includes follow the related policy. Every error is an RFC 9457 problem with a stable lowercase code.
+`node strut migrate` gives every table with a model a CRUD API through `ResourceController` (`routes/resources.gen.ts`, machine-owned; your own controller wins). It is deny by default: a resource without a policy serves admins only, lists show exactly what `view` allows, writes are re-checked after the fact, foreign keys must point at rows the caller may see, and includes follow the related policy. Every error is an RFC 9457 problem with a stable lowercase code. A required `user_id`/`owner_id` → `users` is set to the signed-in user on create, never taken from the request.
 
 ```ts
 // app/policies/invoice.policy.ts (node strut make:policy Invoice --template owner)

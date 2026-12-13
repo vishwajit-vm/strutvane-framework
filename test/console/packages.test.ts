@@ -153,6 +153,67 @@ describe('add', () => {
     expect(r.json().data).toMatchObject({ installedPackage: false, installer: null })
   })
 
+  test('add with no name lists the catalogue from the registry, never installing anything (N-12)', async () => {
+    const root = makeProject()
+    installFakePackage(root, '@strutvane/charts', { version: '0.1.0' })
+    const search = JSON.stringify([
+      { name: '@strutvane/search', description: 'Full-text search' },
+      { name: '@strutvane/charts', description: 'Charts\u001b[31m for dashboards' },
+      // Never offered: the framework itself, an absorbed package, another scope, a bad name.
+      { name: '@strutvane/framework', description: 'The framework' },
+      { name: '@strutvane/core', description: 'Absorbed' },
+      { name: 'strutvane-plugin-x', description: 'Third party' },
+      { name: '@strutvane/../../etc', description: 'Not a package' },
+      'garbage',
+    ])
+    const spawn = fakeSpawner((call) =>
+      call.command === 'npm' && call.args[0] === 'search' ? { stdout: search } : { code: 99 },
+    )
+    for (const args of [['add'], ['add', '']]) {
+      const r = await cli([...args, '--json'], { cwd: root, spawn })
+      expect(r.code).toBe(0)
+      expect(r.json().data).toEqual({
+        packages: [
+          {
+            id: 'charts',
+            name: '@strutvane/charts',
+            description: 'Charts[31m for dashboards',
+            installed: true,
+          },
+          {
+            id: 'search',
+            name: '@strutvane/search',
+            description: 'Full-text search',
+            installed: false,
+          },
+        ],
+      })
+    }
+    // Only searches: no install, no uninstall.
+    expect(spawn.calls.every((call) => call.args[0] === 'search')).toBe(true)
+    const human = await cli(['add'], { cwd: root, spawn })
+    expect(`${human.stdout}${human.stderr}`).toContain('node strut add <id>')
+
+    // Offline or a registry error: still exit 0, with where to look instead.
+    for (const respond of [
+      () => ({ code: 1, stderr: 'ENOTFOUND registry.npmjs.org' }),
+      () => ({ stdout: 'not json' }),
+      () => ({ stdout: '[]' }),
+    ]) {
+      const offline = await cli(['add', '--json'], { cwd: root, spawn: fakeSpawner(respond) })
+      expect(offline.code).toBe(0)
+      expect(offline.json().data).toEqual({ packages: [] })
+    }
+    const failing = await cli(['add'], {
+      cwd: root,
+      spawn: (async () => {
+        throw new Error('npm not found')
+      }) as never,
+    })
+    expect(failing.code).toBe(0)
+    expect(`${failing.stdout}${failing.stderr}`).toContain('https://www.npmjs.com/org/strutvane')
+  })
+
   test('package manager failure: command_failed (exit 1)', async () => {
     const r = await cli(['add', 'demo', '--json'], {
       cwd: makeProject(),

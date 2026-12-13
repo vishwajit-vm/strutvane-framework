@@ -55,6 +55,7 @@ import {
   strutvaneField,
 } from '../project/project.ts'
 import { isStrutvanePackage } from './about.ts'
+import { listCatalogue } from './catalogue.ts'
 
 /** Validate and expand a package argument (`auth` → `@strutvane/auth`). */
 export function packageArgument(input: string): string {
@@ -180,12 +181,22 @@ export const addCommand: AnyCommand = defineCommand({
   details:
     'Flags the CLI does not know are passed to the installer, e.g. `node strut add auth --methods email`.',
   args: {
-    package: { required: true, description: 'auth, ui, @strutvane/files, strutvane-plugin-x…' },
+    package: {
+      description:
+        'auth, ui, @strutvane/files, strutvane-plugin-x…; leave it out to list the catalogue',
+    },
   },
   allowUnknownFlags: true,
-  examples: ['node strut add auth', 'node strut add auth --methods email,google --dry-run --diff'],
+  examples: [
+    'node strut add',
+    'node strut add auth',
+    'node strut add auth --methods email,google --dry-run --diff',
+  ],
   async run(ctx) {
     const project = ctx.requireProject()
+    // No name: what can be added (N-12), as the installer's help promises.
+    if (ctx.args.package === undefined || ctx.args.package.trim() === '')
+      return listCatalogue(ctx, project)
     const name = packageArgument(ctx.args.package)
     const alreadyInstalled = readInstalledPackage(project.root, name) !== undefined
     if (!alreadyInstalled) {

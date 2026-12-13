@@ -206,3 +206,40 @@ export function loadEnvSource(basePath: string, override: EnvSource | undefined)
   const fromFile = existsSync(file) ? parseEnv(readFileSync(file, 'utf8')) : {}
   return { ...fromFile, ...(override ?? process.env) }
 }
+
+/**
+ * The `.env` keys whose value the real environment overrides with a different one, sorted. Names
+ * only, never values (they may be secrets).
+ *
+ * The real environment winning is deliberate (Laravel's rule, and how a deploy sets secrets), but
+ * in Docker mode it surprises: compose copies `.env` into the container's environment when the
+ * container is created, so a later edit of `.env` changes nothing until it is recreated
+ * (acceptance D-06, 2026-12-13). `node strut dev` and `doctor` name these keys in a container.
+ *
+ * @example
+ * shadowedEnvKeys('/app', process.env) // ['APP_NAME']
+ */
+export function shadowedEnvKeys(
+  basePath: string,
+  environment: Readonly<Record<string, string | undefined>>,
+): string[] {
+  const file = join(basePath, '.env')
+  if (!existsSync(file)) return []
+  const fromFile = parseEnv(readFileSync(file, 'utf8'))
+  return Object.keys(fromFile)
+    .filter((key) => {
+      const real = environment[key]
+      return real !== undefined && real !== fromFile[key]
+    })
+    .sort()
+}
+
+/**
+ * The warning for {@link shadowedEnvKeys} in a container: which keys, why, and the fix.
+ *
+ * @example
+ * containerEnvWarning(['APP_NAME'])
+ */
+export function containerEnvWarning(keys: readonly string[]): string {
+  return `.env and the container's environment disagree on ${keys.join(', ')}. The container's environment wins (it was copied from .env when the container was created), so these .env edits have no effect yet. Recreate the containers to apply them: node strut services:down, then node strut services:up.`
+}

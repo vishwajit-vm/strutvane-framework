@@ -17,6 +17,7 @@ import { createUuidV7Generator, ValidationError } from './core/index.ts'
 import { connectDatabase } from './database/connect.ts'
 import { assertTenantId } from './database/types.ts'
 import type { Application } from './foundation/application.ts'
+import { containerEnvWarning, shadowedEnvKeys } from './foundation/env.ts'
 import { answersResolver } from './migrations/files.ts'
 import type { RenameDecision } from './migrations/planner.ts'
 import { createModelRegistry } from './model/registry.ts'
@@ -28,6 +29,7 @@ import {
   type PackageMigrationDir,
   projectMigrationStatus,
 } from './runtime/migrations.ts'
+import { superviseWithPolling, usePollingWatch } from './runtime/poll-watch.ts'
 import { importDefault, type LoadedProject, loadProject } from './runtime/project.ts'
 import {
   dispatchByProject,
@@ -393,21 +395,40 @@ const devCommand: ContributedCommand = {
     const port = flagPort ? Number(flagPort) : target.port
     await assertCanListen(port, str(ctx.flags['host']) ?? target.host ?? '127.0.0.1')
     const main = fileURLToPath(new URL('./serve-main.mjs', import.meta.url))
-    const watch = devWatchArgs(root, isApplicationProject(root) ? APPLICATION_WATCH : PROJECT_WATCH)
-    const args = [
-      ...watch,
+    const entries = isApplicationProject(root) ? APPLICATION_WATCH : PROJECT_WATCH
+    const serverArgs = [
       main,
       root,
       str(ctx.flags['port']) ?? '',
       str(ctx.flags['host']) ?? '',
       ctx.flags['force-debug'] === true ? '--force-debug' : '',
     ]
-    ctx.out.info(
-      `Watching ${(isApplicationProject(root) ? APPLICATION_WATCH : PROJECT_WATCH).join(', ')} for changes.`,
-    )
     // The child re-reads nothing on its own: it gets the CLI's APP_ENV explicitly.
     const appEnv = commandAppEnv(ctx)
     const env = appEnv !== undefined ? { ...process.env, APP_ENV: appEnv } : process.env
+    // In a container the environment was copied from .env when it was created, and it wins over
+    // the file (as in Laravel), so a later .env edit does nothing until it is recreated (D-06).
+    if (process.env['STRUTVANE_IN_CONTAINER'] === '1') {
+      const shadowed = shadowedEnvKeys(root, process.env)
+      if (shadowed.length > 0) ctx.out.warn(containerEnvWarning(shadowed))
+    }
+    // File events don't cross a Docker Desktop bind mount: poll when compose says so (D-03).
+    if (usePollingWatch(process.env)) {
+      ctx.out.info(`Watching ${entries.join(', ')} for changes (polling).`)
+      const code = await withStopSignals((signal) =>
+        superviseWithPolling({
+          args: serverArgs,
+          cwd: root,
+          env,
+          paths: entries.map((entry) => join(root, entry)),
+          signal,
+          log: (message) => ctx.out.info(message),
+        }),
+      )
+      return code === 0 ? undefined : { exitCode: code }
+    }
+    const args = [...devWatchArgs(root, entries), ...serverArgs]
+    ctx.out.info(`Watching ${entries.join(', ')} for changes.`)
     const code = await runChild(args, { cwd: root, env, forwardSignals: true })
     return code === 0 ? undefined : { exitCode: code }
   },
@@ -597,6 +618,24 @@ export function runChild(
       done(code ?? (signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1)),
     )
   })
+}
+
+/**
+ * Run `work` with an abort signal that Ctrl+C (reason `'SIGINT'`) or SIGTERM (`'SIGTERM'`) fires,
+ * removing the listeners once it is done.
+ */
+async function withStopSignals<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController()
+  const onSigint = (): void => controller.abort('SIGINT')
+  const onSigterm = (): void => controller.abort('SIGTERM')
+  process.on('SIGINT', onSigint)
+  process.on('SIGTERM', onSigterm)
+  try {
+    return await work(controller.signal)
+  } finally {
+    process.off('SIGINT', onSigint)
+    process.off('SIGTERM', onSigterm)
+  }
 }
 
 /** Every contributed command. Migration-first projects get the v2 database commands. */

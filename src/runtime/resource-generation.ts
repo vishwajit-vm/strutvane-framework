@@ -286,7 +286,13 @@ function renderRoutesFile(
     '// - Your own controller: create app/http/controllers/<model>.controller.ts exporting',
     '//   <Model>Controller (node strut make:controller CustomerController --resource).',
     '// - No API for a model: add `static readonly api = false` to its class.',
-    `import { ${needsFactory ? 'resourceController, ' : ''}Route } from '@strutvane/framework'`,
+    // No resources yet: no import at all, because an unused `Route` fails `tsc` under the app's
+    // `noUnusedLocals` (N-05). The file must typecheck in every state: none, one or many.
+    ...(resources.length === 0
+      ? []
+      : [
+          `import { ${needsFactory ? 'resourceController, ' : ''}Route } from '@strutvane/framework'`,
+        ]),
     ...resources.map((resource) => resource.importLine),
     '',
   ]

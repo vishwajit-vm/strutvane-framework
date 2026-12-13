@@ -45,7 +45,7 @@ import { cspWeakness } from '../../../security/secure-headers.ts'
 import type { AnyCommand, CommandContext } from '../../framework/command.ts'
 import { EXIT } from '../../framework/exit-codes.ts'
 import type { CliServices } from '../../framework/services.ts'
-import { type AppCommandDeps, appRoot, defineAppCommand, plural } from './support.ts'
+import { type AppCommandDeps, appRoot, defineAppCommand, plural, releaseApp } from './support.ts'
 
 /**
  * One finding of `security:check`.
@@ -346,7 +346,7 @@ export function securityCheckCommand(deps: AppCommandDeps): AnyCommand {
       try {
         findings = await securityFindings(app, { connect: ctx.flags.offline !== true })
       } finally {
-        if (app.state === 'booted') await app.shutdown()
+        await releaseApp(app)
       }
       findings.push(
         ctx.flags.audit === true

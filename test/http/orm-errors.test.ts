@@ -370,6 +370,27 @@ describe('engine value errors become ValueViolationError (F-06), naming only rea
       new Error('CHECK constraint failed: "secret_column" > 0'),
       [],
     ],
+    // N-01: a missing value for a NOT NULL column was a 500 on every engine.
+    ['SQLite NOT NULL', new Error('NOT NULL constraint failed: orders.number'), ['number']],
+    [
+      'PostgreSQL NOT NULL',
+      withCode('null value in column "number" violates not-null constraint', {
+        code: '23502',
+        column: 'number',
+      }),
+      ['number'],
+    ],
+    ['MySQL NULL', withCode("Column 'number' cannot be null", { errno: 1048 }), ['number']],
+    [
+      'MySQL no default (strict mode)',
+      withCode("Field 'quantity' doesn't have a default value", { errno: 1364 }),
+      ['quantity'],
+    ],
+    [
+      'a NOT NULL column the table does not have',
+      new Error('NOT NULL constraint failed: orders.secret_column'),
+      [],
+    ],
   ])('%s', (_name, error, columns) => {
     registerSchema({
       version: 1,
