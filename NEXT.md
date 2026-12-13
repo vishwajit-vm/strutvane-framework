@@ -1,3 +1,49 @@
+# fix/0.5-cancel-ceiling: pool places and server limits, second review round (from `release/0.5.0` 2de2c77)
+
+Worktree `packages/_work/fw-cancel2`. No PR, no merge (the coordinator does those).
+
+## Done (commits ee59d20, 0b3f290; each with a test that failed on 2de2c77)
+- **F1:** `InFlight` sets its ceiling only from a limit the server is known to stop the statement by:
+  PostgreSQL the pool's `statement_timeout` (a statement's own `timeoutMs` is a server limit only for a
+  tenant read, so it is not used); MySQL the hint or session limit on a `SELECT`; MariaDB `SET STATEMENT`
+  or the session limit. With none known there is no ceiling and no MySQL client-side timeout: the place is
+  held until the statement ends. When the limit is learned after the release started waiting (the session
+  limit is read first), `InFlight.limitKnown()` sets the ceiling then. Boot warning (`statementTimeoutWarning`,
+  logged by `openDatabase`/`openDatabaseLazily`) for `DB_STATEMENT_TIMEOUT_MS=0`; README and changeset say it
+  is not for public-API pools and that an aborted MySQL write without server cancel may still commit.
+  Tests: abort waves with a pool limit (8 s) longer than `timeoutMs` + 6 s keep server connections ≤ the pool
+  (failed on pg before); the locked-write test now checks that a MySQL write keeps its place while the lock
+  is held and then commits (failed on MySQL before), while PostgreSQL/MariaDB stop it by their limits.
+- **F2:** MySQL gives the place back whatever `release()`/`destroy()` do (a failed `release()` closes the
+  connection instead, so mysql2 doesn't keep counting it); pg's release and `settleWithin`'s time-out callback
+  report failures and always finish. Tests: a `release()` that throws (MySQL/MariaDB), a throwing time-out callback.
+- **F3:** the session limit is used only where it applies (MySQL `max_execution_time`: SELECT only; MariaDB:
+  all; `planStatement`), and is read again after a statement matching `max_(execution|statement)_time`.
+  Test: a lower session limit set after the limit was read ends `SLEEP(3)` in < 2.5 s.
+- **F4:** linear leading-comment pattern; test: 26 comments + `UPDATE` (exponential before: ~1 s) and
+  10 000 comments both in < 200 ms.
+- **F5:** `ConnectionSlots` honours `waitForConnections: false` and `queueLimit` (mysql2's messages), and a
+  waiter whose signal fires leaves the queue. Test.
+- **F6:** MySQL counts (`orphans`) and reports connections its client-side timeout gives up on; the black-hole
+  test checks `orphans === 1` on every engine (0 on MySQL/MariaDB before).
+- **F7:** a session-limit read the server refuses is cached as unknown (no hint, one warning per pool); a read
+  that times out is still the statement's own failure. The hint is computed after the read, and the statement
+  is not sent when the signal fired meanwhile. `maxPreparedStatements` fleet arithmetic in TSDoc and README.
+
+## Test results (2026-12-13, *agent-reported*)
+- The new tests were run on 2de2c77 (new helper APIs stubbed): the F1 storm (pg), the MySQL locked write,
+  the MySQL/MariaDB black-hole orphan count, the session-limit re-read, the failed release, and every new
+  pure test failed there.
+- `abort-server.test.ts` (83 tests) 5x under CPU load (a parallel `vitest run test/schema test/http
+  test/console` loop): first batch 4/5 (the locked-write test aborted before the write was sent under load;
+  fixed in 0b3f290 by aborting once the write waits on the lock); second batch at 0b3f290: **5/5 green**,
+  83 passed each (logs `packages/_work/_test-logs/fw-cancel4-load-{1..5}.log`).
+- Full gate alone at 0b3f290 (`STRUTVANE_TEST_DOCKER=require npm.cmd run ci`, 05:46–05:55, no other vitest
+  running): **green, exit 0**, 328 files, 6,852 passed / 38 skipped, coverage 96.3 / 91.03 / 97.24 / 97.43,
+  build + dist smoke OK (log `fw-cancel2-gate3.log`).
+
+---
+
 # fix/0.5-cancel-load: pool places under load, and the review follow-ups for cancel (from `release/0.5.0` 1a1a0ab, merged with 8ad06ec and 59a479f)
 
 Worktree `packages/_work/fw-cancel2`. No PR, no merge (the coordinator does those).
