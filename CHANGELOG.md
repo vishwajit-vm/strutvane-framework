@@ -4,6 +4,8 @@
 
 ### Patch Changes
 
+- `schedule:work` listens for SIGTERM/SIGINT before it prints "Running … every minute", so a stop signal sent right after start drains and exits 0 instead of killing the process.
+
 - `node strut dev` restarts the server in Docker mode (acceptance D-03). With `STRUT_WATCH_POLLING=1` (set by the generated compose file) it polls the watched folders instead of relying on Node's `--watch-path`, whose file events never cross a Docker Desktop bind mount; edits and the files `migrate` writes restart it, one restart per burst.
 - In a container (`STRUTVANE_IN_CONTAINER=1`), `node strut dev` names the `.env` keys whose value the container's environment overrides, and how to apply the edits (acceptance D-06). Real environment variables still win over `.env`, as in Laravel.
 - A required `user_id`/`owner_id` foreign key to `users` no longer makes every create through the generated API fail (acceptance N-01). The generated controller sets it to the signed-in user on create (a client still can't send it: 422 `unknown_field`), `migrate` explains it in the model's comment and warns about any other required column a request may not send, and a NOT NULL violation is now a 422 `validation_failed` naming the column on SQLite, PostgreSQL and MySQL instead of a 500.
