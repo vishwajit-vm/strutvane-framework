@@ -300,7 +300,7 @@ const packagedOf = (all: readonly MigrationSource[]): PackagedMigration[] =>
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export async function migrateProject(
   project: LoadedProject,
