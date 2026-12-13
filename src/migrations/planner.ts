@@ -86,7 +86,7 @@ export interface DestructiveChange {
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export class RenameResolutionRequiredError extends Error {
   override readonly name = 'RenameResolutionRequiredError'
@@ -104,7 +104,7 @@ export class RenameResolutionRequiredError extends Error {
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export class DestructiveChangeError extends Error {
   override readonly name = 'DestructiveChangeError'
@@ -127,7 +127,7 @@ export class DestructiveChangeError extends Error {
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export function describeRename(c: RenameCandidate): string {
   return c.kind === 'table'
@@ -320,7 +320,7 @@ const hasVarchar = (d: FieldDef): boolean =>
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export function classifyChanges(
   renamedPrev: readonly ModelDefinition[],
@@ -540,7 +540,7 @@ function intermediateOf(
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export function assertPromptFree(
   from: readonly ModelDefinition[],
@@ -616,7 +616,7 @@ function tenancyStatements(
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export async function planMigration(input: PlanInput): Promise<MigrationPlan> {
   const renames = await resolveRenames(input)

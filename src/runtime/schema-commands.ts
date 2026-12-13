@@ -88,6 +88,7 @@ import {
 import { replayInSandbox } from '../migrations/sandbox.ts'
 import { EMPTY_SCHEMA, type SchemaState } from '../schema/columns.ts'
 import { buildArtifacts, writeArtifacts } from '../schema/generate/artifacts.ts'
+import { pivotUniqueLinkHint } from '../schema/generate/metadata.ts'
 import { type ModelOptions, readAppModels } from '../schema/generate/model-options.ts'
 import { isInternalTable, withInternalTables } from '../schema/internal-tables.ts'
 import type { Replay } from '../schema/replay.ts'
@@ -609,6 +610,17 @@ async function announceResources(
 ): Promise<void> {
   const generation = generateResourceRoutes(root, replay.state, readAppModels(root))
   for (const warning of generation.warnings) ctx.out.warn(warning)
+  // A pure pivot stores each link once; only a unique index settles two requests at once (the
+  // controller's own check can't). Said on every migrate until the index exists.
+  for (const resource of generation.resources) {
+    if (resource.pivot !== true) continue
+    const table = replay.state.tables.find((candidate) => candidate.name === resource.table)
+    const hint = table === undefined ? undefined : pivotUniqueLinkHint(replay.state, table)
+    if (hint !== undefined)
+      ctx.out.warn(
+        `${resource.table} is a pivot table without a unique index on its two keys, so two requests that store the same link at the same moment can both succeed. Add one in a new migration (remove duplicate links first): schema.table('${resource.table}', (t) => { ${hint} })`,
+      )
+  }
   for (const file of generation.written) ctx.out.info(`Updated ${file}`)
   if (generation.handEdited === true)
     ctx.out.warn(

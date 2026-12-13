@@ -1,5 +1,46 @@
 # @strutvane/framework
 
+## 0.5.1
+
+### Patch Changes
+
+- dbac0ae: Fix: trusted CSRF origins and exceptions in `config/session.ts` now work. The 0.5.0 notes told you to list a front end on another origin in `csrf.origins` in `config/session.ts`, but the application built in `bootstrap/app.ts` ignored that setting, so a single-page app listed there still got 419 `csrf_token_mismatch` on every signed-in write. Only `withMiddleware((m) => m.validateCsrfTokens({ origins }))` worked.
+  
+  Now both places work and are merged, so you can use either:
+  
+  ```ts
+  // config/session.ts
+  export default defineConfig((env) => ({
+    cookie: env.string('SESSION_COOKIE', 'my_app_session'),
+    csrf: {
+      origins: ['https://spa.example.com'], // front ends on another origin
+      except: ['api/webhooks/*'], // callbacks a third party posts to
+    },
+  }))
+  ```
+  
+  (make sure `config/index.ts` lists `session`), or in `bootstrap/app.ts`:
+  
+  ```ts
+  .withMiddleware((m) => m.validateCsrfTokens({ origins: ['https://spa.example.com'] }))
+  ```
+  
+  A listed origin still needs the CSRF token (`X-XSRF-TOKEN`); it only stops the `Origin` check from refusing it. If you use `@strutvane/auth`, list the same origin in `auth.trustedOrigins` too, so it can sign in.
+  
+  The setting is checked at boot, like `validateCsrfTokens()`: an origin must be exactly `scheme://host[:port]`, so `*`, `null`, a path or a `user@` part stop the app with an `insecure_configuration` error that names `config('session.csrf')`. So do an unknown key (for example `origin` instead of `origins`), a value that isn't a list, and `csrf: false`: the application has no app-wide switch to turn CSRF off (it was silently ignored before); opt a route out with `.withoutMiddleware('csrf')` or list callback paths in `csrf.except` instead.
+
+- The deprecation warnings for renamed and uppercase error codes no longer say they stop working "in 0.3"; they still work in 0.5 and will be removed in a later release.
+- The `Hash` facade's `facade_not_available` error no longer promises the facade "in Strutvane 0.3"; it now says the facade is not built yet, and its hint no longer names a version.
+- 5dced50: Database connection and pivot follow-ups:
+  
+  - PostgreSQL 14+: every pooled connection gets `client_connection_check_interval` (new `DB_CLIENT_CHECK_INTERVAL_MS`, default 1000 ms; `0` leaves the server's setting; `pgDriver(settings, { clientCheckIntervalMs })`), so a statement whose connection was closed (for example after the client-side query timeout with `DB_STATEMENT_TIMEOUT_MS=0`) stops on the server too. It is a startup setting of each connection, added only after the pool's first connection checked (transaction-locally) that the server has and accepts it, so older servers keep working as before. Behind a connection pooler (PgBouncer) set `DB_CLIENT_CHECK_INTERVAL_MS=0`: the server watches the pooler's connection, not the app's. A statement that failed without a server error code (node-postgres' `query_timeout`, a lost connection) now always gets its connection closed instead of returned to the pool, and `query_timeout` is reported as `query_timed_out` (never retried) instead of a retryable error. The `DB_STATEMENT_TIMEOUT_MS=0` boot warning describes this correctly.
+  - `orphans` (and a logged warning) now also counts a connection given up by the client-side query timeout without that check in force, and an aborted statement's connection the server did not close within 5 s. A MySQL/MariaDB connection that does not answer the session-limit read is closed but no longer counted: nothing of the caller's was sent.
+  - MySQL/MariaDB pools set TCP keep-alive after 30 s of silence by default (`keepAliveInitialDelay`; the app's own value wins).
+  - New optional `DB_RELEASE_CEILING_MS` (off by default; also `releaseCeilingMs` on both drivers): the longest any released connection waits for its aborted statement, whatever the server limits (it matters most where none is known); past it the connection is closed and counted in `orphans`.
+  - A pooled session follows every statement it is running, not only the last one, before its place is given back.
+  - MySQL/MariaDB: a statement that starts with an executable comment (`/*! … */`, `/*M! … */`) is no longer taken for a `SELECT`. Reading the session's own limit caches "unknown" only when the server doesn't know the variable or the account may not read it; any other failure is the statement's own and is not cached. The README notes that MySQL's `MAX_EXECUTION_TIME` doesn't cover a `SELECT` that calls a writing stored function.
+  - `node strut migrate` warns about each pure pivot table without a unique index on its two keys, with the migration line to add (`t.unique(['product_id', 'tag_id'])`); only the index settles two requests that store the same link at once. The README documents that pure pivots have no soft deletes, so there are no trashed links.
+
 ## 0.5.0
 
 ### Minor Changes

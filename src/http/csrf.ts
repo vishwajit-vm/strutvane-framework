@@ -61,7 +61,10 @@ const SAFE_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'TR
 const FORM_TOKEN_READ_LIMIT = 64 * 1024
 
 /**
- * CSRF options (`config/session.ts` `csrf`, or `createHttpApp({ csrf })`).
+ * CSRF options. An app sets them in `config/session.ts` `csrf` or with
+ * `withMiddleware((m) => m.validateCsrfTokens({ … }))` in `bootstrap/app.ts`; both are honoured
+ * and merged (the application read only the second before 0.5.1). The older runtime takes them as
+ * `createHttpApp({ csrf })`. Every entry is checked at boot by {@link csrfOptionProblems}.
  *
  * @example
  * const csrf: CsrfOptions = { except: ['webhooks/*', 'oauth/callback'], origins: ['https://admin.example.com'] }
@@ -115,21 +118,13 @@ export function resolveCsrf(
     readonly cookie: SessionCookie
   },
 ): ResolvedCsrf {
-  const problems: string[] = []
-  for (const pattern of options.except ?? []) {
-    if (typeof pattern !== 'string' || pattern.trim() === '' || /\s/.test(pattern))
-      problems.push(`csrf.except: "${String(pattern)}" is not a path pattern (e.g. "webhooks/*")`)
-  }
+  const problems = csrfOptionProblems(options)
+  if (problems.length > 0) throw new TypeError(problems.join('\n'))
   const origins = where.publicUrl ? [where.publicUrl.origin] : []
   for (const origin of options.origins ?? []) {
     const normalised = exactOrigin(origin)
-    if (normalised === undefined)
-      problems.push(
-        `csrf.origins: "${origin}" must be an exact origin such as https://admin.example.com (no path, no "*", never "null")`,
-      )
-    else origins.push(normalised)
+    if (normalised !== undefined) origins.push(normalised)
   }
-  if (problems.length > 0) throw new TypeError(problems.join('\n'))
   const keyring =
     where.keyring ??
     (where.appKey !== undefined && where.appKey !== ''
@@ -143,6 +138,35 @@ export function resolveCsrf(
     keys,
     cookie: where.cookie,
   })
+}
+
+/**
+ * Every bad `except` pattern and `origins` entry in `options`, one line each, named with `label`
+ * (where the developer wrote them). The one rule for both places CSRF options come from
+ * (`withMiddleware`'s `validateCsrfTokens()` and `config/session.ts` `csrf`), and the rule the
+ * auth endpoints apply to their trusted origins: an origin is exactly `scheme://host[:port]` over
+ * http or https, never `*`, `null`, a path, a query or credentials, because each of those means
+ * something broader or narrower than the author wrote, and guessing would trust too much.
+ *
+ * @example
+ * csrfOptionProblems({ origins: ['*'] })
+ * // ['csrf.origins: "*" must be an exact origin such as https://admin.example.com (no path, no "*", never "null")']
+ */
+export function csrfOptionProblems(options: CsrfOptions, label = 'csrf'): string[] {
+  const problems: string[] = []
+  for (const pattern of options.except ?? []) {
+    if (typeof pattern !== 'string' || pattern.trim() === '' || /\s/.test(pattern))
+      problems.push(
+        `${label}.except: "${String(pattern)}" is not a path pattern (e.g. "webhooks/*")`,
+      )
+  }
+  for (const origin of options.origins ?? []) {
+    if (exactOrigin(origin) === undefined)
+      problems.push(
+        `${label}.origins: "${String(origin)}" must be an exact origin such as https://admin.example.com (no path, no "*", never "null")`,
+      )
+  }
+  return problems
 }
 
 /**

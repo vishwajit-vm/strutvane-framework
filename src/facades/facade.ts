@@ -67,7 +67,7 @@ export function resolveFacade<TService>(
 export function notAvailable(facade: string, member: string, hint: string): BootError {
   return new BootError(
     'facade_not_available',
-    `${facade}.${member}() is not available yet: the ${facade} facade arrives in Strutvane 0.3.`,
+    `${facade}.${member}() is not available yet: the ${facade} facade is not built yet.`,
     hint,
   )
 }

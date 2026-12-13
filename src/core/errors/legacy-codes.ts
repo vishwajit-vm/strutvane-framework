@@ -12,7 +12,7 @@
  * - each old name prints one Node `DeprecationWarning` (code `STRUTVANE_UPPERCASE_ERROR_CODE`) per
  *   process, naming the new code.
  *
- * The window closes in 0.3: old names then become unknown codes. The upgrade guide lists every
+ * The window closes in a later release: old names then become unknown codes. The upgrade guide lists every
  * rename (the table below is the source of truth).
  *
  * @module
@@ -195,7 +195,7 @@ export function currentErrorCode(code: string): string {
   if (renamed === undefined) return code
   warnOnce(
     code,
-    `Error code "${code}" was renamed to "${renamed}" in @strutvane/framework 0.2; the old name stops working in 0.3. Use "${renamed}".`,
+    `Error code "${code}" was renamed to "${renamed}" in @strutvane/framework 0.2; the old name will stop working in a later release. Use "${renamed}".`,
   )
   return renamed
 }
@@ -210,7 +210,7 @@ export function currentErrorCode(code: string): string {
 export function warnUppercaseCode(code: string): void {
   warnOnce(
     code,
-    `Error code "${code}" is uppercase; Strutvane codes are lowercase snake_case from 0.2 ("${code.toLowerCase()}"). Uppercase codes stop being accepted in 0.3.`,
+    `Error code "${code}" is uppercase; Strutvane codes are lowercase snake_case from 0.2 ("${code.toLowerCase()}"). Uppercase codes will stop being accepted in a later release.`,
   )
 }
 

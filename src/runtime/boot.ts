@@ -38,7 +38,16 @@ export interface ApiConfig {
 export interface SessionConfig {
   /** Base name of the session cookie. Default `strutvane_session` (`__Host-` added on https). */
   readonly cookie?: string
-  /** CSRF exceptions and extra trusted origins; `false` turns CSRF off (not recommended). */
+  /**
+   * CSRF exceptions and extra trusted origins (exact origins such as `https://spa.example.com`;
+   * `*`, `null`, paths and credentials stop the boot). The application (`bootstrap/app.ts`)
+   * merges them with `withMiddleware((m) => m.validateCsrfTokens({ … }))` (honoured since 0.5.1).
+   * `false` turns CSRF off only in the older `strutvane.config.ts` runtime (not recommended); the
+   * application refuses it at boot, because it has no app-wide off switch.
+   *
+   * @example
+   * export default defineConfig(() => ({ csrf: { origins: ['https://spa.example.com'] } }))
+   */
   readonly csrf?: CsrfOptions | false
 }
 

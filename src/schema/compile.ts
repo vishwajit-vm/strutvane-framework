@@ -42,7 +42,7 @@ export type Naming = (kind: ConstraintKind, table: string, column: string) => st
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export function shortenIdentifier(name: string): string {
   if (Buffer.byteLength(name) <= 63) return name
@@ -63,7 +63,7 @@ const SUFFIX: Readonly<Record<ConstraintKind, string>> = {
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export const defaultNaming: Naming = (kind, table, column) =>
   shortenIdentifier(
@@ -150,7 +150,7 @@ function pgColumn(def: FieldDef, col: string): PgBuilder {
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export function compilePg(
   models: readonly ModelDefinition[],
@@ -260,7 +260,7 @@ function liteColumn(def: FieldDef, col: string): LiteBuilder {
  *
  * @deprecated Drizzle-based v1 (model-first) migration planning. Migration-first apps write
  * migrations with the Schema builder (`@strutvane/framework/schema`) and run `node strut migrate`
- * (`runMigrations` in `@strutvane/framework/database`). Kept working in 0.2; removed in 0.3.
+ * (`runMigrations` in `@strutvane/framework/database`). Still works; will be removed in a later release.
  */
 export function compileSqlite(
   models: readonly ModelDefinition[],

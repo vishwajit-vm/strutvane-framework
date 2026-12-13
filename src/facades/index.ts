@@ -4,7 +4,7 @@
  * app's container; two apps in one process never see each other's services.
  *
  * Available now: `Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`,
- * `Queue`, `Bus`, `Mail`, `Notification`. Arriving in 0.3 (every member throws
+ * `Queue`, `Bus`, `Mail`, `Notification`. Not built yet (every member throws
  * `facade_not_available`): `Hash`.
  *
  * @example

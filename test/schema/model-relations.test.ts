@@ -30,7 +30,11 @@ import type { ResourceMetadata } from '../../src/http/app/resource-model.ts'
 import { registeredLine } from '../../src/runtime/resource-generation.ts'
 import { applyOperations } from '../../src/schema/apply.ts'
 import { EMPTY_SCHEMA } from '../../src/schema/columns.ts'
-import { generateMetadata, isPurePivot } from '../../src/schema/generate/metadata.ts'
+import {
+  generateMetadata,
+  isPurePivot,
+  pivotUniqueLinkHint,
+} from '../../src/schema/generate/metadata.ts'
 import { type ModelOptions, readAppModels } from '../../src/schema/generate/model-options.ts'
 import { recordOperations } from '../../src/schema/migration.ts'
 
@@ -634,6 +638,64 @@ describe('the manifest and migrate output for a pivot', () => {
     expect(
       (await pathsIn(generateMetadata(state, { category_product: { hidden: false } }))).sort(),
     ).toEqual(['category-product', 'products'])
+  })
+
+  test('a pure pivot without a unique index over its keys gets the line to add', () => {
+    const pivots = applyOperations(
+      EMPTY_SCHEMA,
+      recordOperations((schema) => {
+        for (const name of ['products', 'tags'])
+          schema.create(name, (t) => {
+            t.id()
+            t.string('name')
+          })
+        // Each link once by the index: nothing to say.
+        schema.create('product_tag', (t) => {
+          t.id()
+          t.foreignId('product_id').constrained()
+          t.foreignId('tag_id').constrained()
+          t.unique(['product_id', 'tag_id'])
+        })
+        // A unique index over a part of the link is stricter, and still unique per link.
+        schema.create('featured_tag', (t) => {
+          t.id()
+          t.foreignId('product_id').constrained().unique()
+          t.foreignId('tag_id').constrained()
+        })
+        // The id is no part of the link: an index with it doesn't stop a duplicate link.
+        schema.create('tag_tracking', (t) => {
+          t.id()
+          t.foreignId('product_id').constrained()
+          t.foreignId('tag_id').constrained()
+          t.unique(['id', 'product_id'])
+        })
+        // Soft deletes make an entity, not a pure pivot: no trashed links exist.
+        schema.create('tag_history', (t) => {
+          t.id()
+          t.foreignId('product_id').constrained()
+          t.foreignId('tag_id').constrained()
+          t.softDeletes()
+        })
+      }, EMPTY_SCHEMA),
+    )
+    const of = (name: string) => {
+      const found = pivots.tables.find((candidate) => candidate.name === name)
+      if (found === undefined) throw new Error(`no table ${name}`)
+      return found
+    }
+    expect(pivotUniqueLinkHint(pivots, of('product_tag'))).toBeUndefined()
+    expect(pivotUniqueLinkHint(pivots, of('featured_tag'))).toBeUndefined()
+    expect(pivotUniqueLinkHint(pivots, of('tag_tracking'))).toBe(
+      "t.unique(['product_id', 'tag_id'])",
+    )
+    expect(isPurePivot(pivots, of('tag_history'))).toBe(false)
+    expect(pivotUniqueLinkHint(pivots, of('tag_history'))).toBeUndefined()
+    expect(pivotUniqueLinkHint(pivots, of('products'))).toBeUndefined()
+    // The shared fixture's pivot has no index yet.
+    expect(pivotUniqueLinkHint(state, table('category_product'))).toBe(
+      "t.unique(['category_id', 'product_id'])",
+    )
+    expect(pivotUniqueLinkHint(state, table('order_items'))).toBeUndefined()
   })
 
   test('migrate announces a pivot as API-only', () => {

@@ -17,6 +17,29 @@
  * `maxCancels` at once per pool and the rest queued. It is **off by default**: behind PgBouncer
  * in transaction pooling, or any proxy, it must stay off until proven there.
  *
+ * **A statement the server keeps running after its client left.** With no server-side limit
+ * (`DB_STATEMENT_TIMEOUT_MS=0`), an aborted statement keeps its pool place until the client-side
+ * `query_timeout` gives up on it; the connection is then closed, but a busy backend notices that
+ * only when it next writes to the client. So on PostgreSQL 14+ every new connection gets
+ * `client_connection_check_interval` ({@link DEFAULT_CLIENT_CHECK_INTERVAL_MS}, `clientCheckIntervalMs`,
+ * `DB_CLIENT_CHECK_INTERVAL_MS`; `0` leaves the server's setting): the backend then checks the
+ * socket while it works and stops the statement within that interval of the close. It is a
+ * startup setting of each connection (`-c client_connection_check_interval=…`, like the pool's
+ * other session settings), never a session-level `SET` (ADR-0007 rule 3). Because a server that
+ * doesn't know the setting, or can't use it (a platform without the kernel support), would refuse
+ * every connection with it, the pool asks the server once, when it opens: a short-lived probe
+ * connection tries it with a transaction-local `set_config`, guarded by `pg_settings`, and rolls
+ * back ({@link probeClientCheck}). Only when that works do the pool's connections get it. Where it
+ * doesn't, the pool works as before, but a statement the client gave up on (`query_timeout`) is
+ * counted in `orphans` and reported, so such statements are never silent. Behind a connection
+ * pooler (PgBouncer) the server watches the pooler's connection, not the app's, so the check can't
+ * see the app leave: set `DB_CLIENT_CHECK_INTERVAL_MS=0` there, and give-ups are counted.
+ *
+ * A statement whose promise rejected without a server error code (a client-side `query_timeout`,
+ * a lost connection) always poisons its connection: it is closed, never handed to the next caller
+ * while the old statement may still run. node-postgres' `query_timeout` becomes
+ * `StatementTimeLimitError` (the ORM's `query_timed_out`, never retried: a write may still run).
+ *
  * The CancelRequest is skipped, even when turned on, where it could leave this machine
  * unencrypted or reach the wrong place: when the pool uses TLS to a host that is not this machine,
  * or when a custom `stream`, `connection` or `Client` is configured (a cloud connector, a tunnel:
@@ -33,11 +56,14 @@
 import { parsePgTimestamp } from '../drivers.ts'
 import { isLoopbackHost } from '../loopback.ts'
 import {
+  assertReleaseCeiling,
   CancelGate,
   cancellable,
   DEFAULT_MAX_CANCELS,
   InFlight,
+  MAX_DURATION_MS,
   type PgCancelTarget,
+  StatementTimeLimitError,
   sendPgCancel,
   settleWithin,
 } from './cancel.ts'
@@ -86,12 +112,105 @@ export interface PgDriverOptions {
    * never holds more than `max + maxCancels` server connections.
    */
   readonly maxCancels?: number
+  /**
+   * PostgreSQL 14+ `client_connection_check_interval` for every new connection, in milliseconds
+   * (`DB_CLIENT_CHECK_INTERVAL_MS`): how often a busy backend checks that its client is still
+   * there, so a statement whose connection was closed stops on the server. Default
+   * {@link DEFAULT_CLIENT_CHECK_INTERVAL_MS}; `0` sets nothing (the server's own setting stays).
+   */
+  readonly clientCheckIntervalMs?: number
+  /**
+   * The longest a released connection waits for its aborted statement, in milliseconds, whatever
+   * the server limits are (`DB_RELEASE_CEILING_MS`); past it the connection is closed and counted
+   * in `orphans`. Default: none (see `InFlight`).
+   */
+  readonly releaseCeilingMs?: number
 }
+
+/** The default `client_connection_check_interval`: one second. */
+export const DEFAULT_CLIENT_CHECK_INTERVAL_MS = 1_000
 
 interface PgPool {
   connect(): Promise<PgClient>
   end(): Promise<void>
   on(event: 'error', listener: (error: Error) => void): unknown
+}
+
+/** The connection {@link probeClientCheck} asks (structural: a node-postgres `Client`). */
+export interface ProbeClient {
+  query(sql: string, params?: unknown[]): Promise<{ rows: Row[] }>
+  end(): Promise<void>
+}
+
+/**
+ * Ask the server, on a short-lived probe connection, whether `client_connection_check_interval`
+ * can be given to the pool's connections:
+ *
+ * - `set`: the server has it and accepts the value;
+ * - `unavailable`: the server has no such setting (PostgreSQL 13 or older, or a server that
+ *   doesn't list it): `set_config` never runs;
+ * - `refused`: the server refused the value (a platform without the kernel support).
+ *
+ * The value is tried with a **transaction-local** `set_config` inside `BEGIN … ROLLBACK`, so nothing
+ * outlives the probe. The probe connection is always closed. A failure to connect (`connect`
+ * rejects) is thrown: the pool would not connect either.
+ *
+ * @example
+ * await probeClientCheck(async () => connected, 1_000) // 'set' on PostgreSQL 14+ on Linux
+ */
+export async function probeClientCheck(
+  connect: () => Promise<ProbeClient>,
+  intervalMs: number,
+): Promise<'set' | 'unavailable' | 'refused'> {
+  const client = await connect()
+  try {
+    await client.query('BEGIN')
+    try {
+      const { rows } = await client.query(
+        // The WHERE keeps set_config from running at all where the setting doesn't exist.
+        "SELECT pg_catalog.set_config('client_connection_check_interval', $1, true) AS v " +
+          "FROM pg_catalog.pg_settings WHERE name = 'client_connection_check_interval'",
+        [String(intervalMs)],
+      )
+      return rows.length > 0 ? 'set' : 'unavailable'
+    } catch {
+      return 'refused'
+    } finally {
+      await client.query('ROLLBACK').catch(() => undefined)
+    }
+  } catch {
+    return 'refused'
+  } finally {
+    await client.end().catch(() => undefined)
+  }
+}
+
+/**
+ * The pool settings with `-c client_connection_check_interval=<ms>` added to the startup options,
+ * next to any the settings already have. node-postgres lets a connection string's own `options`
+ * parameter win over the `options` setting, so when the URL has one, the setting goes there.
+ *
+ * @example
+ * withClientCheck({ options: '-c lock_timeout=10000' }, 1_000).options
+ * // '-c lock_timeout=10000 -c client_connection_check_interval=1000'
+ */
+export function withClientCheck(settings: PgPoolSettings, intervalMs: number): PgPoolSettings {
+  const setting = `-c client_connection_check_interval=${String(intervalMs)}`
+  const join = (existing: unknown): string =>
+    typeof existing === 'string' && existing.trim() !== '' ? `${existing} ${setting}` : setting
+  const connectionString = settings['connectionString']
+  if (typeof connectionString === 'string') {
+    try {
+      const url = new URL(connectionString)
+      if (url.searchParams.has('options')) {
+        url.searchParams.set('options', join(url.searchParams.get('options')))
+        return { ...settings, connectionString: url.toString() }
+      }
+    } catch {
+      // Not a URL node-postgres' parser shares with ours: the options setting below.
+    }
+  }
+  return { ...settings, options: join(settings['options']) }
 }
 
 /** Postgres type OIDs parsed specially. */
@@ -101,6 +220,16 @@ const TIMESTAMPTZ_OID = 1184
 
 /** How long closing a discarded connection may take before its socket is closed by force. */
 const CLOSE_TIMEOUT_MS = 5_000
+
+/** The message of node-postgres' client-side `query_timeout` error (pg 8.23.1 lib/client.js). */
+const PG_READ_TIMEOUT = 'Query read timeout'
+
+/** Did the server answer with an error of its own (a five-character SQLSTATE `code`)? */
+function hasSqlState(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const code: unknown = Reflect.get(error, 'code')
+  return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)
+}
 
 /** node-postgres' own default pool size, when the settings don't say. */
 const PG_DEFAULT_MAX = 10
@@ -146,23 +275,61 @@ export function pgDriver(
       ? configured
       : undefined
   let orphans = 0
+  const checkInterval = options.clientCheckIntervalMs ?? DEFAULT_CLIENT_CHECK_INTERVAL_MS
+  if (!Number.isSafeInteger(checkInterval) || checkInterval < 0 || checkInterval > MAX_DURATION_MS)
+    throw new RangeError(
+      `clientCheckIntervalMs must be a whole number of milliseconds from 0 to ${String(MAX_DURATION_MS)}; got ${String(checkInterval)}.`,
+    )
+  // Checked now, not at the first release: a bad value must fail where it is configured.
+  const inFlightOptions = {
+    releaseCeilingMs: assertReleaseCeiling(options.releaseCeilingMs ?? 0),
+  }
+  // The pool's connections are checked for a closed client (client_connection_check_interval).
+  let checked = false
   // A custom transport: the client's host and port are not where its traffic goes.
   const customTransport = ['stream', 'connection', 'Client'].some(
     (key) => settings[key] !== undefined && settings[key] !== null,
   )
 
+  const create = async (): Promise<PgPool> => {
+    const module = await import('pg')
+    const pg = module.default ?? module
+    let pooled = settings
+    if (checkInterval > 0) {
+      const Probe = (settings['Client'] ?? pg.Client) as new (
+        config: Record<string, unknown>,
+      ) => ProbeClient & { connect(): Promise<void>; on(event: 'error', fn: () => void): unknown }
+      const outcome = await probeClientCheck(async () => {
+        const probe = new Probe({ ...settings })
+        // A probe that fails while closing must not crash the process.
+        probe.on('error', () => undefined)
+        await probe.connect()
+        return probe
+      }, checkInterval)
+      if (outcome === 'set') {
+        checked = true
+        pooled = withClientCheck(settings, checkInterval)
+      } else if (poolStatementTimeout === undefined)
+        // Only worth saying when nothing else stops a statement on the server.
+        reportDriverProblem(
+          'This PostgreSQL server does not check for closed client connections (client_connection_check_interval needs PostgreSQL 14+ and kernel support) and the pool has no statement_timeout: an aborted statement keeps running on the server until it ends. Set DB_STATEMENT_TIMEOUT_MS for a connection that serves requests.',
+        )
+    }
+    const created = new pg.Pool({
+      ...pooled,
+      types: typeParsers((oid, format) =>
+        pg.types.getTypeParser(oid, format === 'binary' ? 'binary' : 'text'),
+      ),
+    }) as unknown as PgPool
+    // An idle client erroring must not crash the process (ADR-0007 rule 5); the pool drops it.
+    created.on('error', () => undefined)
+    return created
+  }
   const open = (): Promise<PgPool> => {
-    pool ??= import('pg').then((module) => {
-      const pg = module.default ?? module
-      const created = new pg.Pool({
-        ...settings,
-        types: typeParsers((oid, format) =>
-          pg.types.getTypeParser(oid, format === 'binary' ? 'binary' : 'text'),
-        ),
-      }) as unknown as PgPool
-      // An idle client erroring must not crash the process (ADR-0007 rule 5); the pool drops it.
-      created.on('error', () => undefined)
-      return created
+    // A probe that could not connect is not remembered: the next statement tries again.
+    pool ??= create().catch((error: unknown) => {
+      pool = undefined
+      throw error
     })
     return pool
   }
@@ -173,7 +340,12 @@ export function pgDriver(
     get activeCancels(): number {
       return gate.active
     },
-    /** Connections closed by force because a cancelled statement did not end in time. */
+    /**
+     * Connections closed by force while the server may still have been running their statement: a
+     * cancelled statement that did not end by its ceiling, a statement the client-side
+     * `query_timeout` gave up on while the server doesn't check for closed clients, or a close the
+     * server did not finish.
+     */
     get orphans(): number {
       return orphans
     },
@@ -195,26 +367,39 @@ export function pgDriver(
       let released = false
       // Set once a statement was aborted mid-flight: destroy on release, whatever happens (rule 3).
       let poisoned = false
-      const inFlight = new InFlight()
+      // Set when node-postgres' client-side query_timeout gave up on a statement: the server may
+      // still be running it, and node-postgres closes the socket at once on end().
+      let gaveUp = false
+      const inFlight = new InFlight(reportDriverProblem, inFlightOptions)
       return {
         async run(sql, params, statement): Promise<QueryResult> {
-          const result = await cancellable(
-            () =>
-              // Only the pool's statement_timeout is a limit the server surely applies to this
-              // statement (a statement's own timeoutMs becomes one only for a tenant read); with
-              // none, the place is held until the statement ends (see InFlight).
-              inFlight.track(client.query(sql, [...params]), poolStatementTimeout),
-            statement?.signal,
-            () => {
-              poisoned = true
-              const target = customTransport ? undefined : cancelTarget(client)
-              if (target !== undefined)
-                gate.submit(
-                  () => sendPgCancel(target),
-                  () => inFlight.busy,
-                )
-            },
-          )
+          const send = (): Promise<{ rows: Row[]; rowCount: number | null }> => {
+            const query = client.query(sql, [...params])
+            void query.then(undefined, (error: unknown) => {
+              // Fail closed: anything but the server's own answer (an error with a SQLSTATE) means
+              // the connection's state is unknown, so it never serves another statement.
+              if (!hasSqlState(error)) poisoned = true
+              if (error instanceof Error && error.message === PG_READ_TIMEOUT) gaveUp = true
+            })
+            // Only the pool's statement_timeout is a limit the server surely applies to this
+            // statement (a statement's own timeoutMs becomes one only for a tenant read); with
+            // none, the place is held until the statement ends (see InFlight).
+            return inFlight.track(query, poolStatementTimeout).catch((error: unknown) => {
+              // The client gave up; the server may still run it: never a retryable failure.
+              if (error instanceof Error && error.message === PG_READ_TIMEOUT)
+                throw new StatementTimeLimitError(error, false)
+              throw error
+            })
+          }
+          const result = await cancellable(send, statement?.signal, () => {
+            poisoned = true
+            const target = customTransport ? undefined : cancelTarget(client)
+            if (target !== undefined)
+              gate.submit(
+                () => sendPgCancel(target),
+                () => inFlight.busy,
+              )
+          })
           return { rows: result.rows, rowsAffected: result.rowCount ?? result.rows.length }
         },
         release(destroy = false) {
@@ -232,12 +417,31 @@ export function pgDriver(
                 client.release(false)
                 return
               }
+              const gaveUpUnchecked = gaveUp && !overdue && !checked
+              if (gaveUpUnchecked) {
+                // node-postgres closes the socket at once, but without the server's check for
+                // closed clients the backend runs the statement to its end: counted, not silent.
+                orphans++
+                reportDriverProblem(
+                  'A PostgreSQL statement reached the client-side query timeout; its connection was closed, and the server may still be running it (client_connection_check_interval is not in force).',
+                )
+              }
               // `release(err)` destroys the connection, but node-postgres' pool frees its place at
               // once, before the server has closed the backend, so a new connection could be opened
               // while the old one still exists. Close it first and release only once the server
               // closed it (the backend leaves pg_stat_activity before its socket closes), bounded
               // by CLOSE_TIMEOUT_MS; then the pool's own end() is a no-op.
               void settleWithin(client.end(), overdue ? 0 : CLOSE_TIMEOUT_MS, () => {
+                if (!overdue && !gaveUpUnchecked) {
+                  // The server did not close the session in time. Counted only when a statement
+                  // may still run there (an aborted or abandoned one); an idle discard is reported.
+                  if (poisoned) orphans++
+                  reportDriverProblem(
+                    poisoned
+                      ? 'A discarded PostgreSQL connection was not closed by the server in time; it was closed by force, and the server may still be running its statement.'
+                      : 'A discarded PostgreSQL connection was not closed by the server in time; it was closed by force.',
+                  )
+                }
                 client.connection?.stream?.destroy()
               }).then(() => {
                 try {

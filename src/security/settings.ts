@@ -29,6 +29,7 @@ import {
 import { type SessionCookie, sessionCookieName } from '../http/session-cookie.ts'
 import { resolveTrustedHosts, type TrustedHosts } from '../http/trusted-hosts.ts'
 import { CORS_OFF, type CorsOptions, type ResolvedCors, resolveCors } from './cors.ts'
+import { csrfFromConfig } from './csrf-config.ts'
 import type { Keyring } from './keyring.ts'
 import { type BodyLimitOptions, type BodyLimits, resolveLimits } from './safe-json.ts'
 import { type HeaderOptions, type ResolvedHeaders, resolveHeaders } from './secure-headers.ts'
@@ -71,6 +72,13 @@ export interface SecurityEnvironment {
    * `0` or unset trusts none.
    */
   readonly configuredProxyHops?: number
+  /**
+   * `config('session.csrf')` as the app's config holds it (`config/session.ts`
+   * `csrf: { except, origins }`), checked here: its exceptions and trusted origins are added to
+   * those from `withMiddleware`'s `validateCsrfTokens()`. A malformed value, an unknown key,
+   * `false`, or an origin that isn't exact (`*`, `null`, a path, credentials) stops the boot.
+   */
+  readonly configuredCsrf?: unknown
 }
 
 /**
@@ -223,10 +231,16 @@ export class SecuritySettings {
       () => where.sessionCookie ?? sessionCookieName({ secure: publicUrl?.protocol === 'https:' }),
       sessionCookieName({ secure: false }),
     )
+    // config/session.ts csrf and withMiddleware's validateCsrfTokens() merge, like two
+    // validateCsrfTokens() calls do. A bad config value contributes nothing and is reported below.
+    const csrfConfig = collect<CsrfOptions>(() => csrfFromConfig(where.configuredCsrf), {})
     const csrf = collect<ResolvedCsrf | undefined>(
       () =>
         resolveCsrf(
-          { except: this.#csrfExcept, origins: this.#csrfOrigins },
+          {
+            except: [...this.#csrfExcept, ...(csrfConfig.except ?? [])],
+            origins: [...this.#csrfOrigins, ...(csrfConfig.origins ?? [])],
+          },
           { appKey: undefined, keyring: where.keyring, publicUrl, cookie },
         ),
       undefined,
@@ -269,7 +283,7 @@ export class SecuritySettings {
       throw new BootError(
         'insecure_configuration',
         `The app can't start: ${problems.length} security ${problems.length === 1 ? 'setting is' : 'settings are'} unsafe or invalid.\n${problems.map((problem) => `  - ${problem}`).join('\n')}`,
-        'Fix them where the app configures security (bootstrap/app.ts, withMiddleware). Each line says what is wrong and what is allowed.',
+        'Fix them where the app configures security (bootstrap/app.ts withMiddleware, or config/session.ts csrf for CSRF exceptions and trusted origins). Each line says what is wrong and what is allowed.',
       )
     }
     return Object.freeze({

@@ -308,7 +308,7 @@ describe('friendly errors', () => {
       expect(caught(() => runInApplication(scope, call)).code).toBe('facade_not_bound')
   })
 
-  it('the 0.3 facades throw facade_not_available from every member', () => {
+  it('the facades not built yet throw facade_not_available from every member', () => {
     const facades = { Hash }
     for (const [name, facade] of Object.entries(facades)) {
       expect(Object.isFrozen(facade)).toBe(true)
@@ -316,12 +316,13 @@ describe('friendly errors', () => {
         const error = caught(() => call())
         expect(error.code).toBe('facade_not_available')
         expect(error.message).toBe(
-          `${name}.${member}() is not available yet: the ${name} facade arrives in Strutvane 0.3.`,
+          `${name}.${member}() is not available yet: the ${name} facade is not built yet.`,
         )
       }
     }
     expect(caught(() => Hash.make('secret')).hint).toContain('@strutvane/auth')
-    expect(caught(() => Hash.check()).hint).toContain('0.3')
+    expect(caught(() => Hash.check()).hint).toContain('not available yet')
+    expect(caught(() => Hash.check()).hint).not.toMatch(/\b0\.\d+\b/)
   })
 
   it('every facade is frozen', () => {

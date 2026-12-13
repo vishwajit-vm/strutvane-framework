@@ -270,8 +270,8 @@ describe('uppercase codes: the 0.2 compatibility window (CONSISTENCY #123)', () 
       expect(new ConflictError('STALE_RECORD').code).toBe('stale_record')
       expect(toProblem(new DomainError('QUOTA_EXCEEDED')).code).toBe('quota_exceeded')
       expect(deprecations(spy)).toEqual([
-        'Error code "STALE_RECORD" was renamed to "stale_record" in @strutvane/framework 0.2; the old name stops working in 0.3. Use "stale_record".',
-        'Error code "QUOTA_EXCEEDED" was renamed to "quota_exceeded" in @strutvane/framework 0.2; the old name stops working in 0.3. Use "quota_exceeded".',
+        'Error code "STALE_RECORD" was renamed to "stale_record" in @strutvane/framework 0.2; the old name will stop working in a later release. Use "stale_record".',
+        'Error code "QUOTA_EXCEEDED" was renamed to "quota_exceeded" in @strutvane/framework 0.2; the old name will stop working in a later release. Use "quota_exceeded".',
       ])
       // Current names, app codes and anything unknown pass through without a warning.
       spy.mockClear()
@@ -315,8 +315,8 @@ describe('uppercase codes: the 0.2 compatibility window (CONSISTENCY #123)', () 
       registry.register({ code: 'LEDGER_LOCKED', status: 409, title: 'Ledger locked' })
       expect(registry.get('LEDGER_CLOSED')?.status).toBe(409)
       expect(deprecations(spy)).toEqual([
-        'Error code "LEDGER_CLOSED" is uppercase; Strutvane codes are lowercase snake_case from 0.2 ("ledger_closed"). Uppercase codes stop being accepted in 0.3.',
-        'Error code "LEDGER_LOCKED" is uppercase; Strutvane codes are lowercase snake_case from 0.2 ("ledger_locked"). Uppercase codes stop being accepted in 0.3.',
+        'Error code "LEDGER_CLOSED" is uppercase; Strutvane codes are lowercase snake_case from 0.2 ("ledger_closed"). Uppercase codes will stop being accepted in a later release.',
+        'Error code "LEDGER_LOCKED" is uppercase; Strutvane codes are lowercase snake_case from 0.2 ("ledger_locked"). Uppercase codes will stop being accepted in a later release.',
       ])
       expect(() => registry.register({ code: 'Ledger_Open', status: 409, title: 'x' })).toThrow(
         'must be lowercase snake_case, such as "invoice_already_paid"',

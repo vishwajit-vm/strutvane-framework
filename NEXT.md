@@ -1,3 +1,119 @@
+# fix/0.5.1-hardening: low and info follow-ups from the 0.5.0 reviews (from `origin/main` f2c0479)
+
+Worktree `packages/_work/fw-051`. One patch changeset (`.changeset/database-hardening-0-5-1.md`). No PR, no
+merge, no `changeset version` (the coordinator does those).
+
+## README split for 0.5.1 (2026-12-13, docs only, after c72d217)
+npm keeps only about the first 64 KB of a README (0.5.0's page stopped mid-Cache). README.md is now
+~23 KB (limit for this repo: under 60,000 bytes): what it is, install, quick start, **Adding packages**
+(`node strut add` / `install:<name>`), a short tour with one example per area, and links. The reference
+moved verbatim into `docs/*.md` (database, orm, crud-api, http, security, queues, cache, storage, mail,
+notifications, scheduler, logging, package-authors, model-dsl, deferred, development); `docs/` is not
+in package.json `files`, so the tarball is unchanged (`npm pack --dry-run`: 0 `docs/` files). Stale
+lines fixed: `Hash` (throws `facade_not_available`), `@strutvane/logs` → `@strutvane/log-viewer`,
+"goes away in 0.3"/"0.3 removes them" → a later release, `sv` → `node strut`, the generated API prefix
+`/api/v1` → `/api`. `test/readme.test.ts` now points at `docs/model-dsl.md`. No changeset (the branch is
+already versioned 0.5.1; the README ships with it).
+Gate (*agent-reported*, `STRUTVANE_TEST_DOCKER=require npm.cmd run ci`): run 1 exit 1 under 100% CPU
+from other work (2 timing tests + 2 vitest worker-start timeouts; those 4 files then passed alone,
+200/200); run 2 exit 0: 328 files, 6,884 passed, 38 skipped, coverage 96.26 / 90.99 / 97.21 / 97.41,
+build and dist smoke OK.
+
+## Done (each with a test that failed before its fix; checked by turning each fix off in turn)
+1. **PostgreSQL, a statement the server keeps running after its client left (L1).** Chosen: give every
+   pool connection `client_connection_check_interval` (default 1000 ms), **plus** count the orphans that
+   remain. Why not "never force-close a poisoned session with no known limit": node-postgres itself
+   destroys the socket of a client whose `query_timeout` fired (`Client#end()` with an active query), so
+   the driver can't keep such a session open, and holding the pool place forever is no option either.
+   How it is set (after the guardian review, ADR-0007 rule 3 forbids session-level `SET`/`set_config(…,
+   false)`): as a **startup setting** of each connection (`-c client_connection_check_interval=N`, like the
+   pool's `statement_timeout`/`lock_timeout`). Since a server that doesn't know or can't use the setting
+   would refuse every connection with it, the pool asks once when it opens: a probe connection runs
+   `BEGIN; SELECT pg_catalog.set_config('client_connection_check_interval', $1, true) FROM
+   pg_catalog.pg_settings WHERE name = …; ROLLBACK` (`probeClientCheck`), and only on `set` does the pool get
+   the startup option (`withClientCheck`, merged into a URL's own `options` parameter when it has one).
+   `unavailable` (PG ≤ 13) / `refused` (no kernel support): pool as before, one warning when the pool also
+   has no `statement_timeout`. A probe that can't connect fails that first statement and is not
+   remembered (the next one retries). Cost: one short extra connection per pool lifetime.
+   Behind a pooler (PgBouncer) the server watches the pooler's connection: documented to set
+   `DB_CLIENT_CHECK_INTERVAL_MS=0` there (then give-ups are counted). Configurable:
+   `DB_CLIENT_CHECK_INTERVAL_MS` (0–86400000, `0` = leave the server's setting), `clientCheckIntervalMs`.
+   Also: a statement that failed **without a SQLSTATE** (`query_timeout`, a lost connection) always
+   poisons its connection (fail closed; it went back to the pool before); `query_timeout` becomes
+   `StatementTimeLimitError` → `query_timed_out` (503, not retried) like MySQL's client timeout; it is
+   counted in `orphans` when the check is not in force. A close the server doesn't finish within 5 s is
+   counted only when the connection was poisoned (an idle discard is only reported). The
+   `DB_STATEMENT_TIMEOUT_MS=0` boot warning now says what really happens.
+   Tests (real PG 18): `SHOW client_connection_check_interval` = `1s`; an aborted 30 s sleep with a 1 s
+   `query_timeout` and no `statement_timeout` is gone within 6 s, `orphans` 0; with the check off the sleep
+   keeps running and `orphans` is 1; a statement with no signal that reaches `query_timeout` is
+   `query_timed_out` and the next statement runs on another backend (check off: `orphans` 1; on: 0, gone);
+   pure tests of the probe outcomes (transaction-local, rolled back, closed) and of the option merge.
+   Remaining window: with the check in force the backend may run up to one interval after the close
+   while the pool already opened a new connection.
+2. **MySQL half-open TCP and an absolute ceiling (L3).** Pools get `keepAliveInitialDelay: 30000` unless the
+   app sets one (mysql2 passes `undefined`, i.e. the OS default, two hours on Linux). New optional
+   `DB_RELEASE_CEILING_MS` (0–86400000, off by default, `DB_<NAME>_…` too; `releaseCeilingMs` on both
+   drivers): a release waits at most that long for its statements (counted from the release, whatever
+   the server limits; docs say to set it above them), then the connection is closed by force and
+   counted in `orphans`. README, config TSDoc and key table.
+   Tests: keep-alive delays seen by `Socket#setKeepAlive` (30000 default, 5000 when the app says);
+   a ceiling of 1 s returns the place of an aborted 8 s sleep with no server limit within 4 s and
+   `orphans` 1 on all three engines; config parsing / fail closed / prefixed key; pure fake-timer test.
+3. **Info items.**
+   - `/*!`, `/*!50000` and MariaDB `/*M!` are no longer stripped as leading comments: such a statement gets
+     no hint and counts as uncovered.
+   - `limitInForce`: only 1193/1238 (unknown variable) and 1044/1045/1142/1143/1227 (access denied) are
+     cached as unknown and warned once; 1317, fatal errors and anything else are thrown and never cached.
+     A time-out of the limit read itself closes the connection but is not an orphan (nothing of the
+     caller's was sent); the black-hole ceiling test now warms the limit cache first so its MySQL orphan
+     comes from the statement itself.
+   - `InFlight` follows every statement on a session (`open()` per statement, `RunningStatement.limitKnown`);
+     the release waits for all. The ceiling chains the known limits in send order, each counted from when
+     it became known (MySQL learns it after the session-limit read; the old code counted from the start,
+     which could fire up to that read's time early); none while one is unknown; a limit over one day
+     counts as unknown (Node timers overflow at ~24.8 days); a second `whenIdle` is ignored and reported.
+   - README + `planStatement` TSDoc: a `SELECT` calling a writing stored function is not limited by
+     `MAX_EXECUTION_TIME`.
+4. **Duplicate-link race (LOW-3).** `pivotUniqueLinkHint` (`src/schema/generate/metadata.ts`) and a
+   `node strut migrate` warning on every run for each pure pivot without a unique index whose columns are
+   within the two keys (+ tenant column), with the migration line to add. README pivot section updated.
+   **Trashed links: decided none exist.** A `deleted_at` column makes a table an entity, not a pure pivot
+   (`PIVOT_EXTRAS`), so a link is removed by deleting its row and may be stored again; documented in the
+   helper's TSDoc and the README; a test pins `isPurePivot` false for a soft-deleting link table.
+   **What `migrate` should generate for new pivots (not done here, needs a decision):** when
+   `make:migration create_<a>_<b>_table` names two existing tables (Laravel's alphabetical singular
+   pivot name), write the pivot stub: `t.id()`, `t.foreignId('<a>_id').constrained().cascadeOnDelete()`,
+   the same for `<b>`, `t.unique(['<a>_id', '<b>_id'])`, `t.timestamps()`.
+
+## Review (strutvane-ecosystem-guardian agent on 5dced50, 2026-12-13)
+12 findings, no high. Fixed in the follow-up commit: session-level `set_config` (ADR-0007) → probe +
+startup option; poisoning fails closed + `query_timeout` → `query_timed_out` + no-signal test; ceiling from
+`knownAt` and chained; release-ceiling docs; idle slow closes not counted; timer overflow; per-pool check
+(no round trip per connection); shared `MAX_DURATION_MS`; second `whenIdle` guard; README pool-bound
+sentence qualified. Not changed: new env keys in a patch changeset (additive; coordinator to confirm the
+bump) and the RFC note below.
+
+## Gate (*agent-reported* until the coordinator re-runs it)
+`STRUTVANE_TEST_DOCKER=require npm.cmd run ci` at **1e101e8**, 3 runs in a row, all exit 0 (2026-12-13
+09:23–09:48 IST, no other gate in this worktree): 328 files, **6,884 passed / 38 skipped** each; coverage
+96.26–96.27 / 90.98 / 97.2–97.21 / 97.42; build and both dist smoke checks OK. Logs
+`packages/_work/_test-logs/fw-051-gate{1,2,3}.log`. Earlier: a sanity run before the first commit
+(6,881 passed, green); a run at 88fd9ee failed once in `test/database/orm-types.test.ts` (index-signature
+access in the new test, fixed in 1e101e8; log `fw-051-gate1-88fd9ee.log`); a run at 5dced50 was stopped
+for the review follow-ups. That stopped run left its throwaway test containers (suffix `-24740-`) running:
+not removed (the brief says never remove containers).
+
+## For the coordinator
+- New public surface (env keys `DB_CLIENT_CHECK_INTERVAL_MS`, `DB_RELEASE_CEILING_MS`; `clientCheckIntervalMs`,
+  `releaseCeilingMs`, `probeClientCheck`, `withClientCheck`, `InFlight.open`): additive, shipped as a patch;
+  confirm the bump and amend hub RFC-0014's implementation notes.
+- Skeleton `template/.env.example`, its key list (`test/framework-env-keys.ts`), the installer env list and
+  the docs site need `DB_CLIENT_CHECK_INTERVAL_MS` and `DB_RELEASE_CEILING_MS` (commented, off/default).
+- Hub RFC-0014 implementation notes: the check interval, the new orphan cases, the release ceiling.
+
+---
+
 # fix/0.5-cancel-ceiling: pool places and server limits, second review round (from `release/0.5.0` 2de2c77)
 
 Worktree `packages/_work/fw-cancel2`. No PR, no merge (the coordinator does those).
@@ -89,7 +205,18 @@ Worktree `packages/_work/fw-cancel2`. No PR, no merge (the coordinator does thos
 - Every new test failed on the code before its fix (checked with the drivers/config stashed and the new
   helper APIs stubbed).
 
+## Review (strutvane-ecosystem-guardian agent on 5dced50, 2026-12-13)
+12 findings, no high. Fixed in the follow-up commit: session-level `set_config` (ADR-0007) → probe +
+startup option; poisoning fails closed + `query_timeout` → `query_timed_out` + no-signal test; ceiling from
+`knownAt` and chained; release-ceiling docs; idle slow closes not counted; timer overflow; per-pool check
+(no round trip per connection); shared `MAX_DURATION_MS`; second `whenIdle` guard; README pool-bound
+sentence qualified. Not changed: new env keys in a patch changeset (additive; coordinator to confirm the
+bump) and the RFC note below.
+
 ## For the coordinator
+- New public surface (env keys `DB_CLIENT_CHECK_INTERVAL_MS`, `DB_RELEASE_CEILING_MS`; `clientCheckIntervalMs`,
+  `releaseCeilingMs`, `probeClientCheck`, `withClientCheck`, `InFlight.open`): additive, shipped as a patch;
+  confirm the bump and amend hub RFC-0014's implementation notes.
 - `.env.example` (skeleton repo) and the installer env list also need `DB_STATEMENT_TIMEOUT_MS`.
 - Hub RFC-0014 implementation notes: the round-down/limit-in-force rule, the ceiling and the orphan count.
 
