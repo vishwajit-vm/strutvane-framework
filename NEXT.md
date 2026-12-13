@@ -1,3 +1,69 @@
+# fix/0.5.1-hardening: low and info follow-ups from the 0.5.0 reviews (from `origin/main` f2c0479)
+
+Worktree `packages/_work/fw-051`. One patch changeset (`.changeset/database-hardening-0-5-1.md`). No PR, no
+merge, no `changeset version` (the coordinator does those).
+
+## Done (each with a test that failed before its fix; checked by turning each fix off in turn)
+1. **PostgreSQL, a statement the server keeps running after its client left (L1).** Chosen: set
+   `client_connection_check_interval` (default 1000 ms) on every new pool connection, **plus** count the
+   orphans that remain. Why this and not "never force-close a poisoned session with no known limit":
+   node-postgres itself destroys the socket of a client whose `query_timeout` fired (`Client#end()` with
+   an active query), so the driver can't keep such a session open; holding the pool place forever is not
+   an option either. How it is set: `SELECT pg_catalog.set_config('client_connection_check_interval', $1,
+   false) FROM pg_catalog.pg_settings WHERE name = …` in pg-pool's `connect` event (runs before the
+   client's first statement). Not a startup option: PostgreSQL 13 and older, and PgBouncer, refuse an
+   unknown startup parameter and the whole connection would fail. Outcomes: `set`, `unavailable` (no such
+   setting: nothing sent that could fail), `refused` (a platform without kernel support): the pool works
+   as before; one warning per pool when it is not in force and the pool has no `statement_timeout`.
+   Configurable: `DB_CLIENT_CHECK_INTERVAL_MS` (0–86400000, `0` = leave the server's setting) and
+   `pgDriver(…, { clientCheckIntervalMs })`. A statement that reached `query_timeout` now always poisons its
+   connection (it was returned to the pool before, with the old statement possibly still running), and is
+   counted in `orphans` when the check is not in force; a close the server does not finish within 5 s is
+   counted too (both drivers). The `DB_STATEMENT_TIMEOUT_MS=0` boot warning now says what really happens.
+   Tests (real PG 18): `SHOW client_connection_check_interval` = `1s`, and an aborted 30 s sleep with a 1 s
+   `query_timeout` and no `statement_timeout` is gone from `pg_stat_activity` within 6 s with `orphans` 0;
+   with `clientCheckIntervalMs: 0` the sleep keeps running and `orphans` is 1; pure test of the three
+   outcomes. Remaining window: with the check in force the backend may run up to one interval after the
+   close while the pool already opened a new connection (the place is freed when node-postgres' socket
+   closes).
+2. **MySQL half-open TCP and an absolute ceiling (L3).** Pools get `keepAliveInitialDelay: 30000` unless the
+   app sets one (mysql2 passes `undefined`, i.e. the OS default, two hours on Linux). New optional
+   `DB_RELEASE_CEILING_MS` (0–86400000, off by default, `DB_<NAME>_…` too; `releaseCeilingMs` on both
+   drivers): a release waits at most that long for its statements (counted from the release), then the
+   connection is closed by force and counted in `orphans`. README, config TSDoc and key table.
+   Tests: keep-alive delays seen by `Socket#setKeepAlive` (30000 default, 5000 when the app says);
+   a ceiling of 1 s returns the place of an aborted 8 s sleep with no server limit within 4 s and
+   `orphans` 1 on all three engines; config parsing / fail closed / prefixed key; pure fake-timer test.
+3. **Info items.**
+   - `/*!`, `/*!50000` and MariaDB `/*M!` are no longer stripped as leading comments: such a statement gets
+     no hint and counts as uncovered.
+   - `limitInForce`: only 1193/1238 (unknown variable) and 1044/1045/1142/1143/1227 (access denied) are
+     cached as unknown and warned once; 1317, fatal errors and anything else are thrown and never cached.
+     A time-out of the limit read itself closes the connection but is not an orphan (nothing of the
+     caller's was sent); the black-hole ceiling test now warms the limit cache first so its MySQL orphan
+     comes from the statement itself.
+   - `InFlight` follows every statement on a session (`open()` per statement, `RunningStatement.limitKnown`);
+     the release waits for all, the ceiling is the latest known limit (none while one is unknown).
+   - README + `planStatement` TSDoc: a `SELECT` calling a writing stored function is not limited by
+     `MAX_EXECUTION_TIME`.
+4. **Duplicate-link race (LOW-3).** `pivotUniqueLinkHint` (`src/schema/generate/metadata.ts`) and a
+   `node strut migrate` warning on every run for each pure pivot without a unique index whose columns are
+   within the two keys (+ tenant column), with the migration line to add. README pivot section updated.
+   **Trashed links: decided none exist.** A `deleted_at` column makes a table an entity, not a pure pivot
+   (`PIVOT_EXTRAS`), so a link is removed by deleting its row and may be stored again; documented in the
+   helper's TSDoc and the README; a test pins `isPurePivot` false for a soft-deleting link table.
+   **What `migrate` should generate for new pivots (not done here, needs a decision):** when
+   `make:migration create_<a>_<b>_table` names two existing tables (Laravel's alphabetical singular
+   pivot name), write the pivot stub: `t.id()`, `t.foreignId('<a>_id').constrained().cascadeOnDelete()`,
+   the same for `<b>`, `t.unique(['<a>_id', '<b>_id'])`, `t.timestamps()`.
+
+## For the coordinator
+- Skeleton `template/.env.example`, its key list (`test/framework-env-keys.ts`), the installer env list and
+  the docs site need `DB_CLIENT_CHECK_INTERVAL_MS` and `DB_RELEASE_CEILING_MS` (commented, off/default).
+- Hub RFC-0014 implementation notes: the check interval, the new orphan cases, the release ceiling.
+
+---
+
 # fix/0.5-cancel-ceiling: pool places and server limits, second review round (from `release/0.5.0` 2de2c77)
 
 Worktree `packages/_work/fw-cancel2`. No PR, no merge (the coordinator does those).
