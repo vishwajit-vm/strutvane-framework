@@ -1,5 +1,0 @@
----
-"@strutvane/framework": patch
----
-
-The seeder `node strut make:migration create_posts_table --seeder` writes now works when the table has a required foreign key (the README's own example). Before, `migrate` left `category_id` as a comment in `post.factory.ts` when `categories` had no factory, and every `migrate` then warned "PostSeeder failed and was rolled back: NOT NULL constraint failed: posts.category_id". Now `migrate` creates `database/factories/category.factory.ts` from the categories migration (when `app/models/category.ts` exists and a valid fake row can be made, parents of parents included, never in a cycle) and fills `category_id: CategoryFactory`; it prints `Created database/factories/category.factory.ts from its migration: the posts factory needs a categories row for each row it makes`. A factory still exactly as `migrate` generated it (also 0.4's text) is generated again when that changes it, so following the comment (`node strut make:factory Category`, then `migrate`) fixes it too. The comment for a key that still can't be filled says exactly what to do, and a table that points to itself gets `.for(folder, 'parent_id')`.

@@ -65,7 +65,9 @@ export interface RunOptions {
    * The time left for the statement, in milliseconds: a server-side backstop for when no cancel
    * reaches the server (RFC-0014 §3). On PostgreSQL a tenant statement (which runs in its own short
    * transaction) gets a transaction-local `statement_timeout` of this value, only when that lowers
-   * the limit in force; MySQL and MariaDB drivers add it to the statement itself.
+   * the limit in force; the MySQL driver adds it to a `SELECT` as a `MAX_EXECUTION_TIME` hint and
+   * MariaDB to any statement through `SET STATEMENT`. A MySQL write with only `timeoutMs` (no signal)
+   * has no server-side bound.
    */
   readonly timeoutMs?: number
 }

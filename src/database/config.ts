@@ -747,7 +747,7 @@ export function tlsReport(settings: DatabaseSettings): {
 export function statementTimeoutWarning(settings: DatabaseSettings): string | undefined {
   if (settings.statementTimeoutMs !== 0 || settings.connection === 'sqlite') return undefined
   const key = `${settings.prefix ?? 'DB_'}STATEMENT_TIMEOUT_MS`
-  return `${key}=0: statements on this connection have no server-side time limit, so a cancelled statement keeps its pool place until it ends. Use it for long-running jobs, never for a connection that serves a public API.`
+  return `${key}=0: statements on this connection have no server-side time limit, so a cancelled statement can keep running on the server (on PostgreSQL the client gives up after its query timeout). Use it for long-running jobs, never for a connection that serves a public API.`
 }
 
 /** Options for {@link openDatabase}. */
