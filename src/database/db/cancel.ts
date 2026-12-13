@@ -190,8 +190,18 @@ export class CancelGate {
  */
 export const RELEASE_GRACE_MS = 1_000
 
-/** The longest accepted release ceiling: one day, like `timeout(ms)`. */
-export const MAX_RELEASE_CEILING_MS = 86_400_000
+/**
+ * The longest millisecond setting the drivers accept (a release ceiling, a check interval): one
+ * day, like `timeout(ms)`. Also the longest server limit {@link InFlight} sets a ceiling for: a
+ * longer one counts as unknown (a timer can't wait past about 24.8 days in Node).
+ */
+export const MAX_DURATION_MS = 86_400_000
+
+/** The longest delay a Node timer takes (2^31 - 1 ms); a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647
+
+/** The longest accepted release ceiling: {@link MAX_DURATION_MS}. */
+export const MAX_RELEASE_CEILING_MS: number = MAX_DURATION_MS
 
 /**
  * Check a release ceiling (`DB_RELEASE_CEILING_MS`): a whole number of milliseconds from 0 (none)
@@ -235,12 +245,24 @@ export interface RunningStatement {
 
 /** What {@link InFlight} keeps per statement. */
 interface Followed {
-  readonly startedAt: number
   /** The server limit, once known; `undefined` while none is known. */
   limitMs: number | undefined
-  /** When the limit became known (the ceiling never starts counting before that). */
+  /**
+   * When the limit became known: the server's limit runs from about then (the driver may have had
+   * to read the session's limit before it sent the statement), so the ceiling counts from it.
+   */
   knownAt: number
   tracked: boolean
+}
+
+/** A server limit {@link InFlight} can set a ceiling for, else `undefined` (unknown). */
+function usableLimit(limitMs: number | undefined): number | undefined {
+  return limitMs !== undefined &&
+    Number.isFinite(limitMs) &&
+    limitMs >= 0 &&
+    limitMs <= MAX_DURATION_MS
+    ? limitMs
+    : undefined
 }
 
 /** A release waiting for the session's statements. */
@@ -260,14 +282,16 @@ interface Waiting {
  *
  * **The ceiling, and when there is none.** When the server is known to stop each running
  * statement by a time limit of its own (the pool's `statement_timeout`, a hint or `SET STATEMENT`
- * the driver sent, a session limit that applies), the place is held at most until the latest of
- * those limits plus {@link CANCEL_TIMEOUT_MS} and {@link RELEASE_GRACE_MS}: by then the server has
- * stopped the statements, and a connection that still hasn't answered is dead. Past it the driver
+ * the driver sent, a session limit that applies), the place is held at most until those limits
+ * have run out (one after another, each from when it became known, since a session runs its
+ * statements in order) plus {@link CANCEL_TIMEOUT_MS} and {@link RELEASE_GRACE_MS}: by then the
+ * server has stopped the statements, and a connection that still hasn't answered is dead. Past it the driver
  * closes the connection by force (`onOverdue`, reported) and the place is given back. When no
  * server limit is known for one of them, there is **no** such ceiling: the place is held until the
  * statements end, because freeing it while the server may still be running one would let the pool
- * exceed its size. Only the optional absolute ceiling ({@link InFlightOptions.releaseCeilingMs},
- * off by default) bounds that wait; it trades the pool bound for a bounded wait, so the driver
+ * exceed its size. The optional absolute ceiling ({@link InFlightOptions.releaseCeilingMs}, off
+ * by default) bounds every wait, counted from the release, whether a server limit is known or
+ * not, and whichever comes first wins; it trades the pool bound for a bounded wait, so the driver
  * counts every connection it closes that way as an orphan.
  *
  * @example
@@ -303,8 +327,7 @@ export class InFlight {
    * @param limitMs - the time limit the server is known to stop it by, when already known.
    */
   open(limitMs?: number): RunningStatement {
-    const now = Date.now()
-    const entry: Followed = { startedAt: now, limitMs, knownAt: now, tracked: false }
+    const entry: Followed = { limitMs: usableLimit(limitMs), knownAt: Date.now(), tracked: false }
     return {
       track: <T>(statement: Promise<T>): Promise<T> => {
         if (entry.tracked) return statement
@@ -319,7 +342,7 @@ export class InFlight {
         return statement
       },
       limitKnown: (known: number): void => {
-        entry.limitMs = known
+        entry.limitMs = usableLimit(known)
         entry.knownAt = Date.now()
         this.#arm()
       },
@@ -342,6 +365,11 @@ export class InFlight {
    * throws and never leaves a rejected promise: a failure in either callback is reported.
    */
   whenIdle(release: () => void, onOverdue?: () => void): void {
+    // One release per session: a second call while one waits would release it twice.
+    if (this.#waiting !== undefined) {
+      this.#report('A database connection was released twice; the second release was ignored.')
+      return
+    }
     if (this.#running.size === 0) {
       this.#safely(release)
       return
@@ -377,7 +405,7 @@ export class InFlight {
   limitKnown(limitMs: number): void {
     const latest = this.#latest
     if (latest === undefined || !this.#running.has(latest)) return
-    latest.limitMs = limitMs
+    latest.limitMs = usableLimit(limitMs)
     latest.knownAt = Date.now()
     this.#arm()
   }
@@ -399,31 +427,31 @@ export class InFlight {
 
   /**
    * (Re)set the ceiling of the waiting release: the latest limit of the running statements plus
-   * the cancel time and the grace, never earlier than each limit became known. None while one of
-   * them has no known limit.
+   * the cancel time and the grace. None while one of them has no known limit.
+   *
+   * A session runs its statements one after another, so a statement queued behind another starts
+   * on the server only once that one ended: the limits are chained in the order the statements
+   * were sent, each counted from when it became known at the earliest.
    */
   #arm(): void {
     const waiting = this.#waiting
     if (waiting === undefined || waiting.done) return
     if (waiting.ceiling !== undefined) clearTimeout(waiting.ceiling)
     waiting.ceiling = undefined
-    let deadline = 0
+    let ends = 0
     for (const entry of this.#running) {
       if (entry.limitMs === undefined) return
-      deadline = Math.max(
-        deadline,
-        Math.max(entry.startedAt + entry.limitMs, entry.knownAt) +
-          CANCEL_TIMEOUT_MS +
-          RELEASE_GRACE_MS,
-      )
+      ends = Math.max(ends, entry.knownAt) + entry.limitMs
     }
+    const deadline = ends + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS
     waiting.ceiling = setTimeout(
       () =>
         this.#overdue(
           waiting,
           'A cancelled statement did not end within its time limit; its connection was closed and its pool place given back.',
         ),
-      Math.max(0, deadline - Date.now()),
+      // At most a few running statements of at most a day each: within a timer's range.
+      Math.min(MAX_TIMER_MS, Math.max(0, deadline - Date.now())),
     )
     // Never keeps a process alive on its own.
     waiting.ceiling.unref()

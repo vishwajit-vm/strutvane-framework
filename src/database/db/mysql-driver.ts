@@ -680,10 +680,13 @@ export function mysqlDriver(
               const forced = overdue || stuck
               void settleWithin(gone, forced ? 0 : CLOSE_TIMEOUT_MS, () => {
                 if (!forced) {
-                  // The server did not close it in time: it may still run a statement there.
-                  orphans++
+                  // The server did not close it in time. Counted only when a statement may still
+                  // run there (an aborted one); an idle discard is only reported.
+                  if (poisoned) orphans++
                   reportDriverProblem(
-                    'A discarded MySQL connection was not closed by the server in time; it was closed by force, and the server may still be running its statement.',
+                    poisoned
+                      ? 'A discarded MySQL connection was not closed by the server in time; it was closed by force, and the server may still be running its statement.'
+                      : 'A discarded MySQL connection was not closed by the server in time; it was closed by force.',
                   )
                 }
                 socket?.destroy()

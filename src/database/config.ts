@@ -13,7 +13,7 @@
  * | `DB_MAX_CANCELS` | concurrent server-cancel connections per pool, 0–64 (default 2); further cancels queue |
  * | `DB_STATEMENT_TIMEOUT_MS` | server-side limit of a statement without its own `timeout(ms)`, 0–86400000 ms (default 5000; 0 = none): PostgreSQL's pool `statement_timeout`, MySQL/MariaDB's limit for a statement with a signal |
  * | `DB_CLIENT_CHECK_INTERVAL_MS` | PostgreSQL 14+ only: `client_connection_check_interval` for each connection, 0–86400000 ms (default 1000; 0 = leave the server's setting): a busy backend stops a statement whose connection was closed |
- * | `DB_RELEASE_CEILING_MS` | the longest a released connection waits for its aborted statement, 0–86400000 ms (default 0 = none); past it the connection is closed and counted as an orphan |
+ * | `DB_RELEASE_CEILING_MS` | the longest any released connection waits for its aborted statement, whatever the server limits, 0–86400000 ms (default 0 = none); past it the connection is closed and counted as an orphan |
  *
  * For SQLite, `DB_DATABASE` is the file (default `database/database.sqlite`, #96), relative to the
  * project root, or `:memory:`.
@@ -110,8 +110,9 @@ export interface DatabaseSettings {
   readonly clientCheckIntervalMs?: number
   /**
    * `DB_RELEASE_CEILING_MS`: the longest a released connection waits for its aborted statement to
-   * end, in milliseconds (default none). Past it the connection is closed by force and counted as
-   * an orphan: the pool place comes back, but the server may still be running the statement.
+   * end, in milliseconds, counted from the release and whatever the server limits are (default
+   * none). Past it the connection is closed by force and counted as an orphan: the pool place comes
+   * back, but the server may still be running the statement.
    */
   readonly releaseCeilingMs?: number
 }
@@ -375,10 +376,12 @@ const MAX_STATEMENT_TIMEOUT_MS = 86_400_000
  * ended on the server, so a pool never holds more server connections than its size. On PostgreSQL
  * 14+ each connection gets `client_connection_check_interval` (`DB_CLIENT_CHECK_INTERVAL_MS`,
  * default 1 s), so a statement whose connection was closed stops on the server too.
- * `DB_RELEASE_CEILING_MS` (off by default) bounds how long a place is held for an aborted
- * statement with no known server limit (a MySQL write without server cancel, a half-open TCP
- * connection): past it the connection is closed and counted as an orphan, trading the pool bound
- * for a bounded wait. Prefer server limits (`DB_STATEMENT_TIMEOUT_MS`) or `DB_QUERY_CANCEL`.
+ * `DB_RELEASE_CEILING_MS` (off by default) bounds how long any released connection waits for its
+ * aborted statement, counted from the release, whether a server limit is known or not; it matters
+ * most where none is (a MySQL write without server cancel, a half-open TCP connection). Past it the
+ * connection is closed and counted as an orphan, trading the pool bound for a bounded wait, so set
+ * it above the server limits in force. Prefer those (`DB_STATEMENT_TIMEOUT_MS`) or
+ * `DB_QUERY_CANCEL`.
  *
  * @example
  * databaseSettings({ DB_CONNECTION: 'pgsql', DB_DATABASE: 'app' }, '/srv/app').port // 5432

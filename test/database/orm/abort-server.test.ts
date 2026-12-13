@@ -39,7 +39,12 @@ import {
   planStatement,
   withBackstop,
 } from '../../../src/database/db/mysql-driver.ts'
-import { cancelTarget, checkClientConnection } from '../../../src/database/db/pg-driver.ts'
+import {
+  cancelTarget,
+  type ProbeClient,
+  probeClientCheck,
+  withClientCheck,
+} from '../../../src/database/db/pg-driver.ts'
 import { ConnectionSlots } from '../../../src/database/db/slots.ts'
 import {
   Connection,
@@ -804,6 +809,52 @@ function suite(engine: ServerEngine): void {
       await watch().run(
         sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE ${`%${name}%`} AND pid <> pg_backend_pid()`,
       )
+    })
+    test('PostgreSQL: a statement the client-side query_timeout gave up on never goes back to the pool', async () => {
+      for (const clientCheckIntervalMs of [0, 1_000]) {
+        const { connection, driver } = await open({
+          poolSize: 1,
+          queryTimeoutMs: 1_000,
+          clientCheckIntervalMs,
+        })
+        const id = await backendId(engine, connection)
+        const name = marker()
+        // No signal and no time limit of its own: only node-postgres' query_timeout ends the wait.
+        const error = await errorOf(() => connection.run(sleepFor(engine, 30, name)))
+        expect(error).toBeInstanceOf(QueryAbortedError)
+        expect((error as QueryAbortedError).timedOut).toBe(true)
+        // The next statement runs on another backend: the old one was not handed out again.
+        expect(await backendId(engine, connection)).not.toBe(id)
+        // The driver itself never hands it out again either, even when its user releases it as if
+        // nothing happened (the connection above discards it on its own).
+        const session = await driver.acquire()
+        const before = Number(
+          (await session.run('SELECT pg_backend_pid() AS id', [])).rows[0]?.['id'],
+        )
+        const timedOut = await errorOf(() =>
+          session.run('SELECT pg_sleep(30) AS sv_driver_level_timeout', []),
+        )
+        expect(timedOut).toBeInstanceOf(StatementTimeLimitError)
+        session.release()
+        const after = await driver.acquire()
+        const next = Number((await after.run('SELECT pg_backend_pid() AS id', [])).rows[0]?.['id'])
+        after.release()
+        expect(next).not.toBe(before)
+        await watch().run(
+          sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE ${'%sv_driver_level_timeout%'} AND pid <> pg_backend_pid()`,
+        )
+        if (clientCheckIntervalMs === 0) {
+          expect(driver.orphans).toBe(2)
+          await watch().run(
+            sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE ${`%${name}%`} AND pid <> pg_backend_pid()`,
+          )
+        } else {
+          expect(driver.orphans).toBe(0)
+          expect(await eventually(async () => !(await running(engine, watch(), name)), 5_000)).toBe(
+            true,
+          )
+        }
+      }
     })
   }
 
@@ -1807,7 +1858,11 @@ describe('cancel helpers (pure)', () => {
       await vi.advanceTimersByTimeAsync(60_000)
       expect(laterSteps).toEqual([])
       later.limitKnown(100)
-      await vi.advanceTimersByTimeAsync(CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS)
+      // The server's limit runs from when it became known (the statement is sent after the
+      // driver read the session's limit), so the ceiling counts from then.
+      await vi.advanceTimersByTimeAsync(100 + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS - 1)
+      expect(laterSteps).toEqual([])
+      await vi.advanceTimersByTimeAsync(1)
       expect(laterSteps).toEqual(['close by force', 'release'])
     } finally {
       vi.useRealTimers()
@@ -1846,7 +1901,8 @@ describe('cancel helpers (pure)', () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(steps).toEqual(['release'])
       expect(inFlight.busy).toBe(false)
-      // With limits known for both, the ceiling is the later one.
+      // With limits known for both, they run one after the other (a session runs its statements
+      // in order): 100 ms, then 2 s.
       const both = new InFlight(() => undefined)
       void both.track(new Promise(() => undefined), 100)
       const later = both.open()
@@ -1857,7 +1913,7 @@ describe('cancel helpers (pure)', () => {
         () => bothSteps.push('close by force'),
       )
       later.limitKnown(2_000)
-      await vi.advanceTimersByTimeAsync(2_000 + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS - 1)
+      await vi.advanceTimersByTimeAsync(2_100 + CANCEL_TIMEOUT_MS + RELEASE_GRACE_MS - 1)
       expect(bothSteps).toEqual([])
       await vi.advanceTimersByTimeAsync(1)
       expect(bothSteps).toEqual(['close by force', 'release'])
@@ -1975,25 +2031,95 @@ describe('cancel helpers (pure)', () => {
     }
   })
 
-  test('client_connection_check_interval is set only where the server has it, never fatally', async () => {
-    const sent: unknown[][] = []
-    const answering = (rows: Row[]) => ({
-      query: async (_sql: string, params: unknown[]) => {
-        sent.push(params)
-        return { rows }
-      },
-    })
-    expect(await checkClientConnection(answering([{ v: '1s' }]), 1_000)).toBe('set')
-    // PostgreSQL 13 and older: the setting isn't listed, so set_config never runs.
-    expect(await checkClientConnection(answering([]), 1_000)).toBe('unavailable')
-    expect(sent).toEqual([['1000'], ['1000']])
-    // A platform without the kernel support refuses a non-zero value: the connection still works.
-    const refusing = {
-      query: async () => {
-        throw new Error('client_connection_check_interval must be set to 0 on this platform')
-      },
+  test('client_connection_check_interval is tried on a probe, transaction-locally, never fatally', async () => {
+    const probe = (answer: () => Row[]) => {
+      const sent: string[] = []
+      let ended = 0
+      const client: ProbeClient = {
+        query: async (text: string, params?: unknown[]) => {
+          sent.push(params === undefined ? text : `${text} ${JSON.stringify(params)}`)
+          return { rows: text.includes('set_config') ? answer() : [] }
+        },
+        end: async () => {
+          ended++
+        },
+      }
+      return {
+        sent,
+        get ended() {
+          return ended
+        },
+        connect: async () => client,
+      }
     }
-    expect(await checkClientConnection(refusing, 1_000)).toBe('refused')
+    const set = probe(() => [{ v: '1s' }])
+    expect(await probeClientCheck(set.connect, 1_000)).toBe('set')
+    // Transaction-local and rolled back: nothing outlives the probe; the probe is closed.
+    expect(set.sent[0]).toBe('BEGIN')
+    expect(set.sent[1]).toMatch(
+      /set_config\('client_connection_check_interval', \$1, true\).*\["1000"\]$/,
+    )
+    expect(set.sent[2]).toBe('ROLLBACK')
+    expect(set.ended).toBe(1)
+    // PostgreSQL 13 and older: the setting isn't listed, so set_config never runs.
+    const old = probe(() => [])
+    expect(await probeClientCheck(old.connect, 1_000)).toBe('unavailable')
+    // A platform without the kernel support refuses a non-zero value.
+    const refusing = probe(() => {
+      throw new Error('client_connection_check_interval must be set to 0 on this platform')
+    })
+    expect(await probeClientCheck(refusing.connect, 1_000)).toBe('refused')
+    expect(refusing.sent.at(-1)).toBe('ROLLBACK')
+    expect(refusing.ended).toBe(1)
+    // A probe that can't connect: the pool couldn't either; the failure is the caller's.
+    await expect(
+      probeClientCheck(async () => {
+        throw new Error('connect ECONNREFUSED')
+      }, 1_000),
+    ).rejects.toThrow('ECONNREFUSED')
+  })
+
+  test('the check is added to the startup options, next to the ones already there', () => {
+    expect(withClientCheck({ max: 2 }, 1_000)).toEqual({
+      max: 2,
+      options: '-c client_connection_check_interval=1000',
+    })
+    expect(withClientCheck({ options: '-c lock_timeout=10000' }, 500).options).toBe(
+      '-c lock_timeout=10000 -c client_connection_check_interval=500',
+    )
+    // node-postgres lets a URL's own options parameter win: the setting goes there.
+    const url = 'postgres://u@127.0.0.1:5432/app?options=-c%20statement_timeout%3D0' // trufflehog:ignore
+    const merged = withClientCheck({ connectionString: url }, 1_000)
+    expect(merged['options']).toBeUndefined()
+    expect(new URL(String(merged['connectionString'])).searchParams.get('options')).toBe(
+      '-c statement_timeout=0 -c client_connection_check_interval=1000',
+    )
+    expect(withClientCheck({ connectionString: 'postgres://u@h/app' }, 1_000).options).toBe(
+      '-c client_connection_check_interval=1000',
+    )
+  })
+
+  test('InFlight: a limit too long for a timer counts as unknown; a second release is ignored', async () => {
+    vi.useFakeTimers()
+    try {
+      const reports: string[] = []
+      const inFlight = new InFlight((message) => reports.push(message))
+      // 30 days: a Node timer would fire at once; it is treated as no known limit.
+      void inFlight.track(new Promise(() => undefined), 30 * 86_400_000)
+      const steps: string[] = []
+      inFlight.whenIdle(
+        () => steps.push('release'),
+        () => steps.push('close by force'),
+      )
+      inFlight.whenIdle(() => steps.push('second release'))
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(steps).toEqual([])
+      expect(reports).toEqual([
+        'A database connection was released twice; the second release was ignored.',
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   test('settleWithin: a failing time-out callback is reported and the wait still ends', async () => {
