@@ -4,6 +4,7 @@
 
 ### Patch Changes
 
+- The `Hash` facade's `facade_not_available` error no longer promises the facade "in Strutvane 0.3"; it now says the facade is not built yet, and its hint no longer names a version.
 - 5dced50: Database connection and pivot follow-ups:
   
   - PostgreSQL 14+: every pooled connection gets `client_connection_check_interval` (new `DB_CLIENT_CHECK_INTERVAL_MS`, default 1000 ms; `0` leaves the server's setting; `pgDriver(settings, { clientCheckIntervalMs })`), so a statement whose connection was closed (for example after the client-side query timeout with `DB_STATEMENT_TIMEOUT_MS=0`) stops on the server too. It is a startup setting of each connection, added only after the pool's first connection checked (transaction-locally) that the server has and accepts it, so older servers keep working as before. Behind a connection pooler (PgBouncer) set `DB_CLIENT_CHECK_INTERVAL_MS=0`: the server watches the pooler's connection, not the app's. A statement that failed without a server error code (node-postgres' `query_timeout`, a lost connection) now always gets its connection closed instead of returned to the pool, and `query_timeout` is reported as `query_timed_out` (never retried) instead of a retryable error. The `DB_STATEMENT_TIMEOUT_MS=0` boot warning describes this correctly.
