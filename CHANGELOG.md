@@ -1,5 +1,11 @@
 # @strutvane/framework
 
+## 0.5.4
+
+### Patch Changes
+
+- `node strut dev` and `node strut start` no longer print a URL nobody can open (D-14). When the server binds a wildcard address (`0.0.0.0` or `::`, which `APP_HOST=0.0.0.0` does in Docker mode), the "Strutvane dev server", "Listening on" and "Server started" lines show `APP_URL` when it is an absolute http(s) URL, else `http://localhost:<port>`; only its origin and path are shown, never user info, a query or a fragment. The "Server started" log line keeps the bind address in a new `listen` field. A specific bind address (`127.0.0.1`, `10.0.0.5`, `::1`) is printed unchanged. New helpers `browsableUrl()` / `startedUrl()` in `runtime/server.ts` and `isWildcardAddress()` in `runtime/serve.ts` hold the one rule.
+
 ## 0.5.3
 
 ### Patch Changes
