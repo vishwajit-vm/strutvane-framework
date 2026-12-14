@@ -34,7 +34,7 @@ import {
   type ViteDevServerLike,
 } from './dev-ui.ts'
 import { loadProject } from './project.ts'
-import { type RunningServer, type ServeOptions, serve } from './serve.ts'
+import { isWildcardAddress, type RunningServer, type ServeOptions, serve } from './serve.ts'
 import {
   configuredServerLimits,
   resolveServerLimits,
@@ -125,7 +125,7 @@ export async function startServer(options: StartServerOptions): Promise<StartedS
     throw error
   }
   logger.info('Server started', {
-    url: server.url,
+    ...serverStartedUrls(server, process.env['APP_URL']),
     env: project.env,
     ...(viteReady ? { ui: 'vite', vite: viteReady.entry } : web ? { ui: web } : {}),
   })
@@ -252,7 +252,7 @@ export async function startApplication(
     throw error
   }
   logger.info('Server started', {
-    url: server.url,
+    ...serverStartedUrls(server, app.env('APP_URL')),
     env: app.environment,
     ...(viteReady ? { ui: 'vite', vite: viteReady.entry } : web ? { ui: web } : {}),
   })
@@ -415,6 +415,59 @@ export function startProject(
  */
 export function isApplicationProject(root: string): boolean {
   return hasBootstrapApp(root) && !existsSync(join(root, 'strutvane.config.ts'))
+}
+
+/**
+ * The URL to show people when the server starts: the listening URL, except when the server binds
+ * a wildcard address (`0.0.0.0` or `::`, as `APP_HOST=0.0.0.0` does inside a Docker container).
+ * Nobody can open `http://0.0.0.0:3002` from Windows, so then it is `APP_URL` when that is an
+ * absolute http(s) URL (the address the app is published at, port included), else
+ * `http://localhost:<port>`. Only the origin and path of `APP_URL` are shown: user info, query
+ * and fragment are dropped, so a credential pasted into it is never printed. One rule for
+ * `node strut dev` and `node strut start` (D-14).
+ *
+ * @example
+ * browsableUrl({ url: 'http://0.0.0.0:3002', port: 3002 }, 'http://localhost:8080') // 'http://localhost:8080'
+ * browsableUrl({ url: 'http://[::]:3002', port: 3002 }, undefined)              // 'http://localhost:3002'
+ * browsableUrl({ url: 'http://127.0.0.1:3000', port: 3000 }, 'https://app.test')  // 'http://127.0.0.1:3000'
+ */
+export function browsableUrl(
+  server: Pick<RunningServer, 'url' | 'port'>,
+  appUrl: string | undefined,
+): string {
+  if (!URL.canParse(server.url) || !isWildcardAddress(new URL(server.url).hostname))
+    return server.url
+  const configured = appUrl?.trim() ?? ''
+  if (URL.canParse(configured)) {
+    const parsed = new URL(configured)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const path = parsed.pathname.replace(/\/+$/, '')
+      return `${parsed.origin}${path}`
+    }
+  }
+  return `http://localhost:${server.port}`
+}
+
+/** The "Server started" log fields: the URL to open, plus the bind address when it differs. */
+function serverStartedUrls(
+  server: RunningServer,
+  appUrl: string | undefined,
+): { url: string; listen?: string } {
+  const url = browsableUrl(server, appUrl)
+  return url === server.url ? { url } : { url, listen: server.url }
+}
+
+/**
+ * {@link browsableUrl} for a started project: `APP_URL` comes from the application's environment
+ * (`.env` and the process), or, for a `strutvane.config.ts` project, from the process environment
+ * its loader filled from `.env`.
+ *
+ * @example
+ * process.stdout.write(`Strutvane dev server: ${startedUrl(started)}\n`)
+ */
+export function startedUrl(started: StartedServer | StartedApplication): string {
+  const appUrl = 'project' in started ? process.env['APP_URL'] : started.app.env('APP_URL')
+  return browsableUrl(started.server, appUrl)
 }
 
 /** The environment a started server runs in (for the "Listening on …" line). */

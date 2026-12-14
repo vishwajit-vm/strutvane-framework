@@ -21,12 +21,14 @@ import { isBootError } from '../../src/foundation/boot-error.ts'
 import { defineConfig } from '../../src/foundation/config.ts'
 import { UI_FALLTHROUGH_HEADER } from '../../src/http/ui-paths.ts'
 import { defineRoutes, Route } from '../../src/routing/route.ts'
-import { requestUrlHost } from '../../src/runtime/serve.ts'
+import { isWildcardAddress, requestUrlHost } from '../../src/runtime/serve.ts'
 import {
+  browsableUrl,
   configuredHost,
   isApplicationProject,
   type StartedApplication,
   startApplication,
+  startedUrl,
   startProject,
 } from '../../src/runtime/server.ts'
 import { MemoryLogger } from '../app/helpers.ts'
@@ -411,6 +413,77 @@ describe('DOCK-2: listening on every interface inside a container', () => {
     const refused = await get('attacker.example')
     expect(refused.status).toBe(400)
     expect(refused.body).toContain('untrusted_host')
+  })
+
+  // D-14: compose sets APP_HOST=0.0.0.0, and nobody can open http://0.0.0.0:3002 on Windows.
+  it('a wildcard bind prints APP_URL when it is set', () => {
+    const server = { url: 'http://0.0.0.0:3002', port: 3002 }
+    expect(browsableUrl(server, 'http://localhost:8080')).toBe('http://localhost:8080')
+    expect(browsableUrl(server, ' https://app.example.test/ ')).toBe('https://app.example.test')
+    expect(browsableUrl(server, 'https://app.example.test/admin/')).toBe(
+      'https://app.example.test/admin',
+    )
+    // Never print user info, a query or a fragment someone put in APP_URL.
+    const withUserInfo = 'https://user:secret@app.example.test/?token=x#y' // trufflehog:ignore
+    expect(browsableUrl(server, withUserInfo)).toBe('https://app.example.test')
+  })
+
+  it('a wildcard bind without a usable APP_URL prints http://localhost:<port>', () => {
+    const server = { url: 'http://0.0.0.0:3002', port: 3002 }
+    expect(browsableUrl(server, undefined)).toBe('http://localhost:3002')
+    expect(browsableUrl(server, '')).toBe('http://localhost:3002')
+    expect(browsableUrl(server, 'not a url')).toBe('http://localhost:3002')
+    expect(browsableUrl(server, 'ftp://files.example.test')).toBe('http://localhost:3002')
+  })
+
+  it('an IPv6 wildcard bind follows the same rule', () => {
+    expect(browsableUrl({ url: 'http://[::]:3002', port: 3002 }, undefined)).toBe(
+      'http://localhost:3002',
+    )
+    expect(
+      browsableUrl({ url: 'http://[0:0:0:0:0:0:0:0]:3002', port: 3002 }, 'http://localhost:3002'),
+    ).toBe('http://localhost:3002')
+    expect(isWildcardAddress('::')).toBe(true)
+    expect(isWildcardAddress('[::]')).toBe(true)
+    expect(isWildcardAddress('0.0.0.0')).toBe(true)
+    expect(isWildcardAddress('::1')).toBe(false)
+    expect(isWildcardAddress('[::1]')).toBe(false)
+    expect(isWildcardAddress('127.0.0.1')).toBe(false)
+    expect(isWildcardAddress('localhost')).toBe(false)
+  })
+
+  it('a specific bind address is printed unchanged, whatever APP_URL says', () => {
+    const cases = [
+      { url: 'http://127.0.0.1:3000', port: 3000 },
+      { url: 'http://10.0.0.5:3000', port: 3000 },
+      { url: 'http://[::1]:3000', port: 3000 },
+      { url: 'http://localhost:3000', port: 3000 },
+    ]
+    for (const server of cases) {
+      expect(browsableUrl(server, 'https://app.example.test')).toBe(server.url)
+      expect(browsableUrl(server, undefined)).toBe(server.url)
+    }
+  })
+
+  it('a started app on 0.0.0.0 prints and logs APP_URL; the bind address stays in the log', async () => {
+    const root = appFolder()
+    const app = buildApp(root, { APP_URL: 'http://localhost:3002', APP_HOST: '0.0.0.0' })
+    started = await startApplication({ root, port: 0, load: async () => app })
+    expect(startedUrl(started)).toBe('http://localhost:3002')
+    const logger = app.make(LoggerToken) as MemoryLogger
+    const line = logger.entries.find((entry) => entry.message === 'Server started')
+    expect(line?.fields).toMatchObject({
+      url: 'http://localhost:3002',
+      listen: started.server.url,
+    })
+  })
+
+  it('a started app on 127.0.0.1 prints its listening URL', async () => {
+    const root = appFolder()
+    const app = buildApp(root, { APP_URL: 'https://app.example.test' })
+    started = await startApplication({ root, port: 0, load: async () => app })
+    expect(startedUrl(started)).toBe(started.server.url)
+    expect(started.server.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
   })
 
   it('reads APP_HOST and refuses a value that is not an address', async () => {

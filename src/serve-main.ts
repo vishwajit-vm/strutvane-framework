@@ -6,7 +6,7 @@
  * @module
  */
 import { ServerListenError } from './runtime/serve.ts'
-import { startProject, stopOnSignals } from './runtime/server.ts'
+import { startedUrl, startProject, stopOnSignals } from './runtime/server.ts'
 
 const [root = process.cwd(), port, hostname, force] = process.argv.slice(2)
 try {
@@ -20,7 +20,8 @@ try {
     ...(hostname ? { hostname } : {}),
     ...(force === '--force-debug' ? { forceDebug: true } : {}),
   })
-  process.stdout.write(`Strutvane dev server: ${started.server.url}\n`)
+  // A wildcard bind (APP_HOST=0.0.0.0 in Docker) is shown as APP_URL or localhost (D-14).
+  process.stdout.write(`Strutvane dev server: ${startedUrl(started)}\n`)
   await stopOnSignals(started)
 } catch (error) {
   // A port clash after a restart is a configuration problem: say so plainly, no stack trace.
