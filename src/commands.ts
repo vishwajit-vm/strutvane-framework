@@ -48,6 +48,7 @@ import {
   exitCodeForStop,
   isApplicationProject,
   startedEnv,
+  startedUrl,
   startProject,
   stopOnSignals,
 } from './runtime/server.ts'
@@ -371,7 +372,7 @@ const startCommand: ContributedCommand = {
       ...(host ? { hostname: host } : {}),
       ...(ctx.flags['force-debug'] === true ? { forceDebug: true } : {}),
     })
-    ctx.out.success(`Listening on ${started.server.url} (APP_ENV=${startedEnv(started)})`)
+    ctx.out.success(`Listening on ${startedUrl(started)} (APP_ENV=${startedEnv(started)})`)
     // Keep the signal's exit code (143 for SIGTERM, ADR-0015), so a process manager can tell a
     // requested stop from a crash; Ctrl+C is reported as 130 by the CLI itself.
     const reason = await stopOnSignals(started)

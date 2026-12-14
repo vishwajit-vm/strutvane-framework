@@ -394,9 +394,24 @@ export function serve(handler: FetchHandler, options: ServeOptions): Promise<Run
  * requestUrlHost('10.0.0.5', '10.0.0.5') // '10.0.0.5'
  */
 export function requestUrlHost(hostname: string, bindHost: string): string {
-  if (hostname === '0.0.0.0') return '127.0.0.1'
-  if (isIPv6(hostname) && /^[0:]+$/.test(hostname)) return '[::1]'
-  return bindHost
+  if (!isWildcardAddress(hostname)) return bindHost
+  return hostname === '0.0.0.0' ? '127.0.0.1' : '[::1]'
+}
+
+/**
+ * Is `hostname` a wildcard bind address (every interface): `0.0.0.0`, or the IPv6 `::` in any
+ * spelling (`0:0:0:0:0:0:0:0`, with or without the URL brackets)? Nobody can open such an address
+ * in a browser, so request URLs and the printed "open this" URL never name it.
+ *
+ * @example
+ * isWildcardAddress('0.0.0.0') // true
+ * isWildcardAddress('[::]')    // true
+ * isWildcardAddress('::1')     // false
+ */
+export function isWildcardAddress(hostname: string): boolean {
+  const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
+  if (bare === '0.0.0.0') return true
+  return isIPv6(bare) && /^[0:]+$/.test(bare)
 }
 
 /** The Node request as {@link forwardedClient} reads it (no `Request` is built for this). */
