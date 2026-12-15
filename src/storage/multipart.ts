@@ -91,7 +91,8 @@ export async function parseMultipart(
   const fields: Record<string, string[]> = Object.create(null) as Record<string, string[]>
   const files: UploadedFile[] = []
   const cleanup = async (): Promise<void> => {
-    await rm(dir, { recursive: true, force: true })
+    // Retries: Windows may hold a just-closed temp file for a moment (EBUSY/EPERM).
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 
   let parser: busboy.Busboy
@@ -108,7 +109,7 @@ export async function parseMultipart(
       },
     })
   } catch (error) {
-    await cleanup()
+    await cleanup().catch(() => undefined)
     throw new StrutvaneError('upload_incomplete', { status: 400, cause: error })
   }
 
@@ -277,7 +278,9 @@ export async function parseMultipart(
       }),
     ])
     clearTimeout(wait)
-    await cleanup()
+    // The upload's own error is what the client and the logs need; a folder that can't be removed
+    // yet must not replace it (the OS temp folder is the last resort).
+    await cleanup().catch(() => undefined)
     throw error
   }
   return {

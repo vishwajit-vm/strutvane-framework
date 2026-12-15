@@ -189,12 +189,12 @@ export async function replayInSandbox(
     const named = message.error.migration
     const migration = named !== undefined && manifest.entries.includes(named) ? named : undefined
     // A location is kept only when it is `<that migration>:<line>:<column>`, nothing else.
+    const claimed = message.error.location ?? ''
     const location =
       migration !== undefined &&
-      message.error.location !== undefined &&
-      message.error.location.startsWith(`${migration}:`) &&
-      /^\d{1,7}:\d{1,7}$/.test(message.error.location.slice(migration.length + 1))
-        ? message.error.location
+      claimed.startsWith(`${migration}:`) &&
+      /^\d{1,7}:\d{1,7}$/.test(claimed.slice(migration.length + 1))
+        ? claimed
         : undefined
     const hint = message.error.hint
     throw new SandboxError(

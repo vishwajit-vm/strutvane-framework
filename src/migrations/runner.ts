@@ -43,6 +43,7 @@ import type { ReplayedStep } from '../schema/operations.ts'
 import type { Replay } from '../schema/replay.ts'
 import { MigrationError } from './migration-error.ts'
 import { exec, isMysqlFamily, migrationLock } from './runner-sql.ts'
+import { describeCheck, statementEffect, statementState } from './statement-effect.ts'
 
 export { MigrationError, type MigrationErrorCode } from './migration-error.ts'
 
@@ -111,6 +112,16 @@ export type MigrationEvent =
   | { readonly type: 'resuming'; readonly migration: string; readonly from: number }
   | {
       readonly type: 'statement'
+      readonly migration: string
+      readonly index: number
+      readonly sql: string
+    }
+  | {
+      /**
+       * Resuming after an interrupted run: this statement had already taken effect (seen in the
+       * database), so it was recorded and skipped instead of run twice (framework#53).
+       */
+      readonly type: 'already-applied'
       readonly migration: string
       readonly index: number
       readonly sql: string
@@ -758,6 +769,20 @@ async function applyOne(
   // MySQL/MariaDB: DDL commits on its own, so record each statement as it completes.
   if (plan.partial === undefined) await insertRow(connection, step.name, batch, checksum, 0)
   let index = plan.from
+  // A run killed between a statement and its progress record left that statement applied but
+  // unrecorded (framework#53): check it in the database before running it again.
+  if (plan.partial !== undefined && index < statements.length) {
+    const skipped = await settleInterrupted(connection, step.name, statements, index, 'progress')
+    if (skipped) {
+      onEvent?.({
+        type: 'already-applied',
+        migration: step.name,
+        index,
+        sql: statements[index] as string,
+      })
+      index += 1
+    }
+  }
   try {
     for (; index < statements.length; index++) {
       const statement = statements[index] as string
@@ -771,7 +796,7 @@ async function applyOne(
     throw new MigrationError(
       'migration_failed',
       `${step.name} failed at statement ${index + 1} of ${statements.length}: ${messageOf(error)}. ${applied.length} statement(s) before it are applied (MySQL and MariaDB commit each schema change on its own).`,
-      'Fix the cause (usually the data), then run node strut migrate again: it resumes at the failed statement. To abandon the migration instead, undo the applied statements by hand and delete its row from the migrations table.',
+      `Fix the cause (usually the data), then run node strut migrate again: it resumes at the failed statement. If an interrupted earlier run had already applied that statement ("already exists"), record it instead: ${recordSql(step.name, 'progress', index + 1)}. To abandon the migration, undo the applied statements by hand and delete its row from the migrations table.`,
       { migration: step.name, applied, failed: statements[index] as string, cause: error },
     )
   }
@@ -840,6 +865,31 @@ async function undo(
       }
     } else {
       let index = row.undoProgress ?? 0
+      // Mark the rollback as started before its first statement, as `insertRow(…, 0)` does for
+      // `up`: without the mark, a kill right after statement 1 left no trace of the rollback at
+      // all, and the next one ran that statement again (framework#53).
+      if (row.undoProgress === null && statements.length > 0)
+        await setProgress(connection, step.name, 'undo_progress', 0)
+      // The same window as in applyOne (framework#53): a killed rollback may have applied its
+      // next statement without recording it.
+      if (row.undoProgress !== null && index < statements.length) {
+        const skipped = await settleInterrupted(
+          connection,
+          step.name,
+          statements,
+          index,
+          'undo_progress',
+        )
+        if (skipped) {
+          onEvent?.({
+            type: 'already-applied',
+            migration: step.name,
+            index,
+            sql: statements[index] as string,
+          })
+          index += 1
+        }
+      }
       try {
         for (; index < statements.length; index++) {
           const statement = statements[index] as string
@@ -852,7 +902,7 @@ async function undo(
         throw new MigrationError(
           'rollback_failed',
           `Rolling back ${step.name} failed at statement ${index + 1} of ${statements.length}: ${messageOf(error)}. ${index} statement(s) before it are applied.`,
-          'Fix the cause, then run the rollback again: it resumes at the failed statement.',
+          `Fix the cause, then run the rollback again: it resumes at the failed statement. If an interrupted earlier rollback had already applied that statement, record it instead: ${recordSql(step.name, 'undo_progress', index + 1)}.`,
           {
             migration: step.name,
             applied: statements.slice(0, index),
@@ -866,6 +916,43 @@ async function undo(
     onEvent?.({ type: 'rolled-back', migration: step.name })
   }
   return undone
+}
+
+/**
+ * Resuming on MySQL/MariaDB: is the next statement (`statements[index]`) already applied by a run
+ * that was killed before recording it? `true` when it is: its progress is recorded now and the
+ * caller skips it. `false` when the database is as it was before it: run it. Anything else stops
+ * with `migration_interrupted`, naming the migration, the statement, what to check and the exact
+ * fix, because guessing could apply a change twice or skip one (fail closed).
+ */
+async function settleInterrupted(
+  connection: Connection,
+  migration: string,
+  statements: readonly string[],
+  index: number,
+  column: 'progress' | 'undo_progress',
+): Promise<boolean> {
+  const statement = statements[index] as string
+  const state = await statementState(connection, statement)
+  // `unknown`: a statement shape this version can't check; run it as before (its failure hint
+  // says how to record it by hand if the interrupted run had applied it).
+  if (state === 'pending' || state === 'unknown') return false
+  if (state === 'applied') {
+    await setProgress(connection, migration, column, index + 1)
+    return true
+  }
+  const what = column === 'progress' ? 'migrating' : 'rolling back'
+  throw new MigrationError(
+    'migration_interrupted',
+    `${migration} was interrupted while ${what}: statement ${index + 1} of ${statements.length} may or may not have taken effect, and the database doesn't clearly show which.\n  ${statement}`,
+    `Check ${describeCheck(statementEffect(statement))}, and make the database match either the state before the statement or after it. Then, if it took effect, record it: ${recordSql(migration, column, index + 1)}; and run the command again.`,
+    { migration, applied: statements.slice(0, index), failed: statement },
+  )
+}
+
+/** The exact statement that records progress by hand (shown in hints, never run from here). */
+function recordSql(migration: string, column: 'progress' | 'undo_progress', value: number): string {
+  return `UPDATE \`${MIGRATIONS_TABLE}\` SET \`${column}\` = ${value} WHERE \`migration\` = '${migration}'`
 }
 
 function messageOf(error: unknown): string {

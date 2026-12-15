@@ -9,6 +9,7 @@ export type MigrationErrorCode =
   | 'migration_file_missing'
   | 'migration_changed'
   | 'migration_partial'
+  | 'migration_interrupted'
   | 'migration_failed'
   | 'rollback_failed'
   | 'migration_locked'
