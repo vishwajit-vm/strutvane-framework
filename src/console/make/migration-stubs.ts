@@ -52,23 +52,77 @@ export function migrationFileName(name: string, at: Date): string {
 }
 
 /**
+ * What a create migration starts with in an app with teams (`config/tenancy.ts` enabled).
+ *
+ * @example
+ * const options: MigrationStubOptions = { tenantColumn: 'tenant_id' }
+ */
+export interface MigrationStubOptions {
+  /**
+   * The app's tenant column, when teams are on: the table gets `t.tenant()` (acceptance B-01: a
+   * team app's table without it is refused by tenancy, so its API could never work).
+   */
+  readonly tenantColumn?: string
+  /**
+   * Create data every team shares (`{ global: true }`) instead of a team table: no tenant column.
+   * Only meaningful with {@link tenantColumn}.
+   */
+  readonly global?: boolean
+}
+
+/**
  * The starting content of a new migration file, chosen from its name. This is the Strutvane
  * version of Laravel's `create.stub` / `update.stub` / `blank.stub`. The file imports
  * `migration` from `@strutvane/framework/schema`, the only package import the replay sandbox
  * allows in a migration.
  *
+ * In a teams app (`options.tenantColumn`) a create migration gets `t.tenant()`, with a comment
+ * that says why and how to make shared data instead; `options.global` writes that shared form.
+ *
  * @example
  * migrationStub('create_posts_table') // "…schema.create('posts', (t) => {\n      t.id()…"
+ * migrationStub('create_projects_table', { tenantColumn: 'tenant_id' }) // "…t.id()\n      t.tenant()…"
  */
-export function migrationStub(name: string): string {
+export function migrationStub(name: string, options: MigrationStubOptions = {}): string {
   const intent = inferMigrationIntent(name)
   const header =
     "import { migration } from '@strutvane/framework/schema'\n\nexport default migration({\n"
   if (intent.kind === 'create') {
+    const column = options.tenantColumn
+    if (column !== undefined && options.global === true)
+      return `${header}  up(schema) {
+    // Teams are on (config/tenancy.ts), and every team shares this table: { global: true } says
+    // so, and it has no ${column} column. Use it only for data every team may see in full
+    // (countries, plans). Rows that belong to one team need t.tenant() instead, without the flag.
+    schema.create(
+      '${intent.table}',
+      (t) => {
+        t.id()
+        t.timestamps()
+      },
+      { global: true },
+    )
+  },
+  down(schema) {
+    schema.dropIfExists('${intent.table}')
+  },
+})
+`
+    const tenant =
+      column === undefined ? '' : `      t.tenant(${column === 'tenant_id' ? '' : `'${column}'`})\n`
+    const why =
+      column === undefined
+        ? ''
+        : `    // Teams are on (config/tenancy.ts), so every row belongs to one team: t.tenant() adds the
+    // ${column} column that the tenant scope (and PostgreSQL row-level security) uses, and
+    // node strut migrate refuses a team app's table without it. For data every team shares
+    // (countries, plans), remove t.tenant() and pass { global: true } as schema.create's third
+    // argument (node strut make:migration create_${intent.table}_table --global writes that).
+`
     return `${header}  up(schema) {
-    schema.create('${intent.table}', (t) => {
+${why}    schema.create('${intent.table}', (t) => {
       t.id()
-      t.timestamps()
+${tenant}      t.timestamps()
     })
   },
   down(schema) {

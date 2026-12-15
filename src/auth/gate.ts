@@ -287,3 +287,32 @@ export function hasAdminRole(user: AuthUser | null): boolean {
   if ('is_admin' in user && user.is_admin === true) return true
   return 'roles' in user && Array.isArray(user.roles) && user.roles.includes('admin')
 }
+
+/**
+ * The team (tenant) the user is acting in, or `undefined` outside every team. It is the
+ * `tenantId` the identity layer sets on the actor (the contracts' `Actor.tenantId`): with
+ * `@strutvane/auth` teams, the team picked with the switcher. Team policies use it, because a
+ * signed-in user outside a team never reaches team rows (tenancy answers `tenant_required`).
+ *
+ * @example
+ * currentTeam({ id: '7', type: 'user', roles: ['owner'], tenantId: 'a1…', attrs: {} }) // 'a1…'
+ */
+export function currentTeam(user: AuthUser | null): string | undefined {
+  if (user === null || typeof user !== 'object' || !('tenantId' in user)) return undefined
+  const team: unknown = user.tenantId
+  return typeof team === 'string' && team !== '' ? team : undefined
+}
+
+/**
+ * `true` when the user acts inside a team and holds one of `roles` there (`owner`, or a team role
+ * of `config/auth.ts`). Outside a team it is always `false`: a platform role (`admin`) never
+ * counts as a team role.
+ *
+ * @example
+ * hasTeamRole(user, 'owner') // true for the team's owners, inside that team
+ */
+export function hasTeamRole(user: AuthUser | null, ...roles: readonly string[]): boolean {
+  if (currentTeam(user) === undefined || user === null || !('roles' in user)) return false
+  const held: unknown = user.roles
+  return Array.isArray(held) && roles.some((role) => held.includes(role))
+}

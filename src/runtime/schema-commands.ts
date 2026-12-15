@@ -111,6 +111,7 @@ import {
   registeredLine,
 } from './resource-generation.ts'
 import { isSeeder, type Seeder } from './seeders.ts'
+import { assertTenancyCovered } from './tenancy-check.ts'
 
 /** Laravel's migration file names; their presence makes a project migration-first. */
 const V2_MIGRATION = /^\d{4}_\d{2}_\d{2}_\d{6}_[a-z0-9_]+\.ts$/
@@ -766,6 +767,7 @@ export async function migrateV2(
   const pretend = ctx.flags['pretend'] === true
   if (!pretend) requireForce(ctx, appEnv, 'migrate')
   const replay = await replayForGeneration(ctx, root)
+  await checkTenancy(ctx, root, replay)
   return withMigrationConnection(root, ctx, 'migrate', async (connection) => {
     const result = await migrate(connection, replay, {
       ...(ctx.flags['step'] === true ? { step: true } : {}),
@@ -792,6 +794,15 @@ export async function migrateV2(
         : await seedNewInDevelopment(ctx, root, connection, replay, appEnv)
     return { data: { ...result, seeded } }
   })
+}
+
+/**
+ * Acceptance B-01: in a teams app, refuse a modelled table without the tenant column before any
+ * SQL runs (`tenancy-check.ts`), and warn about unmodelled ones.
+ */
+async function checkTenancy(ctx: CommandContextLike, root: string, replay: Replay): Promise<void> {
+  const models = new Set(readAppModels(root).tables.keys())
+  for (const warning of await assertTenancyCovered(root, replay, models)) ctx.out.warn(warning)
 }
 
 /** `migrate:status` for migration-first projects. */
@@ -825,6 +836,10 @@ async function maintenance(
   const step = countFlag('step', ctx.flags['step'])
   const batch = countFlag('batch', ctx.flags['batch'])
   const replay = await replayForGeneration(ctx, root)
+  // Commands that apply migrations again refuse what tenancy can't serve (B-01); rolling back
+  // and resetting stay possible, so a refused table can always be undone.
+  if (command === 'migrate:refresh' || command === 'migrate:fresh')
+    await checkTenancy(ctx, root, replay)
   return withMigrationConnection(root, ctx, command, async (connection) => {
     const common = {
       onEvent: reporter(ctx),
