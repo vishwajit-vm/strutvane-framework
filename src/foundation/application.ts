@@ -64,6 +64,7 @@ import {
   LoggerToken,
   MessagesToken,
   PermissionProviderToken,
+  ResourceCatalogToken,
   ScreenRegistryToken,
 } from '../core/tokens.ts'
 import type { Connection } from '../database/db/connection.ts'
@@ -78,6 +79,7 @@ import { ExceptionHandlerToken } from '../exceptions/report.ts'
 import { type HttpContext as Ctx, HttpContext, runWithHttpContext } from '../http/app/context.ts'
 import { cspReportRoutes } from '../http/app/csp-report.ts'
 import { checkCsrf } from '../http/app/csrf.ts'
+import { createResourceCatalog } from '../http/app/resource-catalog.ts'
 import type { ExceptionRenderer, ExceptionRequestInfo } from '../http/app/errors.ts'
 import {
   corsPreflightStage,
@@ -1286,6 +1288,9 @@ export class Application implements CoreApplication<object> {
         : new MemoryCacheStore({ clock }),
     )
     fill(PolicyRegistryToken, () => new PolicyRegistry(this.basePath, container))
+    // What a PermissionProvider needs to apply its role map to resources without a policy
+    // (their tenant and owner columns; acceptance B-02). Read from the schema on each call.
+    fill(ResourceCatalogToken, () => createResourceCatalog())
   }
 
   /** The `cache` config tree, or `undefined` without `config/cache.ts`. */

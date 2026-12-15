@@ -124,5 +124,11 @@ export type {
   StorageDisk,
   StoredFile,
 } from './storage.ts'
+export type {
+  ResourceCatalog,
+  ResourceColumn,
+  ResourceColumnType,
+  ResourceDescription,
+} from './resource-catalog.ts'
 export type { TenantContext, TenantStrategy } from './tenancy.ts'
 export { TENANT_STRATEGIES } from './tenancy.ts'

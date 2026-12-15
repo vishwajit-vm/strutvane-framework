@@ -131,7 +131,7 @@ function noPolicyText(model: string, fallback: 'admins' | 'controller' | null): 
   const write = `node strut make:policy ${model}`
   return fallback === 'controller'
     ? `none: its controller's fallbackPolicy() decides (admins only in the generated stub); ${write} to open it up`
-    : `none: admins only (the generated controller's fallback); everyone else is denied until ${write}`
+    : `none: the role map of config/auth.ts decides, admins always (the generated controller's fallback; admins only without a permission provider); ${write} for rules of your own`
 }
 
 /** One line of `node strut permissions`. */
@@ -200,7 +200,7 @@ export async function appPermissions(app: Application): Promise<AppPermissionRow
         kind: 'fallback',
         source:
           fallback === 'admins'
-            ? `admins only (generated controller); others denied until app/policies/${kebabCase(resource.model)}.policy.ts`
+            ? `role map of config/auth.ts + admins (generated controller); app/policies/${kebabCase(resource.model)}.policy.ts replaces it`
             : `its controller's fallbackPolicy(); others denied until app/policies/${kebabCase(resource.model)}.policy.ts`,
         routes: [],
       })

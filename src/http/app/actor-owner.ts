@@ -52,6 +52,21 @@ export function actorOwnedColumns(
 }
 
 /**
+ * The column that names a row's owner, for permission rules (`{ own: true }` in a role map):
+ * `owner_id`, else `user_id`, when it references `users`. Unlike {@link actorOwnedColumns} it does
+ * not care whether the API fills it: it says whose row it is, not who writes it.
+ *
+ * @example
+ * ownerColumnOf(tableState('projects').columns) // 'owner_id'
+ */
+export function ownerColumnOf(columns: readonly ColumnDef[]): string | undefined {
+  for (const name of ['owner_id', 'user_id'])
+    if (columns.some((column) => column.name === name && column.references?.table === USERS_TABLE))
+      return name
+  return undefined
+}
+
+/**
  * The value to store for the signed-in user's id: a number for a safe integer id (the `users.id`
  * of `t.id()`), the id text otherwise (a UUID, or a bigint past 2^53, which every driver accepts
  * as text). `undefined` when the caller is not a `user` with an id, so nothing is stamped.

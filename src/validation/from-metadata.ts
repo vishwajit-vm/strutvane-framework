@@ -15,6 +15,7 @@
  * @module
  */
 import { z } from 'zod'
+import { type IssueInput, ValidationError } from '../core/errors/errors.ts'
 import type { HttpContext } from '../http/app/context.ts'
 import type { ResourceField, ResourceMetadata } from '../http/app/resource-model.ts'
 import { DECIMAL_DEFAULTS, decimalIntegerDigits, INTEGER_RANGE } from '../schema/columns.ts'
@@ -177,10 +178,37 @@ const PLAIN_DECIMAL = /^-?(\d+)(?:\.(\d+))?$/
  */
 export class MetadataRequest extends FormRequest<Record<string, unknown>> {
   readonly #schema: z.ZodType<Record<string, unknown>>
+  readonly #hidden: ReadonlySet<string>
 
   constructor(resource: ResourceMetadata, mode: RequestMode, fillable?: readonly string[]) {
     super()
     this.#schema = schemaFromMetadata(resource, mode, fillable)
+    this.#hidden = new Set(resource.fields.filter((field) => field.hidden).map((field) => field.name))
+  }
+
+  /**
+   * Validate like every form request, but say why a hidden column was refused (acceptance B-10:
+   * the plain `unknown_field` read as if the column did not exist). A `.hidden()` column is
+   * never returned or accepted by the API, `fillable` included, so the issue code is
+   * `hidden_field` and its message says how to set the value instead.
+   *
+   * @example
+   * await new MetadataRequest(Project.metadata(), 'create').validate(ctx) // 422 hidden_field for secret_note
+   */
+  override async validate(ctx: HttpContext): Promise<Record<string, unknown>> {
+    try {
+      return await super.validate(ctx)
+    } catch (error) {
+      if (!(error instanceof ValidationError) || this.#hidden.size === 0) throw error
+      const hidden = (issue: IssueInput): boolean =>
+        issue.code === 'unknown_field' &&
+        issue.path.length === 1 &&
+        this.#hidden.has(String(issue.path[0]))
+      if (!error.issues.some(hidden)) throw error
+      throw new ValidationError(
+        error.issues.map((issue) => (hidden(issue) ? { ...issue, code: 'hidden_field' } : issue)),
+      )
+    }
   }
 
   /**

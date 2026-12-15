@@ -48,6 +48,8 @@ export const APP_MESSAGES_EN: Readonly<Record<string, string>> = Object.freeze({
     'The "_method" field may only turn a POST form into PUT, PATCH or DELETE.',
   'validation.unknown_field':
     '"{attribute}" is not a field you can send here. Remove it from the request body.',
+  'validation.hidden_field':
+    '"{attribute}" is a hidden column: the API never returns or accepts it. Set it in server code (a controller\'s prepareForStore, a model hook), or remove .hidden() from the column in a new migration if clients may send it.',
   'validation.taken': 'That {attribute} is already taken.',
   'validation.invalid_body': 'Send a JSON object with the fields as its keys.',
 })
