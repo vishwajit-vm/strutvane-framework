@@ -255,7 +255,8 @@ describe('recordMigrations (the worker body, in process)', () => {
     })
     expect(await recordMigrations(broken, [NAME])).toEqual({
       ok: false,
-      error: { message: 'nope', migration: NAME },
+      // The location comes from the stack: line 2 of the file (type stripping keeps positions).
+      error: { message: 'nope', migration: NAME, location: `${NAME}:2:7` },
     })
     const mistake = app({
       [NAME]: `${header}export default migration({ up(schema) { schema.drop('missing') }, down() {} })

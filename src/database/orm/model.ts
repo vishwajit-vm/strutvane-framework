@@ -1393,6 +1393,7 @@ export function Model<
 >(table: TTable, options?: TOptions): ModelClass<TTable, TOptions> {
   assertIdentifier(table)
   const runtimeOptions: RuntimeOptions = options ?? {}
+  assertKnownOptions(table, runtimeOptions)
   // A bad name is a typo in code: refuse it at import. Whether it is declared is checked on the
   // first query, because config/database.ts is the app's, read at boot.
   if (runtimeOptions.connection !== undefined) assertConnectionName(runtimeOptions.connection)
@@ -1401,6 +1402,54 @@ export function Model<
     static override readonly options: RuntimeOptions = runtimeOptions
   }
   return typedModelClass<TTable, TOptions>(TableModel)
+}
+
+/** Every key `Model(table, { … })` reads; anything else was silently ignored before D-19. */
+const MODEL_OPTION_KEYS: readonly string[] = [
+  'fillable',
+  'allowSensitive',
+  'hidden',
+  'casts',
+  'perPage',
+  'connection',
+]
+
+/** Laravel / Eloquent property names, and where that setting lives in Strutvane. */
+const ELOQUENT_OPTIONS: Readonly<Record<string, string>> = {
+  guarded:
+    'There is no guarded list: every column is refused unless it is in fillable (deny by default).',
+  table: "The table is Model's first argument: Model('posts', { … }).",
+  primaryKey: "The primary key comes from the migration: t.id() or t.uuid('id').primary().",
+  timestamps:
+    'Timestamps come from the migration: t.timestamps() adds them, leaving it out means none.',
+  visible: 'List the columns to leave out instead: hidden: [...].',
+  appends: 'Add a getter to the class instead; options only shape stored columns.',
+  with: "Load relations per query: Post.query().with('author').",
+  dates: 'Dates come from the migration column types (t.timestamp, t.date).',
+  softDeletes: 'Soft deletes come from the migration: t.softDeletes().',
+}
+
+/**
+ * Refuse option keys a model doesn't have (`fillabel`, Eloquent's `guarded`): they used to be
+ * ignored, so a typo left the model with no fillable columns and no explanation. TypeScript can't
+ * catch them, because the options are an inferred generic type (excess properties are allowed).
+ */
+function assertKnownOptions(table: string, options: RuntimeOptions): void {
+  if (typeof options !== 'object' || options === null) {
+    throw new OrmUsageError(
+      'invalid_model_options',
+      `The options of Model('${table}', …) must be an object such as { fillable: ['title'] }.`,
+    )
+  }
+  for (const key of Object.keys(options)) {
+    if (MODEL_OPTION_KEYS.includes(key)) continue
+    const eloquent = Object.hasOwn(ELOQUENT_OPTIONS, key) ? ELOQUENT_OPTIONS[key] : undefined
+    const close = eloquent === undefined ? closest(key, MODEL_OPTION_KEYS) : undefined
+    throw new OrmUsageError(
+      'invalid_model_options',
+      `Model('${table}', { ${key}: … }) is not a model option. ${eloquent ?? (close === undefined ? '' : `Did you mean ${close}? `)}The options are ${MODEL_OPTION_KEYS.join(', ')}.`,
+    )
+  }
 }
 
 /**

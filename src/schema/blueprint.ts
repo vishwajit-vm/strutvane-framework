@@ -21,6 +21,7 @@ import {
   type ReferentialAction,
 } from './columns.ts'
 import { assertIdentifier, SchemaError } from './errors.ts'
+import { guardMethods } from './method-guard.ts'
 import type { TableAction } from './operations.ts'
 
 /**
@@ -574,7 +575,14 @@ export class Blueprint {
   #add(column: ColumnDef): ColumnDraft {
     const draft = new ColumnDraft(this.#table, column)
     this.#steps.push(draft)
-    return draft
+    // The caller gets a guarded view, so `.notNullable()` explains itself (method-guard.ts); the
+    // steps keep the draft itself for toActions().
+    return guardMethods(draft, {
+      surface: 'column',
+      label: `t.${column.tenant === true ? 'tenant' : COLUMN_METHOD[column.kind]}('${column.name}')`,
+      column: column.name,
+      hide: ['toActions'],
+    })
   }
 
   #addIndex(columns: string | readonly string[], unique: boolean, name: string | undefined): void {
@@ -583,6 +591,25 @@ export class Blueprint {
     assertIdentifier(indexName, 'index')
     this.#steps.push({ type: 'addIndex', index: { name: indexName, columns: list, unique } })
   }
+}
+
+/** The builder method that makes a column of each kind, for messages (`t.string('title')`). */
+const COLUMN_METHOD: Readonly<Record<ColumnKind, string>> = {
+  id: 'id',
+  integer: 'integer',
+  bigInteger: 'bigInteger',
+  foreignId: 'foreignId',
+  double: 'double',
+  decimal: 'decimal',
+  string: 'string',
+  text: 'text',
+  slug: 'slug',
+  uuid: 'uuid',
+  enum: 'enum',
+  date: 'date',
+  timestamp: 'timestamp',
+  boolean: 'boolean',
+  json: 'json',
 }
 
 function assertPositiveInteger(

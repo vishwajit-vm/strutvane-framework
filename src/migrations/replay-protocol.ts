@@ -30,6 +30,8 @@ export type WorkerMessage =
         readonly code?: string
         readonly hint?: string
         readonly migration?: string
+        /** `file.ts:line:column` inside one of the manifest's migrations, when known. */
+        readonly location?: string
       }
     }
 
