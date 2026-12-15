@@ -53,7 +53,7 @@ function writeTree(root: string, files: Readonly<Record<string, string>>): void 
 function project(uiRoot: string | undefined): { root: string; ui: string } {
   // The real path: Windows 8.3 short names (C:\Users\ABCDEF~1) are refused by Vite outright.
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'sv-dev-ui-')))
-  cleanups.push(() => rmSync(base, { recursive: true, force: true }))
+  cleanups.push(() => rmSync(base, { recursive: true, force: true, maxRetries: 5 }))
   const root = join(base, 'app (1) [x] {y}')
   const ui = uiRoot === undefined ? '' : `${uiRoot}/`
   writeTree(root, {

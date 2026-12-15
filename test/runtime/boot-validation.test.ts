@@ -50,7 +50,7 @@ beforeEach(async () => {
   await mkdir(join(root, 'storage'))
 })
 afterEach(async () => {
-  await rm(root, { recursive: true, force: true })
+  await rm(root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /** A project as config/*.ts would load it from a generated .env. */

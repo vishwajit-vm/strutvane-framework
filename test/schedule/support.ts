@@ -2,8 +2,7 @@
  * Shared setup for the scheduler suites: a small fake app (container, config, environment, `run`),
  * a memory logger, a scheduler wired to them, and a Node script that stands in for `node strut`.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Clock, createTestClock, type TestClock } from '../../src/core/clock.ts'
 import { type Container, createContainer } from '../../src/core/container.ts'
@@ -16,6 +15,7 @@ import {
 } from '../../src/schedule/scheduler.ts'
 import type { ScheduleApp } from '../../src/schedule/task.ts'
 import { MemoryLogger } from '../app/helpers.ts'
+import { makeTempDir, removeTempDir } from '../helpers/temp-dir.ts'
 
 export { MemoryLogger }
 
@@ -92,17 +92,19 @@ export function harness(
 
 const folders: string[] = []
 
-/** A temporary folder, removed by {@link cleanup}. */
+/**
+ * A temporary folder, removed by {@link cleanup}, and in any case after the test file (a file
+ * that never calls `cleanup`, or a test that fails first, no longer leaks it).
+ */
 export function tempFolder(prefix = 'strut-schedule-'): string {
-  const folder = mkdtempSync(join(tmpdir(), prefix))
+  const folder = makeTempDir(prefix)
   folders.push(folder)
   return folder
 }
 
 /** Remove every temporary folder (call in `afterEach`). */
 export function cleanup(): void {
-  for (const folder of folders.splice(0))
-    rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
+  for (const folder of folders.splice(0)) removeTempDir(folder)
 }
 
 /**

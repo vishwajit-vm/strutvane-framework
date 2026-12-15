@@ -31,7 +31,7 @@ import {
 } from '../../src/foundation/database-safety.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'sv-db-safety-'))
-afterAll(() => rmSync(root, { recursive: true, force: true }))
+afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
 
 /** The problem keys `databaseSettings` reports, or [] when it accepts the values. */
 function problems(env: Record<string, string>): string[] {

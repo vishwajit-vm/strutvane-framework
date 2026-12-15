@@ -101,7 +101,7 @@ describe('resolveInsideProject', () => {
   })
 
   test('works when the project root does not exist yet', () => {
-    const missing = join(tmpdir(), `sv-missing-${Date.now()}`)
+    const missing = join(tmpdir(), `sv-missing-${Date.now()}`) // temp-dir: never created
     expect(resolveInsideProject(missing, 'a/b.ts')).toBe(join(missing, 'a', 'b.ts'))
   })
 })

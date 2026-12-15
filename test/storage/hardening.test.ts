@@ -26,7 +26,7 @@ beforeEach(async () => {
   temp = await mkdtemp(join(tmpdir(), 'sv-hard-'))
 })
 afterEach(async () => {
-  await rm(temp, { recursive: true, force: true })
+  await rm(temp, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /** A multipart body delivered in timed chunks. */

@@ -70,7 +70,7 @@ describe.skipIf(skipped !== undefined)(
     })
 
     afterAll(() => {
-      if (folder !== '') rmSync(folder, { recursive: true, force: true })
+      if (folder !== '') rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
     })
 
     it('delivers text, HTML, Unicode headers and attachments exactly; Bcc only in the envelope', async () => {

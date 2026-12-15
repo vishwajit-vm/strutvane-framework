@@ -3,10 +3,10 @@
  * files import this repo's sources by absolute file URL, so runtime tests exercise the real
  * loader, boot path, migrator and commands without an install step.
  */
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { makeTempDir } from '../helpers/temp-dir.ts'
 
 const src = (path: string): string =>
   pathToFileURL(resolve(import.meta.dirname, '../../src', path)).href
@@ -77,11 +77,14 @@ export default defineSeeder({ async run({ call }) { await call(InvoiceSeeder); a
   }
 }
 
-/** Write a project into a fresh temp directory. */
+/**
+ * Write a project into a fresh temp directory. It is removed after the test file even when the
+ * test never calls `cleanup` or fails first (`makeTempDir`); `cleanup` removes it earlier.
+ */
 export async function makeProject(
   files: Record<string, string> = projectFiles(),
 ): Promise<{ root: string; cleanup: () => Promise<void> }> {
-  const root = await mkdtemp(join(tmpdir(), 'sv-project-'))
+  const root = makeTempDir('sv-project-')
   for (const [path, content] of Object.entries(files)) {
     await mkdir(dirname(join(root, path)), { recursive: true })
     await writeFile(join(root, path), content)
@@ -100,8 +103,9 @@ const CLEANUP_DEADLINE_MS = 5_000
  * locked for seconds (until the next major GC), and `rm` sat in its retry loop that long for
  * every project, sequentially: under load that pushed `afterEach` hooks past their 60 s timeout.
  * So collect first (the test workers run with `--expose-gc`), which releases the file at once,
- * then remove with a short retry. Bounded: whatever is still locked after the deadline is left to
- * the OS temp cleaner instead of stalling the run (it is a temp directory).
+ * then remove with a short retry. Bounded: whatever is still locked after the deadline stays
+ * tracked by `makeTempDir`, which tries again after the test file and when the worker exits,
+ * instead of stalling the run here (Windows never empties %TEMP% by itself).
  */
 export async function removeProject(root: string): Promise<void> {
   ;(globalThis as { gc?: () => void }).gc?.()

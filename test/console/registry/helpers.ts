@@ -1,25 +1,28 @@
 /**
  * Test helpers: temporary projects (always cleaned up) and a stress-project generator.
  */
-import { cpSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { cpSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { makeTempDir, removeTempDir } from '../../helpers/temp-dir.ts'
 
 export const FIXTURE_DIR: string = fileURLToPath(new URL('../fixtures/app', import.meta.url))
 
 const created: string[] = []
 
-/** A fresh empty temp directory, removed by {@link cleanupTempDirs}. */
+/**
+ * A fresh empty temp directory, removed by {@link cleanupTempDirs}, and in any case after the
+ * test file (`makeTempDir`).
+ */
 export function tempDir(prefix = 'sv-registry-'): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const dir = makeTempDir(prefix)
   created.push(dir)
   return dir
 }
 
 /** Remove every temp dir created so far (call from `afterAll`). */
 export function cleanupTempDirs(): void {
-  for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const dir of created.splice(0)) removeTempDir(dir)
 }
 
 /** Write files (POSIX relative paths → content) under `root`, creating folders as needed. */

@@ -23,7 +23,7 @@ import { BLOG_ROOT, replayApp, SCHEMA_ENTRY_URL } from '../../schema/helpers.ts'
 
 const dirs: string[] = []
 afterAll(() => {
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /** A fresh app folder; returns its `database/migrations` path. */

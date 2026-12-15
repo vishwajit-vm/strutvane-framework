@@ -1,11 +1,17 @@
 /**
  * The real-server global setup's decisions (`db-servers.ts`): when Docker counts as usable, when a
- * server that can't start is a skip and when it must fail the run, and that the throwaway
- * password never reaches a test title or an error.
+ * server that can't start is a skip and when it must fail the run, that the throwaway
+ * password never reaches a test title or an error, how containers are named, labelled and
+ * removed (with their volumes), and the environment every `docker` call gets.
  */
 import { describe, expect, test, vi } from 'vitest'
 import {
+  containerPrefix,
+  DEFAULT_CONTAINER_PREFIX,
+  dockerEnv,
   dockerMode,
+  dockerRemoveArgs,
+  dockerRunArgs,
   mustStart,
   redact,
   resolveServers,
@@ -186,6 +192,40 @@ describe('resolveServers', () => {
     },
   )
 
+  test('STRUTVANE_TEST_CONTAINER_PREFIX names every container this run starts', async () => {
+    const env = outside({
+      env: { STRUTVANE_TEST_CONTAINER_PREFIX: 'agent-7' },
+      start: async (server) => {
+        if (server.key === 'mysql') throw new Error('no matching manifest')
+        return 'postgres://up'
+      },
+    })
+    const result = await resolveServers(SPECS, env, 'abc')
+    expect(result.started).toEqual(['agent-7-mysql-abc', 'agent-7-postgres-abc'])
+    expect(env.removed).toEqual(['agent-7-mysql-abc'])
+  })
+
+  test.each([
+    ['STRUTVANE_TEST_DOCKER=off', { STRUTVANE_TEST_DOCKER: 'off' }],
+    ['auto', {}],
+  ])('a refused prefix fails before anything starts (%s)', async (_label, env) => {
+    const dockerUnusable = vi.fn(async () => undefined)
+    const start = vi.fn(async () => 'x://')
+    await expect(
+      resolveServers(
+        SPECS,
+        outside({
+          env: { ...env, STRUTVANE_TEST_CONTAINER_PREFIX: 'Bad Prefix' },
+          dockerUnusable,
+          start,
+        }),
+        's',
+      ),
+    ).rejects.toThrow(/STRUTVANE_TEST_CONTAINER_PREFIX="Bad Prefix" is not a usable/)
+    expect(dockerUnusable).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+  })
+
   test('an unknown STRUTVANE_TEST_DOCKER value fails before anything starts', async () => {
     const start = vi.fn(async () => 'x://')
     await expect(
@@ -198,4 +238,103 @@ describe('resolveServers', () => {
 test('redact hides every copy of the password', () => {
   expect(redact('-e PW=s3cr3t … s3cr3t', 's3cr3t')).toBe('-e PW=*** … ***')
   expect(redact('nothing', '')).toBe('nothing')
+})
+
+describe('STRUTVANE_TEST_CONTAINER_PREFIX', () => {
+  test.each([
+    [undefined, DEFAULT_CONTAINER_PREFIX],
+    ['', DEFAULT_CONTAINER_PREFIX],
+    ['agent-7', 'agent-7'],
+    ['a', 'a'],
+    ['0run_1.x-y', '0run_1.x-y'],
+    ['a'.repeat(41), 'a'.repeat(41)],
+  ] as const)('%j gives %j', (value, prefix) => {
+    expect(
+      containerPrefix(value === undefined ? {} : { STRUTVANE_TEST_CONTAINER_PREFIX: value }),
+    ).toBe(prefix)
+  })
+
+  test('the default is the name the suites always used', () => {
+    expect(DEFAULT_CONTAINER_PREFIX).toBe('strutvane-fw-test')
+  })
+
+  test.each([
+    'Agent', // upper case
+    '-agent', // starts with a separator
+    '.agent',
+    '_agent',
+    'agent 7', // space
+    'agent/7', // path separator
+    'agent;rm', // shell metacharacter
+    'agent\n7',
+    'a'.repeat(42), // too long
+    'ägent', // non-ASCII
+  ])('refuses %j, saying how to fix it', (value) => {
+    expect(() => containerPrefix({ STRUTVANE_TEST_CONTAINER_PREFIX: value })).toThrow(
+      /STRUTVANE_TEST_CONTAINER_PREFIX=.* is not a usable container name prefix\. Use 1 to 41 lower-case letters/,
+    )
+  })
+})
+
+describe('docker arguments and environment', () => {
+  test('docker run: removed on stop, detached, named, labelled, loopback ports, then the image', () => {
+    expect(
+      dockerRunArgs({
+        name: 'p-postgres-1',
+        image: 'postgres:18-alpine',
+        env: ['POSTGRES_PASSWORD=x'],
+        ports: ['127.0.0.1:5000:5432'],
+      }),
+    ).toEqual([
+      'run',
+      '--rm',
+      '-d',
+      '--name',
+      'p-postgres-1',
+      '--label',
+      'strutvane.test=1',
+      '-e',
+      'POSTGRES_PASSWORD=x',
+      '-p',
+      '127.0.0.1:5000:5432',
+      'postgres:18-alpine',
+    ])
+  })
+
+  test('docker run: the image arguments come after the image', () => {
+    expect(
+      dockerRunArgs({
+        name: 'n',
+        image: 'img:1',
+        ports: ['127.0.0.1:1:2', '127.0.0.1:3:4'],
+        args: ['--flag'],
+      }),
+    ).toEqual([
+      'run',
+      '--rm',
+      '-d',
+      '--name',
+      'n',
+      '--label',
+      'strutvane.test=1',
+      '-p',
+      '127.0.0.1:1:2',
+      '-p',
+      '127.0.0.1:3:4',
+      'img:1',
+      '--flag',
+    ])
+  })
+
+  test('docker rm removes the anonymous volumes too (-v), by exact name', () => {
+    expect(dockerRemoveArgs('p-mysql-1')).toEqual(['rm', '-f', '-v', 'p-mysql-1'])
+  })
+
+  test('every docker call turns the CLI hints off and keeps the rest of the environment', () => {
+    expect(dockerEnv({ PATH: '/bin', DOCKER_CLI_HINTS: 'true' })).toEqual({
+      PATH: '/bin',
+      DOCKER_CLI_HINTS: 'false',
+    })
+    expect(dockerEnv()['DOCKER_CLI_HINTS']).toBe('false')
+  })
 })

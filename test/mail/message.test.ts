@@ -29,7 +29,8 @@ function folder(): string {
 
 afterEach(() => {
   vi.restoreAllMocks()
-  for (const path of folders.splice(0)) rmSync(path, { recursive: true, force: true })
+  for (const path of folders.splice(0))
+    rmSync(path, { recursive: true, force: true, maxRetries: 5 })
 })
 
 function build(draft: MessageDraft, limits: MailLimits = DEFAULT_MAIL_LIMITS) {
