@@ -705,7 +705,13 @@ async function runPending(
   const ran = await ranMigrations(connection)
   assertNoDrift(ran, replay, ['partial'])
   for (const row of ran) {
-    if (row.undoProgress !== null) throw driftError({ migration: row.migration, kind: 'partial' })
+    if (row.undoProgress !== null)
+      throw new MigrationError(
+        'migration_partial',
+        `"${row.migration}" stopped half-way the last time it was rolled back.`,
+        'Run node strut migrate:rollback to finish the rollback first (it resumes after the last completed statement), or fix the database by hand.',
+        { migration: row.migration },
+      )
   }
   const steps = pendingSteps(ran, replay)
   const warnings = lint(steps)
@@ -796,7 +802,7 @@ async function applyOne(
     throw new MigrationError(
       'migration_failed',
       `${step.name} failed at statement ${index + 1} of ${statements.length}: ${messageOf(error)}. ${applied.length} statement(s) before it are applied (MySQL and MariaDB commit each schema change on its own).`,
-      `Fix the cause (usually the data), then run node strut migrate again: it resumes at the failed statement. If an interrupted earlier run had already applied that statement ("already exists"), record it instead: ${recordSql(step.name, 'progress', index + 1)}. To abandon the migration, undo the applied statements by hand and delete its row from the migrations table.`,
+      `Fix the cause (usually the data), then run node strut migrate again: it resumes at the failed statement. If the object it creates already exists: when an interrupted earlier run made it exactly as the statement says, record the statement instead (${recordSql(step.name, 'progress', index + 1)}); when it was made some other way, drop or rename it, because the migration must not adopt it. To abandon the migration, undo the applied statements by hand and delete its row from the migrations table.`,
       { migration: step.name, applied, failed: statements[index] as string, cause: error },
     )
   }
@@ -852,6 +858,11 @@ async function undo(
           await deleteRow(connection, step.name)
         })
       } catch (error) {
+        // Nothing of this rollback took effect (a failed MySQL DDL statement is not applied): take
+        // the start mark back, so the row reads "ran" again instead of "half rolled back" and
+        // `migrate` keeps working. Best effort: the error below matters more.
+        if (index === 0 && row.undoProgress === null)
+          await setProgress(connection, step.name, 'undo_progress', null).catch(() => undefined)
         throw new MigrationError(
           'rollback_failed',
           `Rolling back ${step.name} failed: ${messageOf(error)}`,

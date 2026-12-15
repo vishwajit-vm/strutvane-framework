@@ -11,16 +11,20 @@ Another agent may work on `fix/multi-project-dev` (dev/port/services code only);
    (`closestMatch`), the column-type list and a docs link. `replayMigrations` attributes any thrown error to
    its migration and reads `file.ts:line:col` from the stack (`attributeToMigration`, `locationInStack`);
    plain JS errors become `migration_error`. The worker passes `location`; the sandbox keeps it only when it
-   is `<named migration>:<n>:<n>`. `Model(table, options)` refuses unknown option keys
-   (`invalid_model_options`). Docs: `docs/database.md` § Column types and modifiers. Type tests: unknown
+   is `<named migration>:<n>:<n>`. `Model(table, options)` reports unknown option keys with a Node warning
+   `STRUTVANE_UNKNOWN_MODEL_OPTION` (an error from 0.6: throwing in a patch would break apps that booted);
+   non-object options throw `invalid_model_options`. Docs: `docs/database.md` § Column types and modifiers. Type tests: unknown
    methods still fail to compile. A test checks the make:migration stubs and the docs samples.
 2. **framework#53.** `src/migrations/statement-effect.ts` reads every MySQL/MariaDB statement shape the DDL
-   compiler writes and probes `information_schema`. `runner.ts` `settleInterrupted`: on resume (up and
+   compiler writes and probes `information_schema`. A created object counts as applied only when it matches the
+   statement (column base type/length/nullability, index columns/uniqueness, FK columns/target); a same-named
+   object made some other way is `unclear` (review finding: a failed statement and a kill leave the same progress). `runner.ts` `settleInterrupted`: on resume (up and
    rollback) the next statement is `applied` → recorded + skipped (event `already-applied`), `pending` → run,
    `unclear` → `migration_interrupted` with the check and the exact `UPDATE`, `unknown` shape → run as before
    (failure hints now include the `UPDATE` to record it by hand). Rollbacks now set `undo_progress = 0`
    before their first statement (a kill after statement 1 left no trace before: found by the new test).
-   Tests `test/migrations/v2/interrupted.test.ts` on real MySQL 8.4 + MariaDB 11.4: simulated kill after every
+   A rollback whose first statement fails resets `undo_progress` to NULL; `migrate` after a half-done rollback
+   names `migrate:rollback`. Tests `test/migrations/v2/interrupted.test.ts` on real MySQL 8.4 + MariaDB 11.4: simulated kill after every
    up and down statement, the unclear case, and a real SIGKILL of a child process.
 3. **Test hygiene.** `test/helpers/temp-dir.ts` (tracked temp dirs removed after each file, pass or fail),
    leak fixes (orm-errors apps never shut down, wiring, app-services, schedule, project-fixture, …), static
@@ -37,9 +41,18 @@ Another agent may work on `fix/multi-project-dev` (dev/port/services code only);
 ## How to verify
 `STRUTVANE_TEST_CONTAINER_PREFIX=fw1215-t STRUTVANE_TEST_DOCKER=require npx vitest run test/migrations/v2/interrupted.test.ts test/schema/method-guard.test.ts test/database/orm/model-options.test.ts test/migrations/drizzle-kit-optional.test.ts`, then the full gate `npm run ci`.
 
+## Review (ecosystem guardian, 15 Dec) — handled
+- Fixed: name-only resume check; rollback start mark; Model options now a warning in 0.5.x; ModelOptions keys
+  tied to the type (`Record<keyof ModelOptions, true>`).
+- For the lead: drizzle-kit as an optional peer is a breaking change for third-party models-first apps and
+  `createTestApp` users (no Strutvane repo uses either). Patch (as now) or 0.6.
+- Not done (Low): RFC note for the widened public unions (`MigrationEvent` 'already-applied',
+  `MigrationErrorCode` 'migration_interrupted', `SchemaErrorCode` 'unknown_method'/'migration_error');
+  column labels for mediumText/longText/foreignUuid say text/uuid; two did-you-mean helpers
+  (`support/str.ts` closestMatch, `orm/suggest.ts` closest).
+
 ## Next
 - skeleton / create-strutvane: set `DOCKER_CLI_HINTS=false` where they run `docker compose`.
-- Follow-up (from the hygiene sweep, not fixed): `src/storage/multipart.ts` `cleanup()` has no `maxRetries`, and
-  a failing cleanup in `parseMultipart`'s error path replaces the original error (Windows EBUSY can leak the
-  upload folder).
+- multipart: cleanup now retries and never replaces the upload error (done); a folder that still can't be
+  removed is not reported anywhere yet (follow-up: a warning without contents).
 - When drizzle-kit 1.0 is stable, move the v1 planner to it (no `@esbuild-kit`).

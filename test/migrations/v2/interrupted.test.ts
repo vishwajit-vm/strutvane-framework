@@ -50,9 +50,37 @@ describe('statementEffect reads every statement the MySQL/MariaDB compiler write
   )
 
   test('each shape, and what it is not', () => {
-    expect(statementEffect('CREATE TABLE `a` (\n  `id` BIGINT)')).toEqual({
+    expect(
+      statementEffect(
+        "CREATE TABLE `a` (\n  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,\n  `code` VARCHAR(20) COLLATE utf8mb4_0900_bin NULL,\n  `price` DECIMAL(12, 2) NOT NULL DEFAULT 0,\n  `state` ENUM('a', 'b') NOT NULL,\n  CONSTRAINT `a_x_foreign` FOREIGN KEY (`x`) REFERENCES `b` (`id`)\n)",
+      ),
+    ).toEqual({
       kind: 'create-table',
       table: 'a',
+      columns: [
+        { name: 'id', type: 'bigint', nullable: false },
+        { name: 'code', type: 'varchar', length: 20, nullable: true },
+        { name: 'price', type: 'decimal', nullable: false },
+        { name: 'state', type: 'enum', nullable: false },
+      ],
+    })
+    expect(
+      statementEffect(
+        'ALTER TABLE `a` ADD CONSTRAINT `a_b_foreign` FOREIGN KEY (`t`, `b_id`) REFERENCES `b` (`t`, `id`) ON DELETE CASCADE',
+      ),
+    ).toEqual({
+      kind: 'add-foreign-key',
+      table: 'a',
+      name: 'a_b_foreign',
+      columns: ['t', 'b_id'],
+      references: { table: 'b', columns: ['t', 'id'] },
+    })
+    expect(statementEffect('CREATE UNIQUE INDEX `a_x_unique` ON `a` (`x`, `y`)')).toEqual({
+      kind: 'add-index',
+      table: 'a',
+      name: 'a_x_unique',
+      columns: ['x', 'y'],
+      unique: true,
     })
     expect(statementEffect('DROP TABLE IF EXISTS `a`')).toEqual({ kind: 'drop-table', table: 'a' })
     expect(statementEffect('RENAME TABLE `a` TO `b`')).toEqual({
@@ -64,6 +92,7 @@ describe('statementEffect reads every statement the MySQL/MariaDB compiler write
       kind: 'add-column',
       table: 'a',
       column: 'c',
+      shape: { name: 'c', type: 'int', nullable: true },
     })
     expect(statementEffect('ALTER TABLE `a` CHANGE COLUMN `x` `y` VARCHAR(5) NOT NULL')).toEqual({
       kind: 'rename-column',
@@ -93,6 +122,19 @@ function killAfter(connection: Connection, target: string): () => void {
       throw new Error('simulated kill after the statement committed')
     }
     return result
+  }
+  return () => {
+    connection.run = original
+  }
+}
+
+/** Make `target` fail before it reaches the database (it takes no effect). */
+function stopBefore(connection: Connection, target: string): () => void {
+  const original = connection.run.bind(connection)
+  connection.run = async (fragment: SqlFragment, options) => {
+    const part = fragment.parts[0]
+    if (part?.kind === 'text' && part.text === target) throw new Error('stopped before')
+    return original(fragment, options)
   }
   return () => {
     connection.run = original
@@ -220,6 +262,85 @@ describe.each(mysqlEngines)('interrupted runs on $name', (engine) => {
       await query(open.connection, 'ALTER TABLE "projects" DROP COLUMN "title"')
       expect((await migrate(open.connection, replay)).ran).toEqual([ALTER_NAME])
       await noDrift(open, replay.state)
+    })
+
+    test.each([
+      {
+        what: 'a column of another type',
+        target: /ADD COLUMN `code`/,
+        make: 'ALTER TABLE "projects" ADD COLUMN "code" INT NOT NULL',
+        undo: 'ALTER TABLE "projects" DROP COLUMN "code"',
+        check:
+          'whether projects has a column code and, if it does, whether its type and nullability',
+      },
+      {
+        what: 'an index on other columns',
+        target: /CREATE INDEX `projects_code_index`/,
+        make: 'CREATE INDEX "projects_code_index" ON "projects" ("name")',
+        undo: 'DROP INDEX "projects_code_index" ON "projects"',
+        check:
+          'whether projects has the index projects_code_index and, if it does, whether its columns and uniqueness',
+      },
+    ])(
+      'a same-named object made some other way ($what) is never adopted on resume',
+      async ({ target, make, undo, check }) => {
+        open = await engine.open()
+        const statement = up.find((candidate) => target.test(candidate))
+        if (statement === undefined) throw new Error(`the fixture has no statement ${target}`)
+        const index = up.indexOf(statement)
+        // The statement fails before it takes effect (progress = index), as it does when a
+        // same-named object is already there: the runner can't tell this from a kill after it.
+        const restore = stopBefore(open.connection, statement)
+        await expect(migrate(open.connection, replay)).rejects.toBeInstanceOf(MigrationError)
+        restore()
+        await query(open.connection, make)
+        const error = await migrate(open.connection, replay).then(
+          () => undefined,
+          (e: unknown) => e,
+        )
+        expect(error).toMatchObject({ code: 'migration_interrupted', failed: statement })
+        expect((error as MigrationError).hint).toContain(check)
+        const row = (await ranMigrations(open.connection)).find((r) => r.migration === ALTER_NAME)
+        expect(row?.progress).toBe(index)
+        // Removing the stray object lets the migration run its own statement.
+        await query(open.connection, undo)
+        expect((await migrate(open.connection, replay)).ran).toEqual([ALTER_NAME])
+        await noDrift(open, replay.state)
+      },
+    )
+
+    test('a rollback whose first statement fails leaves the migration "ran", not half rolled back', async () => {
+      open = await engine.open()
+      await migrate(open.connection, replay, { step: true })
+      const first = down[0]
+      if (first === undefined) throw new Error('the fixture has down statements')
+      const restore = stopBefore(open.connection, first)
+      const error = await rollback(open.connection, replay).then(
+        () => undefined,
+        (e: unknown) => e,
+      )
+      restore()
+      expect(error).toMatchObject({ code: 'rollback_failed' })
+      const row = (await ranMigrations(open.connection)).find((r) => r.migration === ALTER_NAME)
+      expect(row?.undoProgress).toBeNull()
+      // `migrate` still works (nothing pending), and so does the rollback once the cause is gone.
+      expect((await migrate(open.connection, replay)).ran).toEqual([])
+      await rollback(open.connection, replay)
+      await noDrift(open, stateAfter(replay, 1))
+    })
+
+    test('migrate after a half-done rollback names migrate:rollback', async () => {
+      open = await engine.open()
+      await migrate(open.connection, replay, { step: true })
+      const restore = killAfter(open.connection, down[0] ?? '')
+      await expect(rollback(open.connection, replay)).rejects.toBeInstanceOf(MigrationError)
+      restore()
+      const error = await migrate(open.connection, replay).then(
+        () => undefined,
+        (e: unknown) => e,
+      )
+      expect(error).toMatchObject({ code: 'migration_partial', migration: ALTER_NAME })
+      expect((error as MigrationError).hint).toContain('node strut migrate:rollback')
     })
 
     test('a real kill (SIGKILL right after the statement) resumes cleanly', async () => {

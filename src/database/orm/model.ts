@@ -1405,14 +1405,22 @@ export function Model<
 }
 
 /** Every key `Model(table, { … })` reads; anything else was silently ignored before D-19. */
-const MODEL_OPTION_KEYS: readonly string[] = [
-  'fillable',
-  'allowSensitive',
-  'hidden',
-  'casts',
-  'perPage',
-  'connection',
-]
+/**
+ * Every {@link ModelOptions} key. A `Record` over `keyof ModelOptions`, so adding an option to the
+ * type without listing it here (where it would be reported as unknown) fails to compile.
+ */
+const MODEL_OPTIONS: Readonly<Record<keyof ModelOptions<TableName>, true>> = {
+  fillable: true,
+  allowSensitive: true,
+  hidden: true,
+  casts: true,
+  perPage: true,
+  connection: true,
+}
+const MODEL_OPTION_KEYS: readonly string[] = Object.keys(MODEL_OPTIONS)
+
+/** `table.key` pairs already warned about: each unknown option is reported once per process. */
+const warnedOptions = new Set<string>()
 
 /** Laravel / Eloquent property names, and where that setting lives in Strutvane. */
 const ELOQUENT_OPTIONS: Readonly<Record<string, string>> = {
@@ -1430,9 +1438,15 @@ const ELOQUENT_OPTIONS: Readonly<Record<string, string>> = {
 }
 
 /**
- * Refuse option keys a model doesn't have (`fillabel`, Eloquent's `guarded`): they used to be
- * ignored, so a typo left the model with no fillable columns and no explanation. TypeScript can't
- * catch them, because the options are an inferred generic type (excess properties are allowed).
+ * Report option keys a model doesn't have (`fillabel`, Eloquent's `guarded`): they used to be
+ * ignored without a word, so a typo left the model with no fillable columns and no explanation.
+ * TypeScript can't catch them, because the options are an inferred generic type (excess
+ * properties are allowed).
+ *
+ * In 0.5.x an unknown key is a Node warning (`STRUTVANE_UNKNOWN_MODEL_OPTION`, once per model and
+ * key), not an error: apps that compiled before must keep booting after a patch update. It becomes
+ * `invalid_model_options` in 0.6. Options that are not an object at all (which TypeScript already
+ * refuses) are an error now.
  */
 function assertKnownOptions(table: string, options: RuntimeOptions): void {
   if (typeof options !== 'object' || options === null) {
@@ -1442,13 +1456,17 @@ function assertKnownOptions(table: string, options: RuntimeOptions): void {
     )
   }
   for (const key of Object.keys(options)) {
-    if (MODEL_OPTION_KEYS.includes(key)) continue
+    if (MODEL_OPTION_KEYS.includes(key) || warnedOptions.has(`${table}.${key}`)) continue
+    warnedOptions.add(`${table}.${key}`)
     const eloquent = Object.hasOwn(ELOQUENT_OPTIONS, key) ? ELOQUENT_OPTIONS[key] : undefined
     const close = eloquent === undefined ? closest(key, MODEL_OPTION_KEYS) : undefined
-    throw new OrmUsageError(
-      'invalid_model_options',
-      `Model('${table}', { ${key}: … }) is not a model option. ${eloquent ?? (close === undefined ? '' : `Did you mean ${close}? `)}The options are ${MODEL_OPTION_KEYS.join(', ')}.`,
-    )
+    // A Node warning, not the logger (as for deprecated error codes): models are defined at
+    // import, before any logger exists, and the developer is who needs to see it.
+    if (typeof process !== 'undefined' && typeof process.emitWarning === 'function')
+      process.emitWarning(
+        `Model('${table}', { ${key}: … }) is not a model option and is ignored. ${eloquent ?? (close === undefined ? '' : `Did you mean ${close}? `)}The options are ${MODEL_OPTION_KEYS.join(', ')}. This becomes an error (invalid_model_options) in 0.6.`,
+        { code: 'STRUTVANE_UNKNOWN_MODEL_OPTION' },
+      )
   }
 }
 
