@@ -94,13 +94,22 @@ export function editDistance(a: string, b: string): number {
 }
 
 /**
+ * Names longer than this get no "did you mean …?": no real name is that long, and the edit
+ * distance costs `input.length × candidate.length` per candidate, so a huge name (sent in a
+ * request, say) would only burn CPU.
+ */
+export const MAX_SUGGESTION_INPUT = 64
+
+/**
  * The candidate closest to `input`, for "did you mean …?" hints, or `undefined` when nothing is
- * close (roughly one typo per four characters, and always at least two, are allowed).
+ * close (roughly one typo per four characters, and always at least two, are allowed) or `input`
+ * is longer than {@link MAX_SUGGESTION_INPUT}.
  *
  * @example
  * closestMatch('auht', ['auth', 'csrf']) // 'auth'
  */
 export function closestMatch(input: string, candidates: readonly string[]): string | undefined {
+  if (input.length > MAX_SUGGESTION_INPUT) return undefined
   const budget = Math.max(2, Math.floor(input.length / 4))
   let best: { name: string; distance: number } | undefined
   for (const candidate of candidates) {
