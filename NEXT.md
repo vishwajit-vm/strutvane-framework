@@ -48,13 +48,26 @@ Another agent may work on `fix/multi-project-dev` (dev/port/services code only);
    builder's `unknown_method` answer for `operations`, `recorded`, `seal`. Unknown-method labels name
    `mediumText`/`longText`/`foreignUuid` as written. Versioned 0.5.5 (`npx changeset version`, lockfile lines 3 and 9).
 
-## Gate (19 Dec, finishing agent, one run; the coordinator runs it 3x)
-`npm ci && npm run ci` with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4;
-container prefix `fw0555`): exit 0. 340 files, 7,093 passed, 39 skipped; coverage 96.05 / 90.66 / 96.79 /
-97.22; build and dist smoke OK. A first run had 2 failures: the warning-code literal (fixed, 9fbb0fc) and
-`abort-server.test.ts` "DB_QUERY_CANCEL … through openDatabase" on MySQL (a 300 ms timing window under
-load; untouched by this branch; 100/100 when re-run alone). No `fw0555*` containers left.
-PR: see the PR list for `fix/0.5.5-dx-errors` (not merged).
+7. **20 Dec: refused statements are never adopted (security review of PR #54).** `src/migrations/statement-rejection.ts`
+   (`isDefiniteRejection`: a server errno that isn't connection-level, a timeout, a shutdown or a killed query) and
+   `src/migrations/resume-marks.ts`: two nullable MySQL/MariaDB-only columns on `migrations`, `rejected_at` (the
+   statement the server last refused; cleared by the next successful statement) and `statements_checksum` (the run's
+   statement list; set on insert and at rollback start, cleared when `up` completes). They're added to existing tables
+   by `migrate` and by rollbacks, and older versions still work with the table. When a resume finds the refused statement's
+   change in place it raises `migration_interrupted` (undo it, or record it on purpose); creates, renames and drops are all
+   covered. A changed statement list raises `migration_changed`, and rows without a checksum resume as before.
+   Did-you-mean helpers skip inputs longer than 64 characters.
+   Tests: `interrupted.test.ts` (every up/down statement made elsewhere first, the CREATE TABLE included; a mark cleared
+   by a later success; changed statements for migrate and rollback; an older table gets the columns),
+   `test/migrations/statement-rejection.test.ts`, `test/support/suggestions.test.ts`.
+
+## Gate (20 Dec, finishing agent; the coordinator runs it 3x)
+At 7bbeeef, `npm ci && npm run ci` with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4;
+container prefix `fw0555`): exit 0. 341 files, 7,146 passed, 39 skipped; coverage 96.09 / 90.71 / 96.82 / 97.28;
+build and dist smoke OK. Earlier runs on this branch failed only on (a) a `code: '…'` literal in a TSDoc example
+(fixed, 7bbeeef) and (b) timing tests this branch doesn't touch, each green when re-run alone through the slot runner:
+`abort-server.test.ts` (100/100) and `schedule/runner.test.ts` "a timeout stops the whole process tree" (12/12).
+No `fw0555*` containers left. PR #54 (not merged).
 
 ## How to verify
 `STRUTVANE_TEST_CONTAINER_PREFIX=fw0555-t STRUTVANE_TEST_DOCKER=require npx vitest run test/migrations/v2/interrupted.test.ts test/schema/method-guard.test.ts test/database/orm/model-options.test.ts`, then the full gate `npm run ci`.
