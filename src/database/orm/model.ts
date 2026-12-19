@@ -1393,6 +1393,7 @@ export function Model<
 >(table: TTable, options?: TOptions): ModelClass<TTable, TOptions> {
   assertIdentifier(table)
   const runtimeOptions: RuntimeOptions = options ?? {}
+  assertKnownOptions(table, runtimeOptions)
   // A bad name is a typo in code: refuse it at import. Whether it is declared is checked on the
   // first query, because config/database.ts is the app's, read at boot.
   if (runtimeOptions.connection !== undefined) assertConnectionName(runtimeOptions.connection)
@@ -1401,6 +1402,79 @@ export function Model<
     static override readonly options: RuntimeOptions = runtimeOptions
   }
   return typedModelClass<TTable, TOptions>(TableModel)
+}
+
+/** Every key `Model(table, { … })` reads; anything else was silently ignored before D-19. */
+/**
+ * Every {@link ModelOptions} key. A `Record` over `keyof ModelOptions`, so adding an option to the
+ * type without listing it here (where it would be reported as unknown) fails to compile.
+ */
+const MODEL_OPTIONS: Readonly<Record<keyof ModelOptions<TableName>, true>> = {
+  fillable: true,
+  allowSensitive: true,
+  hidden: true,
+  casts: true,
+  perPage: true,
+  connection: true,
+}
+const MODEL_OPTION_KEYS: readonly string[] = Object.keys(MODEL_OPTIONS)
+
+/**
+ * The Node warning code for an unknown model option. Upper case by Node's convention for warning
+ * codes (`DEP0005`, `STRUTVANE_UPPERCASE_ERROR_CODE`); it is not one of the framework's error
+ * codes, which are lowercase snake_case (CONSISTENCY #123).
+ */
+const UNKNOWN_OPTION_WARNING = 'STRUTVANE_UNKNOWN_MODEL_OPTION'
+
+/** `table.key` pairs already warned about: each unknown option is reported once per process. */
+const warnedOptions = new Set<string>()
+
+/** Laravel / Eloquent property names, and where that setting lives in Strutvane. */
+const ELOQUENT_OPTIONS: Readonly<Record<string, string>> = {
+  guarded:
+    'There is no guarded list: every column is refused unless it is in fillable (deny by default).',
+  table: "The table is Model's first argument: Model('posts', { … }).",
+  primaryKey: "The primary key comes from the migration: t.id() or t.uuid('id').primary().",
+  timestamps:
+    'Timestamps come from the migration: t.timestamps() adds them, leaving it out means none.',
+  visible: 'List the columns to leave out instead: hidden: [...].',
+  appends: 'Add a getter to the class instead; options only shape stored columns.',
+  with: "Load relations per query: Post.query().with('author').",
+  dates: 'Dates come from the migration column types (t.timestamp, t.date).',
+  softDeletes: 'Soft deletes come from the migration: t.softDeletes().',
+}
+
+/**
+ * Report option keys a model doesn't have (`fillabel`, Eloquent's `guarded`): they used to be
+ * ignored without a word, so a typo left the model with no fillable columns and no explanation.
+ * TypeScript can't catch them, because the options are an inferred generic type (excess
+ * properties are allowed).
+ *
+ * In 0.5.x an unknown key is a Node warning (`STRUTVANE_UNKNOWN_MODEL_OPTION`, once per model and
+ * key), not an error: apps that compiled before must keep booting after a patch update. It becomes
+ * `invalid_model_options` in 0.6. Options that are not an object at all (which TypeScript already
+ * refuses) are an error now.
+ */
+function assertKnownOptions(table: string, options: RuntimeOptions): void {
+  if (typeof options !== 'object' || options === null) {
+    throw new OrmUsageError(
+      'invalid_model_options',
+      `The options of Model('${table}', …) must be an object such as { fillable: ['title'] }.`,
+    )
+  }
+  for (const key of Object.keys(options)) {
+    if (MODEL_OPTION_KEYS.includes(key) || warnedOptions.has(`${table}.${key}`)) continue
+    warnedOptions.add(`${table}.${key}`)
+    const eloquent = Object.hasOwn(ELOQUENT_OPTIONS, key) ? ELOQUENT_OPTIONS[key] : undefined
+    const close = eloquent === undefined ? closest(key, MODEL_OPTION_KEYS) : undefined
+    // A Node warning, not the logger (as for deprecated error codes): models are defined at
+    // import, before any logger exists, and the developer is who needs to see it.
+    if (typeof process !== 'undefined' && typeof process.emitWarning === 'function')
+      process.emitWarning(
+        `Model('${table}', { ${key}: … }) is not a model option and is ignored. ${eloquent ?? (close === undefined ? '' : `Did you mean ${close}? `)}The options are ${MODEL_OPTION_KEYS.join(', ')}. This becomes an error (invalid_model_options) in 0.6.`,
+        { code: UNKNOWN_OPTION_WARNING },
+      )
+  }
 }
 
 /**

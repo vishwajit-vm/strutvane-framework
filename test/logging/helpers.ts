@@ -1,5 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { compareLogFiles } from '../../src/logging/files.ts'
 import { parseLogLine } from '../../src/logging/format/parse.ts'
@@ -9,13 +8,19 @@ import type {
   FileWriterFactory,
   Transport,
 } from '../../src/logging/transports/types.ts'
+import { makeTempDir, removeTempDir } from '../helpers/temp-dir.ts'
 
-/** A fresh temp directory and its cleanup function. */
+/**
+ * A fresh temp directory and its cleanup function. The directory is also removed after the test
+ * file when `cleanup` was never reached or Windows still held a log file then (`makeTempDir`).
+ */
 export function tempDir(prefix = 'sv-logs-'): { dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const dir = makeTempDir(prefix)
   return {
     dir,
-    cleanup: () => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }),
+    cleanup: () => {
+      removeTempDir(dir)
+    },
   }
 }
 

@@ -12,7 +12,9 @@ import { detectPackageManager, installCommand } from '../../src/core/package-man
 
 const dirs: string[] = []
 afterEach(async () => {
-  await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })))
+  await Promise.all(
+    dirs.splice(0).map((d) => rm(d, { recursive: true, force: true, maxRetries: 5 })),
+  )
 })
 
 async function project(files: Record<string, string>): Promise<string> {

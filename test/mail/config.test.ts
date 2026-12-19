@@ -36,7 +36,8 @@ const smtpContext = (environment = 'local'): SmtpContext => ({
 })
 const folders: string[] = []
 afterEach(() => {
-  for (const path of folders.splice(0)) rmSync(path, { recursive: true, force: true })
+  for (const path of folders.splice(0))
+    rmSync(path, { recursive: true, force: true, maxRetries: 5 })
 })
 
 function bootError(run: () => unknown): BootError {

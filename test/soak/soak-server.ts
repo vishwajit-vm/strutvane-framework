@@ -144,7 +144,7 @@ process.on('message', (message: unknown) => {
     void (async () => {
       await server.close()
       await app.shutdown()
-      if (tempDir) rmSync(tempDir, { recursive: true, force: true })
+      if (tempDir) rmSync(tempDir, { recursive: true, force: true, maxRetries: 5 })
       process.disconnect?.()
     })()
     return

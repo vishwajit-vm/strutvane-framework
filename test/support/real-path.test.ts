@@ -12,7 +12,7 @@ import { linkFolder, removeLinks } from '../helpers/linked-root.ts'
 const real = mkdtempSync(join(tmpdir(), 'sv-real-root-'))
 afterAll(() => {
   removeLinks()
-  rmSync(real, { recursive: true, force: true })
+  rmSync(real, { recursive: true, force: true, maxRetries: 5 })
 })
 
 describe('realRoot', () => {

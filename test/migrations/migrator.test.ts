@@ -33,7 +33,7 @@ let dir: string | undefined
 afterEach(async () => {
   await db?.close()
   db = undefined
-  if (dir) await rm(dir, { recursive: true, force: true })
+  if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 5 })
   dir = undefined
 })
 

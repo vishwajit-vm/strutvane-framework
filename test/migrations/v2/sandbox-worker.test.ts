@@ -34,7 +34,7 @@ import { childArguments, runReplayWorker } from '../../../src/migrations/sandbox
 
 const dirs: string[] = []
 afterAll(() => {
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 })
 
 const NAME = '2026_01_01_000000_create_tags_table.ts'

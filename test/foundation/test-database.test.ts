@@ -234,7 +234,7 @@ describe('testDatabaseProblem: when testing would still reach the development da
       ).toBeUndefined()
     } finally {
       removeLinks()
-      rmSync(root, { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 })
     }
   })
 })

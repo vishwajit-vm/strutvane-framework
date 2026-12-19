@@ -27,6 +27,15 @@ export default migration({
 })
 ```
 
+### Column types and modifiers
+
+- **Column types** (`t.<type>('name', …)`): `id`, `integer`, `bigInteger`, `string` (length 255 unless given), `text`, `mediumText`, `longText`, `slug` (`.from('title')`), `uuid` (`.primary()` for a UUIDv7 key), `tenant`, `decimal` (precision, scale), `double`, `boolean`, `enum` (values), `date`, `timestamp`, `json`, `foreignId` / `foreignUuid` (`.constrained(table?)`, `.cascadeOnDelete()`, `.nullOnDelete()`, `.restrictOnDelete()`), plus `timestamps()` and `softDeletes()`.
+- **Modifiers** on any column: `.nullable()`, `.default(value)`, `.unique()`, `.index()`, `.comment(text)`, `.hidden()`, `.secret()`; `.primary()` on `uuid` and `string`.
+- **Table methods:** `renameColumn`, `dropColumn`, `dropConstrainedForeignId`, `dropTimestamps`, `dropSoftDeletes`, `unique`, `index`, `dropIndex`, `dropUnique`. **`schema`:** `create`, `table`, `drop`, `dropIfExists`, `rename`, `hasTable`, `hasColumn`.
+- **Columns are required (NOT NULL) by default**: there is no `.notNullable()`; add `.nullable()` for optional ones. A column's name is the argument of its type: `t.string('email')`, never `t.email()`.
+- **Coming from Laravel or Knex:** `increments`/`bigIncrements` → `t.id()`; `unsignedBigInteger` + `foreign()->references()->on()` → `t.foreignId('user_id').constrained('users')`; `dateTime` → `t.timestamp`; `float` → `t.double`; `jsonb` → `t.json`; `defaultTo` → `.default`; `onDelete('cascade')` → `.cascadeOnDelete()`; `dropForeign` → `t.dropConstrainedForeignId`. There is no `.unsigned()`, `.after()`, `.change()`, `useCurrent()` or raw SQL.
+- A method the builders don't have fails `node strut migrate` with `unknown_method`, the migration's `file:line:column`, the translation or a "did you mean", and the list above. TypeScript refuses the same calls in your editor.
+
 ## Running migrations
 
 - `node strut migrate` replays the migrations **in a sandboxed child process** (no secrets, no network, a timeout, symlinks refused), applies the pending ones (atomically per migration on PostgreSQL and SQLite; resumable statement by statement on MySQL/MariaDB), regenerates `.strutvane/` (types, `resources.json`, `schema.json`, SQL) and the CRUD API routes (`routes/resources.gen.ts`), checks for drift, and in development runs new seeders once (see [The generated CRUD API](crud-api.md)). Flags: `--pretend`, `--step`, `--seed`, `--force` (required in production), `--isolated`, `--replay-timeout`, `--database=<name>` (an extra connection; also on every command below except `sync`). Also `migrate:status`, `migrate:rollback`, `migrate:reset`, `migrate:refresh`, `migrate:fresh`, `db:seed` (`--class`, `--tenant`, `--force`) and `sync`.

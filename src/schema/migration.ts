@@ -18,6 +18,7 @@
 import { Blueprint } from './blueprint.ts'
 import { type ColumnDef, findTable, type IndexDef, type SchemaState } from './columns.ts'
 import { assertIdentifier, SchemaError } from './errors.ts'
+import { guardMethods } from './method-guard.ts'
 import type { CreateTableOptions, SchemaOperation, TableAction } from './operations.ts'
 
 /**
@@ -99,7 +100,14 @@ export function recordOperations(
   try {
     // Typed as void, but an `async up()` still compiles (a Promise is assignable to void). Its
     // operations after the first `await` would be recorded too late, so refuse it outright.
-    refuseThenable(run(recorder), 'up() and down()')
+    // Migrations get a guarded view (method-guard.ts): unknown methods explain themselves, and the
+    // recorder's own bookkeeping (seal, recorded) is not something a migration can call.
+    const schema = guardMethods<SchemaBuilder>(recorder, {
+      surface: 'schema',
+      label: 'schema',
+      hide: ['seal', 'recorded'],
+    })
+    refuseThenable(run(schema), 'up() and down()')
   } finally {
     recorder.seal()
   }
@@ -410,7 +418,8 @@ function cleanOptions(
 
 function runBlueprint(table: string, define: (t: Blueprint) => void): TableAction[] {
   const blueprint = new Blueprint(table)
-  refuseThenable(define(blueprint), `The callback for "${table}"`)
+  const t = guardMethods(blueprint, { surface: 'table', label: 't', hide: ['toActions'] })
+  refuseThenable(define(t), `The callback for "${table}"`)
   return blueprint.toActions()
 }
 

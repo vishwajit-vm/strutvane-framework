@@ -18,7 +18,7 @@ beforeEach(async () => {
   root = join(base, 'public')
 })
 afterEach(async () => {
-  await rm(base, { recursive: true, force: true })
+  await rm(base, { recursive: true, force: true, maxRetries: 5 })
 })
 
 describe('local disk sidecars', () => {

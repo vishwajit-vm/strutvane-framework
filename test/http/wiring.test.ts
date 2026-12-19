@@ -1,5 +1,3 @@
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import type { Actor } from '../../src/contracts/index.ts'
@@ -45,6 +43,7 @@ import { createTestApp } from '../../src/testing/index.ts'
 import { DatabaseToken, ModelRegistryToken, StorageManagerToken } from '../../src/tokens.ts'
 import { Customer, Invoice } from '../helpers/models.ts'
 import { TENANT_A, TENANT_B } from '../helpers/setup.ts'
+import { makeTempDir, removeTempDir } from '../helpers/temp-dir.ts'
 
 const rules: ListQueryRules = { fields: queryFields(Invoice.definition), includes: ['customer'] }
 const parse = (qs: string) => parseListQuery(new URLSearchParams(qs), rules)
@@ -278,7 +277,7 @@ describe('security helpers', () => {
 
 describe('provider and database connection', () => {
   it('binds the database, registry and storage, and closes on shutdown', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'sv-prov-'))
+    const dir = makeTempDir('sv-prov-')
     try {
       const memory = createMemoryDisk()
       const app = createApp({
@@ -301,8 +300,9 @@ describe('provider and database connection', () => {
       expect(app.make(StorageManagerToken).disk()).toBe(memory)
       await app.shutdown()
     } finally {
-      // libSQL may release the native file handle lazily on Windows; temp cleanup is best-effort.
-      await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined)
+      // libSQL may release the native file handle lazily on Windows: a folder still locked now
+      // stays tracked and is removed after the file (or at exit) by the helper.
+      removeTempDir(dir)
     }
   })
 

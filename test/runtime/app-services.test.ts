@@ -3,8 +3,7 @@
 // per-route body limit and guaranteed temp-file cleanup), signed links served at /storage/<disk>,
 // and `sv start` serving the built UI next to the API without ever shadowing it.
 import { existsSync, readdirSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createStaticFiles, safeSegments } from '../../src/http/static-files.ts'
@@ -12,6 +11,7 @@ import { migrateProject } from '../../src/runtime/migrations.ts'
 import { loadProject } from '../../src/runtime/project.ts'
 import { startServer } from '../../src/runtime/server.ts'
 import { storageFromConfig } from '../../src/runtime/storage-config.ts'
+import { makeTempDir } from '../helpers/temp-dir.ts'
 import { IMPORTS, makeProject, projectFiles } from './project-fixture.ts'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -155,8 +155,7 @@ describe('custom routes use the app (data, permissions, storage)', () => {
   })
 
   test('temp files are deleted even when the handler fails after parsing', async () => {
-    const tmp = join(tmpdir(), `sv-upload-cleanup-${process.pid}-${Date.now()}`)
-    await mkdir(tmp, { recursive: true })
+    const tmp = makeTempDir('sv-upload-cleanup-')
     process.env['SV_TEST_TMP'] = tmp
     const root = await project()
     await migrateProject(await loadProject(root, { dotenv: false }))
@@ -317,8 +316,7 @@ describe('serving the built UI', () => {
     expect(safeSegments('/assets/app~beta.js', 'win32')).toEqual(['assets', 'app~beta.js'])
     expect(safeSegments('/assets/index-B1x~9.js', 'linux')).toEqual(['assets', 'index-B1x~9.js'])
     if (process.platform === 'win32') {
-      const root = await mkdtemp(join(tmpdir(), 'sv-static-'))
-      cleanups.push(() => rm(root, { recursive: true, force: true }))
+      const root = makeTempDir('sv-static-')
       await writeFile(join(root, '.env'), 'APP_KEY=secret')
       await writeFile(join(root, 'index.html'), '<!doctype html>')
       const serve = createStaticFiles({ root })
