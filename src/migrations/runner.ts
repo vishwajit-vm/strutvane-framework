@@ -858,11 +858,6 @@ async function undo(
           await deleteRow(connection, step.name)
         })
       } catch (error) {
-        // Nothing of this rollback took effect (a failed MySQL DDL statement is not applied): take
-        // the start mark back, so the row reads "ran" again instead of "half rolled back" and
-        // `migrate` keeps working. Best effort: the error below matters more.
-        if (index === 0 && row.undoProgress === null)
-          await setProgress(connection, step.name, 'undo_progress', null).catch(() => undefined)
         throw new MigrationError(
           'rollback_failed',
           `Rolling back ${step.name} failed: ${messageOf(error)}`,
@@ -910,6 +905,13 @@ async function undo(
         }
         await deleteRow(connection, step.name)
       } catch (error) {
+        // The first statement of a fresh rollback failed. When the database shows it did not take
+        // effect, take the start mark back, so the row reads "ran" again instead of "half rolled
+        // back" and `migrate` keeps working. An error alone doesn't prove that (a connection lost
+        // after the server applied the statement throws too), so anything but a clear `pending`
+        // keeps the mark (fail closed). Best effort: the error below matters more.
+        if (index === 0 && row.undoProgress === null)
+          await clearStartMarkIfUntouched(connection, step.name, statements[0] as string)
         throw new MigrationError(
           'rollback_failed',
           `Rolling back ${step.name} failed at statement ${index + 1} of ${statements.length}: ${messageOf(error)}. ${index} statement(s) before it are applied.`,
@@ -959,6 +961,25 @@ async function settleInterrupted(
     `Check ${describeCheck(statementEffect(statement))}, and make the database match either the state before the statement or after it. Then, if it took effect, record it: ${recordSql(migration, column, index + 1)}; and run the command again.`,
     { migration, applied: statements.slice(0, index), failed: statement },
   )
+}
+
+/**
+ * Undo the `undo_progress = 0` start mark of a rollback whose first statement failed, but only
+ * when `statementState` says that statement is still `pending` (it never took effect). Errors are
+ * swallowed: this runs while another error is being reported, and a kept mark only means
+ * `migrate` asks for `migrate:rollback` first.
+ */
+async function clearStartMarkIfUntouched(
+  connection: Connection,
+  migration: string,
+  first: string,
+): Promise<void> {
+  try {
+    if ((await statementState(connection, first)) === 'pending')
+      await setProgress(connection, migration, 'undo_progress', null)
+  } catch {
+    // Keep the mark: the rollback's own error is the one to report.
+  }
 }
 
 /** The exact statement that records progress by hand (shown in hints, never run from here). */
