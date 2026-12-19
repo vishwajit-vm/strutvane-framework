@@ -42,6 +42,17 @@ import { SchemaError } from '../schema/errors.ts'
 import type { ReplayedStep } from '../schema/operations.ts'
 import type { Replay } from '../schema/replay.ts'
 import { MigrationError } from './migration-error.ts'
+import {
+  endRunMarks,
+  ensureResumeColumns,
+  noteRejection,
+  type ResumeMarks,
+  readResumeMarks,
+  recordStatementDone,
+  resumeColumnsSql,
+  startRollbackMarks,
+  statementsChecksum,
+} from './resume-marks.ts'
 import { exec, isMysqlFamily, migrationLock } from './runner-sql.ts'
 import { describeCheck, statementEffect, statementState } from './statement-effect.ts'
 
@@ -773,12 +784,22 @@ async function applyOne(
     return
   }
   // MySQL/MariaDB: DDL commits on its own, so record each statement as it completes.
-  if (plan.partial === undefined) await insertRow(connection, step.name, batch, checksum, 0)
+  if (plan.partial === undefined)
+    await insertRow(connection, step.name, batch, checksum, 0, statementsChecksum(statements))
   let index = plan.from
   // A run killed between a statement and its progress record left that statement applied but
   // unrecorded (framework#53): check it in the database before running it again.
   if (plan.partial !== undefined && index < statements.length) {
-    const skipped = await settleInterrupted(connection, step.name, statements, index, 'progress')
+    const marks = await readResumeMarks(connection, MIGRATIONS_TABLE, step.name)
+    assertSameStatements(step.name, statements, index, marks, 'progress')
+    const skipped = await settleInterrupted(
+      connection,
+      step.name,
+      statements,
+      index,
+      'progress',
+      marks.rejectedAt,
+    )
     if (skipped) {
       onEvent?.({
         type: 'already-applied',
@@ -789,15 +810,22 @@ async function applyOne(
       index += 1
     }
   }
+  // Whether the failure below came from the statement itself (not from the bookkeeping after it).
+  let inStatement = false
   try {
     for (; index < statements.length; index++) {
       const statement = statements[index] as string
       onEvent?.({ type: 'statement', migration: step.name, index, sql: statement })
+      inStatement = true
       await exec(connection, statement)
-      await setProgress(connection, step.name, 'progress', index + 1)
+      inStatement = false
+      await recordStatementDone(connection, MIGRATIONS_TABLE, step.name, 'progress', index + 1)
     }
-    await setProgress(connection, step.name, 'progress', null)
+    await endRunMarks(connection, MIGRATIONS_TABLE, step.name)
   } catch (error) {
+    // A statement the server refused took no effect: remember it, so a resume never adopts
+    // an object that exists for another reason (resume-marks.ts).
+    if (inStatement) await noteRejection(connection, MIGRATIONS_TABLE, step.name, index, error)
     const applied = statements.slice(0, index)
     throw new MigrationError(
       'migration_failed',
@@ -841,6 +869,9 @@ async function undo(
 ): Promise<string[]> {
   const steps = stepsFor(rows, replay)
   const dialect = dialectOf(connection)
+  // Rollbacks don't create the table, but one an older version created needs the resume columns.
+  if (isMysqlFamily(dialect) && steps.length > 0)
+    await ensureResumeColumns(connection, MIGRATIONS_TABLE)
   const undone: string[] = []
   for (const [position, step] of steps.entries()) {
     const row = rows[position] as RanMigration
@@ -875,16 +906,24 @@ async function undo(
       // `up`: without the mark, a kill right after statement 1 left no trace of the rollback at
       // all, and the next one ran that statement again (framework#53).
       if (row.undoProgress === null && statements.length > 0)
-        await setProgress(connection, step.name, 'undo_progress', 0)
+        await startRollbackMarks(
+          connection,
+          MIGRATIONS_TABLE,
+          step.name,
+          statementsChecksum(statements),
+        )
       // The same window as in applyOne (framework#53): a killed rollback may have applied its
       // next statement without recording it.
       if (row.undoProgress !== null && index < statements.length) {
+        const marks = await readResumeMarks(connection, MIGRATIONS_TABLE, step.name)
+        assertSameStatements(step.name, statements, index, marks, 'undo_progress')
         const skipped = await settleInterrupted(
           connection,
           step.name,
           statements,
           index,
           'undo_progress',
+          marks.rejectedAt,
         )
         if (skipped) {
           onEvent?.({
@@ -896,15 +935,25 @@ async function undo(
           index += 1
         }
       }
+      let inStatement = false
       try {
         for (; index < statements.length; index++) {
           const statement = statements[index] as string
           onEvent?.({ type: 'statement', migration: step.name, index, sql: statement })
+          inStatement = true
           await exec(connection, statement)
-          await setProgress(connection, step.name, 'undo_progress', index + 1)
+          inStatement = false
+          await recordStatementDone(
+            connection,
+            MIGRATIONS_TABLE,
+            step.name,
+            'undo_progress',
+            index + 1,
+          )
         }
         await deleteRow(connection, step.name)
       } catch (error) {
+        if (inStatement) await noteRejection(connection, MIGRATIONS_TABLE, step.name, index, error)
         // The first statement of a fresh rollback failed. When the database shows it did not take
         // effect, take the start mark back, so the row reads "ran" again instead of "half rolled
         // back" and `migrate` keeps working. An error alone doesn't prove that (a connection lost
@@ -937,6 +986,10 @@ async function undo(
  * caller skips it. `false` when the database is as it was before it: run it. Anything else stops
  * with `migration_interrupted`, naming the migration, the statement, what to check and the exact
  * fix, because guessing could apply a change twice or skip one (fail closed).
+ *
+ * `rejectedAt` is the statement the server last refused (resume-marks.ts). When that is this
+ * statement, its change can't be the interrupted run's own: the server refused it, so whatever
+ * matches it in the database was made some other way, and is never adopted.
  */
 async function settleInterrupted(
   connection: Connection,
@@ -944,17 +997,25 @@ async function settleInterrupted(
   statements: readonly string[],
   index: number,
   column: 'progress' | 'undo_progress',
+  rejectedAt: number | null,
 ): Promise<boolean> {
   const statement = statements[index] as string
   const state = await statementState(connection, statement)
   // `unknown`: a statement shape this version can't check; run it as before (its failure hint
   // says how to record it by hand if the interrupted run had applied it).
   if (state === 'pending' || state === 'unknown') return false
+  const what = column === 'progress' ? 'migrating' : 'rolling back'
+  if (state === 'applied' && rejectedAt === index)
+    throw new MigrationError(
+      'migration_interrupted',
+      `${migration} stopped while ${what}: the database server refused statement ${index + 1} of ${statements.length} the last time it ran, yet its change is in the database now. Something other than this migration made it (by hand, or another app using the same database), so the migration does not adopt it.\n  ${statement}`,
+      `Check ${describeCheck(statementEffect(statement))}. Undo that change (for an object the statement creates: drop or rename it), then run the command again, and the migration makes the change itself. Only if this migration should own the existing change (a rollback would then undo it), record the statement instead: ${recordSql(migration, column, index + 1)}; and run the command again.`,
+      { migration, applied: statements.slice(0, index), failed: statement },
+    )
   if (state === 'applied') {
-    await setProgress(connection, migration, column, index + 1)
+    await recordStatementDone(connection, MIGRATIONS_TABLE, migration, column, index + 1)
     return true
   }
-  const what = column === 'progress' ? 'migrating' : 'rolling back'
   throw new MigrationError(
     'migration_interrupted',
     `${migration} was interrupted while ${what}: statement ${index + 1} of ${statements.length} may or may not have taken effect, and the database doesn't clearly show which.\n  ${statement}`,
@@ -997,9 +1058,37 @@ async function insertRow(
   batch: number,
   checksum: string,
   progress: number | null,
+  /** MySQL/MariaDB only: the run's statement-list checksum (resume-marks.ts). */
+  runChecksum?: string,
 ): Promise<void> {
   await connection.run(
-    sql`INSERT INTO ${sql.id(MIGRATIONS_TABLE)} (${sql.id('migration')}, ${sql.id('batch')}, ${sql.id('checksum')}, ${sql.id('progress')}) VALUES (${name}, ${batch}, ${checksum}, ${progress})`,
+    runChecksum === undefined
+      ? sql`INSERT INTO ${sql.id(MIGRATIONS_TABLE)} (${sql.id('migration')}, ${sql.id('batch')}, ${sql.id('checksum')}, ${sql.id('progress')}) VALUES (${name}, ${batch}, ${checksum}, ${progress})`
+      : sql`INSERT INTO ${sql.id(MIGRATIONS_TABLE)} (${sql.id('migration')}, ${sql.id('batch')}, ${sql.id('checksum')}, ${sql.id('progress')}, ${sql.id('statements_checksum')}) VALUES (${name}, ${batch}, ${checksum}, ${progress}, ${runChecksum})`,
+  )
+}
+
+/**
+ * Refuse to resume when the statements compiled now are not the list the interrupted run started
+ * with (a framework update changed the SQL for the same migration): resuming at statement N of a
+ * different list could skip or repeat a change. Rows without a checksum (written before 0.5.5)
+ * resume as before.
+ */
+function assertSameStatements(
+  migration: string,
+  statements: readonly string[],
+  index: number,
+  marks: ResumeMarks,
+  column: 'progress' | 'undo_progress',
+): void {
+  if (marks.statementsChecksum === null) return
+  if (marks.statementsChecksum === statementsChecksum(statements)) return
+  const what = column === 'progress' ? 'migrating' : 'rolling back'
+  throw new MigrationError(
+    'migration_changed',
+    `${migration} stopped while ${what}, after ${index} statement(s), and this version of the framework compiles it to different statements than the run that started it (for example after an update), so it can't tell where to resume.`,
+    `Finish it with the framework version that started it, then update. Or check by hand which of the statements below are applied, make the database match the first ${index} of them, and clear the old list: UPDATE \`${MIGRATIONS_TABLE}\` SET \`statements_checksum\` = NULL WHERE \`migration\` = '${migration}'; then run the command again.`,
+    { migration, applied: [], failed: statements[index] as string },
   )
 }
 
@@ -1053,10 +1142,14 @@ async function ensureTrackingTable(connection: Connection): Promise<void> {
   const name = isMysqlFamily(dialect)
     ? `${q('migration')} VARCHAR(255) COLLATE ${dialect === 'mariadb' ? 'utf8mb4_nopad_bin' : 'utf8mb4_0900_bin'} NOT NULL`
     : `${q('migration')} VARCHAR(255) NOT NULL`
+  // MySQL/MariaDB resume statement by statement and need two more columns (resume-marks.ts).
+  const resume = isMysqlFamily(dialect) ? resumeColumnsSql() : ''
   await exec(
     connection,
-    `CREATE TABLE IF NOT EXISTS ${q(MIGRATIONS_TABLE)} (${TRACKING_ID[dialect]}, ${name}, ${q('batch')} INTEGER NOT NULL, ${q('checksum')} VARCHAR(64) NOT NULL, ${q('progress')} INTEGER NULL, ${q('undo_progress')} INTEGER NULL, CONSTRAINT ${q(`${MIGRATIONS_TABLE}_migration_unique`)} UNIQUE (${q('migration')}))`,
+    `CREATE TABLE IF NOT EXISTS ${q(MIGRATIONS_TABLE)} (${TRACKING_ID[dialect]}, ${name}, ${q('batch')} INTEGER NOT NULL, ${q('checksum')} VARCHAR(64) NOT NULL, ${q('progress')} INTEGER NULL, ${q('undo_progress')} INTEGER NULL${resume}, CONSTRAINT ${q(`${MIGRATIONS_TABLE}_migration_unique`)} UNIQUE (${q('migration')}))`,
   )
+  // A table an older version created gets them added (nullable, so older versions still work).
+  if (isMysqlFamily(dialect)) await ensureResumeColumns(connection, MIGRATIONS_TABLE)
 }
 
 /** Drop every table of the current database (for `migrate:fresh`). Returns their names. */
