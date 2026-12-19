@@ -1419,6 +1419,13 @@ const MODEL_OPTIONS: Readonly<Record<keyof ModelOptions<TableName>, true>> = {
 }
 const MODEL_OPTION_KEYS: readonly string[] = Object.keys(MODEL_OPTIONS)
 
+/**
+ * The Node warning code for an unknown model option. Upper case by Node's convention for warning
+ * codes (`DEP0005`, `STRUTVANE_UPPERCASE_ERROR_CODE`); it is not one of the framework's error
+ * codes, which are lowercase snake_case (CONSISTENCY #123).
+ */
+const UNKNOWN_OPTION_WARNING = 'STRUTVANE_UNKNOWN_MODEL_OPTION'
+
 /** `table.key` pairs already warned about: each unknown option is reported once per process. */
 const warnedOptions = new Set<string>()
 
@@ -1465,7 +1472,7 @@ function assertKnownOptions(table: string, options: RuntimeOptions): void {
     if (typeof process !== 'undefined' && typeof process.emitWarning === 'function')
       process.emitWarning(
         `Model('${table}', { ${key}: … }) is not a model option and is ignored. ${eloquent ?? (close === undefined ? '' : `Did you mean ${close}? `)}The options are ${MODEL_OPTION_KEYS.join(', ')}. This becomes an error (invalid_model_options) in 0.6.`,
-        { code: 'STRUTVANE_UNKNOWN_MODEL_OPTION' },
+        { code: UNKNOWN_OPTION_WARNING },
       )
   }
 }

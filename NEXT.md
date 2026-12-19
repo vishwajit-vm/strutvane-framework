@@ -38,8 +38,15 @@ Another agent may work on `fix/multi-project-dev` (dev/port/services code only);
 5. The framework never spawns `docker` itself (grep), so `DOCKER_CLI_HINTS` is only set in the test helpers.
    The "What's next: Gordon" hint comes from the app's own `docker compose` calls (skeleton/installer).
 
+6. **19 Dec (finishing agent).** The rollback start-mark reset had landed in the transactional
+   (PostgreSQL/SQLite) catch; it is now in the MySQL/MariaDB catch and clears the mark only when
+   `statementState` shows the first statement still `pending` (an error alone doesn't prove it didn't run:
+   the simulated kill after statement 0 caught this). The recorder isolation test expects the guarded
+   builder's `unknown_method` answer for `operations`, `recorded`, `seal`. Unknown-method labels name
+   `mediumText`/`longText`/`foreignUuid` as written. Versioned 0.5.5 (`npx changeset version`, lockfile lines 3 and 9).
+
 ## How to verify
-`STRUTVANE_TEST_CONTAINER_PREFIX=fw1215-t STRUTVANE_TEST_DOCKER=require npx vitest run test/migrations/v2/interrupted.test.ts test/schema/method-guard.test.ts test/database/orm/model-options.test.ts test/migrations/drizzle-kit-optional.test.ts`, then the full gate `npm run ci`.
+`STRUTVANE_TEST_CONTAINER_PREFIX=fw0555-t STRUTVANE_TEST_DOCKER=require npx vitest run test/migrations/v2/interrupted.test.ts test/schema/method-guard.test.ts test/database/orm/model-options.test.ts test/migrations/drizzle-kit-optional.test.ts`, then the full gate `npm run ci`.
 
 ## Review (ecosystem guardian, 15 Dec) — handled
 - Fixed: name-only resume check; rollback start mark; Model options now a warning in 0.5.x; ModelOptions keys
@@ -48,8 +55,8 @@ Another agent may work on `fix/multi-project-dev` (dev/port/services code only);
   `createTestApp` users (no Strutvane repo uses either). Patch (as now) or 0.6.
 - Not done (Low): RFC note for the widened public unions (`MigrationEvent` 'already-applied',
   `MigrationErrorCode` 'migration_interrupted', `SchemaErrorCode` 'unknown_method'/'migration_error');
-  column labels for mediumText/longText/foreignUuid say text/uuid; two did-you-mean helpers
-  (`support/str.ts` closestMatch, `orm/suggest.ts` closest).
+  two did-you-mean helpers (`support/str.ts` closestMatch, `orm/suggest.ts` closest; both predate
+  this branch, with different thresholds, so merging them changes existing messages). Column labels: fixed.
 
 ## Next
 - skeleton / create-strutvane: set `DOCKER_CLI_HINTS=false` where they run `docker compose`.
