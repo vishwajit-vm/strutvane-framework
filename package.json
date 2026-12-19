@@ -133,6 +133,7 @@
     "@hono/zod-openapi": "1.6.3",
     "busboy": "1.6.0",
     "diff": "9.0.0",
+    "drizzle-kit": "0.31.11",
     "drizzle-orm": "0.45.4",
     "hono": "4.13.18",
     "magicast": "0.5.5",
@@ -143,7 +144,6 @@
   "peerDependencies": {
     "@electric-sql/pglite": ">=0.5.16",
     "@libsql/client": ">=0.18.0",
-    "drizzle-kit": ">=0.31.11 <0.32",
     "mysql2": ">=3.24.6",
     "pg": ">=8.23.0"
   },
@@ -152,9 +152,6 @@
       "optional": true
     },
     "@libsql/client": {
-      "optional": true
-    },
-    "drizzle-kit": {
       "optional": true
     },
     "mysql2": {
@@ -174,7 +171,6 @@
     "@types/node": "24.19.2",
     "@types/pg": "8.23.1",
     "@vitest/coverage-v8": "5.1.0",
-    "drizzle-kit": "0.31.11",
     "fast-check": "4.10.2",
     "mysql2": "3.24.6",
     "pg": "8.23.1",

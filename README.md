@@ -299,7 +299,7 @@ app.addSchedule((schedule) => schedule.command('billing:sync').hourly().onOneSer
 
 ### The model DSL (`defineModel`) and testing helpers
 
-Apps built on the original model DSL keep working: `defineModel()` + `field.*`, `createHttpApp()` with the list protocol and OpenAPI, and `@strutvane/framework/testing`. Its migration planner (and `createTestApp`) needs drizzle-kit, an optional peer dependency since 0.5.5 so that migrations-first apps don't ship it (drizzle-kit 0.31 pulls an `esbuild@0.18` that `npm audit` flags as GHSA-67mh-4wv8-2f99): `npm install --save-dev drizzle-kit@0.31.11`.
+Apps built on the original model DSL keep working: `defineModel()` + `field.*`, `createHttpApp()` with the list protocol and OpenAPI, and `@strutvane/framework/testing`:
 
 ```ts
 import { createTestApp } from '@strutvane/framework/testing'

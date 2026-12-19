@@ -571,36 +571,6 @@ export function assertPromptFree(
   }
 }
 
-/**
- * drizzle-kit, loaded on demand: only the models-first (v1) planner needs it, never a request and
- * never a migrations-first app. Since 0.5.5 it is an **optional peer dependency** (D-20): drizzle-kit
- * 0.31 pulls `@esbuild-kit/esm-loader` → `esbuild@0.18`, whose advisory (GHSA-67mh-4wv8-2f99) showed
- * up in every new app's `npm audit` although apps never run it. A models-first project installs it
- * itself; without it, this says how.
- */
-async function loadDrizzleKit(): Promise<typeof import('drizzle-kit/api')> {
-  try {
-    return await import('drizzle-kit/api')
-  } catch (error) {
-    if (isMissingModule(error, 'drizzle-kit'))
-      throw new Error(
-        'Planning models-first migrations (app/models/*.model.ts) needs drizzle-kit, which is an optional peer dependency since @strutvane/framework 0.5.5. Install it in the project: npm install --save-dev drizzle-kit@0.31.11. Migrations-first apps (database/migrations) never need it.',
-        { cause: error },
-      )
-    throw error
-  }
-}
-
-/** Did `import()` fail because `name` is not installed (not because it is broken)? */
-export function isMissingModule(error: unknown, name: string): boolean {
-  if (!(error instanceof Error)) return false
-  const code = (error as Error & { code?: unknown }).code
-  return (
-    (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND') &&
-    error.message.includes(`'${name}`)
-  )
-}
-
 async function drizzleDiff(
   dialect: Dialect,
   from: readonly ModelDefinition[],
@@ -609,7 +579,8 @@ async function drizzleDiff(
   toNaming: Naming,
 ): Promise<string[]> {
   assertPromptFree(from, to)
-  const kit = await loadDrizzleKit()
+  // Loaded on demand: drizzle-kit is large and only migration planning needs it, never a request.
+  const kit = await import('drizzle-kit/api')
   if (dialect === 'postgres') {
     const a = kit.generateDrizzleJson(compilePg(from, { naming: fromNaming }))
     const b = kit.generateDrizzleJson(compilePg(to, { naming: toNaming }))

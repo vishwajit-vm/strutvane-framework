@@ -1,4 +1,4 @@
-# fix/0.5.5-dx-errors: migration error DX, interrupted MySQL migrations, test hygiene, drizzle-kit audit (from `origin/main` 864767c, 0.5.4)
+# fix/0.5.5-dx-errors: migration error DX, interrupted MySQL migrations, test hygiene (from `origin/main` 864767c, 0.5.4)
 
 Worktree `packages/_work/fw-055`. One patch changeset (`.changeset/dx-errors-0-5-5.md`), released as 0.5.5.
 Another agent may work on `fix/multi-project-dev` (dev/port/services code only); this branch doesn't touch those files.
@@ -30,11 +30,14 @@ Another agent may work on `fix/multi-project-dev` (dev/port/services code only);
    leak fixes (orm-errors apps never shut down, wiring, app-services, schedule, project-fixture, …), static
    guard `test/helpers/temp-dir-hygiene.test.ts`; Docker test containers removed with `rm -f -v`, labelled
    `strutvane.test=1`, prefix from `STRUTVANE_TEST_CONTAINER_PREFIX`, `DOCKER_CLI_HINTS=false`.
-4. **D-20.** drizzle-kit moved from `dependencies` to an optional peer (`>=0.31.11 <0.32`) + dev dependency.
-   No stable drizzle-kit without `@esbuild-kit` exists (latest 0.31.11; 1.0.0-beta.24 drops it but is beta),
-   and an `overrides` pin of esbuild 0.18 → 0.25 inside `@esbuild-kit/core-utils` would be untested against
-   its loader. Only the v1 planner (and `createTestApp`) loads it, lazily, with a friendly error when missing.
-   `npm audit --omit=dev` here: 0 vulnerabilities.
+4. **D-20: held for 0.6 (the lead, 19 Dec: a patch must not break models-first apps or `createTestApp`
+   users).** drizzle-kit is a regular dependency again, exactly as on main; the 0.5.5 changelog doesn't
+   mention it. Tracked in framework#55. Audit notes for 0.6: drizzle-kit 0.31 pulls `@esbuild-kit/esm-loader`
+   → `esbuild@~0.18` (GHSA-67mh-4wv8-2f99, moderate); no stable drizzle-kit without `@esbuild-kit` exists
+   (latest 0.31.11; 1.0.0-beta.24 drops it but is beta); an `overrides` pin of esbuild inside
+   `@esbuild-kit/core-utils` would be untested against its loader. The prepared change (optional peer
+   `>=0.31.11 <0.32` + dev dependency, `loadDrizzleKit()` with a friendly error, a test) is in commit 67feece,
+   to cherry-pick for 0.6; with it `npm audit --omit=dev` was 0 vulnerabilities.
 5. The framework never spawns `docker` itself (grep), so `DOCKER_CLI_HINTS` is only set in the test helpers.
    The "What's next: Gordon" hint comes from the app's own `docker compose` calls (skeleton/installer).
 
@@ -54,20 +57,20 @@ load; untouched by this branch; 100/100 when re-run alone). No `fw0555*` contain
 PR: see the PR list for `fix/0.5.5-dx-errors` (not merged).
 
 ## How to verify
-`STRUTVANE_TEST_CONTAINER_PREFIX=fw0555-t STRUTVANE_TEST_DOCKER=require npx vitest run test/migrations/v2/interrupted.test.ts test/schema/method-guard.test.ts test/database/orm/model-options.test.ts test/migrations/drizzle-kit-optional.test.ts`, then the full gate `npm run ci`.
+`STRUTVANE_TEST_CONTAINER_PREFIX=fw0555-t STRUTVANE_TEST_DOCKER=require npx vitest run test/migrations/v2/interrupted.test.ts test/schema/method-guard.test.ts test/database/orm/model-options.test.ts`, then the full gate `npm run ci`.
 
 ## Review (ecosystem guardian, 15 Dec) — handled
 - Fixed: name-only resume check; rollback start mark; Model options now a warning in 0.5.x; ModelOptions keys
   tied to the type (`Record<keyof ModelOptions, true>`).
-- For the lead: drizzle-kit as an optional peer is a breaking change for third-party models-first apps and
-  `createTestApp` users (no Strutvane repo uses either). Patch (as now) or 0.6.
+- drizzle-kit as an optional peer: decided by the lead, 0.6 (framework#55).
 - Not done (Low): RFC note for the widened public unions (`MigrationEvent` 'already-applied',
   `MigrationErrorCode` 'migration_interrupted', `SchemaErrorCode` 'unknown_method'/'migration_error');
   two did-you-mean helpers (`support/str.ts` closestMatch, `orm/suggest.ts` closest; both predate
   this branch, with different thresholds, so merging them changes existing messages). Column labels: fixed.
 
 ## Next
-- skeleton / create-strutvane: set `DOCKER_CLI_HINTS=false` where they run `docker compose`.
+- Set aside by the lead (not this repo): skeleton / create-strutvane setting `DOCKER_CLI_HINTS=false`.
+- 0.6: drizzle-kit as an optional peer (framework#55).
 - multipart: cleanup now retries and never replaces the upload error (done); a folder that still can't be
   removed is not reported anywhere yet (follow-up: a warning without contents).
 - When drizzle-kit 1.0 is stable, move the v1 planner to it (no `@esbuild-kit`).
