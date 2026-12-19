@@ -1,5 +1,16 @@
 # @strutvane/framework
 
+## 0.5.5
+
+### Patch Changes
+
+- Clearer migration errors, safe resume after an interrupted MySQL/MariaDB migration, and no more `npm audit` noise from drizzle-kit.
+  
+  - **Unknown migration methods explain themselves (D-19).** `t.name()`, `t.email('email')`, `.notNullable()`, `t.increments('id')`, `.unsigned()`, `.references('id').on('users')`, `schema.createTable(…)` and other Laravel/Knex names used to fail with "Replaying the migrations failed: t.name is not a function". Now `node strut migrate` names the migration file and line (`2026_…_create_people_table.ts:7:9`), the call, what to write instead (`Use t.string('name')`, "columns are required by default; use .nullable() for optional ones"), a did-you-mean for typos and the list of column types (new `SchemaError` code `unknown_method`). Any other error thrown by a migration's own code is reported with its file and line too (`migration_error`). TypeScript still refuses the same calls. `docs/database.md` lists the column types, modifiers and Laravel/Knex equivalents. (Inside a migration, `typeof t.someMethod === 'function'` is now true for any name; calling an unknown one throws.)
+  - **`Model(table, options)` reports unknown options** (`fillabel`, Eloquent's `guarded`, `timestamps`, …) instead of ignoring them silently: a Node warning `STRUTVANE_UNKNOWN_MODEL_OPTION` with a did-you-mean or where that setting lives, once per model and key. It becomes the error `invalid_model_options` in 0.6; options that are not an object are that error already.
+  - **Interrupted MySQL/MariaDB migrations resume safely (#53).** A run killed between a schema statement and its progress record left the statement applied but unrecorded, and the next `migrate` failed on it ("Duplicate column name"). The migrator now checks the next statement's effect in the database (table, column, index or foreign key present or not) and records and skips it when it is already applied (new event `already-applied`); a same-named object that doesn't match the statement (made by hand or by another branch) is never adopted; a database that matches neither state stops with `migration_interrupted`, naming the migration, the statement, what to check and the exact `UPDATE` to record it. Rollbacks get the same check, and are now marked as started before their first statement (a rollback whose first statement fails leaves the migration "ran"; `migrate` after a half-done rollback now points to `node strut migrate:rollback`).
+  - **drizzle-kit is now an optional peer dependency (D-20).** Only the models-first (v1) planner uses it; migrations-first apps never load it. drizzle-kit 0.31 depends on `esbuild@0.18` through `@esbuild-kit/esm-loader` (GHSA-67mh-4wv8-2f99, moderate), which showed up in every new app's `npm audit`. **Action needed for models-first (`defineModel`) projects and suites using `createTestApp`:** `npm install --save-dev drizzle-kit@0.31.11` (the planner says so if it is missing).
+
 ## 0.5.4
 
 ### Patch Changes
