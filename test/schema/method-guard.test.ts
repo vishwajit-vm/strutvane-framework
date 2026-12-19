@@ -132,6 +132,19 @@ describe('unknown methods on a column', () => {
     )
     expect(error.message).toContain("t.tenant('tenant_id').notNullable()")
   })
+
+  test.each([
+    ['mediumText', "t.mediumText('body').notNullable()"],
+    ['longText', "t.longText('body').notNullable()"],
+    ['foreignUuid', "t.foreignUuid('body').notNullable()"],
+  ] as const)('the label of %s is that method, not the column kind it shares', (method, label) => {
+    const error = failure((schema) =>
+      schema.create('posts', (t) => {
+        loose(t[method]('body'))['notNullable']?.()
+      }),
+    )
+    expect(error.message).toContain(label)
+  })
 })
 
 describe('unknown methods on schema', () => {
