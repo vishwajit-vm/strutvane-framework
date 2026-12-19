@@ -40,7 +40,7 @@ const INTERRUPTED: ReadonlySet<number> = new Set([
  *
  * @example
  * isDefiniteRejection(Object.assign(new Error("Duplicate column name 'code'"), { errno: 1060 })) // true
- * isDefiniteRejection(Object.assign(new Error('Connection lost'), { code: 'PROTOCOL_CONNECTION_LOST', fatal: true })) // false
+ * isDefiniteRejection(Object.assign(new Error('Lost connection to server during query'), { errno: 2013 })) // false
  */
 export function isDefiniteRejection(error: unknown): boolean {
   if (isTransientDatabaseError(error)) return false
