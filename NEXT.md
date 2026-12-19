@@ -45,6 +45,14 @@ Another agent may work on `fix/multi-project-dev` (dev/port/services code only);
    builder's `unknown_method` answer for `operations`, `recorded`, `seal`. Unknown-method labels name
    `mediumText`/`longText`/`foreignUuid` as written. Versioned 0.5.5 (`npx changeset version`, lockfile lines 3 and 9).
 
+## Gate (19 Dec, finishing agent, one run; the coordinator runs it 3x)
+`npm ci && npm run ci` with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4;
+container prefix `fw0555`): exit 0. 340 files, 7,093 passed, 39 skipped; coverage 96.05 / 90.66 / 96.79 /
+97.22; build and dist smoke OK. A first run had 2 failures: the warning-code literal (fixed, 9fbb0fc) and
+`abort-server.test.ts` "DB_QUERY_CANCEL … through openDatabase" on MySQL (a 300 ms timing window under
+load; untouched by this branch; 100/100 when re-run alone). No `fw0555*` containers left.
+PR: see the PR list for `fix/0.5.5-dx-errors` (not merged).
+
 ## How to verify
 `STRUTVANE_TEST_CONTAINER_PREFIX=fw0555-t STRUTVANE_TEST_DOCKER=require npx vitest run test/migrations/v2/interrupted.test.ts test/schema/method-guard.test.ts test/database/orm/model-options.test.ts test/migrations/drizzle-kit-optional.test.ts`, then the full gate `npm run ci`.
 
