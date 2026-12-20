@@ -134,7 +134,9 @@ export function generatedPolicy(model: ResourceModel<ResourceRecord>): Policy<un
  * The policy that guards a *related* model (an include, a referenced row, a pivot's parent):
  * the one its own API is served under, resolved like boot resolves it (`served-policies.ts`).
  * A model no route serves uses `app/policies`, else admins only; a model served under differing
- * policies, admins only. Never looser than the related model's own API (review H-1).
+ * policies, or behind a route gate (`can:…`, a role-style alias), admins only: related checks
+ * consult the policy, so a rule that lives in route middleware can't be replayed here. Never
+ * looser than the related model's own API (review H-1).
  */
 async function relatedPolicy(model: ResourceModel<ResourceRecord>): Promise<Policy<unknown>> {
   const container = currentApplication('ResourceController').container

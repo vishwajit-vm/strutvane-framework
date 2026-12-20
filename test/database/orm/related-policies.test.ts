@@ -13,8 +13,12 @@
  * everything, so the generated resources are open to them. The related models (customers and
  * products) are served by hand-written controllers that keep them admin-only, in each of the
  * ways an app can: (a) an inline `policy`, (b) the `make:controller --resource` stub's
- * `fallbackPolicy()`, and (c) no route at all. In every case a member is refused the include,
- * the foreign key and the pivot write, while an admin gets all three.
+ * `fallbackPolicy()`, (c) no route at all, and (d) generated controllers (open to members by the
+ * role map) behind a route gate, `can:billing`, that only admins pass: related checks can't replay
+ * a route gate, so they treat the model as admins only. In every case a member is refused the
+ * include, the foreign key and the pivot write, while an admin gets all three.
+ *
+ * Also: a failed build of the served-policies map is not cached; the next check builds it again.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -34,6 +38,7 @@ import {
   ResourceController,
   resourceController,
 } from '../../../src/http/app/resource-controller.ts'
+import { ServedPoliciesToken } from '../../../src/http/app/served-policies.ts'
 import { defineRoutes, Route, type RouteEntry } from '../../../src/routing/route.ts'
 import { testClient } from '../../../src/testing/app-client.ts'
 import { APP_KEY } from '../../app/helpers.ts'
@@ -185,11 +190,16 @@ class StubProductController extends ResourceController<typeof Product> {
   }
 }
 
-type Variant = 'inline policy' | 'stub fallbackPolicy' | 'no route'
+type Variant = 'inline policy' | 'stub fallbackPolicy' | 'no route' | 'route gate'
 
 /** How customers and products are served in each variant (generated resources stay the same). */
 function relatedRoutes(variant: Variant): RouteEntry[] {
   if (variant === 'no route') return []
+  if (variant === 'route gate')
+    return [
+      Route.apiResource('customers', resourceController(Customer)).middleware('can:billing'),
+      Route.apiResource('products', resourceController(Product)).middleware('can:billing'),
+    ]
   const [customers, products] =
     variant === 'inline policy'
       ? [InlineCustomerController, InlineProductController]
@@ -278,6 +288,7 @@ function application(
     })
     .withMiddleware((middleware) => {
       middleware.rateLimiter('api', { maxAttempts: 100_000, decaySeconds: 60 })
+      middleware.defineAbility('billing', (user) => hasAdminRole(user))
     })
     .create()
   apps.push(app)
@@ -312,7 +323,12 @@ const ENGINES: readonly EngineCase[] = [
   { name: 'mariadb', skipped: skipReason('mariadb'), database: server('mariadb') },
 ]
 
-const VARIANTS: readonly Variant[] = ['inline policy', 'stub fallbackPolicy', 'no route']
+const VARIANTS: readonly Variant[] = [
+  'inline policy',
+  'stub fallbackPolicy',
+  'no route',
+  'route gate',
+]
 
 const idOf = (response: { json: unknown }): number =>
   Number((response.json as { data: { id: unknown } }).data.id)
@@ -344,6 +360,11 @@ describe.each(ENGINES)('related checks use the related model’s own policy ($na
 
         // The generated resources are open to members (the role map grants everything) ...
         ;(await member.getJson('/api/orders')).assertStatus(200)
+        // ... and the gated ones' own API refuses them (the route gate), as it should.
+        if (variant === 'route gate') {
+          ;(await member.getJson('/api/customers')).assertStatus(403)
+          ;(await admin.getJson('/api/customers')).assertStatus(200)
+        }
         const tag = await member.postJson('/api/tags', { name: 'sale' })
         tag.assertStatus(201)
 
@@ -393,4 +414,40 @@ describe.each(ENGINES)('related checks use the related model’s own policy ($na
       }
     },
   )
+})
+
+class FlakyCustomerController extends ResourceController<typeof Customer> {
+  static failNext = false
+  protected readonly model = Customer
+  protected override readonly policy = new InlineAdminPolicy() as Policy<RecordOf<typeof Customer>>
+  constructor() {
+    super()
+    if (FlakyCustomerController.failNext) {
+      FlakyCustomerController.failNext = false
+      throw new Error('controller construction failed once')
+    }
+  }
+}
+
+describe('the served-policies map', () => {
+  test('a failed build is not kept: the next related check builds it again', async () => {
+    const root = appFolder()
+    const env = { DB_CONNECTION: 'sqlite', DB_DATABASE: 'database/database.sqlite' }
+    await migrate(root, env)
+    const app = Application.configure({
+      basePath: root,
+      env: { APP_ENV: 'testing', APP_DEBUG: 'false', APP_KEY, ...env },
+    })
+      .withRouting({
+        api: defineRoutes([Route.apiResource('customers', FlakyCustomerController)]),
+      })
+      .create()
+    apps.push(app)
+    await app.boot()
+    const served = app.make(ServedPoliciesToken)
+    FlakyCustomerController.failNext = true
+    await expect(served.policyFor(Customer)).rejects.toThrow('controller construction failed once')
+    // Not a cached rejection: the map is built again, and the model resolves.
+    expect(await served.policyFor(Customer)).toBeInstanceOf(InlineAdminPolicy)
+  })
 })

@@ -120,7 +120,7 @@ import {
   resolveRouteMiddleware,
 } from '../http/app/route-middleware.ts'
 import { type RouteSecurityProfile, securityProfile } from '../http/app/security-profile.ts'
-import { ServedPoliciesToken, type ServedPolicy } from '../http/app/served-policies.ts'
+import { isRouteGate, ServedPoliciesToken, type ServedPolicy } from '../http/app/served-policies.ts'
 import { RateLimitStoreToken, resolveLimiter } from '../http/app/throttle.ts'
 import { type WebUiAnswer, type WebUiOptions, webUiResponder } from '../http/app/web-ui.ts'
 import { matchesPathPattern } from '../http/csrf.ts'
@@ -1758,10 +1758,15 @@ export class Application implements CoreApplication<object> {
    * The policy `model` is served under, from the app's routes (built once, on first use; see
    * `served-policies.ts`). Each controller class that serves a model resolves its policy like
    * boot does: its own `policy`, else `app/policies`, else its `fallbackPolicy()`. Two classes
-   * with different policies, or one without any, give `null` (admins only for related checks).
+   * with different policies, one without any, or a route gate (`can:…`) in front of any serving
+   * route, give `null` (admins only for related checks). A failed build is not kept: the next
+   * related check tries again instead of failing for the life of the process.
    */
   async #servedPolicy(model: object): Promise<ServedPolicy> {
-    this.#served ??= this.#collectServedPolicies()
+    this.#served ??= this.#collectServedPolicies().catch((error: unknown) => {
+      this.#served = undefined
+      throw error
+    })
     const served = await this.#served
     return served.has(model) ? (served.get(model) ?? null) : undefined
   }
@@ -1772,24 +1777,37 @@ export class Application implements CoreApplication<object> {
     const booted = this.#booted('related policies')
     const registry = this.make(PolicyRegistryToken)
     const byModel = new Map<object, Policy<unknown> | null>()
-    const seen = new Set<ControllerClass>()
+    // The model each controller class serves (`null`: not a ResourceController).
+    const models = new Map<ControllerClass, object | null>()
+    const gated = new Set<object>()
     for (const route of [...booted.routes, ...booted.fallbacks.map((fallback) => fallback.route)]) {
       const action = route.action
-      if (action.kind !== 'controller' || seen.has(action.controller)) continue
-      seen.add(action.controller)
-      const controller: unknown = this.#scope(() =>
-        buildUnchecked(this.container, action.controller),
+      if (action.kind !== 'controller') continue
+      let model = models.get(action.controller)
+      if (model === undefined) {
+        const controller: unknown = this.#scope(() =>
+          buildUnchecked(this.container, action.controller),
+        )
+        model = controller instanceof ResourceController ? controller.resourceModel() : null
+        models.set(action.controller, model)
+        if (controller instanceof ResourceController && model !== null) {
+          const policy =
+            (controller.explicitPolicy() as Policy<unknown> | undefined) ??
+            (await registry.discover(controller.resourceModel())) ??
+            (this.#scope(() => controller.fallbackPolicy()) as Policy<unknown> | undefined) ??
+            null
+          // A second controller class for the same model must agree, or neither decides.
+          byModel.set(model, byModel.has(model) && byModel.get(model) !== policy ? null : policy)
+        }
+      }
+      // A route gate can't be replayed for a related check: admins only there (fail closed).
+      if (
+        model !== null &&
+        this.routeMiddleware(route).references.some((reference) => isRouteGate(reference.alias))
       )
-      if (!(controller instanceof ResourceController)) continue
-      const model: object = controller.resourceModel()
-      const policy =
-        (controller.explicitPolicy() as Policy<unknown> | undefined) ??
-        (await registry.discover(controller.resourceModel())) ??
-        (this.#scope(() => controller.fallbackPolicy()) as Policy<unknown> | undefined) ??
-        null
-      // A second controller class for the same model must agree, or neither decides.
-      byModel.set(model, byModel.has(model) && byModel.get(model) !== policy ? null : policy)
+        gated.add(model)
     }
+    for (const model of gated) byModel.set(model, null)
     return byModel
   }
 
