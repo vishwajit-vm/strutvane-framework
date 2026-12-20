@@ -102,9 +102,9 @@ describe('startApplication in production', () => {
     const { base, app } = production('http://localhost:3411')
     let shutdowns = 0
     const shutdown = app.shutdown.bind(app)
-    app.shutdown = async () => {
+    app.shutdown = (options) => {
       shutdowns += 1
-      await shutdown()
+      return shutdown(options)
     }
     await expect(
       startApplication({ root: base, port: 0, load: async () => app }),
