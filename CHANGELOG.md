@@ -1,5 +1,15 @@
 # @strutvane/framework
 
+## 0.5.8
+
+### Patch Changes
+
+- Database commands say what went wrong with stable codes: an unreachable database, a refused login and the GRANTs to run.
+  
+  - **An unreachable database and a refused login have their own codes (#60).** In `migrate`, `migrate:*` and `db:seed`, a server that does not answer (refused or reset connection, unknown host, timeout, a PostgreSQL server that is starting up) is `database_unreachable`, and a refused login (PostgreSQL `28P01`/`28000`, MySQL/MariaDB errno 1045/1698) is `database_login_failed`, both exit code 5, instead of "Unexpected error … report the bug" with exit 1. On SQLite, a file that can't be opened (missing folder, a folder as the path, no permission), is not a SQLite database or can't be written is `database_unreachable`; SQLite never reports a login. The message names the engine, where it connected (host and port, socket or file) and the user, and keeps the driver's own words; the hint (from the CLI catalog) names the `.env` keys to check (`DB_HOST / DB_PORT`, `DB_URL`, `DB_USERNAME / DB_PASSWORD`, `DB_MIGRATION_*`, `DB_DATABASE` for SQLite). `--json` `data` is `{ code, engine, where, keys }` (plus `user` for a refused login). No password, `DB_URL` or connection string is ever printed: credentials in a URL are removed from the driver's words, and when a configured secret still appears in them, the driver's error code is shown instead.
+  - **`--json` carries the GRANT statements (#59).** `database_permission_denied`'s `data` gains `grants: string[]`, the statements of the hint, one complete statement per entry (`[]` when there is nothing safe to write), so tools show them one per line instead of reading them out of the hint.
+  - **ORM usage errors exit 3 (#62).** An `OrmUsageError` (for example `invalid_model_options`) that reaches a command is reported with its own code and message and exit code 3, like the other errors that carry their fix, instead of `internal_error`. The exit-code documentation matches the shipped behaviour: 5 is the database refusing or not being reached (`database_permission_denied`, `database_unreachable`, `database_login_failed`); a failed migration or seeder is 1.
+
 ## 0.5.7
 
 ### Patch Changes
