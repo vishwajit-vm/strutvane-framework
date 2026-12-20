@@ -44,6 +44,19 @@ versioned as 0.5.7. PR to `main`, not merged.
   release-age part was fixed by skeleton#19 (6e60400). The framework has no `setup` command. The "Ready box says
   `cd s1-api`" part is create-strutvane's.
 
+## Security review of 72c0f3f (coordinator, 20 Dec): one low, two infos, all fixed
+- **One https rule** (765cb81): `isHttpsAppUrl(url)` (`src/security/app-url.ts`: `URL.canParse` and protocol
+  `https:`) now decides the session cookie's `Secure`/`__Host-` (`application.ts`), `insecureAppUrl` (start),
+  `security:check` (`https` finding; the wrong comment is fixed) and `doctor` (`app-url-https`, `httpsProxyCheck`).
+  `security/settings.ts` and `create-http-app.ts` already used a parsed URL (`publicUrl.protocol`). Tests in
+  `test/runtime/production-https.test.ts`: a table of spellings for the helper and `insecureAppUrl`; `APP_URL=HTTPS://…`
+  in production → `Secure` `__Host-` session cookie and no APP_URL log line; security:check and doctor agree.
+- **`ctx.wantsJson()` uses `routerPath`** (f216a97): `/%61pi/nope` and `/%61%70%69` get problem+json for a browser
+  Accept. Tests in `test/http/api-only-answers.test.ts` (both fail on the old code).
+- **HTML 404 headers** (f451d9a): `errorPageResponse` (`src/exceptions/error-page.ts`) starts from the error's own
+  headers and sets content type, CSP and `no-store` on top; `errorPageVaries` adds `Vary: Accept` to every 404 GET/HEAD
+  answer (HTML and problem+json, since the same URL can get either). Tests in `test/http/api-only-answers.test.ts`.
+
 ## RFC notes (public surface)
 - New env key `APP_REQUIRE_HTTPS` (opt-in refusal) and doctor check id `app-url-https`; `insecureAppUrl`,
   `requiresHttps`, `checkServeGuards` / `ServeGuardInput` in `src/security/boot-guards.ts` (not in a public entry).
@@ -52,9 +65,15 @@ versioned as 0.5.7. PR to `main`, not merged.
 - `registeredLine` gains an optional 3rd argument; new `hasAdminUi` (internal module).
 - `TenantRequiredError` gains an optional 3rd constructor argument (exported from `/database`).
 - `node strut permissions --json` gains `columns` (`ResourceColumnsRow`); `resourceColumns` (internal module).
-- HTTP: HTML 404 page for browser navigations; `OPTIONS` → 204 + Allow. Worth a line in RFC-0003 (error shapes).
+- HTTP: HTML 404 page for browser navigations (with `Vary: Accept` on every 404 GET/HEAD answer); `OPTIONS` → 204 + Allow. Worth a line in RFC-0003 (error shapes).
+- `ctx.wantsJson()` now reads the router's percent-decoded path (behaviour fix, same signature). `isHttpsAppUrl` (internal module).
 
-## Gate (20 Dec, after the coordinator's decisions, at 8523349; the coordinator runs it 3x)
+## Gate (20 Dec, after the security-review fixes, at f451d9a; the coordinator runs it 3x)
+`npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (prefix `fw057-gate`): **exit 0**.
+350/350 files, 7,335 passed, 39 skipped; coverage 96.14 / 90.82 / 96.9 / 97.31; build and dist smoke OK. No worker
+crash. No `fw057*` containers or volumes left.
+
+## Earlier gate (20 Dec, after the coordinator's decisions, at 8523349)
 `npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL, MariaDB; prefix
 `fw057-gate`): **exit 0**. 350/350 files, 7,318 passed, 39 skipped; coverage 96.14 / 90.82 / 96.89 / 97.32; build and
 dist smoke OK. No worker crash. No `fw057*` containers or volumes left. (Earlier at 065e303, before the B-11 rework and the
