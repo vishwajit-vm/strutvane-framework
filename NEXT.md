@@ -61,8 +61,31 @@ Another agent may work on `fix/multi-project-dev` (dev/port/services code only);
    by a later success; changed statements for migrate and rollback; an older table gets the columns),
    `test/migrations/statement-rejection.test.ts`, `test/support/suggestions.test.ts`.
 
+8. **20 Dec: follow-up security review of 7bbeeef (f6c10a5, verified here).**
+   - L1: on resume, when `rejected_at` is the next statement and its state is `pending`/`unknown`, the mark is cleared
+     (`clearRejection`) before the statement runs again. Test: refused once, cause fixed, applied and killed before
+     recording → the next run resumes normally (`already-applied`).
+   - L2: `isDefiniteRejection` is an allowlist of "already exists / doesn't exist" errnos (1050, 1051, 1054, 1060,
+     1061, 1022, 1068, 1091, 1146, 1826, plus MariaDB 1005 only with InnoDB errno 121). Everything else is not definite.
+     The interrupted tests assert each real server refusal is on the allowlist.
+   - L3: `statements_checksum` stores `up:<sha256>` / `down:<sha256>` (column `VARCHAR(80)`); the other direction counts as
+     absent; an unprefixed value is compared as before (`compareRunChecksum`).
+   - Info1: the rejectedAt block applies only when the statement creates something (`createsSomething`: create table/column/
+     index/FK, renames); a refused drop whose object is gone is recorded and skipped.
+   - Info2: a changed compiled list raises `migration_statements_changed` (own message + hint with the `UPDATE`);
+     `migration_changed` stays "file changed". (MigrationError messages live in code; there is no catalog for them.)
+   - Info3: `ensureResumeColumns` adds both columns in one `ALTER` under `SET SESSION lock_wait_timeout = 30` (restored in
+     `finally`); a 1205 becomes `migration_locked` naming the session to close; a 1060 race re-checks once. Test holds the
+     metadata lock from a second connection.
+   - CHANGELOG 0.5.5 entry edited (version unchanged).
+
 ## Gate (20 Dec, finishing agent; the coordinator runs it 3x)
-At 7bbeeef, `npm ci && npm run ci` with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4;
+At f6c10a5 (item 8), `npm ci && npm run ci` through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL,
+MySQL 8.4, MariaDB 11.4; prefix `fw0555`): exit 0 on the first run. 341 files, 7,165 passed, 39 skipped; coverage
+96.09 / 90.71 / 96.84 / 97.28; build and dist smoke OK. No `fw0555*` containers or volumes left. Before it,
+`interrupted.test.ts` + `runner.test.ts` alone: 150 passed, 2 skipped (the server-only lock test on the embedded engines).
+
+Earlier, at 7bbeeef, `npm ci && npm run ci` with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4;
 container prefix `fw0555`): exit 0. 341 files, 7,146 passed, 39 skipped; coverage 96.09 / 90.71 / 96.82 / 97.28;
 build and dist smoke OK. Earlier runs on this branch failed only on (a) a `code: '…'` literal in a TSDoc example
 (fixed, 7bbeeef) and (b) timing tests this branch doesn't touch, each green when re-run alone through the slot runner:
