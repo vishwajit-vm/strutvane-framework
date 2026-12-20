@@ -19,8 +19,15 @@
  * says nothing about roles (the server log keeps the driver's message), because role and
  * database names are not for API clients.
  *
+ * The driver's own words go into the message only through `redactDetail` (the same check as a
+ * failed connection: no configured password or URL, no credentials, at most
+ * `MAX_DETAIL_LENGTH` characters), else only the driver's error code. The driver's error is
+ * not kept as `cause`, so nothing that prints the error can reach its raw text.
+ *
  * @module
  */
+
+import { driverCode, NOT_SHOWN, redactDetail } from './connection-errors.ts'
 
 /** How deep a `cause` chain is followed (a wrapper around the driver's error). */
 const MAX_DEPTH = 5
@@ -56,7 +63,7 @@ export function permissionDenial(error: unknown): Error | undefined {
  * Who was refused, and where: what {@link DatabaseAccessError} needs to write the GRANT.
  *
  * @example
- * const target: AccessTarget = { engine: 'pgsql', database: 'crm', username: 'crm_app', migrationRole: false, prefix: 'DB_' }
+ * const target: AccessTarget = { engine: 'pgsql', database: 'crm', username: 'crm_app', migrationRole: false, prefix: 'DB_', secrets: [] }
  */
 export interface AccessTarget {
   readonly engine: 'pgsql' | 'mysql' | 'mariadb'
@@ -66,6 +73,11 @@ export interface AccessTarget {
   readonly migrationRole: boolean
   /** The connection's key prefix (`DB_`, `DB_REPORTS_`), so the hint names the right keys. */
   readonly prefix: string
+  /**
+   * The configured passwords and URLs of this connection: the driver's words are shown only when
+   * none of them appears there (see `redactDetail`).
+   */
+  readonly secrets: readonly string[]
 }
 
 /** A PostgreSQL identifier, quoted (`"crm_app"`; a `"` inside is doubled). */
@@ -165,17 +177,30 @@ export class DatabaseAccessError extends Error {
   readonly code = 'database_permission_denied'
   /** What to do: the statement to run (as a superuser or the owner), or the owner-role setup. */
   readonly hint: string
-  /** The statements of {@link hint}, for tools that want to show or run them. */
+  /**
+   * The statements of {@link hint}, one complete statement each, for tools that want to show
+   * them one per line. Show them with the hint, never alone: the hint says who runs them and,
+   * for the app's runtime role, that an owner role for migrations comes first.
+   */
   readonly grants: readonly string[]
+  /**
+   * Whose rights {@link grants} are for: `'runtime'` (the app's own role, `DB_USERNAME`: only
+   * ever `CONNECT` on PostgreSQL) or `'migration'` (the owner role of `DB_MIGRATION_*`).
+   */
+  readonly grantsFor: 'runtime' | 'migration'
 
-  constructor(target: AccessTarget, cause: Error) {
+  constructor(target: AccessTarget, driverError: Error) {
     const engine =
       target.engine === 'pgsql' ? 'PostgreSQL' : target.engine === 'mysql' ? 'MySQL' : 'MariaDB'
+    // Shown only when safe; never kept as `cause` (see the module doc).
+    const detail =
+      redactDetail(driverError.message, target.secrets) ?? `${driverCode(driverError)} ${NOT_SHOWN}`
     super(
-      `${engine} refused ${target.migrationRole ? 'the migration role' : 'the role'} "${target.username}" on database "${target.database}": ${cause.message}`,
-      { cause },
+      `${engine} refused ${target.migrationRole ? 'the migration role' : 'the role'} "${target.username}" on database "${target.database}": ${detail}`,
     )
-    this.grants = Object.freeze(grantStatements(target, cause.message))
+    // The raw words are read here only to pick the statement; they are never shown.
+    this.grants = Object.freeze(grantStatements(target, driverError.message))
+    this.grantsFor = target.migrationRole ? 'migration' : 'runtime'
     this.hint = hintFor(target, this.grants)
   }
 }

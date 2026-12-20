@@ -145,6 +145,19 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.boot_timeout': '{detail}',
   'cli.hint.boot_timeout':
     'Check that the database and other services in .env are reachable from this machine.',
+  // framework#60: a database that is down, or refuses the login (exit 5). Params never hold a
+  // password or a URL: engine, where (host:port, socket or file), user, the .env keys, and the
+  // driver's error code, or (not for a login) its words with credentials removed.
+  'cli.error.database_unreachable': 'Could not reach the {engine} server at {where}: {detail}',
+  'cli.hint.database_unreachable':
+    'Start the database server, or point {keys} in .env at the one that runs, then run the command again.',
+  'cli.error.database_unreachable.sqlite': 'Could not open the SQLite database {where}: {detail}',
+  'cli.hint.database_unreachable.sqlite':
+    'Check {keys} in .env: its folder must exist, and the file must be a SQLite database this user may read and write (a missing file in an existing folder is created). Then run the command again.',
+  'cli.error.database_login_failed':
+    'The {engine} server at {where} refused the login for user "{user}": {detail}',
+  'cli.hint.database_login_failed':
+    'Check the user name and password in {keys} in .env (the account must exist on the server and be allowed to sign in from this machine), then run the command again.',
   'cli.error.internal_error': 'Unexpected error: {detail}',
   'cli.hint.internal_error': 'Run again with --verbose for the stack trace, and report the bug.',
 })

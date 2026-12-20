@@ -33,6 +33,7 @@ import {
   StrutvaneError,
   ValidationError,
 } from '../../src/core/index.ts'
+import { OrmError, OrmUsageError } from '../../src/database/orm/errors.ts'
 import { DevkitError } from '../../src/devkit/index.ts'
 
 const cmd = (name: string, extra: Partial<AnyCommand> = {}): AnyCommand =>
@@ -484,6 +485,48 @@ describe('errors', () => {
       code: 'SOMETHING',
       exitCode: 1,
     })
+  })
+
+  test('an OrmUsageError is the app code to fix: its own code and message, exit 3 (framework#62)', () => {
+    const error = new OrmUsageError(
+      'invalid_model_options',
+      "The options of Model('posts', …) must be an object such as { fillable: ['title'] }.",
+    )
+    const failure = toFailure(error)
+    expect(failure).toMatchObject({
+      code: 'invalid_model_options',
+      exitCode: EXIT.VALIDATION,
+      unexpected: false,
+      data: { code: 'invalid_model_options', message: error.message },
+    })
+    expect(renderMessages(failure)).toEqual({ message: error.message })
+    // Matched by name and code (another copy of the framework), never by message text.
+    const foreign = Object.assign(new Error('Post has no relation "autor".'), {
+      name: 'OrmUsageError',
+      code: 'unknown_relation',
+    })
+    expect(toFailure(foreign)).toMatchObject({ code: 'unknown_relation', exitCode: 3 })
+    const noCode = Object.assign(new Error('x'), { name: 'OrmUsageError' })
+    expect(toFailure(noCode)).toMatchObject({ code: 'internal_error', exitCode: 1 })
+    // Other ORM errors keep their old handling (a seeder wraps them in SeederError).
+    expect(toFailure(new OrmError('model_not_found', 'No row'))).toMatchObject({ exitCode: 1 })
+  })
+
+  test('a failure variant picks its own catalog entry, else the plain one', () => {
+    const base = {
+      code: 'database_unreachable',
+      exitCode: EXIT.DATABASE,
+      params: { engine: 'SQLite', where: 'a.sqlite', detail: 'd', keys: 'DB_DATABASE' },
+      issues: [],
+      error: undefined,
+      unexpected: false,
+    } as const
+    expect(renderMessages({ ...base, variant: 'sqlite' }).message).toBe(
+      'Could not open the SQLite database a.sqlite: d',
+    )
+    expect(renderMessages({ ...base, variant: 'no-such-variant' }).message).toBe(
+      'Could not reach the SQLite server at a.sqlite: d',
+    )
   })
 
   test('anything else is an unexpected internal_error', () => {

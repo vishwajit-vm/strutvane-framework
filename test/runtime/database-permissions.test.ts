@@ -82,6 +82,12 @@ async function refusal(
     exitCode: EXIT.DATABASE,
     unexpected: false,
   })
+  // `--json` data carries the statements as a list (framework#59), the same ones the hint shows.
+  expect(failure.data).toMatchObject({
+    code: 'database_permission_denied',
+    grants: [...(error as DatabaseAccessError).grants],
+    grantsFor: (error as DatabaseAccessError).grantsFor,
+  })
   const rendered = renderMessages(failure)
   expect(rendered.message).not.toMatch(/report the bug|Unexpected error/)
   // The statement to run, or (the app's own role on PostgreSQL) the owner role to set up.

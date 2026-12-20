@@ -68,6 +68,12 @@ export interface CliFailure {
   readonly unexpected: boolean
   /** Partial results for the `--json` envelope. */
   readonly data?: unknown
+  /**
+   * A variant of the catalog entry: `cli.error.<code>.<variant>` and `cli.hint.<code>.<variant>`
+   * are used when they exist, else the plain keys (`sqlite` for a SQLite file that can't be
+   * opened, whose fix is not "start the server").
+   */
+  readonly variant?: string
 }
 
 /**
@@ -259,6 +265,68 @@ function isBootErrorLike(
   )
 }
 
+/** The fields of the framework's `DatabaseConnectionError` the CLI renders. */
+interface ConnectionErrorLike extends Error {
+  readonly code: 'database_unreachable' | 'database_login_failed'
+  readonly engine: string
+  readonly engineName: string
+  readonly where: string
+  readonly username: string
+  readonly keys: string
+  readonly detail: string
+}
+
+const CONNECTION_CODES: ReadonlySet<string> = new Set([
+  'database_unreachable',
+  'database_login_failed',
+])
+
+/**
+ * `true` for the framework's `DatabaseConnectionError` (framework#60): the database could not be
+ * reached, or refused the login. Matched by name, code and its documented string fields, never
+ * with `instanceof` (the framework is loaded from the project). Every field is already free of
+ * secrets (the framework redacts the driver's words).
+ */
+function isConnectionError(error: unknown): error is ConnectionErrorLike {
+  if (!(error instanceof Error) || error.name !== 'DatabaseConnectionError') return false
+  const fields = error as unknown as Readonly<Record<string, unknown>>
+  return (
+    typeof fields['code'] === 'string' &&
+    CONNECTION_CODES.has(fields['code']) &&
+    ['engine', 'engineName', 'where', 'username', 'keys', 'detail'].every(
+      (name) => typeof fields[name] === 'string',
+    )
+  )
+}
+
+/**
+ * `true` for the ORM's `OrmUsageError` (`invalid_model_options`, `unknown_relation`, …): the
+ * app's code used the ORM in a way it names precisely, with the fix in the message. That is the
+ * app's code to fix, not a framework bug: exit 3 like the other errors that carry their own fix
+ * (framework#62). Matched by name and a string `code`, never with `instanceof`.
+ */
+function isOrmUsageError(error: unknown): error is Error & { readonly code: string } {
+  return (
+    error instanceof Error &&
+    error.name === 'OrmUsageError' &&
+    typeof (error as { code?: unknown }).code === 'string'
+  )
+}
+
+/**
+ * A `DatabaseAccessError`'s `grants` (each a single complete statement, ready for one line) and
+ * whose rights they are (`grantsFor`), for the `--json` data. Tools show them with the hint.
+ */
+function grantsOf(error: Error): { grants: string[]; grantsFor?: 'runtime' | 'migration' } {
+  const { grants, grantsFor } = error as { grants?: unknown; grantsFor?: unknown }
+  return {
+    grants: Array.isArray(grants)
+      ? grants.filter((grant): grant is string => typeof grant === 'string')
+      : [],
+    ...(grantsFor === 'runtime' || grantsFor === 'migration' ? { grantsFor } : {}),
+  }
+}
+
 /** Normalise anything thrown into a {@link CliFailure}. Never throws. */
 export function toFailure(error: unknown): CliFailure {
   if (error instanceof CliError) {
@@ -321,7 +389,54 @@ export function toFailure(error: unknown): CliFailure {
       issues: [],
       error,
       unexpected: false,
-      data: { code: error.code, message: error.message, hint: error.hint },
+      data: {
+        code: error.code,
+        message: error.message,
+        hint: error.hint,
+        // The GRANT statements of the hint, one complete statement each, and whose rights they
+        // are (framework#59), so tools show them one per line, with the hint, instead of
+        // reading them back out of it.
+        ...(error.name === 'DatabaseAccessError' ? grantsOf(error) : {}),
+      },
+    }
+  }
+  // The database is down, or refused the login (framework#60): its own code, the catalog's
+  // message and hint, and the database exit code. Never a password or a URL: only where, who and
+  // which .env keys to check.
+  if (isConnectionError(error)) {
+    return {
+      code: error.code,
+      exitCode: EXIT.DATABASE,
+      params: {
+        engine: error.engineName,
+        where: error.where,
+        user: error.username,
+        keys: error.keys,
+        detail: error.detail,
+      },
+      issues: [],
+      error,
+      unexpected: false,
+      ...(error.engine === 'sqlite' ? { variant: 'sqlite' } : {}),
+      data: {
+        code: error.code,
+        engine: error.engine,
+        where: error.where,
+        ...(error.code === 'database_login_failed' ? { user: error.username } : {}),
+        keys: error.keys,
+      },
+    }
+  }
+  // The app's code used the ORM wrongly (framework#62): its code and message, exit 3.
+  if (isOrmUsageError(error)) {
+    return {
+      code: error.code,
+      exitCode: EXIT.VALIDATION,
+      params: { detail: error.message },
+      issues: [],
+      error,
+      unexpected: false,
+      data: { code: error.code, message: error.message },
     }
   }
   if (isBootFailure(error)) {
