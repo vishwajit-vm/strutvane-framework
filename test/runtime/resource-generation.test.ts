@@ -20,7 +20,11 @@ import { configureOrm, registerSchema } from '../../src/database/index.ts'
 import { Application } from '../../src/foundation/application.ts'
 import type { AuthUser } from '../../src/foundation/registry.ts'
 import { defineRoutes, type RouteEntry } from '../../src/routing/route.ts'
-import { importsGeneratedRoutes } from '../../src/runtime/resource-generation.ts'
+import {
+  hasAdminUi,
+  importsGeneratedRoutes,
+  registeredLine,
+} from '../../src/runtime/resource-generation.ts'
 import { testClient } from '../../src/testing/app-client.ts'
 import { APP_KEY } from '../app/helpers.ts'
 import { strut } from '../commands/helpers.ts'
@@ -508,6 +512,64 @@ describe('migrate never overwrites what the developer owns, and names the real A
     const output = await migrate(root)
     expect(output.warn.join('\n')).toContain(
       "has no customer() relation. Add customer() { return this.belongsTo(<Model of customers>, 'customer_id') }",
+    )
+  })
+})
+
+describe('an API-only app is told about its API only (acceptance B-18)', () => {
+  const registered = (output: Output): string[] =>
+    output.success.filter((line) => line.startsWith('registered:'))
+
+  test('without @strutvane/ui, migrate names no screen and no menu entry', async () => {
+    const root = appFolder()
+    write(
+      root,
+      'package.json',
+      JSON.stringify({
+        dependencies: { '@strutvane/framework': '^0.5.0', '@strutvane/auth': '^0.5.0' },
+      }),
+    )
+    expect(registered(await migrate(root))).toEqual(['registered: API /api/customers'])
+  })
+
+  test('with @strutvane/ui (dependencies or devDependencies), the screen and menu are named', async () => {
+    for (const key of ['dependencies', 'devDependencies']) {
+      const root = appFolder()
+      write(root, 'package.json', JSON.stringify({ [key]: { '@strutvane/ui': '^0.5.0' } }))
+      expect(registered(await migrate(root)), key).toEqual([
+        'registered: API /api/customers · UI /customers · menu "Customers"',
+      ])
+    }
+  })
+
+  test('hasAdminUi reads package.json as data and keeps the old answer when it cannot', () => {
+    const root = appFolder()
+    expect(hasAdminUi(root)).toBe(true) // no package.json
+    write(root, 'package.json', '{ not json')
+    expect(hasAdminUi(root)).toBe(true)
+    write(root, 'package.json', 'null')
+    expect(hasAdminUi(root)).toBe(true)
+    write(root, 'package.json', JSON.stringify({ dependencies: ['@strutvane/ui'] }))
+    expect(hasAdminUi(root)).toBe(false)
+    // An inherited key is not a dependency.
+    write(root, 'package.json', JSON.stringify({ dependencies: { constructor: '1' } }))
+    expect(hasAdminUi(root)).toBe(false)
+    write(root, 'package.json', JSON.stringify({ peerDependencies: { '@strutvane/ui': '1' } }))
+    expect(hasAdminUi(root)).toBe(false)
+  })
+
+  test('registeredLine with ui: false drops the screen for pivots too', () => {
+    const pivot = {
+      table: 'product_tag',
+      model: 'ProductTag',
+      route: 'product-tag',
+      menu: 'Product tag',
+      ownController: false,
+      pivot: true,
+    } as const
+    expect(registeredLine(pivot, '/api', { ui: false })).toBe('registered: API /api/product-tag')
+    expect(registeredLine(pivot, '/api')).toBe(
+      'registered: API /api/product-tag (pivot table: no screen or menu entry)',
     )
   })
 })

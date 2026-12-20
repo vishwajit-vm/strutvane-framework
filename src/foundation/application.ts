@@ -1684,6 +1684,14 @@ export class Application implements CoreApplication<object> {
       () =>
         this.#asTenant(hooked.tenant?.id, async () => {
           if (route === undefined || resolved === undefined) {
+            // OPTIONS on a path that exists (RFC 9110 §9.3.7), e.g. a CORS preflight while CORS
+            // is off (B-18): say which methods it has, with no CORS headers, so the browser still
+            // blocks the cross-origin request. A 405 there read as a server fault.
+            if (method === 'OPTIONS' && allowed.length > 0)
+              return new Response(null, {
+                status: 204,
+                headers: { Allow: [...allowed, 'OPTIONS'].join(', ') },
+              })
             if (allowed.length > 0)
               throw new StrutvaneError('method_not_allowed', {
                 status: 405,
