@@ -62,40 +62,83 @@ describe('permissionDenial: only a valid login refused its rights', () => {
 })
 
 describe('grantStatements: the statement for each refusal', () => {
-  test('PostgreSQL: CONNECT, schema CREATE, table ownership, or none', () => {
+  const OWNER: AccessTarget = { ...PG, username: 'crm_owner', migrationRole: true }
+
+  test('PostgreSQL, the migration role: CONNECT, schema CREATE, table ownership, or none', () => {
+    expect(grantStatements(OWNER, 'permission denied for database "crm"')).toEqual([
+      'GRANT CONNECT ON DATABASE "crm" TO "crm_owner";',
+    ])
+    expect(grantStatements(OWNER, 'permission denied for schema public')).toEqual([
+      'GRANT USAGE, CREATE ON SCHEMA "public" TO "crm_owner";',
+    ])
+    expect(grantStatements(OWNER, 'permission denied for table posts')).toEqual([
+      'ALTER TABLE "posts" OWNER TO "crm_owner";',
+    ])
+    expect(grantStatements(OWNER, 'must be owner of extension citext')).toEqual([])
+  })
+
+  test('PostgreSQL, the runtime role: CONNECT only, never CREATE or ownership (ADR-0007)', () => {
     expect(grantStatements(PG, 'permission denied for database "crm"')).toEqual([
       'GRANT CONNECT ON DATABASE "crm" TO "crm_app";',
     ])
-    expect(grantStatements(PG, 'permission denied for schema public')).toEqual([
-      'GRANT USAGE, CREATE ON SCHEMA "public" TO "crm_app";',
+    for (const message of [
+      'permission denied for schema public',
+      'permission denied for table posts',
+      'permission denied for sequence posts_id_seq',
+      'must be owner of table posts',
     ])
-    expect(grantStatements(PG, 'permission denied for table posts')).toEqual([
-      'ALTER TABLE "posts" OWNER TO "crm_app";',
-    ])
-    expect(grantStatements(PG, 'must be owner of extension citext')).toEqual([])
+      expect(grantStatements(PG, message), message).toEqual([])
   })
 
-  test('MySQL and MariaDB: every right on the schema', () => {
-    for (const engine of ['mysql', 'mariadb'] as const)
-      expect(grantStatements({ ...PG, engine }, 'Access denied for user')).toEqual([
-        "GRANT ALL PRIVILEGES ON `crm`.* TO 'crm_app'@'%';",
+  test('MySQL and MariaDB: the migration privileges, to the account the server named', () => {
+    for (const engine of ['mysql', 'mariadb'] as const) {
+      expect(
+        grantStatements(
+          { ...PG, engine },
+          "Access denied for user 'crm_app'@'172.18.0.1' to database 'crm'",
+        ),
+      ).toEqual([
+        "GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON `crm`.* TO 'crm_app'@'172.18.0.1';",
       ])
+      expect(
+        grantStatements(
+          { ...PG, engine },
+          "CREATE command denied to user 'crm_app'@'%' for table 'notes'",
+        ),
+      ).toEqual([
+        "GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON `crm`.* TO 'crm_app'@'%';",
+      ])
+      // No account in the message (1227): no statement; the hint says how to find it.
+      expect(
+        grantStatements({ ...PG, engine }, 'Access denied; you need the SUPER privilege(s)'),
+      ).toEqual([])
+    }
   })
 
   test('names with quotes are quoted, never closed early (copy-pasted SQL stays one statement)', () => {
     const hostile: AccessTarget = {
       ...PG,
+      migrationRole: true,
       database: 'a"; DROP DATABASE x; --',
       username: `o'k"`,
     }
     expect(grantStatements(hostile, 'permission denied for database')).toEqual([
       'GRANT CONNECT ON DATABASE "a""; DROP DATABASE x; --" TO "o\'k""";',
     ])
-    expect(
-      grantStatements({ ...hostile, engine: 'mysql', database: 'a`b' }, 'Access denied'),
-    ).toEqual(["GRANT ALL PRIVILEGES ON `a``b`.* TO 'o''k\"'@'%';"])
     // A schema name in the driver's message is taken only when it is a plain identifier.
-    expect(grantStatements(PG, 'permission denied for schema "we;ird"')).toEqual([])
+    expect(grantStatements(hostile, 'permission denied for schema "we;ird"')).toEqual([])
+  })
+
+  test('MySQL: any name that would need escaping (quotes, backslashes, spaces) gets no statement', () => {
+    const mysql: AccessTarget = { ...PG, engine: 'mysql' }
+    for (const [database, message] of [
+      ['a`b', "Access denied for user 'crm_app'@'%' to database 'a`b'"],
+      ['crm', "Access denied for user 'o\\'@'%' to database 'crm'"],
+      ['crm', "Access denied for user 'crm_app'@'h\\' to database 'crm'"],
+      ['cr m', "Access denied for user 'crm_app'@'%' to database 'cr m'"],
+      ['crm', "Access denied for user 'a b'@'%' to database 'crm'"],
+    ] as const)
+      expect(grantStatements({ ...mysql, database }, message), message).toEqual([])
   })
 })
 
@@ -105,16 +148,25 @@ describe('DatabaseAccessError in the CLI', () => {
     expect(error).toBeInstanceOf(DatabaseAccessError)
     expect(error?.code).toBe('database_permission_denied')
     expect(error?.message).toContain('"crm_app"')
-    expect(error?.hint).toContain('GRANT USAGE, CREATE ON SCHEMA "public" TO "crm_app";')
-    // The runtime role was refused: the hint offers the owner role through DB_MIGRATION_*.
-    expect(error?.hint).toContain('DB_MIGRATION_USERNAME')
+    // The runtime role was refused: the hint leads with the owner role and never offers the
+    // runtime role CREATE or ownership.
+    expect(error?.hint).toMatch(
+      /^Migrations need a role that owns the database: set DB_MIGRATION_USERNAME/,
+    )
+    expect(error?.hint).not.toMatch(/CREATE ON SCHEMA|OWNER TO/)
     const failure = toFailure(error)
     expect(failure.exitCode).toBe(EXIT.DATABASE)
     expect(failure.unexpected).toBe(false)
     expect(failure.data).toMatchObject({ code: 'database_permission_denied' })
     const { message } = renderMessages(failure)
-    expect(message).toContain('GRANT USAGE, CREATE ON SCHEMA')
+    expect(message).toContain('DB_MIGRATION_USERNAME')
     expect(message).not.toMatch(/report the bug/)
+    // The migration role gets the statement.
+    const owner = accessError(pgError('permission denied for schema public', '42501'), {
+      ...PG,
+      migrationRole: true,
+    })
+    expect(owner?.hint).toContain('GRANT USAGE, CREATE ON SCHEMA "public" TO "crm_app";')
   })
 
   test('the migration role and a named connection get their own keys in the hint', () => {

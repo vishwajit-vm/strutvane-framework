@@ -3,9 +3,13 @@
  * exact GRANT to run, never "Unexpected error … report the bug".
  *
  * On real servers, for each refusal a new app's role really meets:
- * - PostgreSQL, no `CONNECT` on the database → `GRANT CONNECT ON DATABASE …`;
- * - PostgreSQL 15+, `CONNECT` but no `CREATE` on schema `public` → `GRANT USAGE, CREATE ON SCHEMA …`;
- * - MySQL / MariaDB, an account with no rights on the schema → `GRANT ALL PRIVILEGES ON … .*`.
+ * - PostgreSQL, the app's role without `CONNECT` → `GRANT CONNECT ON DATABASE …` (the one right
+ *   the runtime role is ever offered);
+ * - PostgreSQL 15+, the app's role without `CREATE` on schema `public` → no statement for it: the
+ *   hint leads with `DB_MIGRATION_USERNAME` (ADR-0007: the runtime role owns and creates nothing);
+ * - PostgreSQL, that owner role without `CREATE` → `GRANT USAGE, CREATE ON SCHEMA …` for it;
+ * - MySQL / MariaDB, an account with no rights on the schema → the migration privileges (not
+ *   `ALL PRIVILEGES`) for the account the server named.
  * Each case then runs the printed statement as the administrator and proves the same command
  * succeeds: the hint is the fix, not a guess. Skipped (with the reason) without Docker.
  */
@@ -80,7 +84,8 @@ async function refusal(
   })
   const rendered = renderMessages(failure)
   expect(rendered.message).not.toMatch(/report the bug|Unexpected error/)
-  expect(rendered.message).toContain('GRANT')
+  // The statement to run, or (the app's own role on PostgreSQL) the owner role to set up.
+  expect(rendered.message).toMatch(/GRANT|DB_MIGRATION_USERNAME/)
   return error as DatabaseAccessError
 }
 
@@ -106,8 +111,11 @@ describe.skipIf(pgSkip !== undefined)(
       const db = await serverDatabase('postgres')
       const database = new URL(db.url).pathname.slice(1)
       const role = `sv_app_${randomBytes(4).toString('hex')}`
+      const owner = `sv_owner_${randomBytes(4).toString('hex')}`
       const password = secret()
+      const ownerPassword = secret()
       await admin(`CREATE ROLE "${role}" LOGIN PASSWORD '${password}'`)
+      await admin(`CREATE ROLE "${owner}" LOGIN PASSWORD '${ownerPassword}'`)
       try {
         // A database the role may not even open (PUBLIC has CONNECT by default).
         await admin(`REVOKE CONNECT ON DATABASE "${database}" FROM PUBLIC`)
@@ -122,9 +130,25 @@ describe.skipIf(pgSkip !== undefined)(
         expect(noConnect.hint).toContain('DB_MIGRATION_USERNAME')
         for (const statement of noConnect.grants) await admin(statement)
 
-        // PostgreSQL 15+: a new role may connect but not create tables in schema public.
-        const noCreate = await refusal(root, 'migrate', env)
-        expect(noCreate.grants).toEqual([`GRANT USAGE, CREATE ON SCHEMA "public" TO "${role}";`])
+        // PostgreSQL 15+: the app's role may connect but not create tables in schema public.
+        // It is never offered CREATE: the hint leads with an owner role for migrations.
+        const appRole = await refusal(root, 'migrate', env)
+        expect(appRole.grants).toEqual([])
+        expect(appRole.hint).toMatch(
+          /^Migrations need a role that owns the database: set DB_MIGRATION_USERNAME/,
+        )
+        expect(appRole.hint).not.toMatch(/CREATE ON SCHEMA|OWNER TO/)
+
+        // Following it: the owner role runs migrations, and gets the statement it needs.
+        await admin(`GRANT CONNECT ON DATABASE "${database}" TO "${owner}"`)
+        const withOwner = {
+          ...env,
+          DB_MIGRATION_USERNAME: owner,
+          DB_MIGRATION_PASSWORD: ownerPassword,
+        }
+        const noCreate = await refusal(root, 'migrate', withOwner)
+        expect(noCreate.message).toContain('the migration role')
+        expect(noCreate.grants).toEqual([`GRANT USAGE, CREATE ON SCHEMA "public" TO "${owner}";`])
         // The statement is run inside the app's database, where the schema lives.
         const inDatabase = new pg.default.Client({ connectionString: db.url })
         await inDatabase.connect()
@@ -134,11 +158,12 @@ describe.skipIf(pgSkip !== undefined)(
           await inDatabase.end()
         }
 
-        // With the printed statements run, the same command succeeds.
-        await run(root, 'migrate', env)
+        // With the printed statements run, the same command succeeds, as the owner role.
+        await run(root, 'migrate', withOwner)
       } finally {
         await db.drop()
         await admin(`DROP ROLE IF EXISTS "${role}"`)
+        await admin(`DROP ROLE IF EXISTS "${owner}"`)
       }
     })
   },
@@ -174,9 +199,14 @@ for (const engine of ['mysql', 'mariadb'] as const) {
           const root = project()
 
           const denied = await refusal(root, 'migrate', env)
-          expect(denied.grants).toEqual([
-            `GRANT ALL PRIVILEGES ON \`${database}\`.* TO '${user}'@'%';`,
-          ])
+          // The account the server named (the host it sees, or the % this test created).
+          expect(denied.grants).toHaveLength(1)
+          expect(denied.grants[0]).toMatch(
+            new RegExp(
+              `^GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON \`${database}\`\\.\\* TO '${user}'@'[^']+';$`,
+            ),
+          )
+          expect(denied.grants[0]).not.toContain('ALL PRIVILEGES')
           for (const statement of denied.grants) await admin(statement)
           await run(root, 'migrate', env)
         } finally {

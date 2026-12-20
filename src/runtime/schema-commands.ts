@@ -459,7 +459,7 @@ async function commandDatabase(
   return {
     ...(found.name === undefined ? {} : { name: found.name }),
     settings: migrationSettings(found.settings),
-    migrationRole: found.settings.migration?.username !== undefined,
+    migrationRole: found.settings.migration !== undefined,
   }
 }
 

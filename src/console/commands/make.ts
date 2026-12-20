@@ -43,7 +43,6 @@ import {
   type ClassPolicyTemplate,
   DATABASE_SEEDER_FILE,
   databaseSeederStub,
-  existingCreateMigration,
   factoryStub,
   isMigrationFirstProject,
   isTeamTable,
@@ -424,16 +423,23 @@ function policyStubFor(root: string, n: Names, template: ClassPolicyTemplate): s
   const [table] = tables
   const known = table !== undefined && tables.length === 1
   const chosen = teamPolicyTemplate(root, known ? table : n.snakePlural, template)
+  const tenantColumn = appTenancy(root)?.column ?? 'tenant_id'
   return known
-    ? policyStub(table, chosen, { model: n.pascal, file: n.kebab })
-    : policyStub(n.snakePlural, chosen, { model: n.pascal, file: n.kebab, tableDerived: true })
+    ? policyStub(table, chosen, { model: n.pascal, file: n.kebab }, { tenantColumn })
+    : policyStub(
+        n.snakePlural,
+        chosen,
+        { model: n.pascal, file: n.kebab, tableDerived: true },
+        { tenantColumn },
+      )
 }
 
 /**
  * Acceptance B-03: in a teams app the `default` policy gave the platform admin everything (who
  * never reaches team rows: `tenant_required`) and team owners nothing. There `default` means the
- * `team` template for a team table (one whose create migration says `t.tenant()`, or a table whose
- * migration can't be found yet); a table every team shares keeps `default`.
+ * `team` template only for a table whose create migration is found and says `t.tenant()`; any
+ * other table (shared, or whose migration can't be found) keeps `default`, so team owners are
+ * never handed rules for rows every team shares.
  */
 function teamPolicyTemplate(
   root: string,
@@ -441,8 +447,7 @@ function teamPolicyTemplate(
   template: ClassPolicyTemplate,
 ): ClassPolicyTemplate {
   if (template !== 'default' || appTenancy(root) === undefined) return template
-  const shared = existingCreateMigration(root, table) !== undefined && !isTeamTable(root, table)
-  return shared ? 'default' : 'team'
+  return isTeamTable(root, table) ? 'team' : 'default'
 }
 
 /** The v2 model file must exist for make:factory, make:seeder --model and make:policy. */
@@ -637,7 +642,9 @@ export const makeModelCommand: AnyCommand = defineCommand({
         else
           files.push({
             path: policyPath,
-            content: policyStub(table, teamTable ? 'team' : 'default'),
+            content: policyStub(table, teamTable ? 'team' : 'default', undefined, {
+              tenantColumn: appTenancy(projectRoot)?.column ?? 'tenant_id',
+            }),
           })
       }
       // The feature test `--test` (default on) promises (acceptance J-14: none was written).

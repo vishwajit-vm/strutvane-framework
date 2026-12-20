@@ -186,6 +186,7 @@ export function policyStub(
   table: string,
   template: ClassPolicyTemplate = 'default',
   names?: PolicyModelNames,
+  options: { readonly tenantColumn?: string } = {},
 ): string {
   const model = names?.model ?? modelNameForTable(table)
   const file = names?.file ?? singularize(table).replace(/_/g, '-')
@@ -195,7 +196,8 @@ export function policyStub(
   const tableName = names?.tableDerived
     ? `${table}\` (a guess from the model name: check it against the table in app/models/${file}.ts)`
     : `${table}\``
-  if (template === 'team')
+  if (template === 'team') {
+    const column = options.tenantColumn ?? 'tenant_id'
     return `import { type AuthUser, currentTeam, hasTeamRole } from '@strutvane/framework'
 import type { ${model} } from '../models/${file}.ts'
 
@@ -204,8 +206,9 @@ import type { ${model} } from '../models/${file}.ts'
  * without it, ${model} serves admins only (or follows the role map of config/auth.ts with
  * generatedResources: 'role-map' there).
  *
- * Rows are already limited to the current team by the tenant scope (t.tenant() in the migration),
- * so these rules only say what each team role may do inside its team:
+ * Rows are already limited to the current team by the tenant scope (t.tenant() in the migration).
+ * These rules check the row's ${column} against the current team as well, so they stay safe if
+ * the table ever loses its tenant column or the scope is bypassed (a row without one is refused):
  * - every member of the current team may list, view and create;
  * - only the team's owners may update and delete. To let members change the rows they created,
  *   add an integer owner_id column and allow update/delete when ${variable}.owner_id === Number(user.id).
@@ -219,27 +222,35 @@ export default class ${model}Policy {
     return currentTeam(user) !== undefined
   }
 
-  view(user: AuthUser | null, _${variable}: ${model}): boolean {
-    return currentTeam(user) !== undefined
+  view(user: AuthUser | null, ${variable}: ${model}): boolean {
+    return inCurrentTeam(user, ${variable})
   }
 
-  viewScope(user: AuthUser | null): boolean {
-    return currentTeam(user) !== undefined
+  viewScope(user: AuthUser | null): false | { column: string; equals: string }[] {
+    const team = currentTeam(user)
+    return team === undefined ? false : [{ column: '${column}', equals: team }]
   }
 
   create(user: AuthUser | null): boolean {
     return currentTeam(user) !== undefined
   }
 
-  update(user: AuthUser | null, _${variable}: ${model}): boolean {
-    return hasTeamRole(user, 'owner')
+  update(user: AuthUser | null, ${variable}: ${model}): boolean {
+    return inCurrentTeam(user, ${variable}) && hasTeamRole(user, 'owner')
   }
 
-  delete(user: AuthUser | null, _${variable}: ${model}): boolean {
-    return hasTeamRole(user, 'owner')
+  delete(user: AuthUser | null, ${variable}: ${model}): boolean {
+    return inCurrentTeam(user, ${variable}) && hasTeamRole(user, 'owner')
   }
 }
+
+/** The row belongs to the team the user acts in (false outside a team, or without ${column}). */
+function inCurrentTeam(user: AuthUser | null, row: object): boolean {
+  const team = currentTeam(user)
+  return team !== undefined && Reflect.get(row, '${column}') === team
+}
 `
+  }
   if (template === 'owner')
     return `import { type AuthUser, hasAdminRole } from '@strutvane/framework'
 import type { ${model} } from '../models/${file}.ts'

@@ -304,9 +304,14 @@ export function currentTeam(user: AuthUser | null): string | undefined {
 }
 
 /**
- * `true` when the user acts inside a team and holds one of `roles` there (`owner`, or a team role
- * of `config/auth.ts`). Outside a team it is always `false`: a platform role (`admin`) never
- * counts as a team role.
+ * `true` when the user acts inside a team and holds one of `roles` (`owner`, or a team role of
+ * `config/auth.ts`). Outside a team it is always `false`.
+ *
+ * **What it relies on:** it reads the actor's `roles` list, and only checks that the actor has a
+ * `tenantId`. It is a *team* role only because the identity layer swaps the roles: inside a team,
+ * `@strutvane/auth` sets `roles` to the user's roles in that team (platform roles such as `admin`
+ * are not carried in). An identity layer that keeps platform roles on an actor with a `tenantId`
+ * would make a platform role pass here; with such a layer, check team membership yourself.
  *
  * @example
  * hasTeamRole(user, 'owner') // true for the team's owners, inside that team

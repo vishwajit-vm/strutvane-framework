@@ -70,28 +70,68 @@ export interface AccessTarget {
 
 /** A PostgreSQL identifier, quoted (`"crm_app"`; a `"` inside is doubled). */
 const pgIdent = (name: string): string => `"${name.replace(/"/g, '""')}"`
-/** A MySQL schema name, quoted with backticks (doubled inside). */
-const myIdent = (name: string): string => `\`${name.replace(/`/g, '``')}\``
-/** A MySQL account name, quoted as a string (`'crm_app'`; a `'` inside is doubled). */
-const myString = (name: string): string => `'${name.replace(/'/g, "''")}'`
+/**
+ * MySQL names a statement is written for. MySQL string literals treat a backslash as an escape
+ * (unless `NO_BACKSLASH_ESCAPES`), so a name that needs any quoting beyond these characters gets
+ * no statement at all: a hint that is wrong on some servers is worse than none.
+ */
+const MYSQL_NAME = /^[A-Za-z0-9_$.-]{1,64}$/
+/** A MySQL host part: names, addresses (IPv4/IPv6) and the `%` / `_` wildcards. */
+const MYSQL_HOST = /^[A-Za-z0-9_.%:-]{1,255}$/
+/**
+ * The privileges `node strut migrate` and `db:seed` use on MySQL / MariaDB: create, change and
+ * drop tables and indexes, foreign keys, and the rows seeders write. Not `ALL PRIVILEGES`
+ * (no `GRANT OPTION`, `EVENT`, `TRIGGER`, `CREATE ROUTINE`…).
+ */
+const MYSQL_MIGRATION_PRIVILEGES =
+  'CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE'
+
+/** The account in a MySQL denial message (`… user 'crm'@'172.18.0.1' …`), when it names one. */
+function mysqlAccount(message: string): { user: string; host: string } | undefined {
+  const match = /user\s+'([^']*)'@'([^']*)'/i.exec(message)
+  return match?.[1] === undefined || match[2] === undefined
+    ? undefined
+    : { user: match[1], host: match[2] }
+}
 
 /**
- * The SQL that gives `target` what the refused statement needed, picked from the driver's message:
- * `CONNECT` on the database, `USAGE, CREATE` on a schema, or ownership of a table another role
- * owns. Empty when the message names none of these: the hint then offers the owner role only.
+ * The SQL that gives `target` what the refused statement needed, picked from the driver's message.
+ *
+ * - **PostgreSQL, the migration role** (`DB_MIGRATION_*`): `CONNECT` on the database, `USAGE,
+ *   CREATE` on a schema, or ownership of a table another role owns.
+ * - **PostgreSQL, the app's runtime role** (no `DB_MIGRATION_*`): only `CONNECT`. The runtime role
+ *   must own nothing and create nothing (ADR-0007 rule 4: an owner can turn row-level security
+ *   off), so schema `CREATE` and table ownership are never offered to it; the hint says to set
+ *   `DB_MIGRATION_USERNAME` instead.
+ * - **MySQL / MariaDB:** the migration privileges on the schema, to the account the server named
+ *   in its message (user and host). No statement when the message names no account or a name
+ *   would need escaping.
+ *
+ * Empty when there is nothing safe to write: the hint then gives the steps in words.
  *
  * @example
- * grantStatements({ engine: 'pgsql', database: 'crm', username: 'crm_app', migrationRole: false, prefix: 'DB_' }, 'permission denied for schema public')
- * // ['GRANT USAGE, CREATE ON SCHEMA "public" TO "crm_app";']
+ * grantStatements({ engine: 'pgsql', database: 'crm', username: 'crm_owner', migrationRole: true, prefix: 'DB_' }, 'permission denied for schema public')
+ * // ['GRANT USAGE, CREATE ON SCHEMA "public" TO "crm_owner";']
  */
 export function grantStatements(target: AccessTarget, driverMessage: string): string[] {
-  if (target.engine !== 'pgsql')
+  if (target.engine !== 'pgsql') {
+    const account = mysqlAccount(driverMessage)
+    if (
+      account === undefined ||
+      !MYSQL_NAME.test(account.user) ||
+      !MYSQL_HOST.test(account.host) ||
+      !MYSQL_NAME.test(target.database)
+    )
+      return []
     return [
-      `GRANT ALL PRIVILEGES ON ${myIdent(target.database)}.* TO ${myString(target.username)}@'%';`,
+      `GRANT ${MYSQL_MIGRATION_PRIVILEGES} ON \`${target.database}\`.* TO '${account.user}'@'${account.host}';`,
     ]
+  }
   const role = pgIdent(target.username)
   if (/permission denied for database/i.test(driverMessage))
     return [`GRANT CONNECT ON DATABASE ${pgIdent(target.database)} TO ${role};`]
+  // Creating in a schema or owning tables is for the migration role only.
+  if (!target.migrationRole) return []
   const schema = /permission denied for schema ([A-Za-z_][\w$]*)/i.exec(driverMessage)?.[1]
   if (schema !== undefined) return [`GRANT USAGE, CREATE ON SCHEMA ${pgIdent(schema)} TO ${role};`]
   // A table another role owns: only its owner may change it, so migrations need that ownership.
@@ -104,7 +144,7 @@ export function grantStatements(target: AccessTarget, driverMessage: string): st
 
 /**
  * The database refused a valid login the rights a command needs. `code` is stable
- * (`database_permission_denied`); `hint` holds the GRANT to run and the owner-role alternative.
+ * (`database_permission_denied`); `hint` holds the statement to run and the owner-role advice.
  * The CLI prints both and exits with its database code (5), never "report the bug".
  *
  * @example
@@ -114,7 +154,7 @@ export class DatabaseAccessError extends Error {
   override readonly name = 'DatabaseAccessError'
   /** A stable code tools can match on. */
   readonly code = 'database_permission_denied'
-  /** What to run (as a superuser or the database owner), and the owner-role alternative. */
+  /** What to do: the statement to run (as a superuser or the owner), or the owner-role setup. */
   readonly hint: string
   /** The statements of {@link hint}, for tools that want to show or run them. */
   readonly grants: readonly string[]
@@ -127,19 +167,34 @@ export class DatabaseAccessError extends Error {
       { cause },
     )
     this.grants = Object.freeze(grantStatements(target, cause.message))
-    const runAs =
-      target.engine === 'pgsql'
-        ? 'as a superuser or the database owner (psql)'
-        : 'as an account that may grant (for example root)'
-    const userKey = `${target.prefix}${target.migrationRole ? 'MIGRATION_USERNAME' : 'USERNAME'}`
-    const ownerRole = target.migrationRole
-      ? `or set ${userKey} to a role that already owns the database`
-      : `or keep ${target.prefix}USERNAME for the app and set ${target.prefix}MIGRATION_USERNAME / ${target.prefix}MIGRATION_PASSWORD to a role that owns the database: migrations then run as that role (see .env.example)`
-    this.hint =
-      this.grants.length === 0
-        ? `Give the role the rights this command needs (${runAs}), ${ownerRole}.`
-        : `Run ${runAs}: ${this.grants.join(' ')} Then run the command again; ${ownerRole}.`
+    this.hint = hintFor(target, this.grants)
   }
+}
+
+/** The hint: what to run, and (for PostgreSQL's runtime role) the owner role first. */
+function hintFor(target: AccessTarget, grants: readonly string[]): string {
+  const key = (name: string): string => `${target.prefix}${name}`
+  const owner = `set ${key('MIGRATION_USERNAME')} / ${key('MIGRATION_PASSWORD')} to a role that owns the database: node strut migrate, migrate:* and db:seed then run as that role, and ${key('USERNAME')} stays the app's role, which owns nothing (see .env.example)`
+  const statements = grants.join(' ')
+  if (target.engine === 'pgsql') {
+    const runAs = 'as a superuser or the database owner (psql)'
+    if (!target.migrationRole) {
+      // Lead with the owner role: the runtime role is never given CREATE or ownership.
+      const connect =
+        grants.length === 0
+          ? ''
+          : ` If the app's role can't connect at all, also run ${runAs}: ${statements}`
+      return `Migrations need a role that owns the database: ${owner}.${connect}`
+    }
+    return grants.length === 0
+      ? `Give ${key('MIGRATION_USERNAME')} the rights this command needs (${runAs}), or set it to a role that already owns the database.`
+      : `Run ${runAs}: ${statements} Then run the command again, or set ${key('MIGRATION_USERNAME')} to a role that already owns the database.`
+  }
+  const runAs = 'as an account that may grant (for example root)'
+  const account = target.migrationRole ? key('MIGRATION_USERNAME') : key('USERNAME')
+  return grants.length === 0
+    ? `Give the account of ${account} ${MYSQL_MIGRATION_PRIVILEGES} on \`${target.database}\` (${runAs}); run SELECT CURRENT_USER(); as that login to see the account name the server uses. Or ${owner}.`
+    : `Run ${runAs}: ${statements} Then run the command again. Or ${owner}.`
 }
 
 /**

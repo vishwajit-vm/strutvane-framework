@@ -11,11 +11,13 @@
  * `config/tenancy.ts` is read as text, never run: {@link tenancyFromSource} is covered with the
  * shapes a developer writes (comments, quotes, computed values).
  */
-import { existsSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, test } from 'vitest'
 import { appTenancy, tenancyFromSource } from '../../src/console/make/app-tenancy.ts'
-import { isTeamTable } from '../../src/console/make/migration-first.ts'
+import { isTeamTable, policyStub } from '../../src/console/make/migration-first.ts'
+import { sourceUrl } from '../commands/helpers.ts'
 import { cleanupTempDirs, cli, makeProject, read } from './helpers.ts'
 
 afterAll(cleanupTempDirs)
@@ -138,14 +140,60 @@ describe('make:policy and make:model in a teams app (B-03)', () => {
     expect(team).toContain(
       "import { type AuthUser, currentTeam, hasTeamRole } from '@strutvane/framework'",
     )
-    expect(team).toContain("return hasTeamRole(user, 'owner')")
+    expect(team).toContain("return inCurrentTeam(user, project) && hasTeamRole(user, 'owner')")
     expect(team).not.toContain('hasAdminRole')
-    // A list scope exists, so the CRUD API can list (view() reads no record).
-    expect(team).toContain('viewScope(user: AuthUser | null): boolean')
+    // A list scope that says what view() says: the row's team is the current one.
+    expect(team).toContain("[{ column: 'tenant_id', equals: team }]")
 
     const c = await cli(['make:policy', 'Country'], { cwd: root })
     expect(c.code, c.stdout + c.stderr).toBe(0)
     expect(read(root, 'app/policies/country.policy.ts')).toContain('hasAdminRole(user)')
+  })
+
+  test('a table whose create migration is not found keeps the admin form (never team rules)', async () => {
+    // The model exists, the migration doesn't (yet, or under another name): no t.tenant() is
+    // known, so team owners must not get rules that would reach rows every team shares.
+    const root = teamsApp({ 'app/models/project.ts': 'export class Project {}\n' })
+    const r = await cli(['make:policy', 'Project'], { cwd: root })
+    expect(r.code, r.stdout + r.stderr).toBe(0)
+    const policy = read(root, 'app/policies/project.policy.ts')
+    expect(policy).toContain('hasAdminRole(user)')
+    expect(policy).not.toContain('hasTeamRole')
+  })
+
+  test("the team policy checks the row's team too, and fails closed without the column", async () => {
+    const TEAM = '0193a0b2-0000-7000-8000-00000000000a'
+    const OTHER = '0193a0b2-0000-7000-8000-00000000000b'
+    for (const column of ['tenant_id', 'team_id']) {
+      const root = teamsApp()
+      const file = join(root, `${column}.policy.ts`)
+      writeFileSync(
+        file,
+        policyStub('projects', 'team', undefined, { tenantColumn: column })
+          .replace("'@strutvane/framework'", `'${sourceUrl('index.ts')}'`)
+          .replace(/^import type .*$/m, ''),
+      )
+      const module = (await import(pathToFileURL(file).href)) as {
+        default: new () => Record<string, (...args: unknown[]) => unknown>
+      }
+      const policy = new module.default()
+      const owner = { id: '1', type: 'user', roles: ['owner'], tenantId: TEAM, attrs: {} }
+      const member = { ...owner, roles: ['member'] }
+      const outside = { ...owner, tenantId: undefined }
+      const mine = { id: 1, [column]: TEAM }
+      const theirs = { id: 2, [column]: OTHER }
+      const untagged = { id: 3 }
+      expect(policy['viewScope']?.(owner), column).toEqual([{ column, equals: TEAM }])
+      expect(policy['viewScope']?.(outside), column).toBe(false)
+      expect(policy['view']?.(member, mine), column).toBe(true)
+      expect(policy['update']?.(owner, mine), column).toBe(true)
+      expect(policy['update']?.(member, mine), column).toBe(false)
+      for (const ability of ['view', 'update', 'delete'])
+        for (const row of [theirs, untagged]) {
+          expect(policy[ability]?.(owner, row), `${column} ${ability}`).toBe(false)
+          expect(policy[ability]?.(outside, mine), `${column} ${ability}`).toBe(false)
+        }
+    }
   })
 
   test('an explicit --template wins; --template team works without teams too', async () => {
