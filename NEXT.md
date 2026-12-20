@@ -1,3 +1,56 @@
+# fix/0.5.7-acceptance: the framework's remaining items of the 2026-12-15 acceptance run (0.5.7, from `origin/main` 74168d4, 0.5.6)
+
+Worktree `packages/_work/fw-057`. Source: `packages/_work/_acceptance/ACCEPTANCE-2026-12-15-nodocker-api-teams.md`
+(B-11 details only in the hub's private findings file). One patch changeset (`.changeset/acceptance-0-5-7.md`),
+versioned as 0.5.7. PR to `main`, not merged.
+
+## Per defect
+- **B-11 (security, private file): done.** Reproduced by test on 0.5.6 (`startApplication` served production with an
+  http APP_URL). `checkServeGuards` (`src/security/boot-guards.ts`) runs in `startApplication` after boot, before the
+  port opens: `APP_ENV=production` + an APP_URL that is not an https URL → `BootError` `insecure_configuration`
+  (existing code), app shut down. `--allow-http` on `start`/`dev` (`allowHttp` option, passed through `serve-main`)
+  starts with a logged warning. Other environments unchanged; the deprecated v1 `startServer` path not covered.
+  Tests: `test/runtime/production-https.test.ts` (every non-https APP_URL shape, credentials never echoed, shutdown on
+  refusal, https gets `__Host-` Secure cookie, flag on both commands). `docs-agent-bugs.test.ts` force-debug case now
+  uses an https APP_URL. Docs: `docs/http.md` § Serving.
+- **B-12: NOT done (held for 0.6 by the lead's 19 Dec decision, framework#55).** Reproduced on 0.5.6
+  (`npm audit --omit=dev`: 4 moderate, esbuild <=0.24.2 via `@esbuild-kit/*` ← drizzle-kit 0.31.11, still the latest
+  stable). The fix (optional peer + dev dependency, `loadDrizzleKit()` with the install command, tests) was made in
+  7438196 (`npm audit --omit=dev` → 0) and reverted in cf60db9 because framework#55 records that it breaks model-first
+  apps and `createTestApp` users and therefore ships in a minor. Cherry-pick 7438196 for 0.6.
+- **B-18: framework parts done.** (1) `migrate` prints `registered: API /api/x` without UI/menu when `package.json`
+  has no `@strutvane/ui` (`hasAdminUi`, `registeredLine(…, { ui })` in `src/runtime/resource-generation.ts`; an
+  unreadable package.json keeps the old line). (3) `src/exceptions/error-page.ts`: a GET/HEAD navigation with
+  `text/html` in Accept, not `wantsJson`, for a 404 gets a small HTML page (status, title, trace id; own CSP, no
+  script, path never echoed); API prefix / JSON Accept / `*/*` / POST keep problem+json. (4) `OPTIONS` on a path with
+  routes → 204 + `Allow` (incl. OPTIONS), no CORS headers; unknown path → 404; other methods still 405 + Allow
+  (`application.ts #route`). Tests: `test/http/api-only-answers.test.ts`, `test/runtime/resource-generation.test.ts`
+  (API-only describe). Docs: `docs/http.md`, `docs/crud-api.md`. (2) The `VITE_API_URL` wording of `config/api.ts` is
+  written by **create-strutvane** (`src/templates/app-files.ts`), not the framework: left for that repo.
+- **B-26: framework part done.** `TenantRequiredError(table, source, tenantFree?)`: inside `runWithoutTenant(reason)`
+  a model query says the scope covers hand-written SQL only and (for `seeders`) names `db:seed --class … --tenant`;
+  the raw-SQL text no longer says seeders "already run that way". `migrate`'s seeder retry line for `tenant_required`
+  names the `--tenant` command (`seederRetryHint`, `schema-commands.ts`). Tests: `test/runtime/tenancy-check.test.ts`
+  (an old-style seeder on a team table through `migrate`, real SQLite; unit cases). Docs: `docs/orm.md`. The docs-site
+  page `orm-tenancy.md` (strutvane-docs) still needs the same correction.
+- **B-23 (`node strut setup`): not the framework's.** `setup` lives in the skeleton's `template/strut.js`; the
+  release-age part was fixed by skeleton#19 (6e60400). The framework has no `setup` command. The "Ready box says
+  `cd s1-api`" part is create-strutvane's.
+
+## RFC notes (public surface)
+- New CLI flag `--allow-http` (`start`, `dev`) and option `StartApplicationOptions.allowHttp` / `StartServerOptions.allowHttp`;
+  new exported `checkServeGuards` / `ServeGuardInput` in `src/security/boot-guards.ts` (not in a public entry).
+  Production start now refuses a non-https APP_URL (behaviour change; existing error code).
+- `registeredLine` gains an optional 3rd argument; new `hasAdminUi` (internal module).
+- `TenantRequiredError` gains an optional 3rd constructor argument (exported from `/database`).
+- HTTP: HTML 404 page for browser navigations; `OPTIONS` → 204 + Allow. Worth a line in RFC-0003 (error shapes).
+
+## How to verify
+`npx vitest run test/runtime/production-https.test.ts test/http/api-only-answers.test.ts test/runtime/resource-generation.test.ts test/runtime/tenancy-check.test.ts test/commands/docs-agent-bugs.test.ts`,
+then `npm ci && STRUTVANE_TEST_DOCKER=require npm run ci`.
+
+---
+
 # fix/teams-generators: the framework's share of the teams acceptance defects (0.5.6, from `origin/main` dcd5a7f, 0.5.5)
 
 Worktree `packages/_work/fw-teams`. Source: `packages/_work/_acceptance/ACCEPTANCE-2026-12-15-nodocker-api-teams.md`.
