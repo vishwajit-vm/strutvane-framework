@@ -15,7 +15,7 @@ versioned as 0.5.7. PR to `main`, not merged.
   flag / `allowHttp` option were removed (nothing needs them now). Other environments unchanged; the deprecated v1
   `startServer` path not covered. Tests: `test/runtime/production-https.test.ts`. Docs: `docs/http.md` § Serving.
   The skeleton's `.env.example` could document `APP_REQUIRE_HTTPS` (skeleton repo).
-- **B-12: NOT done (held for 0.6 by the lead's 19 Dec decision, framework#55).** Reproduced on 0.5.6
+- **B-12: NOT done (held for 0.6 by the lead's 19 Dec decision, framework#55; the coordinator confirmed 20 Dec).** framework#55 has a comment pointing at 7438196. Reproduced on 0.5.6
   (`npm audit --omit=dev`: 4 moderate, esbuild <=0.24.2 via `@esbuild-kit/*` ← drizzle-kit 0.31.11, still the latest
   stable). The fix (optional peer + dev dependency, `loadDrizzleKit()` with the install command, tests) was made in
   7438196 (`npm audit --omit=dev` → 0) and reverted in cf60db9 because framework#55 records that it breaks model-first
@@ -35,6 +35,11 @@ versioned as 0.5.7. PR to `main`, not merged.
   names the `--tenant` command (`seederRetryHint`, `schema-commands.ts`). Tests: `test/runtime/tenancy-check.test.ts`
   (an old-style seeder on a team table through `migrate`, real SQLite; unit cases). Docs: `docs/orm.md`. The docs-site
   page `orm-tenancy.md` (strutvane-docs) still needs the same correction.
+- **permissions columns (coordinator, 20 Dec): done.** `node strut permissions` prints, per policy-less generated
+  resource, the tenant column and the inferred owner column (`resourceColumns` in `src/console/commands/app/inspect.ts`,
+  from `describeTable`); undescribed tables say "not described: admins only"; `--json` gains `columns`. Docs:
+  `docs/crud-api.md` (owner column is inferred; check before opting in). Tests: `test/commands/app-inspect.test.ts`
+  (owner_id over user_id, user_id not referencing users, no tenancy, undescribed table).
 - **B-23 (`node strut setup`): not the framework's.** `setup` lives in the skeleton's `template/strut.js`; the
   release-age part was fixed by skeleton#19 (6e60400). The framework has no `setup` command. The "Ready box says
   `cd s1-api`" part is create-strutvane's.
@@ -46,6 +51,7 @@ versioned as 0.5.7. PR to `main`, not merged.
   `APP_REQUIRE_HTTPS` then only matters for its false values or is removed; needs an RFC / changelog action note.
 - `registeredLine` gains an optional 3rd argument; new `hasAdminUi` (internal module).
 - `TenantRequiredError` gains an optional 3rd constructor argument (exported from `/database`).
+- `node strut permissions --json` gains `columns` (`ResourceColumnsRow`); `resourceColumns` (internal module).
 - HTTP: HTML 404 page for browser navigations; `OPTIONS` → 204 + Allow. Worth a line in RFC-0003 (error shapes).
 
 ## Gate (20 Dec, at 065e303 + this note; the coordinator runs it 3x)

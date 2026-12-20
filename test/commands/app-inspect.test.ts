@@ -12,6 +12,8 @@ import { readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { appModels } from '../../src/console/commands/app/inspect.ts'
+import { configureOrm } from '../../src/database/orm/config.ts'
+import { registerSchema } from '../../src/database/schema/registry.ts'
 import { cli, fakeSpawner } from '../console/helpers.ts'
 import { appFolder, cleanupFolders, sourceUrl, testEnv, writeFiles } from './helpers.ts'
 
@@ -363,6 +365,84 @@ describe('permissions: what the generatedResources opt-in would open (0.5.6)', (
     })
     expect(typo.code).not.toBe(0)
     expect(`${typo.stdout}${typo.stderr}`).toContain('generatedResources')
+  })
+})
+
+describe('permissions: tenant and inferred owner column per generated resource (0.5.7)', () => {
+  afterEach(() => {
+    // The app's boot configures the process-wide ORM; leave it as other files expect it.
+    registerSchema({ version: 1, tables: {} })
+    configureOrm({ tenancy: false })
+  })
+
+  const column = (name: string, kind: string, references?: string) => ({
+    name,
+    kind,
+    nullable: false,
+    ...(references === undefined
+      ? {}
+      : { references: { table: references, column: 'id', onDelete: 'cascade' } }),
+  })
+  const schema = (orderColumns: unknown[]) =>
+    JSON.stringify({
+      version: 1,
+      tables: {
+        users: { name: 'users', global: true, columns: [column('id', 'id')], indexes: [] },
+        customers: { name: 'customers', global: true, columns: [column('id', 'id')], indexes: [] },
+        orders: { name: 'orders', columns: [column('id', 'id'), ...orderColumns], indexes: [] },
+      },
+    })
+  const tenancy = "export default { enabled: true, column: 'tenant_id' }\n"
+
+  it('prints the tenant column and the owner column it inferred, and says to check it', async () => {
+    const files = {
+      'config/tenancy.ts': tenancy,
+      '.strutvane/schema.json': schema([
+        column('tenant_id', 'uuid'),
+        column('owner_id', 'foreignId', 'users'),
+        column('user_id', 'foreignId', 'users'),
+      ]),
+    }
+    const run = await cli(['permissions', '--json'], { cwd: inspectableApp(files), env })
+    expect(run.code).toBe(0)
+    // Customer has a policy file, so only Order is listed; owner_id wins over user_id.
+    expect((run.json().data as { columns: unknown[] }).columns).toEqual([
+      {
+        model: 'Order',
+        table: 'orders',
+        described: true,
+        tenantColumn: 'tenant_id',
+        ownerColumn: 'owner_id',
+      },
+    ])
+    const text = await cli(['permissions'], { cwd: inspectableApp(files), env })
+    expect(text.stdout).toContain('The owner column is inferred')
+    expect(text.stdout).toContain("check it before turning generatedResources: 'role-map' on")
+    expect(text.stdout).toMatch(/Order\s+│?\s*orders\s+│?\s*tenant_id\s+│?\s*owner_id/)
+  })
+
+  it('user_id counts only when it references users; no tenancy means no tenant column', async () => {
+    const run = await cli(['permissions', '--json'], {
+      cwd: inspectableApp({
+        '.strutvane/schema.json': schema([
+          column('tenant_id', 'uuid'),
+          column('user_id', 'foreignId', 'customers'),
+        ]),
+      }),
+      env,
+    })
+    expect((run.json().data as { columns: unknown[] }).columns).toEqual([
+      { model: 'Order', table: 'orders', described: true, tenantColumn: null, ownerColumn: null },
+    ])
+  })
+
+  it('a table the catalog cannot describe is listed as admins only', async () => {
+    const run = await cli(['permissions', '--json'], { cwd: inspectableApp(), env })
+    expect((run.json().data as { columns: unknown[] }).columns).toEqual([
+      { model: 'Order', table: 'orders', described: false, tenantColumn: null, ownerColumn: null },
+    ])
+    const text = await cli(['permissions'], { cwd: inspectableApp(), env })
+    expect(text.stdout).toContain('not described: admins only')
   })
 })
 

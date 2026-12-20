@@ -33,7 +33,7 @@ import {
   readAuthConfig,
 } from '../../../http/app/generated-resources.ts'
 import { readAppMetadata } from '../../../http/app/manifest.ts'
-import { resourceTypeOf } from '../../../http/app/resource-catalog.ts'
+import { describeTable, resourceTypeOf } from '../../../http/app/resource-catalog.ts'
 import type { AppMetadata } from '../../../schema/generate/metadata.ts'
 import { insecureAppUrl } from '../../../security/boot-guards.ts'
 import { kebabCase } from '../../../support/str.ts'
@@ -295,6 +295,52 @@ export async function roleMapExposure(app: Application): Promise<RoleMapExposure
   return rows
 }
 
+/** The tenant and owner columns the role map works with on one policy-less generated resource. */
+export interface ResourceColumnsRow {
+  readonly model: string
+  readonly table: string
+  /**
+   * `false` when the resource catalog can't describe the table (not in `.strutvane/schema.json`,
+   * internal, or a resource name two tables share): the role map never applies to it (admins only).
+   */
+  readonly described: boolean
+  /** The ORM's tenant column when tenancy is on and the table has it, else `null`. */
+  readonly tenantColumn: string | null
+  /**
+   * The inferred owner column: `owner_id`, else `user_id`, when it references `users` (the same
+   * rule the generated API stamps the signed-in user with), else `null`. Inferred, so check it.
+   */
+  readonly ownerColumn: string | null
+}
+
+/**
+ * Per policy-less generated resource, the tenant column and the inferred owner column the
+ * `ResourceCatalog` hands a `PermissionProvider` (team wildcards and `{ own: true }` grants are
+ * decided on them). Printed by `node strut permissions` so a developer can check the inference
+ * before turning `generatedResources: 'role-map'` on: a wrong owner column means "own rows"
+ * means someone else's rows.
+ *
+ * @example
+ * await resourceColumns(app) // [{ model: 'Ticket', table: 'tickets', described: true, tenantColumn: 'tenant_id', ownerColumn: 'owner_id' }]
+ */
+export async function resourceColumns(app: Application): Promise<ResourceColumnsRow[]> {
+  const registry = app.make(PolicyRegistryToken)
+  const rows: ResourceColumnsRow[] = []
+  for (const resource of readAppMetadata(app.basePath)?.resources ?? []) {
+    if (fallbackOf(app.basePath, resource.model) !== 'admins') continue
+    if ((await registry.discover({ name: resource.model })) !== undefined) continue
+    const description = describeTable(resource.table)
+    rows.push({
+      model: resource.model,
+      table: resource.table,
+      described: description !== undefined,
+      tenantColumn: description?.tenantColumn ?? null,
+      ownerColumn: description?.ownerColumn ?? null,
+    })
+  }
+  return rows
+}
+
 /** The role names of `config/auth.ts` (plain data), admin roles left out. */
 async function roleNames(app: Application): Promise<string[]> {
   // The same source the opt-in itself is read from: the config tree first, else config/auth.ts.
@@ -319,6 +365,8 @@ export async function runAppPermissions(
     readonly permissions: readonly string[]
     readonly rows: readonly AppPermissionRow[]
     readonly exposure: readonly RoleMapExposureRow[]
+    /** Tenant and inferred owner column per policy-less generated resource (0.5.7). */
+    readonly columns: readonly ResourceColumnsRow[]
     readonly access: GeneratedResourcesAccess
     /** Roles other than admin were found in the auth config (else the exposure report is empty for that reason). */
     readonly rolesFound: boolean
@@ -364,8 +412,33 @@ export async function runAppPermissions(
       exposure.map((row) => [row.role, row.where, row.model, row.abilities.join(', ')]),
     )
   }
+  // The columns the role map decides "this team" and "own rows" on: the owner one is inferred.
+  const columns = (await resourceColumns(app)).filter(
+    (row) => only === undefined || row.model === only,
+  )
+  if (columns.length > 0) {
+    out.line()
+    out.line(
+      "Columns the role map uses on resources without a policy file. The owner column is inferred (owner_id, else user_id referencing users): check it before turning generatedResources: 'role-map' on.",
+    )
+    out.table(
+      ['Model', 'Table', 'Tenant column', 'Owner column (inferred)'],
+      columns.map((row) =>
+        row.described
+          ? [row.model, row.table, row.tenantColumn ?? '-', row.ownerColumn ?? '-']
+          : [row.model, row.table, out.style.yellow('not described: admins only'), '-'],
+      ),
+    )
+  }
   return {
-    data: { permissions: rows.map((row) => row.permission), rows, exposure, access, rolesFound },
+    data: {
+      permissions: rows.map((row) => row.permission),
+      rows,
+      exposure,
+      columns,
+      access,
+      rolesFound,
+    },
   }
 }
 
