@@ -73,5 +73,9 @@ Worktree `packages/_work/fw-058`. Issues framework#59, #60, #62. One patch chang
 >
 > **Not changed:** a missing database (`3D000`, 1049) stays `internal_error` (a `database_missing` code is a candidate for a later release); a SQLite file that doesn't exist in an existing folder is still created.
 
-## Gate (the coordinator runs it 3x)
-See the bottom of this file after the run.
+## Gate (20 Dec; the coordinator runs it 3x)
+`npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL 18, MySQL 8.4, MariaDB 11.4;
+prefix `fw058-gate`) at 2a07231: **exit 0**. 352/352 files, 7,388 passed, 39 skipped; coverage 96.14 / 90.81 / 96.91 /
+97.32; build and dist smoke OK; 857 s. No `fw058*` containers or test volumes left. The first run (at 11a5599) failed one
+test: `test/core/error-codes-source.test.ts` read the TSDoc example `{ code: 'ECONNREFUSED' }` in
+`connection-errors.ts` as an uppercase error code; the example was reworded (2a07231), everything else passed (7,387).
