@@ -4,8 +4,7 @@
  * Database tables come from the migration `node strut cache:table` writes, applied by the v2
  * migrator, so the suites test the real schema (MEDIUMTEXT, binary token collation, indexes).
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { CacheLockStore, CacheStore, PrunableCacheStore } from '../../src/cache/contract.ts'
@@ -18,6 +17,7 @@ import type { Connection } from '../../src/database/db/connection.ts'
 import { MemoryCacheStore } from '../../src/http/app/memory-cache.ts'
 import { migrate } from '../../src/migrations/runner.ts'
 import { discoverMigrations, loadMigrations, replayMigrations } from '../../src/schema/replay.ts'
+import { makeTempDir, removeTempDir } from '../helpers/temp-dir.ts'
 import { ENGINES, type OpenDatabase } from '../migrations/v2/engines.ts'
 
 const ROOT = join(import.meta.dirname, '..', '..')
@@ -59,10 +59,18 @@ export interface OpenStore {
   close(): Promise<void>
 }
 
-/** A temporary folder, removed by `cleanup`. */
+/**
+ * A temporary folder, removed by `cleanup`, and in any case after the test file (a test that
+ * fails before `cleanup`, or a folder Windows still holds then, no longer leaks).
+ */
 export function tempFolder(prefix: string): { readonly path: string; cleanup(): void } {
-  const path = mkdtempSync(join(tmpdir(), prefix))
-  return { path, cleanup: () => rmSync(path, { recursive: true, force: true }) }
+  const path = makeTempDir(prefix)
+  return {
+    path,
+    cleanup: () => {
+      removeTempDir(path)
+    },
+  }
 }
 
 /**
@@ -70,7 +78,7 @@ export function tempFolder(prefix: string): { readonly path: string; cleanup(): 
  * pointed at this checkout's source).
  */
 export async function createCacheTables(connection: Connection): Promise<void> {
-  const folder = mkdtempSync(join(tmpdir(), 'strut-cache-migration-'))
+  const folder = makeTempDir('strut-cache-migration-')
   try {
     mkdirSync(folder, { recursive: true })
     const source = cacheTablesMigration().replace(
@@ -81,7 +89,7 @@ export async function createCacheTables(connection: Connection): Promise<void> {
     const replay = replayMigrations(await loadMigrations(discoverMigrations(folder)))
     await migrate(connection, replay)
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    removeTempDir(folder)
   }
 }
 

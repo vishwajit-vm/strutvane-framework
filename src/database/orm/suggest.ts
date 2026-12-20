@@ -1,14 +1,19 @@
 /**
  * "Did you mean …?" for misspelled column and relation names.
  */
+import { MAX_SUGGESTION_INPUT } from '../../support/str.ts'
 
 /**
- * The candidate closest to `input`, if it is close enough to be a likely typo.
+ * The candidate closest to `input`, if it is close enough to be a likely typo (never for an
+ * `input` longer than 64 characters).
  *
  * @example
  * closest('titel', ['title', 'slug']) // 'title'
  */
 export function closest(input: string, candidates: Iterable<string>): string | undefined {
+  // No real name is this long, and the edit distance below grows with its length (same limit as
+  // support/str.ts closestMatch).
+  if (input.length > MAX_SUGGESTION_INPUT) return undefined
   let best: string | undefined
   let bestDistance = Number.POSITIVE_INFINITY
   for (const candidate of candidates) {

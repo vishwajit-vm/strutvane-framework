@@ -11,11 +11,17 @@
 import { lstatSync, mkdtempSync, rmdirSync, rmSync, symlinkSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { afterAll } from 'vitest'
 
 /** A link to a folder, or why the OS refused to create one. */
 export type LinkedFolder = { readonly path: string } | { readonly skipped: string }
 
 const created: { readonly holder: string | undefined; readonly link: string }[] = []
+
+// A safety net for a file that never calls `removeLinks` (or fails before it): registered when
+// this module is imported, so it runs after the file's own hooks, links first, as `removeLinks`
+// always does. Calling `removeLinks` earlier stays the rule; a second call finds nothing to do.
+afterAll(removeLinks)
 
 /**
  * Create a link (symlink on POSIX, junction on Windows) to `target` in a fresh temp folder.
@@ -78,7 +84,7 @@ export function removeLinks(): void {
         rmdirSync(link) // A junction on Windows: removes the link, not the target's contents.
       }
     }
-    if (holder !== undefined) rmSync(holder, { recursive: true, force: true })
+    if (holder !== undefined) rmSync(holder, { recursive: true, force: true, maxRetries: 5 })
   }
 }
 

@@ -180,11 +180,62 @@ export function replayMigrations(
       replayed.push({ name, migration, up, down, before: state, after })
       state = after
     } catch (error) {
-      if (error instanceof SchemaError) error.migration ??= `${name}.ts`
-      throw withCreator(error, replayed)
+      throw withCreator(attributeToMigration(error, name), replayed)
     }
   }
   return { migrations: replayed, state }
+}
+
+/**
+ * Name the migration (and, from the stack, its line) on whatever its `up()`/`down()` threw. A
+ * plain JavaScript error from the migration's own code (`TypeError: Cannot read properties of
+ * undefined`) becomes a {@link SchemaError} (`migration_error`) with the same message, so it gets
+ * a file, a line and a hint instead of "Replaying the migrations failed" (acceptance D-19).
+ *
+ * @example
+ * attributeToMigration(new TypeError('x is not a function'), '2026_01_01_000000_create_posts_table')
+ */
+export function attributeToMigration(error: unknown, name: string): SchemaError {
+  const file = `${name}.ts`
+  const location = error instanceof Error ? locationInStack(error.stack, file) : undefined
+  if (error instanceof SchemaError) {
+    error.migration ??= file
+    if (error.migration === file) error.location ??= location
+    return error
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  const ownHint =
+    error instanceof Error && typeof (error as Error & { hint?: unknown }).hint === 'string'
+      ? (error as Error & { hint: string }).hint
+      : undefined
+  const wrapped = new SchemaError('migration_error', message, ownHint ?? hintFor(message))
+  wrapped.migration = file
+  wrapped.location = location
+  if (error instanceof Error) wrapped.cause = error
+  return wrapped
+}
+
+/**
+ * `file.ts:line:column` of the first stack frame in the migration file, or `undefined`. Node's
+ * type stripping keeps every line and column where it was, so the position is the source's.
+ * A `?v=…` cache-busting query (watch mode) is skipped.
+ *
+ * @example
+ * locationInStack('Error\n    at up (file:///app/database/migrations/x.ts:12:7)', 'x.ts') // 'x.ts:12:7'
+ */
+export function locationInStack(stack: string | undefined, file: string): string | undefined {
+  if (stack === undefined) return undefined
+  const escaped = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = new RegExp(`[/\\\\]${escaped}(?:\\?[^:\\s)]*)?:(\\d+):(\\d+)`).exec(stack)
+  return match === null ? undefined : `${file}:${match[1]}:${match[2]}`
+}
+
+/** A hint for a plain JavaScript error thrown by a migration's own code. */
+function hintFor(message: string): string {
+  const chained = /Cannot read properties of (?:undefined|null) \(reading '([^']+)'\)/.exec(message)
+  if (chained !== null)
+    return `Something before .${chained[1]}(…) returned nothing. t.timestamps(), t.softDeletes(), t.dropColumn(), t.renameColumn(), t.index() and t.unique() return nothing, so nothing can be chained after them; chain .${chained[1]}(…) on a column type such as t.string('name') instead.`
+  return 'The migration threw this error while it was being read. Fix the line named above and run the command again; migrations may only call the schema builder.'
 }
 
 /**

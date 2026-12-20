@@ -79,5 +79,5 @@ try {
   }
   process.stdout.write(`dist smoke test: list starts without ${LAZY_PACKAGES.join(', ')}\n`)
 } finally {
-  rmSync(dir, { recursive: true, force: true })
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 }

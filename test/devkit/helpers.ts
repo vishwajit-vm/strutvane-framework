@@ -1,13 +1,20 @@
 /** Test helpers: temp projects, snapshots and fault-injecting I/O. */
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type DevkitIo, nodeIo } from '../../src/devkit/io.ts'
+import { makeTempDir, removeTempDir } from '../helpers/temp-dir.ts'
 
-/** A fresh temp directory and its cleanup. */
+/**
+ * A fresh temp directory and its cleanup. The directory is also removed after the test file when
+ * a test fails before `cleanup` (`makeTempDir`).
+ */
 export async function tempProject(): Promise<{ root: string; cleanup: () => Promise<void> }> {
-  const root = await mkdtemp(join(tmpdir(), 'sv-devkit-'))
-  return { root, cleanup: () => rm(root, { recursive: true, force: true }) }
+  const root = makeTempDir('sv-devkit-')
+  return {
+    root,
+    cleanup: async () => {
+      removeTempDir(root)
+    },
+  }
 }
 
 /** Write files into a project (paths are project-relative POSIX). */

@@ -14,7 +14,7 @@ beforeEach(() => {
   for (const key of KEYS) delete process.env[key]
 })
 afterEach(() => {
-  rmSync(root, { recursive: true, force: true })
+  rmSync(root, { recursive: true, force: true, maxRetries: 5 })
   for (const key of KEYS) delete process.env[key]
 })
 

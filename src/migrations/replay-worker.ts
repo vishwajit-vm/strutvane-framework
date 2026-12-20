@@ -37,7 +37,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { formatWithOptions } from 'node:util'
 import { SchemaError } from '../schema/errors.ts'
 import { assertMigration } from '../schema/migration.ts'
-import { type LoadedMigration, replayMigrations } from '../schema/replay.ts'
+import { type LoadedMigration, locationInStack, replayMigrations } from '../schema/replay.ts'
 import {
   isInside,
   type ReplayManifest,
@@ -458,8 +458,11 @@ export async function recordMigrations(
             : undefined
         loaded.push({ name, migration: assertMigration(exported, file) })
       } catch (error) {
-        throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
+        const failed = error instanceof Error ? error : new Error(String(error))
+        const location = locationInStack(failed.stack, file)
+        throw Object.assign(failed, {
           migration: file,
+          ...(location === undefined ? {} : { location }),
         })
       }
     }
@@ -489,6 +492,7 @@ function failure(error: unknown): WorkerMessage {
   const code = text('code')
   const hint = text('hint')
   const migration = text('migration')
+  const location = text('location')
   return {
     ok: false,
     error: {
@@ -496,6 +500,7 @@ function failure(error: unknown): WorkerMessage {
       ...(code === undefined ? {} : { code }),
       ...(hint === undefined ? {} : { hint }),
       ...(migration === undefined ? {} : { migration }),
+      ...(location === undefined ? {} : { location }),
     },
   }
 }

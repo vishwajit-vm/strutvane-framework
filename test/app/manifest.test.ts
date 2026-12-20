@@ -30,7 +30,8 @@ import { author, blogApp, customApp } from './helpers.ts'
 
 const folders: string[] = []
 afterEach(() => {
-  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true })
+  for (const folder of folders.splice(0))
+    rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /** The rules the UI's `parseManifest` refuses a manifest for (ui `core/manifest-client.ts`). */

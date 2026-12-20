@@ -39,7 +39,7 @@ async function replayed(source: string) {
     )
     return replayMigrations(await loadMigrations(discoverMigrations(folder)))
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
   }
 }
 

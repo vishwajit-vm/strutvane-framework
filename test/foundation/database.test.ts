@@ -32,7 +32,7 @@ import { APP_KEY } from '../app/helpers.ts'
 
 const folders: string[] = []
 afterAll(() => {
-  for (const folder of folders) rmSync(folder, { recursive: true, force: true })
+  for (const folder of folders) rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
 })
 afterEach(() => {
   configureOrm({ tenancy: false })

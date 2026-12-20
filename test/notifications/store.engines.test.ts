@@ -63,7 +63,7 @@ async function replayFor(tenantColumn: string | undefined) {
     writeFileSync(join(folder, '2026_11_29_000000_create_notifications_table.ts'), source)
     return replayMigrations(await loadMigrations(discoverMigrations(folder)))
   } finally {
-    rmSync(folder, { recursive: true, force: true })
+    rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
   }
 }
 

@@ -21,7 +21,7 @@ beforeEach(async () => {
   temp = await mkdtemp(join(tmpdir(), 'sv-up-'))
 })
 afterEach(async () => {
-  await rm(temp, { recursive: true, force: true })
+  await rm(temp, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /**

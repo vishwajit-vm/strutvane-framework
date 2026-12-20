@@ -187,7 +187,7 @@ describe.each(['memory', 'local'] as const)('%s disk', (kind) => {
     } else disk = createMemoryDisk({ url: '/storage', signingSecret: SECRET, now })
   })
   afterEach(async () => {
-    if (base) await rm(base, { recursive: true, force: true })
+    if (base) await rm(base, { recursive: true, force: true, maxRetries: 5 })
     root = undefined
     base = undefined
   })

@@ -254,7 +254,7 @@ describe('fail-safe', () => {
     log.info('day one')
     await log.flush()
     await log.close()
-    rmSync(d, { recursive: true, force: true })
+    rmSync(d, { recursive: true, force: true, maxRetries: 5 })
     const log2 = createPipelineLogger({
       transport: fileTransport({ dir: d, days: 0 }),
       now: () => now,

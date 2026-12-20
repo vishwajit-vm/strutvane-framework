@@ -21,6 +21,7 @@ import {
   type ReferentialAction,
 } from './columns.ts'
 import { assertIdentifier, SchemaError } from './errors.ts'
+import { guardMethods } from './method-guard.ts'
 import type { TableAction } from './operations.ts'
 
 /**
@@ -396,7 +397,7 @@ export class Blueprint {
    * t.mediumText('value') // cache values, serialized payloads
    */
   mediumText(name: string): ColumnBuilder<string> {
-    return this.#add({ name, kind: 'text', nullable: false, textSize: 'medium' })
+    return this.#add({ name, kind: 'text', nullable: false, textSize: 'medium' }, 'mediumText')
   }
 
   /**
@@ -407,7 +408,7 @@ export class Blueprint {
    * t.longText('body')
    */
   longText(name: string): ColumnBuilder<string> {
-    return this.#add({ name, kind: 'text', nullable: false, textSize: 'long' })
+    return this.#add({ name, kind: 'text', nullable: false, textSize: 'long' }, 'longText')
   }
 
   /**
@@ -496,12 +497,12 @@ export class Blueprint {
     return this.#add({ name, kind: 'json', nullable: false })
   }
 
-  /** A `bigint` column meant to hold another table's id. Chain `.constrained()` to add the foreign key. */
   /** A UUID column meant to hold another table's UUID key. Chain `.constrained()` for the key. */
   foreignUuid(name: string): ForeignUuidColumnBuilder {
-    return this.#add({ name, kind: 'uuid', nullable: false })
+    return this.#add({ name, kind: 'uuid', nullable: false }, 'foreignUuid')
   }
 
+  /** A `bigint` column meant to hold another table's id. Chain `.constrained()` to add the foreign key. */
   foreignId(name: string): ForeignIdColumnBuilder {
     return this.#add({ name, kind: 'foreignId', nullable: false })
   }
@@ -571,10 +572,21 @@ export class Blueprint {
     return this.#steps.flatMap((step) => (step instanceof ColumnDraft ? step.toActions() : [step]))
   }
 
-  #add(column: ColumnDef): ColumnDraft {
+  /**
+   * Record a column and hand back its guarded builder. `method` is the builder method that made
+   * it, for messages, when the kind alone doesn't say (`mediumText` and `text` share one kind).
+   */
+  #add(column: ColumnDef, method?: string): ColumnDraft {
     const draft = new ColumnDraft(this.#table, column)
     this.#steps.push(draft)
-    return draft
+    // The caller gets a guarded view, so `.notNullable()` explains itself (method-guard.ts); the
+    // steps keep the draft itself for toActions().
+    return guardMethods(draft, {
+      surface: 'column',
+      label: `t.${column.tenant === true ? 'tenant' : (method ?? COLUMN_METHOD[column.kind])}('${column.name}')`,
+      column: column.name,
+      hide: ['toActions'],
+    })
   }
 
   #addIndex(columns: string | readonly string[], unique: boolean, name: string | undefined): void {
@@ -583,6 +595,25 @@ export class Blueprint {
     assertIdentifier(indexName, 'index')
     this.#steps.push({ type: 'addIndex', index: { name: indexName, columns: list, unique } })
   }
+}
+
+/** The builder method that makes a column of each kind, for messages (`t.string('title')`). */
+const COLUMN_METHOD: Readonly<Record<ColumnKind, string>> = {
+  id: 'id',
+  integer: 'integer',
+  bigInteger: 'bigInteger',
+  foreignId: 'foreignId',
+  double: 'double',
+  decimal: 'decimal',
+  string: 'string',
+  text: 'text',
+  slug: 'slug',
+  uuid: 'uuid',
+  enum: 'enum',
+  date: 'date',
+  timestamp: 'timestamp',
+  boolean: 'boolean',
+  json: 'json',
 }
 
 function assertPositiveInteger(

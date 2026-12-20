@@ -1,9 +1,11 @@
 /**
  * Vitest global setup: throwaway Mailpit servers for the real-SMTP suites (`test/mail/*.mailpit.test.ts`).
  *
- * Three containers, each with a **unique name per run** (`strutvane-fw-test-mailpit-<kind>-<random>`),
- * bound to 127.0.0.1 on free ports and removed at the end by exact name (the same rules as
- * `db-servers.ts`; ADR-0006: nothing Docker-related is committed):
+ * Three containers, each with a **unique name per run** (`<prefix>-mailpit-<kind>-<random>`, the
+ * prefix from `STRUTVANE_TEST_CONTAINER_PREFIX`, default `strutvane-fw-test`), labelled
+ * `strutvane.test=1`, bound to 127.0.0.1 on free ports and removed at the end by exact name with
+ * their anonymous volumes (the same rules and helpers as `db-servers.ts`; ADR-0006: nothing
+ * Docker-related is committed):
  *
  * | Kind | Mailpit flags | Used for |
  * |---|---|---|
@@ -21,7 +23,14 @@ import { randomBytes } from 'node:crypto'
 import { connect, createServer } from 'node:net'
 import { promisify } from 'node:util'
 import type { TestProject } from 'vitest/node'
-import { dockerMode, mustStart } from './db-servers.ts'
+import {
+  containerPrefix,
+  dockerEnv,
+  dockerMode,
+  dockerRunArgs,
+  mustStart,
+  removeOwnContainer,
+} from './db-servers.ts'
 
 const run = promisify(execFile)
 /** Pinned: the tests read Mailpit's API, whose shape can change between versions. */
@@ -93,6 +102,7 @@ export default async function setup(project: TestProject): Promise<() => Promise
 
 async function startAll(started: string[]): Promise<MailpitInfo> {
   const mode = dockerMode(process.env)
+  const prefix = containerPrefix(process.env)
   if (mode === 'off') return { skipped: 'STRUTVANE_TEST_DOCKER=off' }
   if (process.env['STRUTVANE_TEST_MAILPIT'] === 'off')
     return { skipped: 'STRUTVANE_TEST_MAILPIT=off' }
@@ -106,7 +116,7 @@ async function startAll(started: string[]): Promise<MailpitInfo> {
   try {
     const [plain, starttls, smtps] = await Promise.all(
       (['plain', 'starttls', 'smtps'] as const).map((kind) => {
-        const name = `strutvane-fw-test-mailpit-${kind}-${suffix}`
+        const name = `${prefix}-mailpit-${kind}-${suffix}`
         started.push(name)
         return startServer(name, KINDS[kind])
       }),
@@ -127,20 +137,13 @@ async function startServer(name: string, args: readonly string[]): Promise<Mailp
   try {
     await run(
       'docker',
-      [
-        'run',
-        '--rm',
-        '-d',
-        '--name',
+      dockerRunArgs({
         name,
-        '-p',
-        `127.0.0.1:${smtpPort}:1025`,
-        '-p',
-        `127.0.0.1:${apiPort}:8025`,
-        MAILPIT_IMAGE,
-        ...args,
-      ],
-      { timeout: 600_000 },
+        image: MAILPIT_IMAGE,
+        ports: [`127.0.0.1:${smtpPort}:1025`, `127.0.0.1:${apiPort}:8025`],
+        args,
+      }),
+      { timeout: 600_000, env: dockerEnv() },
     )
   } catch (error) {
     const stderr = (error as { stderr?: unknown }).stderr
@@ -192,18 +195,11 @@ async function dockerUnusable(): Promise<string | undefined> {
   try {
     const { stdout } = await run('docker', ['version', '--format', '{{.Server.Os}}'], {
       timeout: 60_000,
+      env: dockerEnv(),
     })
     return stdout.trim() === 'linux' ? undefined : 'Docker does not run Linux containers here'
   } catch {
     return 'Docker is not available'
-  }
-}
-
-async function removeOwnContainer(name: string): Promise<void> {
-  try {
-    await run('docker', ['rm', '-f', name], { timeout: 60_000 })
-  } catch {
-    // Already gone.
   }
 }
 
