@@ -18,7 +18,9 @@
  *   check and mentions a tenant table is refused, unless wrapped in `unsafeRaw(reason, …)`. With
  *   no tenant active (a tenant-less HTTP request, a job) it is refused as well, because nothing
  *   limits it to one tenant; work that has no tenant on purpose runs in
- *   `runWithoutTenant(reason, …)`, which console commands, migrations and seeders enter.
+ *   `runWithoutTenant(reason, …)`, which console commands, migrations and seeders enter. That
+ *   scope covers hand-written SQL only: model queries on a tenant table still need a tenant
+ *   (`runWithTenant`, or `db:seed --tenant` for a seeder), and their error says so (B-26).
  * - **Bypasses are explicit, named `unsafe…`, need a reason, and are reported** to
  *   `onUnsafeTenancy` for the audit log.
  */
@@ -101,7 +103,7 @@ export function tenantMode(table: string): TenantMode {
 export function requireTenant(table: string): string {
   if (tenantMode(table) === 'unscopable') throw unscopable(table)
   const tenant = currentTenant()
-  if (tenant === undefined) throw new TenantRequiredError(table)
+  if (tenant === undefined) throw new TenantRequiredError(table, 'query', tenantFreeReason())
   return tenant
 }
 

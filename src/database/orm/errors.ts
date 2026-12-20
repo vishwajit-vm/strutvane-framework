@@ -89,22 +89,38 @@ function massAssignmentMessage(
  * A tenant-scoped table was used outside a tenant context. Strutvane fails closed: no tenant
  * means no rows, never all rows.
  *
+ * `runWithoutTenant(reason, …)` (which console commands, migrations and seeders without
+ * `--tenant` enter) only lets hand-written SQL name tenant tables; model queries on a tenant
+ * table still need a tenant. When the error happens inside such a scope, `tenantFree` (its
+ * reason) makes the message say so and how to give the work a tenant (acceptance B-26).
+ *
  * @example
  * throw new TenantRequiredError('projects')
+ * throw new TenantRequiredError('projects', 'query', 'seeders') // names db:seed --tenant
  */
 export class TenantRequiredError extends OrmError {
   override readonly name = 'TenantRequiredError'
 
-  constructor(table: string, source: 'query' | 'raw' = 'query') {
+  constructor(table: string, source: 'query' | 'raw' = 'query', tenantFree?: string) {
     super(
       'tenant_required',
       `"${table}" is tenant-scoped, but no tenant is active. Wrap the work in runWithTenant(tenantId, () => …) ` +
         '(the HTTP layer does this for you per request). ' +
         (source === 'raw'
-          ? 'Hand-written SQL that must see every tenant (a report, a maintenance job) uses unsafeRaw(reason, sql`…`) or runs inside runWithoutTenant(reason, () => …); both are audited, and console commands, migrations and seeders already run that way.'
-          : 'Deliberate cross-tenant jobs use .unsafeWithoutTenancy(reason), which is audited.'),
+          ? 'Hand-written SQL that must see every tenant (a report, a maintenance job) uses unsafeRaw(reason, sql`…`) or runs inside runWithoutTenant(reason, () => …); both are audited. Console commands, migrations and seeders without --tenant already run inside runWithoutTenant, which covers hand-written SQL only: model queries on a tenant table still need runWithTenant.'
+          : `Deliberate cross-tenant jobs use .unsafeWithoutTenancy(reason), which is audited.${tenantFreeHint(tenantFree)}`),
     )
   }
+}
+
+/** The extra sentence for a model query inside `runWithoutTenant(reason, …)`. */
+function tenantFreeHint(reason: string | undefined): string {
+  if (reason === undefined) return ''
+  const how =
+    reason === 'seeders'
+      ? 'Seed one tenant with node strut db:seed --class <SeederName> --tenant <tenant id>, or wrap the factory calls in runWithTenant(tenantId, () => …) inside the seeder.'
+      : 'Run the model work inside runWithTenant(tenantId, () => …), once per tenant it is for.'
+  return ` This code runs without a tenant on purpose (${reason}): that lets hand-written SQL name tenant tables, but model queries on a tenant table still need one. ${how}`
 }
 
 /**

@@ -24,7 +24,9 @@ import {
 } from '../../src/console/make/migration-first.ts'
 import { ValidationError } from '../../src/core/index.ts'
 import { Connection, configureOrm, registerSchema, sqliteDriver } from '../../src/database/index.ts'
+import { TenantRequiredError } from '../../src/database/orm/errors.ts'
 import { trustedSql } from '../../src/database/sql/fragment.ts'
+import { seederRetryHint } from '../../src/runtime/schema-commands.ts'
 import { tenancyGapMessage } from '../../src/runtime/tenancy-check.ts'
 
 const ENTRY = JSON.stringify(
@@ -318,5 +320,63 @@ describe('migrate in a teams app refuses tables tenancy cannot serve (B-01)', ()
     } finally {
       await connection.close()
     }
+  })
+
+  test('B-26: a seeder without a team on a team table says how to seed it, not "migrate again"', async () => {
+    const pkg = "'@strutvane/framework/database'"
+    const local = (source: string): string => source.replace(pkg, ENTRY)
+    const registered = registerSeederV2(
+      databaseSeederStub(),
+      'ProjectSeeder',
+      './project.seeder.ts',
+    )
+    if (registered.status === 'unrecognised') throw new Error('no markers')
+    const root = app({
+      migrations: {
+        [PROJECTS]: create(
+          'projects',
+          "      t.string('name', 100).nullable()\n      t.tenant()\n",
+        ),
+      },
+      models: { project: model('Project', 'projects') },
+    })
+    write(root, 'database/factories/project.factory.ts', local(factoryStub('projects')))
+    // The seeder a 0.5.5 app has (or one written by hand): it calls the factory with no team.
+    write(root, 'database/seeders/project.seeder.ts', local(seederStub('projects', 4)))
+    write(root, 'database/seeders/database.seeder.ts', local(registered.content))
+
+    const migrated = (await lines(root, 'migrate')).join('\n')
+    expect(migrated).toContain('warn ProjectSeeder failed and was rolled back')
+    // The ORM error says why the seeders' tenant-free scope does not cover model queries…
+    expect(migrated).toContain('This code runs without a tenant on purpose (seeders)')
+    // …and both it and the retry hint name the command that works.
+    expect(migrated).toContain(
+      'seed this one per tenant: node strut db:seed --class ProjectSeeder --tenant <tenant id>',
+    )
+    expect(migrated).not.toContain('then run node strut migrate again')
+  })
+})
+
+describe('seederRetryHint and the tenant-required messages (B-26)', () => {
+  test('tenant_required gets the --tenant command; anything else the usual retry', () => {
+    const tenant = Object.assign(new Error('no tenant'), { code: 'tenant_required' })
+    expect(seederRetryHint('ProjectSeeder', tenant)).toContain(
+      'node strut db:seed --class ProjectSeeder --tenant <tenant id>',
+    )
+    for (const other of [new Error('boom'), 'text', null, { code: 'other' }])
+      expect(seederRetryHint('PostSeeder', other)).toBe(
+        'Fix it (often its factory), then run node strut migrate again or node strut db:seed --class PostSeeder.',
+      )
+  })
+
+  test('the raw-SQL message no longer claims seeders cover model queries', () => {
+    const raw = new TenantRequiredError('projects', 'raw').message
+    expect(raw).toContain('covers hand-written SQL only')
+    expect(raw).not.toContain('already run that way')
+    const plain = new TenantRequiredError('projects').message
+    expect(plain).not.toContain('on purpose')
+    const scoped = new TenantRequiredError('projects', 'query', 'nightly report').message
+    expect(scoped).toContain('(nightly report)')
+    expect(scoped).toContain('runWithTenant(tenantId')
   })
 })
