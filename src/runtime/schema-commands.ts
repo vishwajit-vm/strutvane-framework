@@ -840,8 +840,11 @@ export async function migrateV2(
   const pretend = ctx.flags['pretend'] === true
   if (!pretend) requireForce(ctx, appEnv, 'migrate')
   const replay = await replayForGeneration(ctx, root)
-  await checkTenancy(ctx, root, replay)
   return withMigrationConnection(root, ctx, 'migrate', async (connection) => {
+    // Only what the pending migrations would break stops migrate (B-01): a table already
+    // migrated without the tenant column is a warning, never a reason to hold back the rest.
+    const { pending } = await migrationStatus(connection, replay)
+    await checkTenancy(ctx, root, replay, new Set(pending))
     const result = await migrate(connection, replay, {
       ...(ctx.flags['step'] === true ? { step: true } : {}),
       ...(pretend ? { pretend: true } : {}),
@@ -870,12 +873,19 @@ export async function migrateV2(
 }
 
 /**
- * Acceptance B-01: in a teams app, refuse a modelled table without the tenant column before any
- * SQL runs (`tenancy-check.ts`), and warn about unmodelled ones.
+ * Acceptance B-01: in a teams app, refuse before any SQL runs when a migration about to run
+ * (`pending`; all of them when `undefined`) leaves a modelled table without the tenant column
+ * (`tenancy-check.ts`); warn about the rest.
  */
-async function checkTenancy(ctx: CommandContextLike, root: string, replay: Replay): Promise<void> {
+async function checkTenancy(
+  ctx: CommandContextLike,
+  root: string,
+  replay: Replay,
+  pending?: ReadonlySet<string>,
+): Promise<void> {
   const models = new Set(readAppModels(root).tables.keys())
-  for (const warning of await assertTenancyCovered(root, replay, models)) ctx.out.warn(warning)
+  for (const warning of await assertTenancyCovered(root, replay, models, pending))
+    ctx.out.warn(warning)
 }
 
 /** `migrate:status` for migration-first projects. */

@@ -4,9 +4,11 @@
  * It used to apply the table, print "registered: API … · UI … · menu …" for a resource that
  * answered every request with an error, and leave only a seeder warning as a clue.
  *
- * On a real project folder and SQLite: refused with the two fixes named and nothing migrated;
- * `migrate:fresh` / `migrate:refresh` refuse too, rollback never does; a table without a model is
- * a warning only; global and tenant tables pass; an app without teams is never checked.
+ * On a real project folder and SQLite: a table a pending migration creates is refused with the
+ * two fixes named and nothing migrated; `migrate:fresh` / `migrate:refresh` refuse too, rollback
+ * never does; a table already migrated without the column is a warning that never holds back
+ * other migrations; a table without a model is a warning only; global and tenant tables pass; an
+ * app without teams is never checked.
  */
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -139,9 +141,22 @@ describe('migrate in a teams app refuses tables tenancy cannot serve (B-01)', ()
     expect(issue?.message).toContain('{ global: true }')
     expect(issue?.message).toContain('its API, screen and menu entry could never work')
     expect(issue?.message).toContain('Nothing was migrated.')
-    // Nothing ran: no database file, so no table and no generated API.
-    expect(existsSync(join(root, 'database', 'database.sqlite'))).toBe(false)
+    // Nothing ran: no table in the database (only read to see what is pending), no generated API.
     expect(existsSync(join(root, 'routes', 'resources.gen.ts'))).toBe(false)
+    const file = join(root, 'database', 'database.sqlite')
+    if (existsSync(file)) {
+      const connection = new Connection(sqliteDriver(file))
+      try {
+        const { rows } = await connection.run(
+          trustedSql([
+            { kind: 'text', text: "SELECT name FROM sqlite_master WHERE type = 'table'" },
+          ]),
+        )
+        expect(rows.map((row) => row['name'])).toEqual([])
+      } finally {
+        await connection.close()
+      }
+    }
   })
 
   test('the same table without a model is a warning; nothing is registered for it', async () => {
@@ -178,7 +193,8 @@ describe('migrate in a teams app refuses tables tenancy cannot serve (B-01)', ()
     // Applied while it had no model (a warning), then the model arrives.
     await run(root, 'migrate')
     write(root, 'app/models/project.ts', model('Project', 'projects'))
-    for (const command of ['migrate:fresh', 'migrate:refresh', 'migrate'])
+    // fresh and refresh run every migration again, so they refuse it.
+    for (const command of ['migrate:fresh', 'migrate:refresh'])
       expect((await refusal(run(root, command))).issues[0]?.code, command).toBe(
         'tenant_column_missing',
       )
@@ -186,6 +202,47 @@ describe('migrate in a teams app refuses tables tenancy cannot serve (B-01)', ()
     await run(root, 'migrate:rollback')
     write(root, `database/migrations/${PROJECTS}.ts`, create('projects', '      t.tenant()\n'))
     await run(root, 'migrate')
+  })
+
+  test('a table already migrated without the column warns, and never holds back other migrations', async () => {
+    const root = app({
+      migrations: { [PROJECTS]: create('projects', "      t.string('name', 100)\n") },
+    })
+    // Migrated before it had a model (or before teams): already in the database.
+    await run(root, 'migrate')
+    write(root, 'app/models/project.ts', model('Project', 'projects'))
+    // A new, unrelated migration (here: the very fix, adding the column) still runs.
+    write(
+      root,
+      'database/migrations/2026_01_02_000000_create_countries_table.ts',
+      create('countries', "      t.string('code', 2)\n", ', { global: true }'),
+    )
+    const out = await lines(root, 'migrate')
+    const warnings = out.filter((line) => line.startsWith('warn ')).join('\n')
+    expect(warnings).toContain('"projects" is already migrated without a tenant_id column')
+    expect(warnings).toContain("schema.table('projects', (t) => { t.tenant() })")
+    expect(warnings).toContain('Other migrations still run.')
+    expect(out.join('\n')).toContain('Migrated 2026_01_02_000000_create_countries_table')
+    // Running again: nothing pending, still only a warning.
+    await run(root, 'migrate')
+  })
+
+  test('a new table in the same run as an existing one: only the new one is refused', async () => {
+    const root = app({
+      migrations: { [PROJECTS]: create('projects', "      t.string('name', 100)\n") },
+    })
+    await run(root, 'migrate')
+    const TASKS = '2026_01_02_000000_create_tasks_table'
+    write(
+      root,
+      `database/migrations/${TASKS}.ts`,
+      create('tasks', "      t.string('title', 100)\n"),
+    )
+    write(root, 'app/models/project.ts', model('Project', 'projects'))
+    write(root, 'app/models/task.ts', model('Task', 'tasks'))
+    const error = await refusal(run(root, 'migrate'))
+    expect(error.issues.map((issue) => issue.path)).toEqual([['tasks']])
+    expect(error.issues[0]?.message).toContain(`add t.tenant() to database/migrations/${TASKS}.ts`)
   })
 
   test('an app without teams is never checked', async () => {
@@ -200,7 +257,7 @@ describe('migrate in a teams app refuses tables tenancy cannot serve (B-01)', ()
 
   test('the message uses the app tenant column and says when the migration file is unknown', () => {
     const text = tenancyGapMessage(
-      { table: 'tasks', migration: undefined, model: false },
+      { table: 'tasks', migration: undefined, model: false, pending: true },
       'team_id',
     )
     expect(text).toContain("add t.tenant('team_id') to its create migration")

@@ -92,7 +92,7 @@ export class Post extends Model('posts', { fillable: ['title'] }) {
 const page = await Post.query().with('author').orderBy('created_at', 'desc').paginate(25)
 ```
 
-The generated API at `/api/posts` lists, shows, creates, updates and deletes posts (plus `restore`, because the table has soft deletes), takes list filters (`filter[field][op]=value`) and includes such as `?include=author`, and enforces your policy in `app/policies/` (deny by default: without a policy the roles of `config/auth.ts` decide, admins always). Full details: [database.md](docs/database.md), [orm.md](docs/orm.md), [crud-api.md](docs/crud-api.md).
+The generated API at `/api/posts` lists, shows, creates, updates and deletes posts (plus `restore`, because the table has soft deletes), takes list filters (`filter[field][op]=value`) and includes such as `?include=author`, and enforces your policy in `app/policies/` (deny by default: without a policy only admins get in, unless `config/auth.ts` opts in with `generatedResources: 'role-map'`). Full details: [database.md](docs/database.md), [orm.md](docs/orm.md), [crud-api.md](docs/crud-api.md).
 
 ## Adding packages
 
@@ -147,7 +147,7 @@ const perDay = await Invoice.query().aggregate({
 
 ### The generated CRUD API
 
-`node strut migrate` gives every table with a model a CRUD API through `ResourceController` (`routes/resources.gen.ts`, machine-owned; your own controller wins). It is deny by default: a resource without a policy follows the role map of `config/auth.ts` (admins always; admins only without a permission provider), lists show exactly what `view` allows, writes are re-checked after the fact, foreign keys must point at rows the caller may see, and includes follow the related policy. Every error is an RFC 9457 problem with a stable lowercase code. A required `user_id`/`owner_id` → `users` is set to the signed-in user on create, never taken from the request.
+`node strut migrate` gives every table with a model a CRUD API through `ResourceController` (`routes/resources.gen.ts`, machine-owned; your own controller wins). It is deny by default: a resource without a policy serves admins only, or, with `generatedResources: 'role-map'` in `config/auth.ts` (opt in; `node strut permissions` lists what it would open, per role), follows the role map there, admins always, lists show exactly what `view` allows, writes are re-checked after the fact, foreign keys must point at rows the caller may see, and includes follow the related policy. Every error is an RFC 9457 problem with a stable lowercase code. A required `user_id`/`owner_id` → `users` is set to the signed-in user on create, never taken from the request.
 
 ```ts
 // app/policies/invoice.policy.ts (node strut make:policy Invoice --template owner)

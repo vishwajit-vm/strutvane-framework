@@ -10,9 +10,10 @@
  * - **permissions:** the booted app: abilities defined with `defineAbility()`, every model's
  *   policy (registered or discovered in `app/policies`) and its abilities, and the routes that use
  *   `can:<ability>`. A model without a policy is still deny by default, but not "every action is
- *   denied": the controller's fallback policy applies (for the generated controller the role map
- *   of `config/auth.ts`, admins always, acceptance B-02; admins only for the
- *   `make:controller --resource` stub), and both commands now say so (acceptance G-08).
+ *   denied": the controller's fallback policy applies (for the generated controller admins only,
+ *   or the role map of `config/auth.ts` with `generatedResources: 'role-map'`, acceptance B-02;
+ *   admins only for the `make:controller --resource` stub), and both commands now say so
+ *   (acceptance G-08). `permissions` also lists what that opt-in would open, per role.
  *
  * @module
  */
