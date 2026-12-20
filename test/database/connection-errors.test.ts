@@ -18,7 +18,9 @@ import {
   connectionError,
   connectionFailure,
   DatabaseConnectionError,
+  driverCode,
   redactDetail,
+  secretForms,
 } from '../../src/database/connection-errors.ts'
 import { connectionTarget } from '../../src/runtime/schema-commands.ts'
 
@@ -214,6 +216,49 @@ describe('redactDetail: no secret ever gets through', () => {
     )
     // Up to the next space: the rest of a `;`-separated string goes with it (fail closed).
     expect(redactDetail('pwd=xyz;Server=h end', [])).toBe('pwd=[redacted] end')
+    // An unencoded `@` or `/` in a password: everything up to the last `@` goes.
+    expect(redactDetail('at mysql://root:p@ss/w@rd@db:3306/x now', [])).toBe(
+      'at mysql://[redacted]@db:3306/x now',
+    )
+  })
+
+  test('every spelling of a configured secret is caught (review L-2)', () => {
+    for (const secret of ['p*ss', "p'ss", 'p(a)ss!~', 'p@ss', 'pä ss']) {
+      const forms = secretForms(secret)
+      const url = new URL('postgres://u@h/db')
+      url.password = secret
+      const spellings = [
+        secret,
+        encodeURIComponent(secret),
+        // RFC 3986's strict form: !'()*~ escaped too.
+        encodeURIComponent(secret).replace(
+          /[!'()*~]/g,
+          (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+        ),
+        url.password,
+        url.toString(),
+      ]
+      for (const spelling of spellings) {
+        expect(
+          redactDetail(`x ${spelling} y`, [secret]),
+          `${secret} as ${spelling}`,
+        ).toBeUndefined()
+        // Hex escapes in either case.
+        const lower = spelling.replace(/%[0-9A-F]{2}/g, (hex) => hex.toLowerCase())
+        const upper = spelling.replace(/%[0-9a-f]{2}/g, (hex) => hex.toUpperCase())
+        for (const variant of [lower, upper])
+          expect(
+            redactDetail(`x ${variant} y`, [secret]),
+            `${secret} as ${variant}`,
+          ).toBeUndefined()
+      }
+      expect(forms).toContain(url.password)
+    }
+    // An escape the driver chose differently (%61 for "a") is caught on the decoded text.
+    expect(redactDetail('login p%61ss refused', ['pass'])).toBeUndefined()
+    // Text that isn't valid percent-encoding is still checked as it is.
+    expect(redactDetail('bad %zz pass', ['pass'])).toBeUndefined()
+    expect(redactDetail('bad %zz text', ['pass'])).toBe('bad %zz text')
   })
 
   test('a configured secret anywhere (plain, URL-encoded or decoded) withholds the whole text', () => {
@@ -226,29 +271,80 @@ describe('redactDetail: no secret ever gets through', () => {
     expect(redactDetail('connect ECONNREFUSED', ['', 'zz'])).toBe('connect ECONNREFUSED')
   })
 
-  test('a withheld message keeps only the driver code, and drops the driver error as cause', () => {
+  test('a withheld message keeps only the driver code, and says so neutrally (review L-1)', () => {
     const leaky = driverError(`could not connect with ${URL_SECRET}`, { code: 'ECONNREFUSED' })
     const error = connectionError(leaky, target('pgsql'))
-    expect(error?.detail).toBe(
-      "ECONNREFUSED (the driver's message was withheld: it contained a secret)",
-    )
-    expect(error?.cause).toBeUndefined()
+    expect(error?.detail).toBe('ECONNREFUSED (driver message not shown)')
     expect(JSON.stringify(toFailure(error))).not.toContain(PASSWORD)
-    const mysql = connectionError(
-      driverError(`denied ${PASSWORD}`, { errno: 1045 }),
-      target('mysql'),
-    )
-    expect(mysql?.detail).toMatch(/^errno 1045 /)
     const sqlite = connectionError(
       driverError(`cannot open ${PASSWORD}`, { code: 'ERR_SQLITE_ERROR', errcode: 14 }),
       target('sqlite'),
     )
-    expect(sqlite?.detail).toMatch(/^SQLite code 14 /)
+    expect(sqlite?.detail).toBe('SQLite code 14 (driver message not shown)')
+    // A code that isn't a plain identifier is not shown either.
+    expect(driverCode(driverError('x', { code: `a ${PASSWORD}` }))).toBe('no code')
   })
 
-  test('a clean message keeps the driver error as cause, for --verbose', () => {
-    const clean = refused(5432)
-    expect(connectionError(clean, target('pgsql'))?.cause).toBe(clean)
+  test('a refused login shows only the driver code, never its text (review L-1)', () => {
+    for (const [engine, driver, shown] of [
+      [
+        'pgsql',
+        driverError('password authentication failed for user "a"', { code: '28P01' }),
+        '28P01',
+      ],
+      ['pgsql', driverError('role "x" does not exist', { code: '28000' }), '28000'],
+      [
+        'mysql',
+        driverError("Access denied for user 'a'@'h' (using password: YES)", {
+          errno: 1045,
+          code: 'ER_ACCESS_DENIED_ERROR',
+        }),
+        'ER_ACCESS_DENIED_ERROR (errno 1045)',
+      ],
+      [
+        'mariadb',
+        driverError("Access denied for user 'root'@'localhost'", { errno: 1698 }),
+        'errno 1698',
+      ],
+    ] as const) {
+      const error = connectionError(driver, target(engine))
+      expect(error?.code).toBe('database_login_failed')
+      expect(error?.detail).toBe(`${shown} (driver message not shown)`)
+      expect(error?.message).not.toContain(driver.message)
+    }
+  })
+
+  test('the thrown error holds no secret in any field, and no driver error (review L-3)', () => {
+    const inner = Object.assign(new Error(`connect ECONNREFUSED via ${URL_SECRET}`), {
+      code: 'ECONNREFUSED',
+      connectionString: URL_SECRET,
+    })
+    const drivers = [
+      Object.assign(new AggregateError([inner], ''), { code: 'ECONNREFUSED' }),
+      Object.assign(new Error('Connection terminated unexpectedly', { cause: inner }), {
+        detail: URL_SECRET,
+      }),
+      Object.assign(new Error('password authentication failed'), {
+        code: '28P01',
+        where: URL_SECRET,
+      }),
+    ]
+    for (const driver of drivers) {
+      const error = connectionError(driver, target('pgsql'))
+      if (error === undefined) throw new Error(`not mapped: ${driver.message}`)
+      expect(error.cause).toBeUndefined()
+      const fields = Object.getOwnPropertyNames(error).map((name) =>
+        String((error as unknown as Record<string, unknown>)[name]),
+      )
+      const all = [
+        ...fields,
+        error.message,
+        error.stack ?? '',
+        JSON.stringify(toFailure(error)),
+      ].join('\n')
+      for (const form of secretForms(PASSWORD)) expect(all).not.toContain(form)
+      expect(all).not.toContain('db.internal:5432/crm')
+    }
   })
 })
 
@@ -306,7 +402,7 @@ describe('DatabaseConnectionError in the CLI', () => {
     })
     const { message, hint } = renderMessages(failure)
     expect(message).toBe(
-      `The MySQL server at 127.0.0.1:5432 refused the login for user "crm_app": Access denied for user 'crm_app'@'172.18.0.1' (using password: YES)`,
+      'The MySQL server at 127.0.0.1:5432 refused the login for user "crm_app": errno 1045 (driver message not shown)',
     )
     expect(hint).toContain('DB_MIGRATION_USERNAME / DB_MIGRATION_PASSWORD in .env')
     expect(everything(error)).not.toContain(PASSWORD)
@@ -410,6 +506,12 @@ describe('connectionTarget: where and which keys, from the settings the command 
       loginKeys: 'DB_MIGRATION_URL',
     })
     expect(migrationUrl.secrets).toContain(PASSWORD)
+  })
+
+  test('a user or path that is not valid percent-encoding is shown as written (review I-3)', () => {
+    const odd = build({ DB_CONNECTION: 'pgsql', DB_URL: 'postgres://us%zzer:pw-odd@h:5432/d%zzb' })
+    expect(odd.username).toBe('us%zzer')
+    expect(odd.secrets).toContain('pw-odd')
   })
 
   test('SQLite: the file and DB_DATABASE', () => {

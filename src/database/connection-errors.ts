@@ -19,10 +19,20 @@
  *
  * **Secrets never leave.** {@link DatabaseConnectionError} carries where the server is (host and
  * port, socket or SQLite file), the user name and which `.env` keys to check, never a password,
- * `DB_URL` or a connection string. The driver's own words are kept only after
- * {@link redactDetail}: credentials in any `scheme://user:password@` are removed, and when a
- * configured secret (password, URL) still appears, the whole text is replaced by the driver's
- * error code. In that case the driver's error is not kept as `cause` either.
+ * `DB_URL` or a connection string, and never the driver's error object (no `cause`: the CLI
+ * doesn't print one, and a driver error's other fields, inner errors or causes may hold the
+ * connection string). What it shows of the driver:
+ * - a refused login: only the driver's error code (`28P01`, `ER_ACCESS_DENIED_ERROR (errno 1045)`),
+ *   never its text, which can quote what was sent;
+ * - anything else: the driver's words after {@link redactDetail} (credentials in any
+ *   `scheme://…@` and `password=…` removed), or only its error code when a configured secret
+ *   (password or URL, in any of the forms {@link secretForms} lists) appears in them. The text
+ *   says "(driver message not shown)", never why, so it says nothing about the password.
+ *
+ * What can't be hidden: the user name is shown, so a password equal to the user name is shown
+ * with it; and a password that is a common word of the driver's messages ("connect", "refused")
+ * hides those messages, which tells someone who reads them that the password is such a word.
+ * The framework has no check that refuses such passwords; choose real ones.
  *
  * The HTTP layer is unchanged: a request that cannot reach the database stays a 500 whose problem
  * says nothing about hosts or users.
@@ -156,22 +166,56 @@ export interface ConnectionTarget {
   readonly secrets: readonly string[]
 }
 
-/** `scheme://user:password@` (or `scheme://user@`) in any text: the credentials part. */
-const URL_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi
+/**
+ * `scheme://user:password@` (or `scheme://user@`) in any text: the credentials part, up to the
+ * LAST `@` before a space (greedy), so a password with an unencoded `@` or `/` is removed whole.
+ * It may remove more than the credentials (fail closed), never less.
+ */
+const URL_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/)[^\s]*@/gi
 /** `password=…` in a libpq-style connection string. */
 const KEYWORD_PASSWORD = /\b(password|pwd)\s*=\s*('[^']*'|"[^"]*"|\S+)/gi
 
-/** The forms a secret may take in a driver's text: as set, and URL-decoded / URL-encoded. */
-function secretForms(secret: string): string[] {
-  const forms = new Set([secret])
+/** `decodeURIComponent`, or `undefined` for text that isn't valid percent-encoding. */
+function decoded(text: string): string | undefined {
   try {
-    forms.add(decodeURIComponent(secret))
+    return decodeURIComponent(text)
   } catch {
-    // Not URL-encoded text: the value as set is enough.
+    return undefined
   }
-  forms.add(encodeURIComponent(secret))
+}
+
+/** The WHATWG URL serialiser's form of `secret` as a password (`new URL(…).password`). */
+function urlPasswordForm(secret: string): string {
+  const url = new URL('db://h')
+  url.password = secret
+  return url.password
+}
+
+/**
+ * The forms a secret may take in a driver's text: as set; URL-decoded; `encodeURIComponent`; the
+ * same with `!'()*~` percent-encoded too (RFC 3986's strict form); and the form `new URL()`
+ * writes into a URL's password. Exported for tests only.
+ *
+ * @internal
+ * @example
+ * secretForms("p'ss") // ["p'ss", "p%27ss", …]
+ */
+export function secretForms(secret: string): string[] {
+  const forms = new Set([secret, encodeURIComponent(secret), urlPasswordForm(secret)])
+  const plain = decoded(secret)
+  if (plain !== undefined) forms.add(plain)
+  forms.add(
+    encodeURIComponent(secret).replace(
+      /[!'()*~]/g,
+      (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+    ),
+  )
   return [...forms].filter((form) => form !== '')
 }
+
+/** `text` with every `%XX` escape in lower case, so `%2a` and `%2A` compare equal. */
+const lowerEscapes = (text: string): string =>
+  text.replace(/%[0-9a-f]{2}/gi, (hex) => hex.toLowerCase())
 
 /**
  * The driver's words with every credential removed, or `undefined` when a configured secret
@@ -185,14 +229,18 @@ function secretForms(secret: string): string[] {
  * redactDetail('connect to postgres://app:s3cret@db:5432/crm failed', ['s3cret']) // undefined
  */
 export function redactDetail(text: string, secrets: readonly string[]): string | undefined {
-  // Checked on the driver's own text: a configured URL is withheld whole, even though removing
-  // its credentials alone would hide the password (the URL is a connection string).
-  const leaks = secrets.flatMap(secretForms).some((form) => text.includes(form))
+  // Checked on the driver's own text (and on it percent-decoded, and with its escapes in one
+  // case): a configured URL is withheld whole, even though removing its credentials alone would
+  // hide the password (the URL is a connection string).
+  const texts = [lowerEscapes(text), decoded(text)].filter((item) => item !== undefined)
+  const leaks = secrets
+    .flatMap(secretForms)
+    .some((form) => texts.some((item) => item.includes(lowerEscapes(form))))
   if (leaks) return undefined
   return text.replace(URL_CREDENTIALS, '$1[redacted]@').replace(KEYWORD_PASSWORD, '$1=[redacted]')
 }
 
-/** The driver's text: its message, or (an `AggregateError` with none) its errors' messages. */
+/** The driver's text: its message, or (an `AggregateError` without one) its errors' messages. */
 function driverText(error: Error): string {
   if (error.message.trim() !== '') return error.message.trim()
   if (error instanceof AggregateError) {
@@ -208,13 +256,27 @@ function driverText(error: Error): string {
   return typeof code === 'string' ? code : error.name
 }
 
-/** The driver's error code for the withheld case (`ECONNREFUSED`, `28P01`, `errno 1045`). */
-function driverCode(error: Error): string {
+/**
+ * The driver's error code, shown instead of its words (`ECONNREFUSED`, `28P01`,
+ * `ER_ACCESS_DENIED_ERROR (errno 1045)`, `SQLite code 14`). Only codes, never text the driver
+ * took from the connection settings. Exported for tests only.
+ *
+ * @internal
+ * @example
+ * driverCode(mysqlAccessDenied) // 'ER_ACCESS_DENIED_ERROR (errno 1045)'
+ */
+export function driverCode(error: Error): string {
   const { code, errno, errcode } = error as DriverFields
-  if (typeof errno === 'number' && errno > 0) return `errno ${errno}`
+  // Driver codes are short identifiers; anything else is not shown.
+  const name = typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : undefined
+  if (typeof errno === 'number' && errno > 0)
+    return name === undefined ? `errno ${errno}` : `${name} (errno ${errno})`
   if (typeof errcode === 'number') return `SQLite code ${errcode}`
-  return typeof code === 'string' ? code : error.name
+  return name ?? 'no code'
 }
+
+/** What a withheld message says: neutral, so it tells nothing about why. */
+const NOT_SHOWN = '(driver message not shown)'
 
 const ENGINE_NAMES: Readonly<Record<ConnectionEngine, string>> = {
   pgsql: 'PostgreSQL',
@@ -247,14 +309,20 @@ export class DatabaseConnectionError extends Error {
   readonly username: string
   /** The `.env` keys to check: where the server is, or the login. */
   readonly keys: string
-  /** The driver's own words without credentials, or its error code when they held a secret. */
+  /**
+   * What the driver said, safe to print: for a refused login only its error code; otherwise its
+   * words without credentials, or its error code when a configured secret appeared in them.
+   */
   readonly detail: string
 
   constructor(code: ConnectionFailureCode, target: ConnectionTarget, driverError: Error) {
-    const redacted = redactDetail(driverText(driverError), target.secrets)
-    const detail =
-      redacted ??
-      `${driverCode(driverError)} (the driver's message was withheld: it contained a secret)`
+    // A refused login: only the code. Its text can quote what was sent (a user name that is the
+    // password, a mistyped password pasted into the user field).
+    const redacted =
+      code === 'database_login_failed'
+        ? undefined
+        : redactDetail(driverText(driverError), target.secrets)
+    const detail = redacted ?? `${driverCode(driverError)} ${NOT_SHOWN}`
     const engineName = ENGINE_NAMES[target.engine]
     super(
       code === 'database_login_failed'
@@ -262,8 +330,8 @@ export class DatabaseConnectionError extends Error {
         : target.engine === 'sqlite'
           ? `Could not open the SQLite database ${target.where}: ${detail}`
           : `Could not reach the ${engineName} server at ${target.where}: ${detail}`,
-      // The driver's error stays reachable for --verbose only when its words held no secret.
-      redacted === undefined ? undefined : { cause: driverError },
+      // No `cause`: the driver's error object may hold the connection string in fields, inner
+      // errors or causes that redactDetail never sees, and nothing would print it anyway.
     )
     this.code = code
     this.engine = target.engine

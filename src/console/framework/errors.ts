@@ -313,12 +313,18 @@ function isOrmUsageError(error: unknown): error is Error & { readonly code: stri
   )
 }
 
-/** A `DatabaseAccessError`'s `grants`: each a single complete statement, ready for one line. */
-function grantsOf(error: Error): string[] {
-  const grants: unknown = (error as { grants?: unknown }).grants
-  return Array.isArray(grants)
-    ? grants.filter((grant): grant is string => typeof grant === 'string')
-    : []
+/**
+ * A `DatabaseAccessError`'s `grants` (each a single complete statement, ready for one line) and
+ * whose rights they are (`grantsFor`), for the `--json` data. Tools show them with the hint.
+ */
+function grantsOf(error: Error): { grants: string[]; grantsFor?: 'runtime' | 'migration' } {
+  const { grants, grantsFor } = error as { grants?: unknown; grantsFor?: unknown }
+  return {
+    grants: Array.isArray(grants)
+      ? grants.filter((grant): grant is string => typeof grant === 'string')
+      : [],
+    ...(grantsFor === 'runtime' || grantsFor === 'migration' ? { grantsFor } : {}),
+  }
 }
 
 /** Normalise anything thrown into a {@link CliFailure}. Never throws. */
@@ -387,9 +393,10 @@ export function toFailure(error: unknown): CliFailure {
         code: error.code,
         message: error.message,
         hint: error.hint,
-        // The GRANT statements of the hint, one complete statement each (framework#59), so
-        // tools show them one per line instead of reading them back out of the hint.
-        ...(error.name === 'DatabaseAccessError' ? { grants: grantsOf(error) } : {}),
+        // The GRANT statements of the hint, one complete statement each, and whose rights they
+        // are (framework#59), so tools show them one per line, with the hint, instead of
+        // reading them back out of it.
+        ...(error.name === 'DatabaseAccessError' ? grantsOf(error) : {}),
       },
     }
   }

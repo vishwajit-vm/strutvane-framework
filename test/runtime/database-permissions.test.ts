@@ -86,6 +86,7 @@ async function refusal(
   expect(failure.data).toMatchObject({
     code: 'database_permission_denied',
     grants: [...(error as DatabaseAccessError).grants],
+    grantsFor: (error as DatabaseAccessError).grantsFor,
   })
   const rendered = renderMessages(failure)
   expect(rendered.message).not.toMatch(/report the bug|Unexpected error/)

@@ -240,6 +240,10 @@ describe('DatabaseAccessError in the CLI', () => {
       expect(error.grants.length, driver.message).toBeGreaterThan(0)
       const data = toFailure(error).data as { grants?: unknown; hint?: unknown }
       expect(data.grants).toEqual([...error.grants])
+      // Whose rights they are, so a tool can say who the statements are for.
+      expect((data as { grantsFor?: unknown }).grantsFor).toBe(
+        target.migrationRole ? 'migration' : 'runtime',
+      )
       for (const grant of error.grants) {
         expect(firstStatementEnd(grant), grant).toBe(grant.length - 1)
         expect(grant).toBe(grant.trim())

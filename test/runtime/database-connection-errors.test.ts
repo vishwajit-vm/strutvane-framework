@@ -256,8 +256,10 @@ for (const engine of ['postgres', 'mysql', 'mariadb'] as const) {
           keys: 'DB_URL',
         })
         expect(byUrl.message).toContain(`refused the login for user "${user}"`)
-        // The driver's own words stay (tools that read them keep working), without secrets.
-        expect(byUrl.message).toMatch(/password authentication failed|Access denied for user/)
+        // Only the driver's code, never its text (it can quote what was sent).
+        expect(byUrl.message).toMatch(
+          /: (?:28P01|ER_ACCESS_DENIED_ERROR \(errno 1045\)) \(driver message not shown\)$/,
+        )
 
         const keys = {
           DB_CONNECTION: connection,

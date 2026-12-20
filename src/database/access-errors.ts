@@ -165,8 +165,17 @@ export class DatabaseAccessError extends Error {
   readonly code = 'database_permission_denied'
   /** What to do: the statement to run (as a superuser or the owner), or the owner-role setup. */
   readonly hint: string
-  /** The statements of {@link hint}, for tools that want to show or run them. */
+  /**
+   * The statements of {@link hint}, one complete statement each, for tools that want to show
+   * them one per line. Show them with the hint, never alone: the hint says who runs them and,
+   * for the app's runtime role, that an owner role for migrations comes first.
+   */
   readonly grants: readonly string[]
+  /**
+   * Whose rights {@link grants} are for: `'runtime'` (the app's own role, `DB_USERNAME`: only
+   * ever `CONNECT` on PostgreSQL) or `'migration'` (the owner role of `DB_MIGRATION_*`).
+   */
+  readonly grantsFor: 'runtime' | 'migration'
 
   constructor(target: AccessTarget, cause: Error) {
     const engine =
@@ -176,6 +185,7 @@ export class DatabaseAccessError extends Error {
       { cause },
     )
     this.grants = Object.freeze(grantStatements(target, cause.message))
+    this.grantsFor = target.migrationRole ? 'migration' : 'runtime'
     this.hint = hintFor(target, this.grants)
   }
 }

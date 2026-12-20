@@ -147,7 +147,7 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
     'Check that the database and other services in .env are reachable from this machine.',
   // framework#60: a database that is down, or refuses the login (exit 5). Params never hold a
   // password or a URL: engine, where (host:port, socket or file), user, the .env keys, and the
-  // driver's words with credentials removed.
+  // driver's error code, or (not for a login) its words with credentials removed.
   'cli.error.database_unreachable': 'Could not reach the {engine} server at {where}: {detail}',
   'cli.hint.database_unreachable':
     'Start the database server, or point {keys} in .env at the one that runs, then run the command again.',

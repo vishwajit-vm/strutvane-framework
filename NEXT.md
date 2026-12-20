@@ -19,12 +19,13 @@ Worktree `packages/_work/fw-058`. Issues framework#59, #60, #62. One patch chang
   matched by name + documented string fields → exit 5, params `engine/where/user/keys/detail`, `--json` data
   `{ code, engine, where, keys }` (+ `user` for a login), and an optional `CliFailure.variant` (`sqlite`) that picks
   `cli.error.<code>.<variant>` / `cli.hint.<code>.<variant>` in `renderMessages` (`run.ts`). Catalog entries in
-  `src/console/framework/messages.ts`. Secrets: a configured password/URL (plain, URL-encoded, decoded) anywhere in
-  the driver's text → the text is replaced by the driver code (`ECONNREFUSED`, `errno 1045`, `SQLite code 14`) and
-  the driver error is not kept as `cause`; otherwise credentials in any `scheme://user:pass@` and `password=`/`pwd=`
-  are removed.
+  `src/console/framework/messages.ts`. Secrets (after the review, below): a refused login shows only the driver
+  code; otherwise a configured password/URL in any of its spellings in the driver's text → only the driver code, then
+  "(driver message not shown)"; otherwise credentials in any `scheme://…@` (greedy) and `password=`/`pwd=` are
+  removed. The driver error is never kept as `cause`.
 - **#59 `data.grants`.** `toFailure` adds `grants: string[]` (always present for `database_permission_denied`,
-  possibly `[]`) to the hinted-error data. Compatible with create-strutvane 0.5.5 (`deniedStatements` takes them when
+  possibly `[]`) and `grantsFor: 'runtime' | 'migration'` (new `DatabaseAccessError.grantsFor`) to the hinted-error data.
+  Tools show them with the hint (documented). Compatible with create-strutvane 0.5.5 (`deniedStatements` takes them when
   each entry is exactly one statement; test reproduces its quote-aware rule).
 - **#62.** `exit-codes.ts` TSDoc: 1 includes a failed migration/seeder; 3 includes hinted errors and `OrmUsageError`;
   5 = `database_permission_denied`, `database_unreachable`, `database_login_failed`. `OrmUsageError` (by name + string
@@ -38,6 +39,36 @@ Worktree `packages/_work/fw-058`. Issues framework#59, #60, #62. One patch chang
   every rendered text, hint, envelope, message and stack checked for the passwords and URLs),
   `test/runtime/database-permissions.test.ts` (`data.grants` on real servers).
 
+## Security review of 844aef3 (coordinator, 20 Dec): low and info items, all fixed
+- **L-1** A withheld driver message now says only "(driver message not shown)", never why. `database_login_failed`
+  always shows only the driver code (`28P01`, `28000`, `ER_ACCESS_DENIED_ERROR (errno 1045)`), never its text.
+  `driverCode` shows only identifier-like codes. docs/database.md "No secrets" documents what can't be hidden: a
+  password equal to the user name, or one that is a common driver word. There is no existing check that refuses such
+  passwords; checked `src/database/config.ts`, `src/security` and `src/foundation`.
+- **L-2** `secretForms` adds the WHATWG `new URL().password` form and the strict form (`!'()*~` escaped).
+  `redactDetail` compares with `%XX` in one case and also against the percent-decoded text. `URL_CREDENTIALS` is greedy
+  up to the last `@` before a space. Tests cover `p*ss`, `p'ss`, `p(a)ss!~`, `p@ss`, non-ASCII, lower/upper hex,
+  `%61` for "a", an unencoded `@` and `/`.
+- **L-3** `DatabaseConnectionError` never has a `cause`, and the TSDoc no longer claims `--verbose` shows it. A test
+  checks that no own field, the message, the stack or the failure holds a configured secret. The test covers an
+  `AggregateError` inner error, a cause chain and extra driver fields.
+- **I-1** `data.grantsFor`. create-strutvane 0.5.5 (origin/main 969dfbd) reads only `message`, `hint`, `grants` from
+  `data` (`Reflect.get` by name), so an unknown field is ignored.
+- **I-2** CHANGELOG has a "Behaviour change (exit codes)" line. docs/database.md says meanings never change, and that
+  these failures moved to the code whose meaning fits them.
+  - **What create-strutvane 0.5.5 (origin/main 969dfbd) does:** it never branches on exit 1. It checks `code === 0`.
+    Then it reads `--json` codes and driver words; `exitCode === 3` with an explained code is its "project" cause.
+  - **With 0.5.8, `database_unreachable`:** the code isn't `internal_error`, so `commandFailure` gives cause `other`.
+    `migrate.ts` then shows "node strut migrate --seed failed (exit code 5): <message>" with the framework's hint.
+    `database.ts` then shows "could not use … (exit code 5)" with that hint.
+  - **With 0.5.8, `database_login_failed`:** `connectionProblem` (`migrate:status` check) still finds "login-refused"
+    for `28P01` and `ER_ACCESS_DENIED_ERROR` (its `LOGIN_REFUSED` regex matches those codes), but not for `28000` or
+    `errno 1698`, which become `other` with the framework's hint.
+  - **`OrmUsageError` at exit 3** becomes its "project" cause ("stopped on the app's own files or settings").
+  - Nothing is mislabelled as a bug. A create-strutvane patch should read the codes.
+- **I-3** `safeDecode` for the URL user and path (`connectionUser`, `accessTarget`, `urlPassword`), with a test
+  (`postgres://us%zzer:…`).
+
 ## Not done / follow-ups (other repos)
 - **RFC-0027 (hub#64) needs a 0.5.8 addendum** for the new codes, `data.grants` and the exit-code decision. Proposed
   text: see "RFC-0027 addendum" below.
@@ -46,8 +77,8 @@ Worktree `packages/_work/fw-058`. Issues framework#59, #60, #62. One patch chang
 - **create-strutvane:** read `error.code` `database_unreachable` / `database_login_failed` (and `data.keys`) instead of
   the driver text. With 0.5.5 as released, `commandFailure` treats any code other than `internal_error` as
   "explained", so an unreachable server falls to cause `other` (it still shows the framework's message and hint, which
-  no longer say "report the bug"); `connectionProblem` still sees "login-refused" because the message keeps the
-  driver's words.
+  no longer say "report the bug"); `connectionProblem` still sees "login-refused" for `28P01` and
+  `ER_ACCESS_DENIED_ERROR` (shown as codes), not for `28000` / `errno 1698`. Details in the review section above.
 - strutvane-docs: the CLI/database pages should list the two codes.
 - Not covered: a missing database (PostgreSQL `3D000`, MySQL 1049) stays `internal_error` (a candidate
   `database_missing` code, with the create statement, for a later release); TLS handshake errors; commands outside
@@ -65,11 +96,18 @@ Worktree `packages/_work/fw-058`. Issues framework#59, #60, #62. One patch chang
 >
 > **Exit code 5, revised for 0.5.8:** 5 = the database refused or could not be reached: `database_permission_denied`, `database_unreachable`, `database_login_failed`. This is the meaning docs/09 §1.4 originally gave 5 ("connection"), so no released meaning changes: before 0.5.8 these failures were `internal_error` (exit 1, "unexpected"), and a failed migration or seeder stays 1. docs/09 §1.4 says so; the framework's `exit-codes.ts` TSDoc was corrected in 0.5.8.
 >
-> **`--json` `data`:** `database_unreachable` → `{ code, engine, where, keys }`; `database_login_failed` → `{ code, engine, where, user, keys }`; `database_permission_denied` gains `grants: string[]` (each one complete statement, `[]` when none; the same statements the hint shows); an `OrmUsageError` → `{ code, message }`. `engine` is `pgsql | mysql | mariadb | sqlite`; `where` is host:port (a URL's host without credentials), the socket or the SQLite file; `keys` names the `.env` keys to check (with the connection's prefix).
+> **`--json` `data`:** `database_unreachable` → `{ code, engine, where, keys }`; `database_login_failed` → `{ code, engine, where, user, keys }`; `database_permission_denied` gains `grants: string[]` (each one complete statement, `[]` when none; the same statements the hint shows) and `grantsFor: 'runtime' | 'migration'` (whose rights they are); tools show `grants` with the hint, never alone; an `OrmUsageError` → `{ code, message }`. `engine` is `pgsql | mysql | mariadb | sqlite`; `where` is host:port (a URL's host without credentials), the socket or the SQLite file; `keys` names the `.env` keys to check (with the connection's prefix).
 >
 > **Messages (CLI catalog, RFC-0003):** `cli.error.database_unreachable` "Could not reach the {engine} server at {where}: {detail}" (SQLite: the `cli.error.database_unreachable.sqlite` variant "Could not open the SQLite database {where}: {detail}"); `cli.hint.database_unreachable` "Start the database server, or point {keys} in .env at the one that runs, then run the command again." (SQLite variant: check `{keys}`, the folder must exist and the file be a SQLite database this user may read and write); `cli.error.database_login_failed` "The {engine} server at {where} refused the login for user "{user}": {detail}"; `cli.hint.database_login_failed` "Check the user name and password in {keys} in .env …". The CLI gains an internal catalog *variant* (`cli.error.<code>.<variant>`, falling back to the plain key).
 >
-> **Secrets:** no password, `DB_URL` or connection string in the message, hint, `data` or `--verbose` output. The driver's words are kept (tools that matched them keep working) with credentials in any URL and `password=` removed; when a configured password or URL still appears, only the driver's error code is shown and the driver error is not kept as `cause`.
+> **Secrets:** no password, `DB_URL` or connection string in the message, hint, `data` or `--verbose` output, and the error never carries the driver's error object (`cause`).
+> - A refused login shows only the driver's error code (`28P01`, `28000`, `ER_ACCESS_DENIED_ERROR (errno 1045)`), never its text.
+> - Other failures show the driver's words with credentials in any URL (greedy, up to the last `@`) and `password=` removed.
+> - When a configured password or URL appears in those words, only the driver's error code is shown, followed by "(driver message not shown)". The check covers the value as written, URL-encoded (including the strict `!'()*~` form and the WHATWG URL form), hex escapes in either case, and the percent-decoded text.
+>
+> Documented limits: the user name is shown, so a password equal to it can't be hidden. A password that is a common driver word hides those messages.
+>
+> **Behaviour change:** in a patch release, these failures move from exit 1 to 5, and `OrmUsageError` moves from 1 to 3. No exit code changes meaning.
 >
 > **Not changed:** a missing database (`3D000`, 1049) stays `internal_error` (a `database_missing` code is a candidate for a later release); a SQLite file that doesn't exist in an existing folder is still created.
 

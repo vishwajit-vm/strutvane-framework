@@ -465,11 +465,18 @@ export function connectionTarget(
 function urlPassword(url: string | undefined): string | undefined {
   if (url === undefined || !URL.canParse(url)) return undefined
   const { password } = new URL(url)
-  if (password === '') return undefined
+  return password === '' ? undefined : safeDecode(password)
+}
+
+/**
+ * A URL part, percent-decoded; as written when it isn't valid percent-encoding (`%zz`), so a
+ * malformed `DB_URL` user or path never turns a connection error into a `URIError`.
+ */
+function safeDecode(part: string): string {
   try {
-    return decodeURIComponent(password)
+    return decodeURIComponent(part)
   } catch {
-    return password
+    return part
   }
 }
 
@@ -506,7 +513,7 @@ function accessTarget(
   if (settings.connection === 'sqlite') return undefined
   let { database } = settings
   if (settings.url !== undefined) {
-    const path = decodeURIComponent(new URL(settings.url).pathname.replace(/^\//, ''))
+    const path = safeDecode(new URL(settings.url).pathname.replace(/^\//, ''))
     if (path !== '') database = path
   }
   return {
@@ -525,7 +532,7 @@ function accessTarget(
 function connectionUser(settings: DatabaseSettings): string {
   if (settings.url !== undefined) {
     const url = new URL(settings.url)
-    if (url.username !== '') return decodeURIComponent(url.username)
+    if (url.username !== '') return safeDecode(url.username)
   }
   return settings.username
 }
