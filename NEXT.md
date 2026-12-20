@@ -55,6 +55,24 @@ Same branch, version stays 0.5.6 (CHANGELOG entry rewritten). Commits 4c51fe2, 2
   for the account the server named; no statement when a name needs escaping.
 - `hasTeamRole` TSDoc states its reliance on the identity layer's team roles.
 
+## Follow-up review fixes (20 Dec, after 12f276c; neutral summary, details in the hub's private file)
+Commits 5f50adb, 9be59ef, 630b7b2, 7fea297, b54f036. Version stays 0.5.6.
+- **N-1** related checks: a model with any serving route behind a route gate (`can:`, or the role-style aliases in
+  `ROUTE_GATE_ALIASES`, `served-policies.ts`) is admins only in include / FK / pivot checks. Chosen as "any route", which is
+  stricter than "every route": a gate on only some actions still can't be replayed. Documented in `docs/crud-api.md` (put the
+  rule in the policy). Test: `related-policies.test.ts` variant "route gate" (generated controllers behind `can:billing`).
+- **N-2** `runsAsMigrationRole` (`schema-commands.ts`): owner role only when the migration user is named and differs from the
+  runtime one. Tests: unit (same username, user-less URL) + real PostgreSQL (`DB_MIGRATION_USERNAME` = app role).
+- **N-3** a rejected served-policies build is cleared, so the next check rebuilds it (chosen over an eager boot build, which
+  would construct every controller at boot even with a route cache). Test: a controller that fails construction once.
+- **N-4** `node strut permissions` reads roles via `readAuthConfig` (config tree first, else `config/auth.ts`) and prints
+  "roles not found"; `--json` gains `rolesFound`.
+- **N-5** docs: includes check the target model's policy; `indexConstraints()` is not a security boundary.
+- **N-6** MySQL/MariaDB GRANT: `_` / `%` in the database name escaped; app's own account → DB_MIGRATION_* advice first.
+  Real MySQL/MariaDB test runs the escaped statement and migrates.
+- **N-7** resource catalog memoized per schema registration and tenant column.
+- **Info** `make:model --no-migration` → default policy template.
+
 ## RFC notes (public surface widened; needs an RFC / RFC-0003 + docs/17 entry)
 - New contract `ResourceCatalog` / `ResourceDescription` / `ResourceColumnType` (`/contracts`) and token
   `ResourceCatalogToken` (`/core`, `strutvane.resources`): a container-token connection, so hub `docs/17` needs a row.
@@ -64,7 +82,9 @@ Same branch, version stays 0.5.6 (CHANGELOG entry rewritten). Commits 4c51fe2, 2
 - New `config/auth.ts` key `generatedResources: 'admin-only' | 'role-map'` and boot error code
   `invalid_generated_resources`; internal tokens `GeneratedResourcesToken` (`strutvane.generatedResources`) and
   `ServedPoliciesToken` (`strutvane.servedPolicies`) are not exported from a public entry. `policyStub` (console make)
-  takes a 4th `{ tenantColumn }` argument. `node strut permissions --json` gains `exposure` and `access`.
+  takes a 4th `{ tenantColumn }` argument. `node strut permissions --json` gains `exposure`, `access` and `rolesFound`.
+- New exports in `src/http/app/served-policies.ts` (`ROUTE_GATE_ALIASES`, `isRouteGate`) and `readAuthConfig`
+  (`generated-resources.ts`): internal modules, not in a public entry.
 
 ## Not in this branch (other repos / later)
 - **auth** must consume `ResourceCatalogToken` to build its role-map `schemas` (`tenantId` / `ownerId`); until then a
@@ -72,7 +92,13 @@ Same branch, version stays 0.5.6 (CHANGELOG entry rewritten). Commits 4c51fe2, 2
 - **create-strutvane**: the installer half of B-14 (its own-server check output).
 - Framework items from the same report not taken here: B-11 (private file), B-12, B-18, B-23's `node strut setup` part, B-26.
 
-## Gate (20 Dec, after the review fixes, at 45cee28; the coordinator runs it 3x)
+## Gate (20 Dec, after the follow-up fixes, at b54f036; the coordinator runs it 3x)
+`npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4;
+prefix `fwteams-gate3`): **exit 0**. 348/348 files, 7,271 passed, 39 skipped; coverage 96.13 / 90.81 / 96.89 / 97.31; build
+and dist smoke OK. No worker crash this run. No `fwteams*` containers or volumes left. (After it only NEXT.md and CHANGELOG
+text changed.)
+
+## Earlier gate (20 Dec, after the first review fixes, at 45cee28)
 `npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4;
 prefix `fwteams-gate2`): lint and typecheck clean; tests 347/348 files passed, 7,255 passed, 39 skipped, 0 failed; coverage
 96.11 / 90.75 / 96.88 / 97.31. **Exit 1** from one vitest error: the fork worker running `test/http/request-timeout.test.ts`
