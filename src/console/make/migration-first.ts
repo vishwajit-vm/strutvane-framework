@@ -16,11 +16,13 @@
  *
  * @module
  */
+
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { modelNameForTable, pascalCase, singularize } from '../../core/inflection.ts'
 import { defineGenerator, type GeneratedFile, type Generator } from '../../devkit/index.ts'
+import { withoutComments } from './app-tenancy.ts'
 import {
   inferMigrationIntent,
   migrationFileName,
@@ -477,7 +479,10 @@ export function existingCreateMigration(root: string, table: string): string | u
 export function isTeamTable(root: string, table: string): boolean {
   const migration = existingCreateMigration(root, table)
   if (migration === undefined) return false
-  const source = upSection(readFileSync(join(root, ...migration.split('/')), 'utf8'))
+  // Comments don't count: the generated team migration's comment mentions { global: true }.
+  const source = withoutComments(
+    upSection(readFileSync(join(root, ...migration.split('/')), 'utf8')),
+  )
   return /\bt\s*\.\s*tenant\s*\(/.test(source) && !/\bglobal\s*:\s*true\b/.test(source)
 }
 

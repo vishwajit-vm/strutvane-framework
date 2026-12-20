@@ -37,10 +37,14 @@ const ENABLED = /["'`]?enabled["'`]?\s*:\s*(true|false)\b/
 const COLUMN = /["'`]?column["'`]?\s*:\s*(["'`])([a-z_][a-z0-9_]{0,62})\1/
 
 /**
- * `config/tenancy.ts` without its comments: block comments, and line comments that start a line
- * or follow whitespace (so a `//` inside a quoted URL is kept).
+ * TypeScript source without its comments: block comments, and line comments that start a line or
+ * follow whitespace (so a `//` inside a quoted URL is kept). Text readers use it so a comment that
+ * mentions `enabled: true` or `{ global: true }` never counts as code.
+ *
+ * @example
+ * withoutComments('a // note\nb') // 'a \nb'
  */
-function withoutComments(source: string): string {
+export function withoutComments(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1')
 }
 

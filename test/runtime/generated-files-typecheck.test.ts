@@ -196,6 +196,24 @@ describe('generated app files type-check under the app tsconfig (G-06, F-23)', (
     write(root, 'database/seeders/demo.seeder.ts', blankSeederStub('Demo'))
     write(root, 'app/policies/post.policy.ts', policyStub('posts'))
     write(root, 'app/policies/comment.policy.ts', policyStub('comments', 'readonly'))
+    // The teams forms (acceptance B-01, B-03, B-04): a team table with its seeder and team
+    // policy, and a table every team shares.
+    write(
+      root,
+      `${migrations}/2026_12_05_000012_create_projects_table.ts`,
+      migrationStub('create_projects_table', { tenantColumn: 'tenant_id' }),
+    )
+    write(
+      root,
+      `${migrations}/2026_12_05_000013_create_countries_table.ts`,
+      migrationStub('create_countries_table', { tenantColumn: 'tenant_id', global: true }),
+    )
+    write(root, 'app/models/project.ts', modelStub('projects'))
+    write(root, 'app/models/country.ts', modelStub('countries'))
+    write(root, 'database/factories/project.factory.ts', factoryStub('projects'))
+    write(root, 'database/seeders/project.seeder.ts', seederStub('projects', 5, { tenant: true }))
+    write(root, 'app/policies/project.policy.ts', policyStub('projects', 'team'))
+    write(root, 'app/policies/country.policy.ts', policyStub('countries'))
 
     const info = await sync(root)
     expect(info).toEqual(
