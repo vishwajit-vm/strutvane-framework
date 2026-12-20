@@ -69,6 +69,23 @@ Worktree `packages/_work/fw-058`. Issues framework#59, #60, #62. One patch chang
 - **I-3** `safeDecode` for the URL user and path (`connectionUser`, `accessTarget`, `urlPassword`), with a test
   (`postgres://us%zzer:…`).
 
+## Re-review of 7847ffe (coordinator, 21 Dec): one low and two info items, all fixed (cfb3f8a)
+- **1 (Low)** The URL-credential pattern backtracked quadratically on long hostile text. Now:
+  - driver text over `MAX_DETAIL_LENGTH` (2,000) is never shown: only the driver code and "(driver message not shown)". It is
+    never cut first, so a secret past the cut can't slip by.
+  - `stripUrlCredentials` replaces the pattern: one left-to-right `indexOf` scan, with the last `@` of each run found on
+    the same forward pass (a backward `lastIndexOf` could run past the run). Same output as the old pattern; a test
+    lists the edge cases.
+  - Tests time 100 KB of "a://", of letters, of "a:// " and of mixed runs (each a few ms here; bound 250 ms).
+  - `KEYWORD_PASSWORD` is unchanged; it only ever sees text within the limit.
+- **2 (Info)** `encoded()` wraps `encodeURIComponent` (a lone surrogate throws `URIError`). The URL password setter
+  doesn't throw (it writes U+FFFD). Tested with 'p\uD800w'.
+- **3 (Info)** `DatabaseAccessError` keeps no `cause`. Its message passes the driver text through `redactDetail` (the
+  connection's secrets, the same limit), else the driver code + "(driver message not shown)". `AccessTarget` gains
+  `secrets` (from `connectionTarget`). The raw text is still read to pick the GRANT statement, never shown. The
+  "<Engine> refused (the migration role|the role) …" prefix the installer matches is unchanged. Tests: no cause, a
+  configured secret, an unconfigured URL, MySQL code + errno, over the limit.
+
 ## Not done / follow-ups (other repos)
 - **RFC-0027 (hub#64) needs a 0.5.8 addendum** for the new codes, `data.grants` and the exit-code decision. Proposed
   text: see "RFC-0027 addendum" below.
@@ -102,8 +119,10 @@ Worktree `packages/_work/fw-058`. Issues framework#59, #60, #62. One patch chang
 >
 > **Secrets:** no password, `DB_URL` or connection string in the message, hint, `data` or `--verbose` output, and the error never carries the driver's error object (`cause`).
 > - A refused login shows only the driver's error code (`28P01`, `28000`, `ER_ACCESS_DENIED_ERROR (errno 1045)`), never its text.
-> - Other failures show the driver's words with credentials in any URL (greedy, up to the last `@`) and `password=` removed.
+> - Other failures show the driver's words with credentials in any URL (up to the last `@` before a space) and `password=` removed.
 > - When a configured password or URL appears in those words, only the driver's error code is shown, followed by "(driver message not shown)". The check covers the value as written, URL-encoded (including the strict `!'()*~` form and the WHATWG URL form), hex escapes in either case, and the percent-decoded text.
+> - Driver text longer than 2,000 characters is never shown (only the driver's error code); it is never cut before the check. The credential removal is linear in the text.
+> - `database_permission_denied` shows the driver's words under the same rules and does not keep the driver's error as `cause`.
 >
 > Documented limits: the user name is shown, so a password equal to it can't be hidden. A password that is a common driver word hides those messages.
 >
@@ -111,7 +130,12 @@ Worktree `packages/_work/fw-058`. Issues framework#59, #60, #62. One patch chang
 >
 > **Not changed:** a missing database (`3D000`, 1049) stays `internal_error` (a `database_missing` code is a candidate for a later release); a SQLite file that doesn't exist in an existing folder is still created.
 
-## Gate (21 Dec, after the review fixes; the coordinator runs it 3x)
+## Gate (21–22 Dec; the coordinator runs it 3x)
+After the re-review fixes, at cfb3f8a (+ this NEXT.md only): `npm run ci` once through the slot runner with
+`STRUTVANE_TEST_DOCKER=require` (prefix `fw058-gate`): **exit 0**. 352/352 files, 7,399 passed, 39 skipped; coverage
+96.16 / 90.82 / 96.91 / 97.33; build and dist smoke OK; 869 s. No `fw058*` containers or volumes left.
+
+Before the re-review, at a8a1bf1:
 `npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL 18, MySQL 8.4, MariaDB 11.4;
 prefix `fw058-gate`) at a8a1bf1: **exit 0**. 352/352 files, 7,391 passed, 39 skipped; coverage 96.15 / 90.8 / 96.91 /
 97.33; build and dist smoke OK; 772 s. No `fw058*` containers left.
