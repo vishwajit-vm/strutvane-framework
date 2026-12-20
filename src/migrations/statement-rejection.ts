@@ -10,40 +10,56 @@
  * never made. So when the server refuses a statement, the migrator records it, and a resume
  * never adopts that statement's change.
  *
- * "Definitely refused" means: the driver error (or one in its `cause` chain) carries a server
- * error number, and nothing says the connection or the statement was cut short. Lost
- * connections, timeouts, shutdowns, killed queries and client-side errors (2000–2999) are never
- * a definite refusal: the server may have applied the statement before the answer was lost.
+ * "Definitely refused" is an **allowlist**: only the server errors that say an object already
+ * exists or doesn't exist (the answers a statement gets when someone else made its change
+ * first). Every other error, including lost connections, timeouts, killed queries and errors
+ * that might mean the statement half-ran, is not a definite refusal, and a resume falls back to
+ * comparing the database with the statement.
  *
  * @module
  */
-import { isTransientDatabaseError } from '../database/transient-errors.ts'
-
 /** How deep a `cause` chain is followed (the ORM and the migrator wrap driver errors). */
 const MAX_DEPTH = 5
 
 /**
- * Server error numbers that say the statement was interrupted, not refused: it may or may not
- * have taken effect. (Connection-level numbers are in `isTransientDatabaseError` already.)
+ * The MySQL/MariaDB errors that mean "that object already exists" or "that object doesn't
+ * exist", raised before the statement changes anything.
  */
-const INTERRUPTED: ReadonlySet<number> = new Set([
-  1053, // ER_SERVER_SHUTDOWN
-  1317, // ER_QUERY_INTERRUPTED (KILL QUERY)
-  1927, // ER_CONNECTION_KILLED (MariaDB)
-  1969, // ER_STATEMENT_TIMEOUT (MariaDB)
-  3024, // ER_QUERY_TIMEOUT (MySQL)
+const OBJECT_STATE_REFUSALS: ReadonlyMap<number, string> = new Map([
+  [1050, 'ER_TABLE_EXISTS_ERROR: CREATE TABLE / RENAME TABLE onto an existing table'],
+  [1051, 'ER_BAD_TABLE_ERROR: DROP TABLE of a missing table'],
+  [1054, 'ER_BAD_FIELD_ERROR: rename or drop of a missing column'],
+  [1060, 'ER_DUP_FIELDNAME: ADD COLUMN / rename onto an existing column'],
+  [1061, 'ER_DUP_KEYNAME: CREATE INDEX with an existing index name'],
+  [1022, 'ER_DUP_KEY: a duplicate constraint name (InnoDB\'s "Duplicate key on write")'],
+  [1068, 'ER_MULTIPLE_PRI_KEY: a second primary key'],
+  [1091, 'ER_CANT_DROP_FIELD_OR_KEY: drop of a missing column, index or foreign key'],
+  [1146, 'ER_NO_SUCH_TABLE: ALTER / RENAME of a missing table'],
+  [1826, 'ER_FK_DUP_NAME: a foreign key with an existing name (MySQL)'],
 ])
 
 /**
- * `true` when the MySQL/MariaDB server answered this statement with an error, so it took no
- * effect (a refused DDL statement is not applied). `false` whenever that is not certain.
+ * MariaDB reports a foreign key whose name is taken as the generic `ER_CANT_CREATE_TABLE` (1005)
+ * with InnoDB's own `errno: 121` ("Duplicate key on write or update", HA_ERR_FOUND_DUPP_KEY) in
+ * the message. Only that combination counts: a 1005 for any other reason (wrong column types,
+ * a missing parent) says nothing about an existing object.
+ */
+function isDuplicateConstraintName(error: object, errno: number): boolean {
+  if (errno !== 1005) return false
+  const message: unknown = Reflect.get(error, 'message')
+  return typeof message === 'string' && /\(errno: 121\b/.test(message)
+}
+
+/**
+ * `true` only when the MySQL/MariaDB server refused this statement because an object it creates
+ * already exists, or one it changes or drops doesn't (so the statement took no effect). `false`
+ * for every other error.
  *
  * @example
  * isDefiniteRejection(Object.assign(new Error("Duplicate column name 'code'"), { errno: 1060 })) // true
  * isDefiniteRejection(Object.assign(new Error('Lost connection to server during query'), { errno: 2013 })) // false
  */
 export function isDefiniteRejection(error: unknown): boolean {
-  if (isTransientDatabaseError(error)) return false
   let current: unknown = error
   for (
     let depth = 0;
@@ -52,15 +68,9 @@ export function isDefiniteRejection(error: unknown): boolean {
   ) {
     const { errno, fatal } = current as { errno?: unknown; fatal?: unknown }
     if (fatal === true) return false
-    if (typeof errno === 'number') return isServerRefusal(errno)
+    if (typeof errno === 'number')
+      return OBJECT_STATE_REFUSALS.has(errno) || isDuplicateConstraintName(current, errno)
     current = (current as { cause?: unknown }).cause
   }
   return false
-}
-
-/** A server error number (1000–1999, 3000 and up) that isn't an interruption. */
-function isServerRefusal(errno: number): boolean {
-  if (!Number.isInteger(errno) || errno < 1000) return false
-  if (errno >= 2000 && errno < 3000) return false
-  return !INTERRUPTED.has(errno)
 }

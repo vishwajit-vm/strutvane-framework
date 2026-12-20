@@ -43,6 +43,8 @@ import type { ReplayedStep } from '../schema/operations.ts'
 import type { Replay } from '../schema/replay.ts'
 import { MigrationError } from './migration-error.ts'
 import {
+  clearRejection,
+  compareRunChecksum,
   endRunMarks,
   ensureResumeColumns,
   noteRejection,
@@ -50,11 +52,16 @@ import {
   readResumeMarks,
   recordStatementDone,
   resumeColumnsSql,
+  runChecksum,
   startRollbackMarks,
-  statementsChecksum,
 } from './resume-marks.ts'
 import { exec, isMysqlFamily, migrationLock } from './runner-sql.ts'
-import { describeCheck, statementEffect, statementState } from './statement-effect.ts'
+import {
+  createsSomething,
+  describeCheck,
+  statementEffect,
+  statementState,
+} from './statement-effect.ts'
 
 export { MigrationError, type MigrationErrorCode } from './migration-error.ts'
 
@@ -785,7 +792,7 @@ async function applyOne(
   }
   // MySQL/MariaDB: DDL commits on its own, so record each statement as it completes.
   if (plan.partial === undefined)
-    await insertRow(connection, step.name, batch, checksum, 0, statementsChecksum(statements))
+    await insertRow(connection, step.name, batch, checksum, 0, runChecksum('up', statements))
   let index = plan.from
   // A run killed between a statement and its progress record left that statement applied but
   // unrecorded (framework#53): check it in the database before running it again.
@@ -910,7 +917,7 @@ async function undo(
           connection,
           MIGRATIONS_TABLE,
           step.name,
-          statementsChecksum(statements),
+          runChecksum('down', statements),
         )
       // The same window as in applyOne (framework#53): a killed rollback may have applied its
       // next statement without recording it.
@@ -1001,11 +1008,19 @@ async function settleInterrupted(
 ): Promise<boolean> {
   const statement = statements[index] as string
   const state = await statementState(connection, statement)
+  const refusedHere = rejectedAt === index
   // `unknown`: a statement shape this version can't check; run it as before (its failure hint
   // says how to record it by hand if the interrupted run had applied it).
-  if (state === 'pending' || state === 'unknown') return false
+  if (state === 'pending' || state === 'unknown') {
+    // It runs again: forget the refusal first, so that a kill right after it succeeds isn't
+    // later read as "refused, yet its change is there".
+    if (refusedHere) await clearRejection(connection, MIGRATIONS_TABLE, migration)
+    return false
+  }
   const what = column === 'progress' ? 'migrating' : 'rolling back'
-  if (state === 'applied' && rejectedAt === index)
+  // Only a change that creates something can belong to someone else. An absence (a drop that
+  // was refused because the object was already gone) is adopted as before.
+  if (state === 'applied' && refusedHere && createsSomething(statementEffect(statement)))
     throw new MigrationError(
       'migration_interrupted',
       `${migration} stopped while ${what}: the database server refused statement ${index + 1} of ${statements.length} the last time it ran, yet its change is in the database now. Something other than this migration made it (by hand, or another app using the same database), so the migration does not adopt it.\n  ${statement}`,
@@ -1071,8 +1086,9 @@ async function insertRow(
 /**
  * Refuse to resume when the statements compiled now are not the list the interrupted run started
  * with (a framework update changed the SQL for the same migration): resuming at statement N of a
- * different list could skip or repeat a change. Rows without a checksum (written before 0.5.5)
- * resume as before.
+ * different list could skip or repeat a change. Rows without a checksum (written before 0.5.5), or
+ * with one of the other direction, resume as before. (`migration_changed` is for a migration file
+ * whose operations changed.)
  */
 function assertSameStatements(
   migration: string,
@@ -1081,11 +1097,11 @@ function assertSameStatements(
   marks: ResumeMarks,
   column: 'progress' | 'undo_progress',
 ): void {
-  if (marks.statementsChecksum === null) return
-  if (marks.statementsChecksum === statementsChecksum(statements)) return
+  const direction = column === 'progress' ? 'up' : 'down'
+  if (compareRunChecksum(marks.statementsChecksum, direction, statements) !== 'mismatch') return
   const what = column === 'progress' ? 'migrating' : 'rolling back'
   throw new MigrationError(
-    'migration_changed',
+    'migration_statements_changed',
     `${migration} stopped while ${what}, after ${index} statement(s), and this version of the framework compiles it to different statements than the run that started it (for example after an update), so it can't tell where to resume.`,
     `Finish it with the framework version that started it, then update. Or check by hand which of the statements below are applied, make the database match the first ${index} of them, and clear the old list: UPDATE \`${MIGRATIONS_TABLE}\` SET \`statements_checksum\` = NULL WHERE \`migration\` = '${migration}'; then run the command again.`,
     { migration, applied: [], failed: statements[index] as string },

@@ -15,6 +15,7 @@ import { afterEach, describe, expect, test } from 'vitest'
 import type { Connection } from '../../../src/database/db/connection.ts'
 import type { SqlFragment } from '../../../src/database/sql/fragment.ts'
 import { introspect, schemaDrift } from '../../../src/migrations/introspect.ts'
+import { ensureResumeColumns } from '../../../src/migrations/resume-marks.ts'
 import {
   MigrationError,
   type MigrationEvent,
@@ -23,7 +24,8 @@ import {
   rollback,
   stateAfter,
 } from '../../../src/migrations/runner.ts'
-import { statementEffect } from '../../../src/migrations/statement-effect.ts'
+import { createsSomething, statementEffect } from '../../../src/migrations/statement-effect.ts'
+import { isDefiniteRejection } from '../../../src/migrations/statement-rejection.ts'
 import type { SchemaState } from '../../../src/schema/columns.ts'
 import { downSql, upSql } from '../../../src/schema/ddl/ddl.ts'
 import type { Replay } from '../../../src/schema/replay.ts'
@@ -169,6 +171,14 @@ function recordFromHint(error: unknown): string {
     /UPDATE `migrations` SET `(?:undo_)?progress` = \d+ WHERE `migration` = '[^']+'/.exec(hint)?.[0]
   if (update === undefined) throw new Error(`no UPDATE in the hint: ${hint}`)
   return update
+}
+
+/** The server's own refusal is one the allowlist knows (statement-rejection.ts). */
+function expectDefiniteRefusal(error: unknown): void {
+  const cause: unknown = error instanceof Error ? error.cause : undefined
+  const errno: unknown =
+    typeof cause === 'object' && cause !== null ? Reflect.get(cause, 'errno') : undefined
+  expect(isDefiniteRejection(cause), `errno ${String(errno)}: ${String(cause)}`).toBe(true)
 }
 
 const failure = (promise: Promise<unknown>): Promise<unknown> =>
@@ -360,6 +370,7 @@ describe.each(mysqlEngines)('interrupted runs on $name', (engine) => {
         const refused = await failure(migrate(open.connection, replay))
         restore()
         expect(refused).toMatchObject({ code: 'migration_failed', failed: statement })
+        expectDefiniteRefusal(refused)
         const row = async () =>
           (await ranMigrations(open?.connection as Connection)).find(
             (r) => r.migration === migration,
@@ -380,7 +391,7 @@ describe.each(mysqlEngines)('interrupted runs on $name', (engine) => {
     )
 
     test.each(down.map((statement, index) => ({ statement, index })))(
-      'rollback statement $index, refused because its change was made elsewhere first, is never adopted',
+      'rollback statement $index, refused because its change was made elsewhere first: a creation is never adopted, an absence is',
       async ({ statement, index }) => {
         open = await engine.open()
         await migrate(open.connection, replay, { step: true })
@@ -388,11 +399,27 @@ describe.each(mysqlEngines)('interrupted runs on $name', (engine) => {
         const refused = await failure(rollback(open.connection, replay))
         restore()
         expect(refused).toMatchObject({ code: 'rollback_failed', failed: statement })
+        expectDefiniteRefusal(refused)
         const row = async () =>
           (await ranMigrations(open?.connection as Connection)).find(
             (r) => r.migration === ALTER_NAME,
           )
         expect((await row())?.undoProgress).toBe(index)
+        if (!createsSomething(statementEffect(statement))) {
+          // A drop refused because the object was already gone: nobody can own an absence, so
+          // the resume records it and goes on.
+          const events: MigrationEvent[] = []
+          await rollback(open.connection, replay, { onEvent: (event) => events.push(event) })
+          expect(events).toContainEqual({
+            type: 'already-applied',
+            migration: ALTER_NAME,
+            index,
+            sql: statement,
+          })
+          expect(await row()).toBeUndefined()
+          await noDrift(open, stateAfter(replay, 1))
+          return
+        }
         const again = await failure(rollback(open.connection, replay))
         expect(again).toMatchObject({ code: 'migration_interrupted', failed: statement })
         expect((await row())?.undoProgress).toBe(index)
@@ -420,8 +447,33 @@ describe.each(mysqlEngines)('interrupted runs on $name', (engine) => {
       await noDrift(open, replay.state)
     })
 
+    test('refused once, cause fixed, then killed right after the statement succeeds: the next run resumes normally', async () => {
+      open = await engine.open()
+      const statement = up[0] ?? ''
+      const restore = madeElsewhereFirst(open.connection, statement)
+      await failure(migrate(open.connection, replay))
+      restore()
+      await query(open.connection, 'ALTER TABLE "projects" DROP COLUMN "code"')
+      // The re-run applies the statement itself and is killed before recording it.
+      const kill = killAfter(open.connection, statement)
+      await failure(migrate(open.connection, replay))
+      kill()
+      const events: MigrationEvent[] = []
+      const result = await migrate(open.connection, replay, {
+        onEvent: (event) => events.push(event),
+      })
+      expect(result.ran).toEqual([ALTER_NAME])
+      expect(events).toContainEqual({
+        type: 'already-applied',
+        migration: ALTER_NAME,
+        index: 0,
+        sql: statement,
+      })
+      await noDrift(open, replay.state)
+    })
+
     test.each(['migrate', 'rollback'] as const)(
-      'a %s resumed with different statements than the run started with is refused (migration_changed)',
+      'a %s resumed with different statements than the run started with is refused (migration_statements_changed)',
       async (command) => {
         open = await engine.open()
         if (command === 'rollback') await migrate(open.connection, replay, { step: true })
@@ -443,7 +495,10 @@ describe.each(mysqlEngines)('interrupted runs on $name', (engine) => {
             ? migrate(open?.connection as Connection, replay)
             : rollback(open?.connection as Connection, replay)
         const changed = await failure(run())
-        expect(changed).toMatchObject({ code: 'migration_changed', migration: ALTER_NAME })
+        expect(changed).toMatchObject({
+          code: 'migration_statements_changed',
+          migration: ALTER_NAME,
+        })
         expect((changed as MigrationError).hint).toContain('`statements_checksum` = NULL')
         // A row without a checksum (as written before 0.5.5) resumes as it always did.
         await query(
@@ -471,6 +526,78 @@ describe.each(mysqlEngines)('interrupted runs on $name', (engine) => {
         'rejected_at',
         'statements_checksum',
       ])
+      await noDrift(open, stateAfter(replay, 1))
+    })
+
+    test.each([
+      ['an up checksum (a rollback never compares with it)', 'up:'],
+      ['a down checksum of the same list', 'down:'],
+    ])('a rollback resumed with %s goes on', async (_what, prefix) => {
+      open = await engine.open()
+      await migrate(open.connection, replay, { step: true })
+      const kill = killAfter(open.connection, down[1] ?? '')
+      await failure(rollback(open.connection, replay))
+      kill()
+      const [row] = await query(
+        open.connection,
+        `SELECT "statements_checksum" AS "stored" FROM "migrations" WHERE "migration" = '${ALTER_NAME}'`,
+      )
+      const stored = String(row?.['stored'])
+      expect(stored).toMatch(/^down:[0-9a-f]{64}$/)
+      const value =
+        prefix === 'up:' ? `up:${'0'.repeat(64)}` : `down:${stored.slice('down:'.length)}`
+      await query(
+        open.connection,
+        `UPDATE "migrations" SET "statements_checksum" = '${value}' WHERE "migration" = '${ALTER_NAME}'`,
+      )
+      await rollback(open.connection, replay)
+      await noDrift(open, stateAfter(replay, 1))
+    })
+
+    test('adding the resume columns waits for the table lock only briefly, then says why', async () => {
+      open = await engine.open()
+      await migrate(open.connection, replay, { step: true })
+      await query(
+        open.connection,
+        'ALTER TABLE "migrations" DROP COLUMN "rejected_at", DROP COLUMN "statements_checksum"',
+      )
+      const other = open.second?.()
+      if (other === undefined) throw new Error('server engines have a second connection')
+      let release: () => void = () => undefined
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      let holding: () => void = () => undefined
+      const held = new Promise<void>((resolve) => {
+        holding = resolve
+      })
+      // Another session reads the table in an open transaction: it holds a metadata lock that
+      // an ALTER TABLE has to wait for.
+      const holder = other.transaction(async () => {
+        await query(other, 'SELECT COUNT(*) FROM "migrations"')
+        holding()
+        await released
+      })
+      // If the holder fails, fail here rather than wait for a lock that never comes.
+      await Promise.race([held, holder])
+      const connection = open.connection
+      try {
+        await connection.session(async () => {
+          const [before] = await query(connection, 'SELECT @@SESSION.lock_wait_timeout AS "wait"')
+          const error = await failure(
+            ensureResumeColumns(connection, 'migrations', { lockWaitSeconds: 1 }),
+          )
+          expect(error).toMatchObject({ code: 'migration_locked' })
+          expect((error as MigrationError).hint).toContain('Finish or close the other session')
+          const [after] = await query(connection, 'SELECT @@SESSION.lock_wait_timeout AS "wait"')
+          expect(Number(after?.['wait'])).toBe(Number(before?.['wait']))
+        })
+      } finally {
+        release()
+        await holder
+      }
+      // Once the other session is done, the next run adds them.
+      await rollback(open.connection, replay)
       await noDrift(open, stateAfter(replay, 1))
     })
 

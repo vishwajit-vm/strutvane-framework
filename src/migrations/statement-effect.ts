@@ -307,6 +307,32 @@ export async function probeEffect(
 }
 
 /**
+ * Does this effect create something a person or another app could also have made (a table, a
+ * column, an index, a foreign key, or a new name by a rename)? Drops are absences: they can't
+ * belong to anyone.
+ *
+ * @example
+ * createsSomething({ kind: 'drop-index', table: 'posts', name: 'posts_code_index' }) // false
+ */
+export function createsSomething(effect: StatementEffect | undefined): boolean {
+  if (effect === undefined) return false
+  switch (effect.kind) {
+    case 'create-table':
+    case 'add-column':
+    case 'add-index':
+    case 'add-foreign-key':
+    case 'rename-table':
+    case 'rename-column':
+      return true
+    case 'drop-table':
+    case 'drop-column':
+    case 'drop-index':
+    case 'drop-foreign-key':
+      return false
+  }
+}
+
+/**
  * Has this statement already taken effect? `unknown` for a statement whose shape it can't read.
  *
  * @example
