@@ -10,8 +10,9 @@
  * - **permissions:** the booted app: abilities defined with `defineAbility()`, every model's
  *   policy (registered or discovered in `app/policies`) and its abilities, and the routes that use
  *   `can:<ability>`. A model without a policy is still deny by default, but not "every action is
- *   denied": the controller's fallback policy applies (admins only for the generated controller
- *   and the `make:controller --resource` stub), and both commands now say so (acceptance G-08).
+ *   denied": the controller's fallback policy applies (for the generated controller the role map
+ *   of `config/auth.ts`, admins always, acceptance B-02; admins only for the
+ *   `make:controller --resource` stub), and both commands now say so (acceptance G-08).
  *
  * @module
  */
@@ -139,8 +140,8 @@ export interface AppPermissionRow {
   /** `manage-customers` (an ability) or `Customer.update` (a policy ability). */
   readonly permission: string
   /**
-   * `fallback`: no policy file, so the controller's fallback applies (admins only for generated
-   * controllers); `denied`: kept for apps whose resources.json lists a model no controller serves.
+   * `fallback`: no policy file, so the controller's fallback applies (the role map, admins always,
+   * for generated controllers); `denied`: kept for apps whose resources.json lists a model no controller serves.
    */
   readonly kind: 'ability' | 'policy' | 'fallback' | 'denied'
   /** Where it is defined, or why it is denied. */

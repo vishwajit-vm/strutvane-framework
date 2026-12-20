@@ -79,7 +79,6 @@ import { ExceptionHandlerToken } from '../exceptions/report.ts'
 import { type HttpContext as Ctx, HttpContext, runWithHttpContext } from '../http/app/context.ts'
 import { cspReportRoutes } from '../http/app/csp-report.ts'
 import { checkCsrf } from '../http/app/csrf.ts'
-import { createResourceCatalog } from '../http/app/resource-catalog.ts'
 import type { ExceptionRenderer, ExceptionRequestInfo } from '../http/app/errors.ts'
 import {
   corsPreflightStage,
@@ -108,6 +107,7 @@ import {
 } from '../http/app/middleware.ts'
 import { CORE_ALIASES } from '../http/app/protections.ts'
 import type { RequestState } from '../http/app/request-state.ts'
+import { createResourceCatalog } from '../http/app/resource-catalog.ts'
 import { checkResourceAccess, ResourceController } from '../http/app/resource-controller.ts'
 import {
   isInternalResource,
@@ -1784,7 +1784,7 @@ export class Application implements CoreApplication<object> {
       const metadata = controller.resourceMetadata()
       if (isInternalResource(metadata)) continue
       // The same order the controller uses to authorize (and boot to check): its own policy,
-      // else app/policies, else its fallback (ADMIN_ONLY for generated controllers). Leaving the
+      // else app/policies, else its fallback (the role map, admins always, for generated controllers). Leaving the
       // fallback out hid every policy-less resource from admins whom the API serves
       // (acceptance F-02, 2026-12-01). Deny by default still holds: without one of the three the
       // resource is listed for nobody.

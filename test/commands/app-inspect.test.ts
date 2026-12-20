@@ -150,7 +150,7 @@ describe('models on an application (FW-11)', () => {
     // Not "every action is denied": admins get full CRUD through the generated controller's
     // fallback until the policy exists (acceptance G-08).
     expect(text.stdout).toContain(
-      "none: admins only (the generated controller's fallback); everyone else is denied until node strut make:policy Order",
+      "none: the role map of config/auth.ts decides, admins always (the generated controller's fallback; admins only without a permission provider); node strut make:policy Order for rules of your own",
     )
     expect(text.stdout).not.toContain('every action is denied')
     expect(text.stdout).not.toContain('Customer')
@@ -204,7 +204,7 @@ describe('permissions on an application (FW-11)', () => {
     expect(data.rows[3]).toMatchObject({
       kind: 'fallback',
       source:
-        'admins only (generated controller); others denied until app/policies/order.policy.ts',
+        'role map of config/auth.ts + admins (generated controller); app/policies/order.policy.ts replaces it',
     })
     // A new folder: each node strut command is its own process, and an app imported once is
     // cached by the module loader.

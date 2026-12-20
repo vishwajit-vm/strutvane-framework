@@ -56,7 +56,6 @@ import { MetadataRequest } from '../../validation/from-metadata.ts'
 import { uniqueCombinationIssue } from '../errors.ts'
 import { actorOwnedColumns, ownerValue } from './actor-owner.ts'
 import type { HttpContext } from './context.ts'
-import { roleMapPolicy } from './role-map-policy.ts'
 import type {
   Constraint,
   IncludeAccess,
@@ -66,6 +65,7 @@ import type {
   ResourceRecord,
   ResourceReference,
 } from './resource-model.ts'
+import { roleMapPolicy } from './role-map-policy.ts'
 
 /**
  * Laravel's base controller: empty on purpose. Extend it so every controller has one place to add

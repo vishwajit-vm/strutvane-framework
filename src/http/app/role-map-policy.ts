@@ -25,11 +25,12 @@
  *
  * @module
  */
+
+import { hasAdminRole, type Policy, type ViewScope } from '../../auth/gate.ts'
 import type { Actor, Permission } from '../../contracts/actor.ts'
 import type { PermissionProvider, ResourceRef } from '../../contracts/permission.ts'
 import type { FilterOperand, QueryFilter } from '../../contracts/query-filter.ts'
-import type { ResourceDescription } from '../../contracts/resource-catalog.ts'
-import { hasAdminRole, type Policy, type ViewScope } from '../../auth/gate.ts'
+import type { ResourceColumnType, ResourceDescription } from '../../contracts/resource-catalog.ts'
 import { PermissionProviderToken } from '../../core/tokens.ts'
 import { currentApplication } from '../../foundation/current.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
@@ -56,8 +57,10 @@ export function actorOf(user: AuthUser | null): Actor | null {
   const type: unknown = Reflect.get(user, 'type')
   const tenantId: unknown = Reflect.get(user, 'tenantId')
   const attrs: unknown = Reflect.get(user, 'attrs')
+  // Spread first, so the checked fields below win; an invalid tenantId is dropped, never kept.
+  const { tenantId: _ignored, ...rest } = user as object as Record<string, unknown>
   return Object.freeze({
-    ...(user as object),
+    ...rest,
     id: String(id),
     type: type === 'service' || type === 'system' ? type : 'user',
     roles: roles.filter((role): role is string => typeof role === 'string'),
@@ -89,23 +92,52 @@ function recordFor(
 }
 
 /** A database value in the contract's type, or `null` when it can't be one (fails closed). */
-function normalise(value: unknown, type: ResourceDescription['columns'][number]['type']): unknown {
-  if (value === null || value === undefined) return null
+function normalise(value: unknown, type: ResourceColumnType): unknown {
+  return asType(value, type) ?? null
+}
+
+const INTEGER_TEXT = /^-?(?:0|[1-9]\d*)$/
+const NUMBER_TEXT = /^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$/
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * `value` exactly as a column of `type` holds it, or `undefined` when it can't be one without
+ * guessing. Strict on purpose: `Number('')` is 0 and `Number(' 7 ')` is 7, so a lenient
+ * conversion could turn an empty actor id into a match on row 0; an integer past 2^53 can't be
+ * compared exactly in JavaScript; and a non-UUID text compared with a PostgreSQL uuid column is a
+ * server error. Every `undefined` makes the condition match nothing (fail closed).
+ *
+ * @example
+ * asType('7', 'integer') // 7
+ * asType('', 'integer') // undefined
+ */
+export function asType(
+  value: unknown,
+  type: ResourceColumnType,
+): string | number | boolean | undefined {
   switch (type) {
-    case 'integer':
-    case 'float': {
+    case 'integer': {
       const number =
-        typeof value === 'bigint' || typeof value === 'string' ? Number(value) : value
-      return typeof number === 'number' && Number.isFinite(number) ? number : null
+        typeof value === 'bigint'
+          ? Number(value)
+          : typeof value === 'string' && INTEGER_TEXT.test(value)
+            ? Number(value)
+            : value
+      return typeof number === 'number' && Number.isSafeInteger(number) ? number : undefined
+    }
+    case 'float': {
+      const number = typeof value === 'string' && NUMBER_TEXT.test(value) ? Number(value) : value
+      return typeof number === 'number' && Number.isFinite(number) ? number : undefined
     }
     case 'boolean':
-      return value === true || value === 1 || value === 1n
-        ? true
-        : value === false || value === 0 || value === 0n
-          ? false
-          : null
+      if (value === true || value === 1 || value === 1n) return true
+      if (value === false || value === 0 || value === 0n) return false
+      return undefined
+    case 'uuid':
+      return typeof value === 'string' && UUID_TEXT.test(value) ? value : undefined
     default:
-      return typeof value === 'string' ? value : typeof value === 'number' ? String(value) : null
+      if (typeof value === 'string') return value
+      return typeof value === 'number' && Number.isFinite(value) ? String(value) : undefined
   }
 }
 
@@ -138,18 +170,14 @@ function operandValue(operand: FilterOperand, actor: Actor | null): ResourceValu
     : undefined
 }
 
-/** The value as the column stores it (an integer column compares numbers). */
+/** The value as the column stores it (an integer column compares numbers), or `undefined`. */
 function asColumnValue(
   description: ResourceDescription,
   column: string,
   value: ResourceValue,
 ): ResourceValue | undefined {
   const type = description.columns.find((candidate) => candidate.name === column)?.type
-  if (type === 'integer' || type === 'float') {
-    const number = typeof value === 'string' ? Number(value) : value
-    return typeof number === 'number' && Number.isFinite(number) ? number : undefined
-  }
-  return value
+  return type === undefined ? undefined : asType(value, type)
 }
 
 /** A filter as list conditions: `true`, `false`, or constraints (ANDed). */
@@ -218,7 +246,9 @@ function currentProvider(): PermissionProvider | undefined {
   } catch {
     return undefined
   }
-  return container.has(PermissionProviderToken) ? container.make(PermissionProviderToken) : undefined
+  return container.has(PermissionProviderToken)
+    ? container.make(PermissionProviderToken)
+    : undefined
 }
 
 /**

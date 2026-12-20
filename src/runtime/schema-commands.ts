@@ -354,11 +354,7 @@ async function withMigrationConnection<T>(
   // A missing GRANT is a setup step with an exact fix, not "Unexpected error … report the bug"
   // (acceptance B-14). Errors that already carry their own hint (a MigrationError says which
   // statements of a MySQL migration are applied) are kept as they are.
-  const target = accessTarget(settings, migrationRole)
-  const translate = (error: unknown): unknown =>
-    target === undefined || (error instanceof Error && OWN_HINT.has(error.name))
-      ? error
-      : (accessError(error, target) ?? error)
+  const translate = accessTranslator(settings, migrationRole)
   let connection: Connection
   try {
     connection = await openDatabase(settings, {
@@ -377,6 +373,21 @@ async function withMigrationConnection<T>(
     if (name !== undefined) forgetConnection(name)
     await connection.close()
   }
+}
+
+/**
+ * A missing GRANT becomes a {@link DatabaseAccessError} with the statement to run (acceptance
+ * B-14); every other error, and one that already carries its own hint, is returned unchanged.
+ */
+function accessTranslator(
+  settings: DatabaseSettings,
+  migrationRole: boolean,
+): (error: unknown) => unknown {
+  const target = accessTarget(settings, migrationRole)
+  return (error) =>
+    target === undefined || (error instanceof Error && OWN_HINT.has(error.name))
+      ? error
+      : (accessError(error, target) ?? error)
 }
 
 /** Errors that carry a hint of their own, which a GRANT message must not replace. */
@@ -954,8 +965,14 @@ export async function seedV2(
   requireForce(ctx, appEnv, 'db:seed')
   const className = str(ctx.flags['class'])
   const replay = await replayProject(root, replayTimeout(ctx))
-  const { name, settings } = await commandDatabase(ctx, root, 'db:seed')
-  const connection = await openDatabase(settings)
+  const { name, settings, migrationRole } = await commandDatabase(ctx, root, 'db:seed')
+  const translate = accessTranslator(settings, migrationRole)
+  let connection: Connection
+  try {
+    connection = await openDatabase(settings)
+  } catch (error) {
+    throw translate(error)
+  }
   // A seeded model that declares this connection (`connection: 'reports'`) finds it by name too.
   if (name !== undefined) useConnection(connection, name)
   try {
@@ -965,6 +982,8 @@ export async function seedV2(
       ...(tenantId !== undefined ? { tenantId } : {}),
     })
     return { data: { ran } }
+  } catch (error) {
+    throw translate(error)
   } finally {
     if (name !== undefined) forgetConnection(name)
     await connection.close()
