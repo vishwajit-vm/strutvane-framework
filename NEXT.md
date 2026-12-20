@@ -45,6 +45,12 @@ versioned as 0.5.7. PR to `main`, not merged.
 - `TenantRequiredError` gains an optional 3rd constructor argument (exported from `/database`).
 - HTTP: HTML 404 page for browser navigations; `OPTIONS` → 204 + Allow. Worth a line in RFC-0003 (error shapes).
 
+## Gate (20 Dec, at 065e303 + this note; the coordinator runs it 3x)
+`npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL, MariaDB; prefix
+`fw057-gate`): **exit 0**. 350/350 files, 7,312 passed, 39 skipped; coverage 96.14 / 90.79 / 96.89 / 97.32; build and
+dist smoke OK. No worker crash. No `fw057*` containers or volumes left. Two earlier runs failed and were fixed: a test
+typing error (a418389) and `request-security.test.ts` still expecting the old 405 preflight answer (065e303).
+
 ## How to verify
 `npx vitest run test/runtime/production-https.test.ts test/http/api-only-answers.test.ts test/runtime/resource-generation.test.ts test/runtime/tenancy-check.test.ts test/commands/docs-agent-bugs.test.ts`,
 then `npm ci && STRUTVANE_TEST_DOCKER=require npm run ci`.
