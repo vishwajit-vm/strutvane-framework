@@ -12,6 +12,7 @@ import type { GeneratedFile } from '../../devkit/index.ts'
 import { type AnyCommand, type CommandContext, defineCommand } from '../framework/command.ts'
 import { CliError, usageError } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
+import { appTenancy } from '../make/app-tenancy.ts'
 import {
   type AppTestModel,
   appTestGenerator,
@@ -44,6 +45,7 @@ import {
   databaseSeederStub,
   factoryStub,
   isMigrationFirstProject,
+  isTeamTable,
   migrationFirstFiles,
   migrationFirstGenerator,
   policyStub,
@@ -419,9 +421,33 @@ function policyStubFor(root: string, n: Names, template: ClassPolicyTemplate): s
     (match) => match[2],
   )
   const [table] = tables
-  return table !== undefined && tables.length === 1
-    ? policyStub(table, template, { model: n.pascal, file: n.kebab })
-    : policyStub(n.snakePlural, template, { model: n.pascal, file: n.kebab, tableDerived: true })
+  const known = table !== undefined && tables.length === 1
+  const chosen = teamPolicyTemplate(root, known ? table : n.snakePlural, template)
+  const tenantColumn = appTenancy(root)?.column ?? 'tenant_id'
+  return known
+    ? policyStub(table, chosen, { model: n.pascal, file: n.kebab }, { tenantColumn })
+    : policyStub(
+        n.snakePlural,
+        chosen,
+        { model: n.pascal, file: n.kebab, tableDerived: true },
+        { tenantColumn },
+      )
+}
+
+/**
+ * Acceptance B-03: in a teams app the `default` policy gave the platform admin everything (who
+ * never reaches team rows: `tenant_required`) and team owners nothing. There `default` means the
+ * `team` template only for a table whose create migration is found and says `t.tenant()`; any
+ * other table (shared, or whose migration can't be found) keeps `default`, so team owners are
+ * never handed rules for rows every team shares.
+ */
+function teamPolicyTemplate(
+  root: string,
+  table: string,
+  template: ClassPolicyTemplate,
+): ClassPolicyTemplate {
+  if (template !== 'default' || appTenancy(root) === undefined) return template
+  return isTeamTable(root, table) ? 'team' : 'default'
 }
 
 /** The v2 model file must exist for make:factory, make:seeder --model and make:policy. */
@@ -583,24 +609,52 @@ export const makeModelCommand: AnyCommand = defineCommand({
         })
       const table = n.snakePlural
       const read = projectReader(projectRoot)
+      const tenancy = appTenancy(projectRoot)
+      // A teams app's table is team data unless --no-tenant says it is shared (B-01).
+      const global = tenancy !== undefined && ctx.flags.tenant === false
       const plan = migrationFirstFiles(
         projectRoot,
         `create_${table}_table`,
         new Date(ctx.services.clock.now()),
-        { seeder: ctx.flags.seeder, factory: ctx.flags.factory, read },
+        {
+          seeder: ctx.flags.seeder,
+          factory: ctx.flags.factory,
+          read,
+          ...(tenancy === undefined ? {} : { tenantColumn: tenancy.column, global }),
+        },
       )
+      const teamTable =
+        tenancy !== undefined &&
+        (plan.existingMigration === undefined ? !global : isTeamTable(projectRoot, table))
+      const writesOrHasMigration =
+        plan.existingMigration !== undefined || ctx.flags.migration === true
       const seederPath = `database/seeders/${n.kebab}.seeder.ts`
       const files = plan.files
         .filter((file) => file.overwrite !== true)
         .filter((file) => ctx.flags.migration || !file.path.startsWith('database/migrations/'))
         .map((file) =>
-          file.path === seederPath ? { ...file, content: seederStub(table, count) } : file,
+          file.path === seederPath
+            ? { ...file, content: seederStub(table, count, { tenant: teamTable }) }
+            : file,
         )
       const kept = [...plan.kept]
       const policyPath = `app/policies/${n.kebab}.policy.ts`
       if (ctx.flags.policy) {
         if (existsSync(join(projectRoot, policyPath))) kept.push(policyPath)
-        else files.push({ path: policyPath, content: policyStub(table) })
+        else
+          files.push({
+            path: policyPath,
+            // The team template only for a table whose create migration exists or is written
+            // now with t.tenant() (M-2); --no-migration leaves nothing to check it against.
+            content: policyStub(
+              table,
+              teamTable && writesOrHasMigration ? 'team' : 'default',
+              undefined,
+              {
+                tenantColumn: appTenancy(projectRoot)?.column ?? 'tenant_id',
+              },
+            ),
+          })
       }
       // The feature test `--test` (default on) promises (acceptance J-14: none was written).
       const testPath = appTestPath(n, 'feature')
@@ -738,20 +792,29 @@ export const makePolicyCommand: AnyCommand = defineCommand({
     template: {
       type: 'string',
       default: 'default',
-      choices: ['default', 'owner', 'tenant-admin', 'readonly'],
-      description: 'Starting rules',
+      choices: ['default', 'owner', 'tenant-admin', 'readonly', 'team'],
+      description:
+        'Starting rules (in a teams app, default means team: rules by team role for a team table)',
     },
   },
-  examples: ['node strut make:policy Invoice --template owner'],
+  examples: [
+    'node strut make:policy Invoice --template owner',
+    'node strut make:policy Project --template team',
+  ],
   async run(ctx) {
     const n = modelNames(ctx.args.model)
     const projectRoot = ctx.requireProject().root
     if (isMigrationFirstProject(projectRoot)) {
       requireV2Model(projectRoot, n)
       const template = ctx.flags.template
-      if (template !== 'default' && template !== 'owner' && template !== 'readonly')
+      if (
+        template !== 'default' &&
+        template !== 'owner' &&
+        template !== 'readonly' &&
+        template !== 'team'
+      )
         throw usageError('invalid_flag_value', {
-          detail: `--template ${String(template)} has no class-policy form yet. Use default, owner or readonly; in migration-first apps the tenant scope is applied by the ORM itself.`,
+          detail: `--template ${String(template)} has no class-policy form yet. Use default, owner, readonly or team; in migration-first apps the tenant scope is applied by the ORM itself.`,
           command: ctx.command,
         })
       const data = await writeV2Files(
@@ -767,6 +830,12 @@ export const makePolicyCommand: AnyCommand = defineCommand({
       )
       return { data }
     }
+    if (ctx.flags.template === 'team')
+      throw usageError('invalid_flag_value', {
+        detail:
+          '--template team is for migration-first apps. In this app use --template tenant-admin.',
+        command: ctx.command,
+      })
     const file = requireModel(ctx, n)
     const { softDeletes } = existingFields(file, paths.model(n))
     const data = await applyGenerator(ctx, policyGenerator, {
@@ -847,7 +916,10 @@ export const makeSeederCommand: AnyCommand = defineCommand({
         else files.push({ path: factoryPath, content: factoryStub(model.snakePlural) })
         files.push({
           path: `database/seeders/${s.kebab}.seeder.ts`,
-          content: seederStub(model.snakePlural, count),
+          content: seederStub(model.snakePlural, count, {
+            tenant:
+              appTenancy(projectRoot) !== undefined && isTeamTable(projectRoot, model.snakePlural),
+          }),
         })
         ;({ extra, manual } = planV2Registration(read, `${s.pascal}Seeder`, s.kebab))
       }
@@ -918,7 +990,7 @@ export const makeMigrationCommand: AnyCommand = defineCommand({
   name: 'make:migration',
   description: 'Create a migration (and, for create_*_table, its model)',
   details:
-    'Migration-first apps: create_posts_table creates a table and app/models/post.ts; add_x_to_posts_table alters one; any other name gets a blank migration. --seeder adds the seeder and its factory and registers the seeder in database/seeders/database.seeder.ts; --factory adds only the factory. v1 apps (strutvane.config.ts, no Laravel-named migrations) get a hand-written stub.',
+    'Migration-first apps: create_posts_table creates a table and app/models/post.ts; add_x_to_posts_table alters one; any other name gets a blank migration. --seeder adds the seeder and its factory and registers the seeder in database/seeders/database.seeder.ts; --factory adds only the factory. In a teams app (config/tenancy.ts enabled) create_*_table adds t.tenant(), and --global makes data every team shares instead. v1 apps (strutvane.config.ts, no Laravel-named migrations) get a hand-written stub.',
   args: {
     name: {
       required: true,
@@ -931,6 +1003,11 @@ export const makeMigrationCommand: AnyCommand = defineCommand({
       description: 'Also create the seeder and its factory, and register the seeder',
     },
     factory: { type: 'boolean', description: 'Also create the factory' },
+    global: {
+      type: 'boolean',
+      description:
+        'Teams apps: create_*_table for data every team shares ({ global: true }, no tenant column)',
+    },
     sql: { type: 'boolean', description: 'v1 apps: a raw .sql file instead of TypeScript' },
     table: {
       type: 'string',
@@ -941,6 +1018,7 @@ export const makeMigrationCommand: AnyCommand = defineCommand({
   examples: [
     'node strut make:migration create_posts_table --seeder',
     'node strut make:migration add_subtitle_to_posts_table',
+    'node strut make:migration create_countries_table --global',
   ],
   async run(ctx) {
     const name = names(ctx.args.name, 'Migration name').snake
@@ -959,9 +1037,15 @@ export const makeMigrationCommand: AnyCommand = defineCommand({
       )
       return { data }
     }
+    const tenancy = appTenancy(root)
     const plan = migrationFirstFiles(root, name, new Date(ctx.services.clock.now()), {
       seeder: ctx.flags.seeder === true,
       factory: ctx.flags.factory === true,
+      // Acceptance B-01: in a teams app create_*_table gets t.tenant() (or, with --global, the
+      // shared form), so migrate never registers an API tenancy refuses.
+      ...(tenancy === undefined
+        ? {}
+        : { tenantColumn: tenancy.column, global: ctx.flags.global === true }),
       read: (path) => {
         const file = join(root, path)
         return existsSync(file) ? readFileSync(file, 'utf8') : undefined

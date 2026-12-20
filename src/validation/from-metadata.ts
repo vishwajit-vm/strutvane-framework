@@ -15,6 +15,9 @@
  * @module
  */
 import { z } from 'zod'
+import { ValidationError } from '../core/errors/errors.ts'
+import { LoggerToken } from '../core/tokens.ts'
+import { maybeCurrentApplication } from '../foundation/current.ts'
 import type { HttpContext } from '../http/app/context.ts'
 import type { ResourceField, ResourceMetadata } from '../http/app/resource-model.ts'
 import { DECIMAL_DEFAULTS, decimalIntegerDigits, INTEGER_RANGE } from '../schema/columns.ts'
@@ -177,10 +180,41 @@ const PLAIN_DECIMAL = /^-?(\d+)(?:\.(\d+))?$/
  */
 export class MetadataRequest extends FormRequest<Record<string, unknown>> {
   readonly #schema: z.ZodType<Record<string, unknown>>
+  readonly #table: string
+  readonly #hidden: ReadonlySet<string>
 
   constructor(resource: ResourceMetadata, mode: RequestMode, fillable?: readonly string[]) {
     super()
     this.#schema = schemaFromMetadata(resource, mode, fillable)
+    this.#table = resource.table
+    this.#hidden = new Set(
+      resource.fields.filter((field) => field.hidden).map((field) => field.name),
+    )
+  }
+
+  /**
+   * Validate like every form request. A `.hidden()` column a client sends is refused exactly like
+   * an unknown name (`unknown_field`), so the API is no oracle for hidden column names; the
+   * developer learns why from the log instead, once per column (acceptance B-10: the refusal read
+   * as if the column did not exist, with no way to find out how to set it).
+   *
+   * @example
+   * await new MetadataRequest(Project.metadata(), 'create').validate(ctx) // 422 unknown_field; the log says why
+   */
+  override async validate(ctx: HttpContext): Promise<Record<string, unknown>> {
+    try {
+      return await super.validate(ctx)
+    } catch (error) {
+      if (error instanceof ValidationError && this.#hidden.size > 0)
+        for (const issue of error.issues)
+          if (
+            issue.code === 'unknown_field' &&
+            issue.path.length === 1 &&
+            this.#hidden.has(String(issue.path[0]))
+          )
+            explainHiddenOnce(this.#table, String(issue.path[0]))
+      throw error
+    }
   }
 
   /**
@@ -192,4 +226,30 @@ export class MetadataRequest extends FormRequest<Record<string, unknown>> {
   rules(_ctx: HttpContext): StandardSchema<Record<string, unknown>> {
     return this.#schema
   }
+}
+
+/** `table.column` pairs already explained, per app (the hint is for the developer, once). */
+const explainedHidden = new WeakMap<object, Set<string>>()
+
+/**
+ * Log, once per column, why a client could not write a hidden column and how to set it. Outside an
+ * app (validation used on its own) there is no logger, so nothing is logged.
+ */
+function explainHiddenOnce(table: string, column: string): void {
+  const app = maybeCurrentApplication()
+  // No current app (validation used on its own): nothing to log to.
+  if (app === undefined) return
+  const key = `${table}.${column}`
+  let explained = explainedHidden.get(app)
+  if (explained === undefined) {
+    explained = new Set()
+    explainedHidden.set(app, explained)
+  }
+  if (explained.has(key)) return
+  explained.add(key)
+  app.container
+    .make(LoggerToken)
+    .warn(
+      `A request sent the hidden column ${key}; it was refused as unknown_field. A .hidden() column is never returned or accepted by the generated API, fillable included. Set it in server code (a controller's prepareForStore, a model hook), or remove .hidden() from the column in a new migration if clients may send it. Clients are not told the column exists; this hint is logged once per column.`,
+    )
 }

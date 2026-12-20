@@ -97,6 +97,12 @@ export type {
 export { FILTER_OPERATORS } from './query-filter.ts'
 export type { PushOptions, QueueDriver, QueueLockStore, ReservedJob } from './queue.ts'
 export type {
+  ResourceCatalog,
+  ResourceColumn,
+  ResourceColumnType,
+  ResourceDescription,
+} from './resource-catalog.ts'
+export type {
   ScreenAudience,
   ScreenRegistrar,
   ScreenRegistration,

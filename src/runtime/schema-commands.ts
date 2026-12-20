@@ -37,6 +37,7 @@ import { join } from 'node:path'
 import type { CommandContextLike, ContributedCommand } from '../commands.ts'
 import { ValidationError } from '../core/index.ts'
 import { camelCase } from '../core/inflection.ts'
+import { type AccessTarget, accessError } from '../database/access-errors.ts'
 import {
   type DatabaseSettings,
   databaseSettings,
@@ -111,6 +112,7 @@ import {
   registeredLine,
 } from './resource-generation.ts'
 import { isSeeder, type Seeder } from './seeders.ts'
+import { assertTenancyCovered } from './tenancy-check.ts'
 
 /** Laravel's migration file names; their presence makes a project migration-first. */
 const V2_MIGRATION = /^\d{4}_\d{2}_\d{2}_\d{6}_[a-z0-9_]+\.ts$/
@@ -347,19 +349,111 @@ async function withMigrationConnection<T>(
   work: (connection: Connection) => Promise<T>,
 ): Promise<T> {
   const env = commandEnv(ctx)
-  const { name, settings } = await commandDatabase(ctx, root, command)
+  const { name, settings, migrationRole } = await commandDatabase(ctx, root, command)
   ctx.out.info(`Database: ${describeDatabase(settings)}${name === undefined ? '' : ` (${name})`}`)
-  const connection = await openDatabase(settings, {
-    forMigrations: { lockTimeoutMs: migrationLockTimeoutMs(env) },
-  })
+  // A missing GRANT is a setup step with an exact fix, not "Unexpected error … report the bug"
+  // (acceptance B-14). Errors that already carry their own hint (a MigrationError says which
+  // statements of a MySQL migration are applied) are kept as they are.
+  const translate = accessTranslator(settings, migrationRole)
+  let connection: Connection
+  try {
+    connection = await openDatabase(settings, {
+      forMigrations: { lockTimeoutMs: migrationLockTimeoutMs(env) },
+    })
+  } catch (error) {
+    throw translate(error)
+  }
   // `--seed`: a seeded model that declares this connection finds it by name too.
   if (name !== undefined) useConnection(connection, name)
   try {
     return await work(connection)
+  } catch (error) {
+    throw translate(error)
   } finally {
     if (name !== undefined) forgetConnection(name)
     await connection.close()
   }
+}
+
+/**
+ * A missing GRANT becomes a {@link DatabaseAccessError} with the statement to run (acceptance
+ * B-14); every other error, and one that already carries its own hint, is returned unchanged.
+ */
+function accessTranslator(
+  settings: DatabaseSettings,
+  migrationRole: boolean,
+): (error: unknown) => unknown {
+  const target = accessTarget(settings, migrationRole)
+  return (error) =>
+    target === undefined || (error instanceof Error && OWN_HINT.has(error.name))
+      ? error
+      : (accessError(error, target) ?? error)
+}
+
+/** Errors that carry a hint of their own, which a GRANT message must not replace. */
+const OWN_HINT: ReadonlySet<string> = new Set([
+  'MigrationError',
+  'SchemaError',
+  'SandboxError',
+  'SeederError',
+  'BootError',
+  'DatabaseAccessError',
+])
+
+/**
+ * Who a refused command ran as (`undefined` for SQLite, which has no roles), for {@link DatabaseAccessError}'s GRANT. A URL's user and
+ * database win over the separate keys, as they do when connecting.
+ */
+function accessTarget(
+  settings: DatabaseSettings,
+  migrationRole: boolean,
+): AccessTarget | undefined {
+  if (settings.connection === 'sqlite') return undefined
+  let { database } = settings
+  if (settings.url !== undefined) {
+    const path = decodeURIComponent(new URL(settings.url).pathname.replace(/^\//, ''))
+    if (path !== '') database = path
+  }
+  return {
+    engine: settings.connection,
+    database,
+    username: connectionUser(settings),
+    migrationRole,
+    prefix: settings.prefix ?? 'DB_',
+  }
+}
+
+/**
+ * The user `settings` log in as: the URL's user when the URL names one, else the username key.
+ * Empty when neither does (the driver then uses its own default, for example the OS user).
+ */
+function connectionUser(settings: DatabaseSettings): string {
+  if (settings.url !== undefined) {
+    const url = new URL(settings.url)
+    if (url.username !== '') return decodeURIComponent(url.username)
+  }
+  return settings.username
+}
+
+/**
+ * Whether migrations really run as a separate owner role: `DB_MIGRATION_*` is set, and resolves
+ * to a named user other than the runtime one. `DB_MIGRATION_USERNAME` equal to `DB_USERNAME`,
+ * or a `DB_MIGRATION_URL` without a user, is still the app's own role, and the GRANT hint must
+ * treat it as such (never offer it schema CREATE or table ownership; ADR-0007 rule 4).
+ * Exported for tests only.
+ *
+ * @internal
+ * @example
+ * runsAsMigrationRole(settings, migrationSettings(settings)) // false when DB_MIGRATION_USERNAME === DB_USERNAME
+ */
+export function runsAsMigrationRole(
+  settings: DatabaseSettings,
+  migrating: DatabaseSettings,
+): boolean {
+  if (settings.migration === undefined) return false
+  const { migration: _migration, ...runtime } = settings
+  const owner = connectionUser(migrating)
+  return owner !== '' && owner !== connectionUser(runtime)
 }
 
 /**
@@ -372,7 +466,12 @@ async function commandDatabase(
   ctx: CommandContextLike,
   root: string,
   command: string,
-): Promise<{ readonly name?: string; readonly settings: DatabaseSettings }> {
+): Promise<{
+  readonly name?: string
+  readonly settings: DatabaseSettings
+  /** The owner credentials (`DB_MIGRATION_*`) replaced the runtime ones. */
+  readonly migrationRole: boolean
+}> {
   const found = await runtimeDatabase(ctx, root)
   // APP_ENV=testing without a test database of its own. A destructive command changes nothing.
   // A test database that is set but not reached (the same one, or a URL that wins) refuses every
@@ -388,9 +487,11 @@ async function commandDatabase(
       if (problem !== undefined) ctx.out.warn(problem.describe())
     }
   }
+  const settings = migrationSettings(found.settings)
   return {
     ...(found.name === undefined ? {} : { name: found.name }),
-    settings: migrationSettings(found.settings),
+    settings,
+    migrationRole: runsAsMigrationRole(found.settings, settings),
   }
 }
 
@@ -772,6 +873,10 @@ export async function migrateV2(
   if (!pretend) requireForce(ctx, appEnv, 'migrate')
   const replay = await replayForGeneration(ctx, root)
   return withMigrationConnection(root, ctx, 'migrate', async (connection) => {
+    // Only what the pending migrations would break stops migrate (B-01): a table already
+    // migrated without the tenant column is a warning, never a reason to hold back the rest.
+    const { pending } = await migrationStatus(connection, replay)
+    await checkTenancy(ctx, root, replay, new Set(pending))
     const result = await migrate(connection, replay, {
       ...(ctx.flags['step'] === true ? { step: true } : {}),
       ...(pretend ? { pretend: true } : {}),
@@ -797,6 +902,22 @@ export async function migrateV2(
         : await seedNewInDevelopment(ctx, root, connection, replay, appEnv)
     return { data: { ...result, seeded } }
   })
+}
+
+/**
+ * Acceptance B-01: in a teams app, refuse before any SQL runs when a migration about to run
+ * (`pending`; all of them when `undefined`) leaves a modelled table without the tenant column
+ * (`tenancy-check.ts`); warn about the rest.
+ */
+async function checkTenancy(
+  ctx: CommandContextLike,
+  root: string,
+  replay: Replay,
+  pending?: ReadonlySet<string>,
+): Promise<void> {
+  const models = new Set(readAppModels(root).tables.keys())
+  for (const warning of await assertTenancyCovered(root, replay, models, pending))
+    ctx.out.warn(warning)
 }
 
 /** `migrate:status` for migration-first projects. */
@@ -830,6 +951,10 @@ async function maintenance(
   const step = countFlag('step', ctx.flags['step'])
   const batch = countFlag('batch', ctx.flags['batch'])
   const replay = await replayForGeneration(ctx, root)
+  // Commands that apply migrations again refuse what tenancy can't serve (B-01); rolling back
+  // and resetting stay possible, so a refused table can always be undone.
+  if (command === 'migrate:refresh' || command === 'migrate:fresh')
+    await checkTenancy(ctx, root, replay)
   return withMigrationConnection(root, ctx, command, async (connection) => {
     const common = {
       onEvent: reporter(ctx),
@@ -882,8 +1007,14 @@ export async function seedV2(
   requireForce(ctx, appEnv, 'db:seed')
   const className = str(ctx.flags['class'])
   const replay = await replayProject(root, replayTimeout(ctx))
-  const { name, settings } = await commandDatabase(ctx, root, 'db:seed')
-  const connection = await openDatabase(settings)
+  const { name, settings, migrationRole } = await commandDatabase(ctx, root, 'db:seed')
+  const translate = accessTranslator(settings, migrationRole)
+  let connection: Connection
+  try {
+    connection = await openDatabase(settings)
+  } catch (error) {
+    throw translate(error)
+  }
   // A seeded model that declares this connection (`connection: 'reports'`) finds it by name too.
   if (name !== undefined) useConnection(connection, name)
   try {
@@ -893,6 +1024,8 @@ export async function seedV2(
       ...(tenantId !== undefined ? { tenantId } : {}),
     })
     return { data: { ran } }
+  } catch (error) {
+    throw translate(error)
   } finally {
     if (name !== undefined) forgetConnection(name)
     await connection.close()

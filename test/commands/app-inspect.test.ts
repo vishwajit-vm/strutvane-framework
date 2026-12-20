@@ -150,7 +150,7 @@ describe('models on an application (FW-11)', () => {
     // Not "every action is denied": admins get full CRUD through the generated controller's
     // fallback until the policy exists (acceptance G-08).
     expect(text.stdout).toContain(
-      "none: admins only (the generated controller's fallback); everyone else is denied until node strut make:policy Order",
+      "none: admins only (the generated controller's fallback), or the role map of config/auth.ts with generatedResources: 'role-map' there; node strut make:policy Order for rules of your own",
     )
     expect(text.stdout).not.toContain('every action is denied')
     expect(text.stdout).not.toContain('Customer')
@@ -204,8 +204,9 @@ describe('permissions on an application (FW-11)', () => {
     expect(data.rows[3]).toMatchObject({
       kind: 'fallback',
       source:
-        'admins only (generated controller); others denied until app/policies/order.policy.ts',
+        "admins only (generated controller); others denied until app/policies/order.policy.ts, or generatedResources: 'role-map' in config/auth.ts",
     })
+    expect(run.json().data).toMatchObject({ access: 'admin-only', exposure: [] })
     // A new folder: each node strut command is its own process, and an app imported once is
     // cached by the module loader.
     const only = await cli(['permissions', '--model', 'Customer', '--json'], {
@@ -216,6 +217,152 @@ describe('permissions on an application (FW-11)', () => {
       'Customer.update',
       'Customer.viewAny',
     ])
+  })
+})
+
+/** bootstrap/app.ts of inspectableApp with a permission provider that plays a role map. */
+const WITH_PROVIDER = `import { dirname } from 'node:path'
+import { Application } from '${sourceUrl('foundation/application.ts')}'
+import { defineConfig } from '${sourceUrl('foundation/config.ts')}'
+import { PermissionProviderToken } from '${sourceUrl('core/tokens.ts')}'
+import { defineRoutes } from '${sourceUrl('routing/route.ts')}'
+
+const app = defineConfig((env) => ({
+  name: 'Northwind',
+  env: env.string('APP_ENV', 'production'),
+  debug: false,
+  url: env.string('APP_URL', 'http://localhost'),
+  key: env.string('APP_KEY'),
+}))
+
+// member: list and view every order, create none; owner: everything, inside a team only.
+const provider = {
+  async can(actor, permission) {
+    const roles = actor?.roles ?? []
+    const allowed =
+      (roles.includes('member') && permission === 'order.viewAny') ||
+      (roles.includes('owner') && actor?.tenantId !== undefined)
+    return { allowed, reason: allowed ? 'test:allow' : 'default-deny' }
+  },
+  async filterFor(actor, permission) {
+    const roles = actor?.roles ?? []
+    if (roles.includes('owner') && actor?.tenantId !== undefined) return { op: 'true' }
+    if (roles.includes('member') && permission === 'order.view')
+      return { op: 'eq', field: 'ownerId', value: { $actor: 'id' } }
+    return { op: 'false' }
+  },
+}
+
+export default Application.configure({ basePath: dirname(import.meta.dirname) })
+  .withConfig({ app })
+  .withProviders([{ name: 'test.permissions', register: (a) => a.container.value(PermissionProviderToken, provider) }])
+  .withRouting({ api: defineRoutes([]) })
+  .create()
+`
+
+describe('permissions: what the generatedResources opt-in would open (0.5.6)', () => {
+  const roles =
+    "roles: { admin: { permissions: ['*'] }, member: { permissions: ['*.viewAny'] }, owner: { permissions: ['*'], scope: 'tenant' }, guest: { permissions: [] } }"
+
+  it('lists, per role and place, what a policy-less resource would give, before the opt-in', async () => {
+    const root = inspectableApp({
+      'bootstrap/app.ts': WITH_PROVIDER,
+      'config/auth.ts': `export default { ${roles} }\n`,
+    })
+    const run = await cli(['permissions', '--json'], { cwd: root, env })
+    expect(run.code).toBe(0)
+    const data = run.json().data as { access: string; exposure: unknown[] }
+    expect(data.access).toBe('admin-only')
+    // Customer has a policy file, so only Order counts; admin and guest add nothing.
+    expect(data.exposure).toEqual([
+      {
+        role: 'member',
+        where: 'platform',
+        model: 'Order',
+        abilities: ['viewAny', 'view (some rows)'],
+      },
+      { role: 'member', where: 'team', model: 'Order', abilities: ['viewAny', 'view (some rows)'] },
+      {
+        role: 'owner',
+        where: 'team',
+        model: 'Order',
+        abilities: [
+          'viewAny',
+          'create',
+          'view (all rows)',
+          'update (all rows)',
+          'delete (all rows)',
+        ],
+      },
+    ])
+    const text = await cli(['permissions'], {
+      cwd: inspectableApp({
+        'bootstrap/app.ts': WITH_PROVIDER,
+        'config/auth.ts': `export default { ${roles} }\n`,
+      }),
+      env,
+    })
+    expect(text.stdout).toContain(
+      "With generatedResources: 'role-map' in config/auth.ts, these roles would reach",
+    )
+  })
+
+  it('reads the roles where the opt-in is read: the config tree first', async () => {
+    const inTree = WITH_PROVIDER.replace(
+      '.withConfig({ app })',
+      `.withConfig({ app, auth: defineConfig(() => ({ ${roles} })) })`,
+    )
+    expect(inTree).not.toBe(WITH_PROVIDER)
+    // No config/auth.ts at all: the roles come from the config tree.
+    const run = await cli(['permissions', '--json'], {
+      cwd: inspectableApp({ 'bootstrap/app.ts': inTree }),
+      env,
+    })
+    expect(run.code).toBe(0)
+    const data = run.json().data as { exposure: { role: string }[]; rolesFound: boolean }
+    expect(data.rolesFound).toBe(true)
+    expect(data.exposure.map((row) => row.role)).toEqual(['member', 'member', 'owner'])
+  })
+
+  it('says the roles were not found instead of printing an empty report', async () => {
+    const root = inspectableApp({ 'bootstrap/app.ts': WITH_PROVIDER })
+    const json = await cli(['permissions', '--json'], { cwd: root, env })
+    expect(json.code).toBe(0)
+    const data = json.json().data as { exposure: unknown[]; rolesFound: boolean }
+    expect(data).toMatchObject({ exposure: [], rolesFound: false })
+    // A fresh folder: the app module of the first run is cached in this process.
+    const text = await cli(['permissions'], {
+      cwd: inspectableApp({ 'bootstrap/app.ts': WITH_PROVIDER }),
+      env,
+    })
+    expect(text.stdout).toContain("What generatedResources: 'role-map' would open: roles not found")
+  })
+
+  it('says the roles reach them once the opt-in is on; a typo stops the boot', async () => {
+    const on = await cli(['permissions', '--json'], {
+      cwd: inspectableApp({
+        'bootstrap/app.ts': WITH_PROVIDER,
+        'config/auth.ts': `export default { generatedResources: 'role-map', ${roles} }\n`,
+      }),
+      env,
+    })
+    expect(on.code).toBe(0)
+    const data = on.json().data as {
+      access: string
+      exposure: unknown[]
+      rows: { permission: string; source: string }[]
+    }
+    expect(data.access).toBe('role-map')
+    expect(data.exposure).toHaveLength(3)
+    expect(data.rows.find((row) => row.permission === 'Order.*')?.source).toContain(
+      "generatedResources: 'role-map'",
+    )
+    const typo = await cli(['permissions'], {
+      cwd: inspectableApp({ 'config/auth.ts': "export default { generatedResources: 'yes' }\n" }),
+      env,
+    })
+    expect(typo.code).not.toBe(0)
+    expect(`${typo.stdout}${typo.stderr}`).toContain('generatedResources')
   })
 })
 

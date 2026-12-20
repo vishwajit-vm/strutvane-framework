@@ -164,6 +164,31 @@ export interface NewTeamProject {
   name: string
 }
 
+/** A row of the `tickets` table (the role-map suite: a team table with an owner). */
+export interface Ticket {
+  id: number
+  tenant_id: string
+  owner_id: number
+  title: string
+}
+
+/** What creating a ticket needs. */
+export interface NewTicket {
+  owner_id: number
+  title: string
+}
+
+/** A row of the `countries` table (the role-map suite: data every team shares). */
+export interface Country {
+  id: number
+  code: string
+}
+
+/** What creating a country needs. */
+export interface NewCountry {
+  code: string
+}
+
 /** A row of the `customers` table (the generated CRUD API suite). */
 export interface Customer {
   id: number
@@ -399,6 +424,8 @@ export interface Tables {
     update: Partial<NewTeamProject>
     json: object
   }
+  tickets: { row: Ticket; insert: NewTicket; update: Partial<NewTicket>; json: object }
+  countries: { row: Country; insert: NewCountry; update: Partial<NewCountry>; json: object }
 }
 
 declare module '../../../../src/entries/database.ts' {

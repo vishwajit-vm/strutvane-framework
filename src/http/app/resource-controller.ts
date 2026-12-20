@@ -56,6 +56,7 @@ import { MetadataRequest } from '../../validation/from-metadata.ts'
 import { uniqueCombinationIssue } from '../errors.ts'
 import { actorOwnedColumns, ownerValue } from './actor-owner.ts'
 import type { HttpContext } from './context.ts'
+import { generatedResourcesAccess } from './generated-resources.ts'
 import type {
   Constraint,
   IncludeAccess,
@@ -65,6 +66,8 @@ import type {
   ResourceRecord,
   ResourceReference,
 } from './resource-model.ts'
+import { roleMapPolicy } from './role-map-policy.ts'
+import { ServedPoliciesToken } from './served-policies.ts'
 
 /**
  * Laravel's base controller: empty on purpose. Extend it so every controller has one place to add
@@ -92,9 +95,9 @@ const DENY_ALL: Policy<unknown> = Object.freeze({})
 const NO_ROWS: Constraint = Object.freeze({ anyOf: Object.freeze([]) })
 
 /**
- * Admins may do everything, everyone else nothing: the policy of a generated resource until the
- * app writes `app/policies/<model>.policy.ts` (blueprint §5: "generated policies allow only the
- * admin role until you edit them"). Admin means `hasAdminRole()`: `roles` includes `admin`.
+ * Admins may do everything, everyone else nothing (blueprint §5). Admin means `hasAdminRole()`:
+ * `roles` includes `admin`. Generated resources now use {@link generatedPolicy}, which is
+ * exactly this unless `config/auth.ts` opts in to the role map (`generatedResources: 'role-map'`).
  *
  * @example
  * await allows(ADMIN_ONLY, 'delete', user, post) // true only for an admin
@@ -102,6 +105,47 @@ const NO_ROWS: Constraint = Object.freeze({ anyOf: Object.freeze([]) })
 export const ADMIN_ONLY: Policy<unknown> = Object.freeze({
   before: (user: AuthUser | null): boolean => hasAdminRole(user),
 })
+
+/** One role-map policy per table, so the same model always resolves to the same object. */
+const roleMapPolicies = new Map<string, Policy<unknown>>()
+
+/**
+ * The policy of a generated resource without `app/policies/<model>.policy.ts`. By default
+ * {@link ADMIN_ONLY}, as in every release before 0.5.6. With `generatedResources: 'role-map'` in
+ * `config/auth.ts` (opt in; `generated-resources.ts`), the role map of the bound
+ * PermissionProvider decides, admins always (acceptance B-02; `role-map-policy.ts`); without a
+ * provider that is admins only again. Read from the current app on every call.
+ *
+ * @example
+ * await allows(generatedPolicy(Project), 'create', teamOwner) // true only with the opt-in and owner: ['*']
+ */
+export function generatedPolicy(model: ResourceModel<ResourceRecord>): Policy<unknown> {
+  if (generatedResourcesAccess() !== 'role-map') return ADMIN_ONLY
+  const table = model.metadata().table
+  let policy = roleMapPolicies.get(table)
+  if (policy === undefined) {
+    policy = roleMapPolicy(table)
+    roleMapPolicies.set(table, policy)
+  }
+  return policy
+}
+
+/**
+ * The policy that guards a *related* model (an include, a referenced row, a pivot's parent):
+ * the one its own API is served under, resolved like boot resolves it (`served-policies.ts`).
+ * A model no route serves uses `app/policies`, else admins only; a model served under differing
+ * policies, or behind a route gate (`can:…`, a role-style alias), admins only: related checks
+ * consult the policy, so a rule that lives in route middleware can't be replayed here. Never
+ * looser than the related model's own API (review H-1).
+ */
+async function relatedPolicy(model: ResourceModel<ResourceRecord>): Promise<Policy<unknown>> {
+  const container = currentApplication('ResourceController').container
+  const served = container.has(ServedPoliciesToken)
+    ? await container.make(ServedPoliciesToken).policyFor(model)
+    : undefined
+  if (served !== undefined) return served ?? ADMIN_ONLY
+  return (await container.make(PolicyRegistryToken).discover(model)) ?? ADMIN_ONLY
+}
 
 /**
  * The base for CRUD controllers. Set `model`; set `policy` or let it be discovered; optionally
@@ -274,18 +318,17 @@ export abstract class ResourceController<
     const includes = new Map<string, IncludeAccess>()
     const raw = ctx.query.get('include')
     if (raw !== null && raw !== '' && this.model.includable !== undefined) {
-      const registry = currentApplication(this.constructor.name).container.make(PolicyRegistryToken)
       for (const name of new Set(raw.split(',').map((part) => part.trim()))) {
         const related = this.model.includable(name)
         if (related === undefined) continue
-        // The same fallback as the related resource's generated API (admins only), so an admin
-        // can include what they can list there.
-        const relatedPolicy = (await registry.discover(related)) ?? ADMIN_ONLY
-        await authorize(relatedPolicy, 'viewAny', ctx.user)
+        // The policy the related resource's own API is served under, so an include never shows
+        // more than listing that resource would.
+        const included = await relatedPolicy(related)
+        await authorize(included, 'viewAny', ctx.user)
         includes.set(name, {
-          constraints: await this.scopeConstraints(relatedPolicy, ctx.user),
-          readable: await readableFieldsFor(relatedPolicy, ctx.user),
-          visible: (record) => allows(relatedPolicy, 'view', ctx.user, record),
+          constraints: await this.scopeConstraints(included, ctx.user),
+          readable: await readableFieldsFor(included, ctx.user),
+          visible: (record) => allows(included, 'view', ctx.user, record),
         })
       }
     }
@@ -373,7 +416,7 @@ export abstract class ResourceController<
    * `?include=products` on the tag), and a pure pivot has no owning side. Each value set is the
    * link's foreign keys at one moment (the body of a create; before and after an update; the
    * stored row of a delete). A parent the caller may not update (or can't be found) answers 403
-   * and nothing is written. Each parent model's own policy decides, else the admins-only default.
+   * and nothing is written. Each parent model's own policy decides: the one its own API is served under (`relatedPolicy`).
    * Not a pivot: nothing to check.
    *
    * @example
@@ -385,7 +428,6 @@ export abstract class ResourceController<
   ): Promise<void> {
     const meta = this.model.metadata()
     if (meta.pivot !== true) return
-    const registry = currentApplication(this.constructor.name).container.make(PolicyRegistryToken)
     const checked = new Set<string>()
     for (const link of links) {
       for (const field of meta.fields) {
@@ -399,10 +441,7 @@ export abstract class ResourceController<
           target === undefined || (typeof value !== 'string' && typeof value !== 'number')
             ? null
             : await target.model.resolveRouteBinding(String(value), target.key)
-        const policy =
-          target === undefined
-            ? ADMIN_ONLY
-            : ((await registry.discover(target.model)) ?? ADMIN_ONLY)
+        const policy = target === undefined ? ADMIN_ONLY : await relatedPolicy(target.model)
         if (parent === null || !(await allows(policy, 'update', ctx.user, parent)))
           throw new ForbiddenError({
             cause: new PolicyDenial(
@@ -461,7 +500,7 @@ export abstract class ResourceController<
 
   /**
    * Every foreign key the client sent must name a row the caller may `view` under the related
-   * model's own policy (its discovered policy, else the generated admins-only default). Missing
+   * model's own policy (the one its own API is served under: `relatedPolicy`). Missing
    * and not visible answer alike, 422 `not_found` on the field, so ids can't be probed. Values
    * set by server code (`prepareForStore`) are trusted and not checked.
    *
@@ -494,9 +533,7 @@ export abstract class ResourceController<
       return false
     const found = await target.model.resolveRouteBinding(String(value), target.key)
     if (found === null) return false
-    const registry = currentApplication(this.constructor.name).container.make(PolicyRegistryToken)
-    const policy = (await registry.discover(target.model)) ?? ADMIN_ONLY
-    return allows(policy, 'view', user, found)
+    return allows(await relatedPolicy(target.model), 'view', user, found)
   }
 
   /**
@@ -613,8 +650,10 @@ export abstract class ResourceController<
   /**
    * The policy when neither the controller nor `app/policies` has one. `undefined` (the default)
    * makes boot fail with `missing_policy`, so a hand-written controller can't go live unguarded.
-   * Generated controllers ({@link resourceController}) answer {@link ADMIN_ONLY}: deny by default,
-   * admins only, until the app writes its policy (blueprint §5).
+   * Generated controllers ({@link resourceController}) answer {@link generatedPolicy}: admins
+   * only, or with `generatedResources: 'role-map'` in `config/auth.ts` the role map of the bound
+   * PermissionProvider, admins always. Deny by default either way, until the app writes its
+   * policy (blueprint §5).
    *
    * @example
    * protected override fallbackPolicy() { return ADMIN_ONLY }
@@ -872,7 +911,7 @@ export function resourceController<TModel extends ResourceModel<ResourceRecord>>
   class GeneratedResourceController extends ResourceController<TModel> {
     protected readonly model: TModel = model
     override fallbackPolicy(): Policy<RecordOf<TModel>> {
-      return ADMIN_ONLY
+      return generatedPolicy(model) as Policy<RecordOf<TModel>>
     }
 
     /**

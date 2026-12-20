@@ -287,3 +287,37 @@ export function hasAdminRole(user: AuthUser | null): boolean {
   if ('is_admin' in user && user.is_admin === true) return true
   return 'roles' in user && Array.isArray(user.roles) && user.roles.includes('admin')
 }
+
+/**
+ * The team (tenant) the user is acting in, or `undefined` outside every team. It is the
+ * `tenantId` the identity layer sets on the actor (the contracts' `Actor.tenantId`): with
+ * `@strutvane/auth` teams, the team picked with the switcher. Team policies use it, because a
+ * signed-in user outside a team never reaches team rows (tenancy answers `tenant_required`).
+ *
+ * @example
+ * currentTeam({ id: '7', type: 'user', roles: ['owner'], tenantId: 'a1…', attrs: {} }) // 'a1…'
+ */
+export function currentTeam(user: AuthUser | null): string | undefined {
+  if (user === null || typeof user !== 'object' || !('tenantId' in user)) return undefined
+  const team: unknown = user.tenantId
+  return typeof team === 'string' && team !== '' ? team : undefined
+}
+
+/**
+ * `true` when the user acts inside a team and holds one of `roles` (`owner`, or a team role of
+ * `config/auth.ts`). Outside a team it is always `false`.
+ *
+ * **What it relies on:** it reads the actor's `roles` list, and only checks that the actor has a
+ * `tenantId`. It is a *team* role only because the identity layer swaps the roles: inside a team,
+ * `@strutvane/auth` sets `roles` to the user's roles in that team (platform roles such as `admin`
+ * are not carried in). An identity layer that keeps platform roles on an actor with a `tenantId`
+ * would make a platform role pass here; with such a layer, check team membership yourself.
+ *
+ * @example
+ * hasTeamRole(user, 'owner') // true for the team's owners, inside that team
+ */
+export function hasTeamRole(user: AuthUser | null, ...roles: readonly string[]): boolean {
+  if (currentTeam(user) === undefined || user === null || !('roles' in user)) return false
+  const held: unknown = user.roles
+  return Array.isArray(held) && roles.some((role) => held.includes(role))
+}

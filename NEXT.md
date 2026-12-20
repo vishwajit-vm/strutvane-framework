@@ -1,3 +1,117 @@
+# fix/teams-generators: the framework's share of the teams acceptance defects (0.5.6, from `origin/main` dcd5a7f, 0.5.5)
+
+Worktree `packages/_work/fw-teams`. Source: `packages/_work/_acceptance/ACCEPTANCE-2026-12-15-nodocker-api-teams.md`.
+One patch changeset, versioned as 0.5.6 (`chore: version 0.5.6`). PR to `main`, not merged.
+
+## Done (per defect)
+- **B-01** (high): `make:migration create_*_table` / `make:model` write `t.tenant()` (the app's column, read as text from
+  `config/tenancy.ts` by `src/console/make/app-tenancy.ts`) when tenancy is on; `--global` / `--no-tenant` write
+  `{ global: true }`. `migrate`, `migrate:fresh`, `migrate:refresh` refuse a modelled table with neither before any SQL
+  (`src/runtime/tenancy-check.ts`, issue `tenant_column_missing`); unmodelled tables warn; rollback never refused.
+  Tests: `test/console/make-teams.test.ts`, `test/runtime/tenancy-check.test.ts`.
+- **B-02** (high, framework half): `src/http/app/role-map-policy.ts` + `generatedPolicy(model)` in
+  `resource-controller.ts`: a generated resource without a policy file asks the bound `PermissionProvider` (admins always;
+  admins only without a provider). Provider filters become `viewScope` conditions only when exact (`true`/`false`/`and`/`or`/
+  `eq` on a described column, values strictly typed by `asType`), otherwise narrowed to nothing; every row is still checked
+  with `view`. New contract `ResourceCatalog` (`src/contracts/resource-catalog.ts`) bound as `ResourceCatalogToken`
+  (`src/http/app/resource-catalog.ts`). Tests: `test/http/role-map-policy.test.ts` (incl. a property test: conditions never
+  admit a row the filter rejects), `test/database/orm/role-map-policy.test.ts` on all four engines (owner, member, admin,
+  no provider, narrowed filter, catalog descriptions).
+- **B-03**: `make:policy` writes a team-role policy for a team table (`--template team`; `currentTeam`, `hasTeamRole` in
+  `src/auth/gate.ts`, exported). Found and fixed on the way: `isTeamTable` read the stub's own comment (`{ global: true }`).
+- **B-04**: the seeder stub of a team table skips on `migrate` with the `db:seed --class … --tenant <team id>` command; an
+  end-to-end test seeds one team and skips the second run.
+- **B-10**: deliberately NOT a new issue code. A hidden column a client writes stays `unknown_field`, identical to an
+  unknown name (no oracle for hidden column names; the same rule as `include_not_allowed`); the app logs one warning per
+  column with how to set it (`src/validation/from-metadata.ts`). The WIP's `hidden_field` code and catalog entry were removed.
+- **B-14** (framework half): `src/database/access-errors.ts`: PostgreSQL 42501, MySQL/MariaDB 1044/1142/1143/1227 in
+  `migrate`, `migrate:*` and `db:seed` become `DatabaseAccessError` (`database_permission_denied`, exit 5) with the GRANT
+  to run and the `DB_MIGRATION_USERNAME` alternative. Tests: `test/database/access-errors.test.ts`, real servers in
+  `test/runtime/database-permissions.test.ts` (PG without CONNECT, then without CREATE on `public`; MySQL/MariaDB user
+  without rights).
+- Docs: `docs/crud-api.md` (role-map fallback, hidden columns), `docs/database.md` (teams generators, GRANT hint), README.
+
+## Review fixes (20 Dec, after the security review of 0e8f12f; neutral summary, details in the hub's private file)
+Same branch, version stays 0.5.6 (CHANGELOG entry rewritten). Commits 4c51fe2, 2b3caf9, 45cee28.
+- **Related checks** (`resource-controller.ts`: include, pivot parent, written FK): the related model's policy is resolved
+  as boot resolves it, from the controller that serves it (explicit `policy` ?? `app/policies` ?? `fallbackPolicy()`),
+  through a lazily built map bound as `ServedPoliciesToken` (`src/http/app/served-policies.ts`, `application.ts`
+  `#collectServedPolicies`); a model no route serves → `app/policies` ?? `ADMIN_ONLY`; two controllers with different
+  policies → `ADMIN_ONLY`. Test: `test/database/orm/related-policies.test.ts` (inline policy, stub `fallbackPolicy`, no route;
+  member denied include / FK / attach / detach; admin allowed).
+- **B-02 is opt-in** (coordinator decision for 0.5.x): default `generatedResources: 'admin-only'` (as 0.5.5);
+  `generatedResources: 'role-map'` in `config/auth.ts` turns the role map on (`src/http/app/generated-resources.ts`, boot
+  error `invalid_generated_resources` for any other value). `node strut permissions` lists per role (platform / in a team)
+  what the opt-in would open (`roleMapExposure` in `src/console/commands/app/inspect.ts`). `doctor` was not changed: the
+  permissions command is where the report lives.
+- **B-01 refusal scope** (coordinator decision): only tables a pending migration makes unscopable are refused; a table
+  already migrated without the column warns with the fix and never blocks; fresh/refresh check all; rollback never.
+- **make:policy team template**: only when the create migration is found and has `t.tenant(`; view/update/delete and the
+  list scope also require the row's tenant column to equal `currentTeam(user)` (fails closed without the column).
+- **Role-map policy**: a table the catalog can't describe → admins only, provider never asked; the actor passed to the
+  provider holds contract fields only; a resource name two tables share → undescribed + boot warning.
+- **GRANT hints**: PostgreSQL runtime role → lead with `DB_MIGRATION_USERNAME`, only `CONNECT` offered; schema `CREATE`
+  / ownership only for the migration role (also when set by `DB_MIGRATION_URL`). MySQL/MariaDB → the migration privilege set
+  for the account the server named; no statement when a name needs escaping.
+- `hasTeamRole` TSDoc states its reliance on the identity layer's team roles.
+
+## Follow-up review fixes (20 Dec, after 12f276c; neutral summary, details in the hub's private file)
+Commits 5f50adb, 9be59ef, 630b7b2, 7fea297, b54f036. Version stays 0.5.6.
+- **N-1** related checks: a model with any serving route behind a route gate (`can:`, or the role-style aliases in
+  `ROUTE_GATE_ALIASES`, `served-policies.ts`) is admins only in include / FK / pivot checks. Chosen as "any route", which is
+  stricter than "every route": a gate on only some actions still can't be replayed. Documented in `docs/crud-api.md` (put the
+  rule in the policy). Test: `related-policies.test.ts` variant "route gate" (generated controllers behind `can:billing`).
+- **N-2** `runsAsMigrationRole` (`schema-commands.ts`): owner role only when the migration user is named and differs from the
+  runtime one. Tests: unit (same username, user-less URL) + real PostgreSQL (`DB_MIGRATION_USERNAME` = app role).
+- **N-3** a rejected served-policies build is cleared, so the next check rebuilds it (chosen over an eager boot build, which
+  would construct every controller at boot even with a route cache). Test: a controller that fails construction once.
+- **N-4** `node strut permissions` reads roles via `readAuthConfig` (config tree first, else `config/auth.ts`) and prints
+  "roles not found"; `--json` gains `rolesFound`.
+- **N-5** docs: includes check the target model's policy; `indexConstraints()` is not a security boundary.
+- **N-6** MySQL/MariaDB GRANT: `_` / `%` in the database name escaped; app's own account → DB_MIGRATION_* advice first.
+  Real MySQL/MariaDB test runs the escaped statement and migrates.
+- **N-7** resource catalog memoized per schema registration and tenant column.
+- **Info** `make:model --no-migration` → default policy template.
+
+## RFC notes (public surface widened; needs an RFC / RFC-0003 + docs/17 entry)
+- New contract `ResourceCatalog` / `ResourceDescription` / `ResourceColumnType` (`/contracts`) and token
+  `ResourceCatalogToken` (`/core`, `strutvane.resources`): a container-token connection, so hub `docs/17` needs a row.
+- New error codes: `database_permission_denied` (`DatabaseAccessError`), issue code `tenant_column_missing`.
+- New root exports `currentTeam`, `hasTeamRole` (`roleMapPolicy` stays internal); new CLI
+  flags `make:migration --global`, `make:model --no-tenant`, `make:policy --template team`.
+- New `config/auth.ts` key `generatedResources: 'admin-only' | 'role-map'` and boot error code
+  `invalid_generated_resources`; internal tokens `GeneratedResourcesToken` (`strutvane.generatedResources`) and
+  `ServedPoliciesToken` (`strutvane.servedPolicies`) are not exported from a public entry. `policyStub` (console make)
+  takes a 4th `{ tenantColumn }` argument. `node strut permissions --json` gains `exposure`, `access` and `rolesFound`.
+- New exports in `src/http/app/served-policies.ts` (`ROUTE_GATE_ALIASES`, `isRouteGate`) and `readAuthConfig`
+  (`generated-resources.ts`): internal modules, not in a public entry.
+
+## Not in this branch (other repos / later)
+- **auth** must consume `ResourceCatalogToken` to build its role-map `schemas` (`tenantId` / `ownerId`); until then a
+  teams app's tenant-wildcard and `{ own: true }` grants still fail closed for generated resources (B-02 end to end).
+- **create-strutvane**: the installer half of B-14 (its own-server check output).
+- Framework items from the same report not taken here: B-11 (private file), B-12, B-18, B-23's `node strut setup` part, B-26.
+
+## Gate (20 Dec, after the follow-up fixes, at b54f036; the coordinator runs it 3x)
+`npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4;
+prefix `fwteams-gate3`): **exit 0**. 348/348 files, 7,271 passed, 39 skipped; coverage 96.13 / 90.81 / 96.89 / 97.31; build
+and dist smoke OK. No worker crash this run. No `fwteams*` containers or volumes left. (After it only NEXT.md and CHANGELOG
+text changed.)
+
+## Earlier gate (20 Dec, after the first review fixes, at 45cee28)
+`npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4;
+prefix `fwteams-gate2`): lint and typecheck clean; tests 347/348 files passed, 7,255 passed, 39 skipped, 0 failed; coverage
+96.11 / 90.75 / 96.88 / 97.31. **Exit 1** from one vitest error: the fork worker running `test/http/request-timeout.test.ts`
+died with a native crash (exit code 3221225477, 0xC0000005) under load, before reporting. That file alone: 5/5 passed.
+The build and dist smoke (skipped by the stopped gate) were then run alone: OK. Not a clean single run, so the coordinator's
+3x is the evidence. Earlier, at 0e8f12f: exit 0, 7,227 passed. New/changed real-server files alone (`database-permissions`,
+ORM `related-policies`, ORM `role-map-policy`): 43/43. No `fwteams*` containers or volumes left.
+
+## How to verify
+`STRUTVANE_TEST_CONTAINER_PREFIX=fwteams-t STRUTVANE_TEST_DOCKER=require npx vitest run test/runtime/database-permissions.test.ts test/database/orm/related-policies.test.ts test/database/orm/role-map-policy.test.ts test/database/access-errors.test.ts test/commands/app-inspect.test.ts test/database/orm/resource-crud.test.ts test/http/role-map-policy.test.ts test/console/make-teams.test.ts test/runtime/tenancy-check.test.ts`, then `npm ci && npm run ci`.
+
+---
+
 # fix/0.5.5-dx-errors: migration error DX, interrupted MySQL migrations, test hygiene (from `origin/main` 864767c, 0.5.4)
 
 Worktree `packages/_work/fw-055`. One patch changeset (`.changeset/dx-errors-0-5-5.md`), released as 0.5.5.

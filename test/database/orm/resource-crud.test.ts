@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
 import { type CommandContextLike, commands } from '../../../src/commands.ts'
 import { HTTP_HOOKS, type HttpRequestHookPayload } from '../../../src/contracts/http-hooks.ts'
-import { HooksToken } from '../../../src/core/tokens.ts'
+import { HooksToken, LoggerToken } from '../../../src/core/tokens.ts'
 import {
   configureOrm,
   ReferenceViolationError,
@@ -33,7 +33,7 @@ import type { AuthUser } from '../../../src/foundation/registry.ts'
 import { ResourceController } from '../../../src/http/app/resource-controller.ts'
 import { defineRoutes, Route } from '../../../src/routing/route.ts'
 import { testClient } from '../../../src/testing/app-client.ts'
-import { APP_KEY } from '../../app/helpers.ts'
+import { APP_KEY, MemoryLogger } from '../../app/helpers.ts'
 import { serverDatabase, skipReason } from '../../helpers/server-database.ts'
 import { Customer } from './fixtures/app/models/customer.ts'
 import { Order } from './fixtures/app/models/order.ts'
@@ -271,6 +271,8 @@ describe.each(ENGINES)('the generated CRUD API over ORM models on $name', (engin
       try {
         await migrate(root, env)
         const app = application(root, env)
+        const logger = new MemoryLogger()
+        app.container.value(LoggerToken, logger)
         // FW-5: this boot used to fail with "this.model.metadata is not a function".
         await app.boot()
         const anonymous = testClient(app).withoutCsrf()
@@ -304,9 +306,37 @@ describe.each(ENGINES)('the generated CRUD API over ORM models on $name', (engin
         invalid.assertProblem(422, 'validation_failed')
         const codes = (invalid.json as { issues: { path: string[]; code: string }[] }).issues
         expect(codes.map((issue) => issue.path[0]).sort()).toEqual(['email', 'name', 'status'])
-        ;(
-          await admin.postJson('/api/customers', { name: 'X', email: 'x@x.test', api_token: 't' })
-        ).assertProblem(422, 'validation_failed')
+        // A hidden column is refused exactly like an unknown name, so the API is no oracle for
+        // hidden column names; the developer learns why from the log, once (acceptance B-10).
+        const hiddenWrite = await admin.postJson('/api/customers', {
+          name: 'X',
+          email: 'x@x.test',
+          api_token: 't',
+        })
+        const unknownWrite = await admin.postJson('/api/customers', {
+          name: 'X',
+          email: 'x@x.test',
+          api_tokem: 't',
+        })
+        for (const refused of [hiddenWrite, unknownWrite])
+          refused
+            .assertProblem(422, 'validation_failed')
+            .assertJsonPath('issues.0.code', 'unknown_field')
+        // Same shape, word for word, apart from the name itself and the per-request trace id.
+        const strip = (json: unknown): string =>
+          JSON.stringify(json)
+            .replaceAll('api_tokem', 'api_token')
+            .replaceAll('Api tokem', 'Api token')
+            .replace(/"traceId":"[^"]*"/, '')
+            .replace(/"instance":"[^"]*"/, '')
+        expect(strip(hiddenWrite.json)).toBe(strip(unknownWrite.json))
+        await admin.postJson('/api/customers', { name: 'X', email: 'x@x.test', api_token: 't' })
+        const hints = logger
+          .messages('warn')
+          .filter((message) => message.includes('hidden column customers.api_token'))
+        expect(hints).toHaveLength(1)
+        expect(hints[0]).toContain('prepareForStore')
+        expect(logger.messages('warn').join('\n')).not.toContain('api_tokem')
         // A duplicate e-mail: the friendly pre-check, with the RFC-0003 code on the field.
         const duplicate = await admin.postJson('/api/customers', {
           name: 'Acme again',

@@ -16,11 +16,13 @@
  *
  * @module
  */
+
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { modelNameForTable, pascalCase, singularize } from '../../core/inflection.ts'
 import { defineGenerator, type GeneratedFile, type Generator } from '../../devkit/index.ts'
+import { withoutComments } from './app-tenancy.ts'
 import {
   inferMigrationIntent,
   migrationFileName,
@@ -71,14 +73,48 @@ export default defineSeeder({
 `
 }
 
-/** A model's seeder (it uses the model's factory, #35). */
-export function seederStub(table: string, count = 10): string {
+/**
+ * A model's seeder (it uses the model's factory, #35). With `options.tenant` (a team table in a
+ * teams app) it seeds only inside a team, and skips with the command to run otherwise
+ * (acceptance B-04: the generated seeder of a team table failed on every migrate, because
+ * migrate seeds with no team active and tenancy refuses team rows without one).
+ *
+ * @example
+ * seederStub('projects', 10, { tenant: true }) // "…if (tenantId === undefined) return skip(…)…"
+ */
+export function seederStub(
+  table: string,
+  count = 10,
+  options: { readonly tenant?: boolean } = {},
+): string {
   const model = modelNameForTable(table)
   const file = singularize(table).replace(/_/g, '-')
-  return `import { defineSeeder } from '@strutvane/framework/database'
+  const seeder = `${pascalCase(singularize(table))}Seeder`
+  const imports = `import { defineSeeder } from '@strutvane/framework/database'
 import { ${model} } from '../../app/models/${file}.ts'
 import ${model}Factory from '../factories/${file}.factory.ts'
-
+`
+  if (options.tenant === true)
+    return `${imports}
+/**
+ * Seeds the \`${table}\` table of one team. Its rows belong to a team (t.tenant()), and
+ * \`node strut migrate\` seeds with no team active, so there it only says how to run it (as a
+ * skipped seeder, never as an error). Seed a team on purpose with
+ * \`node strut db:seed --class ${seeder} --tenant <team id>\`: the rows get that team's id. A team
+ * that already has rows is left as it is.
+ */
+export default defineSeeder({
+  async run({ tenantId, skip }) {
+    if (tenantId === undefined)
+      return skip(
+        '${table} rows belong to a team: run node strut db:seed --class ${seeder} --tenant <team id>',
+      )
+    if (await ${model}.query().exists()) return skip('${table} already has rows in this team')
+    await ${model}Factory.count(${count}).create()
+  },
+})
+`
+  return `${imports}
 /**
  * Seeds the \`${table}\` table. In development \`node strut migrate\` runs it once (the
  * \`seeders\` table remembers it); \`node strut db:seed\` runs it again on purpose. A table that
@@ -109,9 +145,11 @@ export default defineSeeder({
 
 /**
  * The starting rules a v2 class policy can have (`make:policy --template`). `tenant-admin` has
- * no class-policy form yet: in migration-first apps the tenant scope lives in the ORM.
+ * no class-policy form yet: in migration-first apps the tenant scope lives in the ORM. `team` is
+ * what `default` means in a teams app (acceptance B-03): the rules use the team roles, because
+ * the platform admin never reaches team rows.
  */
-export type ClassPolicyTemplate = 'default' | 'owner' | 'readonly'
+export type ClassPolicyTemplate = 'default' | 'owner' | 'readonly' | 'team'
 
 /**
  * The model a policy is for, when the caller knows it better than the table name does: the class
@@ -148,6 +186,7 @@ export function policyStub(
   table: string,
   template: ClassPolicyTemplate = 'default',
   names?: PolicyModelNames,
+  options: { readonly tenantColumn?: string } = {},
 ): string {
   const model = names?.model ?? modelNameForTable(table)
   const file = names?.file ?? singularize(table).replace(/_/g, '-')
@@ -157,6 +196,61 @@ export function policyStub(
   const tableName = names?.tableDerived
     ? `${table}\` (a guess from the model name: check it against the table in app/models/${file}.ts)`
     : `${table}\``
+  if (template === 'team') {
+    const column = options.tenantColumn ?? 'tenant_id'
+    return `import { type AuthUser, currentTeam, hasTeamRole } from '@strutvane/framework'
+import type { ${model} } from '../models/${file}.ts'
+
+/**
+ * Who may do what with \`${tableName} in a teams app. While this file exists it decides alone:
+ * without it, ${model} serves admins only (or follows the role map of config/auth.ts with
+ * generatedResources: 'role-map' there).
+ *
+ * Rows are already limited to the current team by the tenant scope (t.tenant() in the migration).
+ * These rules check the row's ${column} against the current team as well, so they stay safe if
+ * the table ever loses its tenant column or the scope is bypassed (a row without one is refused):
+ * - every member of the current team may list, view and create;
+ * - only the team's owners may update and delete. To let members change the rows they created,
+ *   add an integer owner_id column and allow update/delete when ${variable}.owner_id === Number(user.id).
+ * The platform admin (outside every team) never reaches team rows, so there is no admin rule.
+ *
+ * Deny by default: a missing method refuses. view() and viewScope() say the same thing (the CRUD
+ * API lists only rows that pass both), so change them together.
+ */
+export default class ${model}Policy {
+  viewAny(user: AuthUser | null): boolean {
+    return currentTeam(user) !== undefined
+  }
+
+  view(user: AuthUser | null, ${variable}: ${model}): boolean {
+    return inCurrentTeam(user, ${variable})
+  }
+
+  viewScope(user: AuthUser | null): false | { column: string; equals: string }[] {
+    const team = currentTeam(user)
+    return team === undefined ? false : [{ column: '${column}', equals: team }]
+  }
+
+  create(user: AuthUser | null): boolean {
+    return currentTeam(user) !== undefined
+  }
+
+  update(user: AuthUser | null, ${variable}: ${model}): boolean {
+    return inCurrentTeam(user, ${variable}) && hasTeamRole(user, 'owner')
+  }
+
+  delete(user: AuthUser | null, ${variable}: ${model}): boolean {
+    return inCurrentTeam(user, ${variable}) && hasTeamRole(user, 'owner')
+  }
+}
+
+/** The row belongs to the team the user acts in (false outside a team, or without ${column}). */
+function inCurrentTeam(user: AuthUser | null, row: object): boolean {
+  const team = currentTeam(user)
+  return team !== undefined && Reflect.get(row, '${column}') === team
+}
+`
+  }
   if (template === 'owner')
     return `import { type AuthUser, hasAdminRole } from '@strutvane/framework'
 import type { ${model} } from '../models/${file}.ts'
@@ -213,9 +307,11 @@ export default class ${model}Policy {
   const who = readonly
     ? ` * Read-only for everyone, admins included: signed-in users may list and view, and nobody may
  * create, update or delete through the API (rows come from seeders or your own server code).`
-    : ` * Admins may do everything (as before this file existed); other signed-in users may list and
- * view. Strutvane denies by default: a method that is missing (create, update, delete) refuses
- * everyone else. Add them as your rules become clear.`
+    : ` * Admins may do everything; other signed-in users may list and view. Strutvane denies by
+ * default: a method that is missing (create, update, delete) refuses everyone else. Add them as
+ * your rules become clear. While this file exists it decides alone: without it, ${model} serves
+ * admins only (or follows the role map of config/auth.ts with generatedResources: 'role-map'
+ * there, admins always).`
   const before = readonly
     ? ''
     : `  before(user: AuthUser | null): boolean | undefined {
@@ -384,6 +480,24 @@ export function existingCreateMigration(root: string, table: string): string | u
   return creator.get(table)
 }
 
+/**
+ * Does the migration that creates `table` give it a tenant column (`t.tenant(…)`) without marking
+ * it `{ global: true }`? Read as text, like {@link existingCreateMigration}: it only picks a
+ * generated seeder's or policy's starting form, and `node strut migrate` checks the real schema.
+ *
+ * @example
+ * isTeamTable('/srv/crm', 'projects') // true when create_projects_table says t.tenant()
+ */
+export function isTeamTable(root: string, table: string): boolean {
+  const migration = existingCreateMigration(root, table)
+  if (migration === undefined) return false
+  // Comments don't count: the generated team migration's comment mentions { global: true }.
+  const source = withoutComments(
+    upSection(readFileSync(join(root, ...migration.split('/')), 'utf8')),
+  )
+  return /\bt\s*\.\s*tenant\s*\(/.test(source) && !/\bglobal\s*:\s*true\b/.test(source)
+}
+
 /** What {@link migrationFirstFiles} produces. */
 export interface MigrationFirstPlan {
   /**
@@ -414,21 +528,37 @@ export function migrationFirstFiles(
     readonly seeder: boolean
     readonly factory: boolean
     readonly read: (path: string) => string | undefined
+    /** The app's tenant column when teams are on (`appTenancy(root)?.column`). */
+    readonly tenantColumn?: string
+    /** `--global`: a create migration for data every team shares. */
+    readonly global?: boolean
   },
 ): MigrationFirstPlan {
   const intent = inferMigrationIntent(name)
   const table = intent.kind === 'blank' ? undefined : intent.table
   const existingMigration =
     intent.kind === 'create' ? existingCreateMigration(root, intent.table) : undefined
+  const stubOptions = {
+    ...(options.tenantColumn === undefined ? {} : { tenantColumn: options.tenantColumn }),
+    ...(options.global === true ? { global: true } : {}),
+  }
   const files: GeneratedFile[] =
     existingMigration === undefined
       ? [
           {
             path: `database/migrations/${migrationFileName(name, at)}`,
-            content: migrationStub(name),
+            content: migrationStub(name, stubOptions),
           },
         ]
       : []
+  // The seeder of a team table seeds inside a team (B-04): a new table is one unless --global;
+  // an existing one is one when its create migration says t.tenant().
+  const teamTable =
+    options.tenantColumn !== undefined &&
+    table !== undefined &&
+    (intent.kind === 'create' && existingMigration === undefined
+      ? options.global !== true
+      : isTeamTable(root, table))
   const kept: string[] = []
   const manual: string[] = []
   const addIfMissing = (path: string, content: string): void => {
@@ -441,7 +571,10 @@ export function migrationFirstFiles(
     if (options.seeder || options.factory)
       addIfMissing(`database/factories/${file}.factory.ts`, factoryStub(table))
     if (options.seeder) {
-      addIfMissing(`database/seeders/${file}.seeder.ts`, seederStub(table))
+      addIfMissing(
+        `database/seeders/${file}.seeder.ts`,
+        seederStub(table, 10, { tenant: teamTable }),
+      )
       const seeder = `${pascalCase(singularize(table))}Seeder`
       const current = options.read(DATABASE_SEEDER_FILE) ?? databaseSeederStub()
       const result = registerSeederV2(current, seeder, `./${file}.seeder.ts`)

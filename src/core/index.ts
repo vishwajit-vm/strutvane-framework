@@ -134,6 +134,7 @@ export {
   LoggerToken,
   MessagesToken,
   PermissionProviderToken,
+  ResourceCatalogToken,
   ScreenRegistryToken,
 } from './tokens.ts'
 export {
