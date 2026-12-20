@@ -41,6 +41,27 @@ export default migration({
 - `node strut migrate` replays the migrations **in a sandboxed child process** (no secrets, no network, a timeout, symlinks refused), applies the pending ones (atomically per migration on PostgreSQL and SQLite; resumable statement by statement on MySQL/MariaDB), regenerates `.strutvane/` (types, `resources.json`, `schema.json`, SQL) and the CRUD API routes (`routes/resources.gen.ts`), checks for drift, and in development runs new seeders once (see [The generated CRUD API](crud-api.md)). Flags: `--pretend`, `--step`, `--seed`, `--force` (required in production), `--isolated`, `--replay-timeout`, `--database=<name>` (an extra connection; also on every command below except `sync`). Also `migrate:status`, `migrate:rollback`, `migrate:reset`, `migrate:refresh`, `migrate:fresh`, `db:seed` (`--class`, `--tenant`, `--force`) and `sync`.
 - **The replay timeout** stops a migration file that hangs (an endless loop, a top-level `await` on something that never settles). It is 10 s by default; on a very busy or slow machine raise it per run with `--replay-timeout=30s` (every command above takes it) or for the project with `DB_MIGRATION_REPLAY_TIMEOUT=30s` in `.env` (the flag wins). Values are milliseconds or `ms`/`s`/`min`, from 1 s to 10 min; anything else is refused naming the flag or key. Code calling `replayInSandbox(dir, { timeoutMs })` gets the same bounds.
 
+### When a database command fails: codes and exit codes
+
+`migrate`, `migrate:*` and `db:seed` report a failure with a stable code (in `--json`: `error.code`) and an exit code that scripts can branch on. Exit codes never change meaning once released.
+
+| Code | When | Exit | `--json` `data` |
+|---|---|---|---|
+| `database_unreachable` (0.5.8) | The server did not answer: refused or reset connection, unknown host, timeout, a PostgreSQL server that is starting up (`57P03`), node-postgres "Connection terminated…", mysql2 `PROTOCOL_CONNECTION_LOST`. SQLite: the file can't be opened (its folder is missing, the path is a folder, no permission), is not a SQLite database, or can't be written | **5** | `{ code, engine, where, keys }` |
+| `database_login_failed` (0.5.8) | The server refused the login: PostgreSQL `28P01` (wrong password) and `28000` (no such role, no `pg_hba.conf` entry); MySQL/MariaDB errno 1045 and 1698. Never on SQLite | **5** | `{ code, engine, where, user, keys }` |
+| `database_permission_denied` (0.5.6) | The login works but lacks a right the command needs (PostgreSQL `42501`, MySQL/MariaDB 1044, 1142, 1143, 1227) | **5** | `{ code, message, hint, grants }` |
+| `migration_*` (`MigrationError`), `seeder_failed` (`SeederError`) | A migration or seeder failed against the database | 1 | `{ code, message, hint }` |
+| `SchemaError` / `SandboxError` / `BootError` codes | The app's migrations, model files or settings need a fix | 3 | `{ code, message, hint }` |
+| An `OrmUsageError` code (0.5.8), e.g. `invalid_model_options`, `unknown_relation` | The app's code used the ORM in a way the message names, with the fix | 3 | `{ code, message }` |
+| `internal_error` | Anything unexpected (a bug: report it) | 1 | `null` |
+
+- **`engine`** is `pgsql`, `mysql`, `mariadb` or `sqlite`; **`where`** is the host and port (a URL's own host, without its credentials), the socket, or the SQLite file; **`keys`** names the `.env` keys to check: for `database_unreachable` `DB_HOST / DB_PORT`, `DB_URL`, `DB_SOCKET`, `DB_MIGRATION_URL` or (SQLite) `DB_DATABASE`; for `database_login_failed` `DB_USERNAME / DB_PASSWORD`, `DB_URL`, `DB_MIGRATION_USERNAME / DB_MIGRATION_PASSWORD` or `DB_MIGRATION_URL` (with the connection's prefix, such as `DB_REPORTS_`). The message keeps the driver's own words (tools that read them keep working).
+- **No secrets.** Neither the message, the hint, `data` nor `--verbose` holds a password, `DB_URL` or a connection string: credentials in any URL are removed from the driver's words, and when a configured password or URL still appears in them, the driver's error code (`ECONNREFUSED`, `errno 1045`) is shown instead.
+- **`grants`** (0.5.8) holds the statements of `database_permission_denied`'s hint as a list, one complete statement per entry (`GRANT … TO …;` or `ALTER TABLE … OWNER TO …;`), ready to show one per line. It is `[]` when there is nothing safe to write; the hint then says what to do in words.
+- A SQLite file that does not exist yet in an existing folder is not an error: SQLite creates it, as before.
+- A database that does not exist yet (PostgreSQL `3D000`, MySQL 1049) is still `internal_error` (exit 1) in 0.5.8.
+- The HTTP layer is unchanged: a request that can't reach the database is still a 500 whose problem names no host or user.
+
 ## Engines and settings
 
 - Engines: **MySQL 8.4+ (default)**, MariaDB (detected from the server version), PostgreSQL (node-postgres or PGlite) and SQLite (`node:sqlite`). Settings: `DB_CONNECTION` (`mysql`, `mariadb`, `pgsql`/`postgres`, `sqlite`), `DB_URL`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`, `DB_SOCKET`, `DB_SSLMODE`, `DB_SSL_CA`, and for query cancellation `DB_QUERY_CANCEL`, `DB_MAX_CANCELS`, `DB_STATEMENT_TIMEOUT_MS`, `DB_CLIENT_CHECK_INTERVAL_MS` (PostgreSQL) and `DB_RELEASE_CEILING_MS` (see [Query cancellation](#query-cancellation)).
