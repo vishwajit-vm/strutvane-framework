@@ -168,6 +168,7 @@ import { UrlGenerator, UrlGeneratorToken } from '../routing/url.ts'
 import { type AppFilesystemsConfig, storageFromConfig } from '../runtime/storage-config.ts'
 import type { ScheduleDefinition } from '../schedule/schedule.ts'
 import type { AppMetadata } from '../schema/generate/metadata.ts'
+import { isHttpsAppUrl } from '../security/app-url.ts'
 import { checkBootGuards } from '../security/boot-guards.ts'
 import { Encrypter, EncrypterToken } from '../security/encrypter.ts'
 import { HttpClient, HttpClientToken } from '../security/http.ts'
@@ -1093,7 +1094,8 @@ export class Application implements CoreApplication<object> {
       ? container.make(SessionCookieToken)
       : sessionCookieName({
           ...(config.has('session.cookie') ? { base: String(config.get('session.cookie')) } : {}),
-          secure: appUrl.startsWith('https:'),
+          // The one https rule (isHttpsAppUrl): `HTTPS://…` gets Secure + __Host- too.
+          secure: isHttpsAppUrl(appUrl),
         })
     if (!container.has(SessionCookieToken)) container.value(SessionCookieToken, sessionCookie)
     // TRUST_PROXY (config/app.ts `trustProxy`): the proxy count the generated config documents.

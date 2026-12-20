@@ -35,6 +35,7 @@ import {
 import { readAppMetadata } from '../../../http/app/manifest.ts'
 import { describeTable, resourceTypeOf } from '../../../http/app/resource-catalog.ts'
 import type { AppMetadata } from '../../../schema/generate/metadata.ts'
+import { isHttpsAppUrl } from '../../../security/app-url.ts'
 import { insecureAppUrl } from '../../../security/boot-guards.ts'
 import { kebabCase } from '../../../support/str.ts'
 import type { CommandContext } from '../../framework/command.ts'
@@ -491,7 +492,7 @@ function providerPackages(root: string, dependencies: readonly string[]): string
  */
 export function httpsProxyCheck(app: Application): AppDoctorCheck | undefined {
   const url = app.configRepository.has('app.url') ? String(app.configRepository.get('app.url')) : ''
-  if (!url.toLowerCase().startsWith('https:')) return undefined
+  if (!isHttpsAppUrl(url)) return undefined
   const { hops, ranges } = app.security.proxies
   if (hops > 0 || ranges.length > 0) return undefined
   return {

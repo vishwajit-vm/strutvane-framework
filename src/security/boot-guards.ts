@@ -13,6 +13,7 @@
  * @module
  */
 import { BootError } from '../foundation/boot-error.ts'
+import { isHttpsAppUrl } from './app-url.ts'
 import { Keyring } from './keyring.ts'
 
 /**
@@ -95,10 +96,8 @@ export function insecureAppUrl(
   environment: string,
   appUrl: string,
 ): { readonly message: string; readonly hint: string } | undefined {
-  if (environment !== 'production') return undefined
-  const parsed = URL.canParse(appUrl) ? new URL(appUrl) : undefined
-  if (parsed?.protocol === 'https:') return undefined
-  const shown = parsed === undefined ? 'not a URL' : parsed.origin
+  if (environment !== 'production' || isHttpsAppUrl(appUrl)) return undefined
+  const shown = URL.canParse(appUrl) ? new URL(appUrl).origin : 'not a URL'
   return Object.freeze({
     message: `APP_ENV=production with an APP_URL that is not https (${shown}): session and CSRF cookies can't be Secure.`,
     hint: 'Set APP_URL to the public https URL people open; behind a TLS-terminating proxy that is still the https URL (and set TRUST_PROXY to the number of proxies). From 0.6 the server refuses to start like this; set APP_REQUIRE_HTTPS=true to get that refusal now.',

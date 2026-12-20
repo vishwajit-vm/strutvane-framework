@@ -15,6 +15,7 @@ import { appDoctorChecks } from '../../src/console/commands/app/inspect.ts'
 import { securityFindings } from '../../src/console/commands/app/security-check.ts'
 import { SessionCookieToken } from '../../src/http/session-cookie.ts'
 import { type StartedApplication, startApplication } from '../../src/runtime/server.ts'
+import { isHttpsAppUrl } from '../../src/security/app-url.ts'
 import { checkServeGuards, insecureAppUrl, requiresHttps } from '../../src/security/boot-guards.ts'
 import { appFolder, buildApp, cleanupFolders } from '../commands/helpers.ts'
 
@@ -184,5 +185,51 @@ describe('security:check and doctor fail with the same text', () => {
         }).app,
     })
     expect(checks.some((candidate) => candidate.id === 'app-url-https')).toBe(false)
+  })
+})
+
+describe('one https rule for APP_URL (isHttpsAppUrl)', () => {
+  it.each([
+    ['https://app.example.com', true],
+    ['HTTPS://app.example.com', true],
+    ['HtTpS://app.example.com/', true],
+    ['https:garbage', true], // parses: scheme https, host "garbage"
+    ['http://app.example.com', false],
+    ['app.example.com', false],
+    ['', false],
+    ['not a url', false],
+  ] as const)('%j → %s', (url, expected) => {
+    expect(isHttpsAppUrl(url)).toBe(expected)
+    // The start check, security:check and doctor ask the same helper.
+    expect(insecureAppUrl('production', url) === undefined).toBe(expected)
+  })
+
+  it('APP_URL=HTTPS://… (upper case) gets a Secure __Host- session cookie and no warning', async () => {
+    const base = appFolder()
+    const { app, logger } = buildApp(base, {
+      env: { APP_ENV: 'production', APP_DEBUG: 'false', APP_URL: 'HTTPS://APP.EXAMPLE.COM' },
+    })
+    started = await startApplication({ root: base, port: 0, load: async () => app })
+    const cookie = started.app.make(SessionCookieToken)
+    expect(cookie.secure).toBe(true)
+    expect(cookie.name.startsWith('__Host-')).toBe(true)
+    expect(logger.entries.some((entry) => /APP_URL/.test(entry.message))).toBe(false)
+  })
+
+  it('security:check and doctor agree for an upper-case https APP_URL', async () => {
+    const env = { APP_ENV: 'production', APP_DEBUG: 'false', APP_URL: 'HTTPS://APP.EXAMPLE.COM' }
+    const { app } = buildApp(appFolder(), { env })
+    try {
+      const findings = await securityFindings(app, { connect: false })
+      expect(findings.find((finding) => finding.check === 'https')?.status).toBe('pass')
+      expect(findings.find((finding) => finding.check === 'cookies')?.status).toBe('pass')
+    } finally {
+      await app.shutdown()
+    }
+    const base = appFolder()
+    const checks = await appDoctorChecks(base, [], {
+      load: async () => buildApp(base, { env }).app,
+    })
+    expect(checks.some((check) => check.id === 'app-url-https')).toBe(false)
   })
 })

@@ -40,6 +40,7 @@ import type { ConfigRepository } from '../../../foundation/config.ts'
 import { DatabaseManagerToken } from '../../../foundation/database-connections.ts'
 import { databaseFindings } from '../../../foundation/database-safety.ts'
 import { loadEnvSource } from '../../../foundation/env.ts'
+import { isHttpsAppUrl } from '../../../security/app-url.ts'
 import { insecureAppUrl } from '../../../security/boot-guards.ts'
 import { keyProblem } from '../../../security/keyring.ts'
 import { cspWeakness } from '../../../security/secure-headers.ts'
@@ -171,9 +172,10 @@ export async function securityFindings(
     ? config.get('app.debug') === true
     : source['APP_DEBUG'] === 'true'
   const appUrl = setting(config, 'app.url', source['APP_URL'] ?? 'http://localhost')
-  // Parsed as start parses it (B-11), so `HTTPS://…` passes and `https:garbage` does not.
+  // The one https rule (isHttpsAppUrl), as start and the session cookie use it: any letter case
+  // of the scheme counts, a value that is not a URL does not.
   const urlFinding = insecureAppUrl('production', appUrl)
-  const https = urlFinding === undefined
+  const https = isHttpsAppUrl(appUrl)
   const keyIssue = keyProblem(
     config.has('app.key') ? String(config.get('app.key') ?? '') : source['APP_KEY'],
   )
