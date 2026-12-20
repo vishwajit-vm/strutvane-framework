@@ -354,6 +354,12 @@ const serverFlags = {
     type: 'boolean',
     description: 'Start even with APP_DEBUG=true in production (debug pages stay off)',
   },
+  // The production https refusal (B-11) names this flag: a deliberate local try only.
+  'allow-http': {
+    type: 'boolean',
+    description:
+      'Start in production even though APP_URL is not https (cookies are not Secure; local tries only)',
+  },
 } as const
 
 const startCommand: ContributedCommand = {
@@ -371,6 +377,7 @@ const startCommand: ContributedCommand = {
       ...(port ? { port: Number(port) } : {}),
       ...(host ? { hostname: host } : {}),
       ...(ctx.flags['force-debug'] === true ? { forceDebug: true } : {}),
+      ...(ctx.flags['allow-http'] === true ? { allowHttp: true } : {}),
     })
     ctx.out.success(`Listening on ${startedUrl(started)} (APP_ENV=${startedEnv(started)})`)
     // Keep the signal's exit code (143 for SIGTERM, ADR-0015), so a process manager can tell a
@@ -403,6 +410,7 @@ const devCommand: ContributedCommand = {
       str(ctx.flags['port']) ?? '',
       str(ctx.flags['host']) ?? '',
       ctx.flags['force-debug'] === true ? '--force-debug' : '',
+      ctx.flags['allow-http'] === true ? '--allow-http' : '',
     ]
     // The child re-reads nothing on its own: it gets the CLI's APP_ENV explicitly.
     const appEnv = commandAppEnv(ctx)

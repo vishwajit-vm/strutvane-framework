@@ -73,3 +73,54 @@ export function checkBootGuards(input: BootGuardInput): BootGuardResult {
     warnings: Object.freeze(warnings),
   }
 }
+
+/**
+ * What the serving guard looks at.
+ *
+ * @example
+ * const input: ServeGuardInput = { environment: 'production', appUrl: 'https://app.example.com', allowHttp: false }
+ */
+export interface ServeGuardInput {
+  /** `APP_ENV`. */
+  readonly environment: string
+  /** `config('app.url')` (`APP_URL`): the address people open, which decides `Secure` cookies. */
+  readonly appUrl: string
+  /** `--allow-http` was given. Default `false`. */
+  readonly allowHttp?: boolean
+}
+
+/**
+ * The guard `node strut start` (and `dev`) runs before the port opens: in production the app's
+ * address (`APP_URL`) must be https.
+ *
+ * Why: the session, CSRF and maintenance-bypass cookies get `Secure` and the `__Host-` prefix
+ * from an https `APP_URL`. With an http one they are sent without `Secure`, so a production app
+ * would hand out session cookies that travel in clear text. `node strut security:check` reports
+ * that combination, but a server that starts anyway fails open; this makes it fail closed.
+ * Behind a TLS-terminating proxy `APP_URL` is still the https address people open (and
+ * `TRUST_PROXY` tells the app about the proxy), so the proxy case needs no exception.
+ *
+ * Failure scenarios: production with a non-https or unparsable `APP_URL` → `BootError`
+ * `insecure_configuration` (the port never opens). `--allow-http` starts anyway with a warning,
+ * for a deliberate local try of a production build; cookies are then not `Secure`. Other
+ * environments are not checked (development serves http on purpose).
+ *
+ * @returns Warnings to log through the `Logger`.
+ * @example
+ * for (const warning of checkServeGuards({ environment, appUrl })) logger.warn(warning)
+ */
+export function checkServeGuards(input: ServeGuardInput): readonly string[] {
+  if (input.environment !== 'production') return []
+  const https = URL.canParse(input.appUrl) && new URL(input.appUrl).protocol === 'https:'
+  if (https) return []
+  const shown = URL.canParse(input.appUrl) ? new URL(input.appUrl).origin : 'not a URL'
+  if (input.allowHttp !== true)
+    throw new BootError(
+      'insecure_configuration',
+      `The app refuses to start: APP_ENV=production with an APP_URL that is not https (${shown}), so session and CSRF cookies could not be Secure and would travel in clear text.`,
+      'Set APP_URL to the https address people open (behind a TLS-terminating proxy too, with TRUST_PROXY set to the number of proxies). To try a production build on this computer only, pass --allow-http.',
+    )
+  return Object.freeze([
+    `Started with --allow-http: APP_ENV=production with an http APP_URL (${shown}). Cookies are not Secure; never expose this server to a network.`,
+  ])
+}

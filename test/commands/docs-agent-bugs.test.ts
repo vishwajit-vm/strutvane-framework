@@ -29,7 +29,9 @@ describe('--force-debug on start and dev', () => {
   it('startApplication refuses APP_DEBUG in production unless forced', async () => {
     const base = appFolder()
     const load = async () =>
-      buildApp(base, { env: { APP_ENV: 'production', APP_DEBUG: 'true' } }).app
+      buildApp(base, {
+        env: { APP_ENV: 'production', APP_DEBUG: 'true', APP_URL: 'https://app.example.com' },
+      }).app
     await expect(startApplication({ root: base, port: 0, load })).rejects.toMatchObject({
       code: 'debug_in_production',
     })
