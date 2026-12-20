@@ -307,6 +307,37 @@ describe('permissions: what the generatedResources opt-in would open (0.5.6)', (
     )
   })
 
+  it('reads the roles where the opt-in is read: the config tree first', async () => {
+    const inTree = WITH_PROVIDER.replace(
+      '.withConfig({ app })',
+      `.withConfig({ app, auth: defineConfig(() => ({ ${roles} })) })`,
+    )
+    expect(inTree).not.toBe(WITH_PROVIDER)
+    // No config/auth.ts at all: the roles come from the config tree.
+    const run = await cli(['permissions', '--json'], {
+      cwd: inspectableApp({ 'bootstrap/app.ts': inTree }),
+      env,
+    })
+    expect(run.code).toBe(0)
+    const data = run.json().data as { exposure: { role: string }[]; rolesFound: boolean }
+    expect(data.rolesFound).toBe(true)
+    expect(data.exposure.map((row) => row.role)).toEqual(['member', 'member', 'owner'])
+  })
+
+  it('says the roles were not found instead of printing an empty report', async () => {
+    const root = inspectableApp({ 'bootstrap/app.ts': WITH_PROVIDER })
+    const json = await cli(['permissions', '--json'], { cwd: root, env })
+    expect(json.code).toBe(0)
+    const data = json.json().data as { exposure: unknown[]; rolesFound: boolean }
+    expect(data).toMatchObject({ exposure: [], rolesFound: false })
+    // A fresh folder: the app module of the first run is cached in this process.
+    const text = await cli(['permissions'], {
+      cwd: inspectableApp({ 'bootstrap/app.ts': WITH_PROVIDER }),
+      env,
+    })
+    expect(text.stdout).toContain("What generatedResources: 'role-map' would open: roles not found")
+  })
+
   it('says the roles reach them once the opt-in is on; a typo stops the boot', async () => {
     const on = await cli(['permissions', '--json'], {
       cwd: inspectableApp({

@@ -70,10 +70,22 @@ export async function readGeneratedResources(
   basePath: string,
   config: ConfigRepository,
 ): Promise<GeneratedResourcesAccess> {
-  const auth = config.has('auth') ? config.get('auth') : await authFile(basePath)
+  const auth = await readAuthConfig(basePath, config)
   const value: unknown =
     typeof auth === 'object' && auth !== null ? Reflect.get(auth, 'generatedResources') : undefined
   return parseGeneratedResources(value)
+}
+
+/**
+ * The auth settings of the app at `basePath`, from the same place {@link readGeneratedResources}
+ * reads them: `auth` in the config tree when the app lists it there, else the plain-data
+ * `config/auth.ts`. `undefined` when neither exists or the file can't be loaded.
+ *
+ * @example
+ * Reflect.get(await readAuthConfig('/srv/blog', config) ?? {}, 'roles')
+ */
+export async function readAuthConfig(basePath: string, config: ConfigRepository): Promise<unknown> {
+  return config.has('auth') ? config.get('auth') : await authFile(basePath)
 }
 
 async function authFile(basePath: string): Promise<unknown> {

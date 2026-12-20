@@ -19,17 +19,18 @@
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { hasAdminRole } from '../../../auth/gate.ts'
 import { PolicyRegistryToken, policyFile } from '../../../auth/policies.ts'
 import type { Actor } from '../../../contracts/actor.ts'
 import { PermissionProviderToken } from '../../../core/tokens.ts'
 import type { Application } from '../../../foundation/application.ts'
 import { isBootError } from '../../../foundation/boot-error.ts'
+import { ConfigRepositoryToken } from '../../../foundation/config.ts'
 import type { AuthUser } from '../../../foundation/registry.ts'
 import {
   type GeneratedResourcesAccess,
   GeneratedResourcesToken,
+  readAuthConfig,
 } from '../../../http/app/generated-resources.ts'
 import { readAppMetadata } from '../../../http/app/manifest.ts'
 import { resourceTypeOf } from '../../../http/app/resource-catalog.ts'
@@ -263,7 +264,7 @@ const SOME_TEAM = '00000000-0000-4000-8000-000000000000'
 export async function roleMapExposure(app: Application): Promise<RoleMapExposureRow[]> {
   if (!app.container.has(PermissionProviderToken)) return []
   const provider = app.make(PermissionProviderToken)
-  const roles = await roleNames(app.basePath)
+  const roles = await roleNames(app)
   const registry = app.make(PolicyRegistryToken)
   const rows: RoleMapExposureRow[] = []
   for (const resource of readAppMetadata(app.basePath)?.resources ?? []) {
@@ -294,19 +295,11 @@ export async function roleMapExposure(app: Application): Promise<RoleMapExposure
 }
 
 /** The role names of `config/auth.ts` (plain data), admin roles left out. */
-async function roleNames(root: string): Promise<string[]> {
-  const file = join(root, 'config', 'auth.ts')
-  if (!existsSync(file)) return []
-  let roles: unknown
-  try {
-    const module = (await import(pathToFileURL(file).href)) as { readonly default?: unknown }
-    roles =
-      typeof module.default === 'object' && module.default !== null
-        ? Reflect.get(module.default, 'roles')
-        : undefined
-  } catch {
-    return []
-  }
+async function roleNames(app: Application): Promise<string[]> {
+  // The same source the opt-in itself is read from: the config tree first, else config/auth.ts.
+  const auth = await readAuthConfig(app.basePath, app.make(ConfigRepositoryToken))
+  const roles: unknown =
+    typeof auth === 'object' && auth !== null ? Reflect.get(auth, 'roles') : undefined
   if (typeof roles !== 'object' || roles === null) return []
   return Object.keys(roles)
     .filter(
@@ -326,6 +319,8 @@ export async function runAppPermissions(
     readonly rows: readonly AppPermissionRow[]
     readonly exposure: readonly RoleMapExposureRow[]
     readonly access: GeneratedResourcesAccess
+    /** Roles other than admin were found in the auth config (else the exposure report is empty for that reason). */
+    readonly rolesFound: boolean
   }
 }> {
   const rows = (await appPermissions(app)).filter(
@@ -348,6 +343,14 @@ export async function runAppPermissions(
   const access = app.container.has(GeneratedResourcesToken)
     ? app.make(GeneratedResourcesToken)
     : 'admin-only'
+  const rolesFound = (await roleNames(app)).length > 0
+  if (app.container.has(PermissionProviderToken) && !rolesFound) {
+    // An empty report would read as "the opt-in opens nothing"; say why it is empty instead.
+    out.line()
+    out.line(
+      "What generatedResources: 'role-map' would open: roles not found (no roles other than admin in the auth config or config/auth.ts), so nothing could be checked.",
+    )
+  }
   if (exposure.length > 0) {
     out.line()
     out.line(
@@ -360,7 +363,9 @@ export async function runAppPermissions(
       exposure.map((row) => [row.role, row.where, row.model, row.abilities.join(', ')]),
     )
   }
-  return { data: { permissions: rows.map((row) => row.permission), rows, exposure, access } }
+  return {
+    data: { permissions: rows.map((row) => row.permission), rows, exposure, access, rolesFound },
+  }
 }
 
 function requireMetadata(root: string): AppMetadata {
