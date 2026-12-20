@@ -16,6 +16,7 @@
  * @module
  */
 import type { Problem } from '../contracts/problem.ts'
+import { StrutvaneError } from '../core/errors/errors.ts'
 import { escapeHtml } from './debug-page.ts'
 
 /**
@@ -37,9 +38,22 @@ const HTML_STATUSES: ReadonlySet<number> = new Set([404])
  * wantsErrorPage(new Request('http://app.test/api/nope', { headers: { accept: 'text/html' } }), true, 404) // false
  */
 export function wantsErrorPage(request: Request, wantsJson: boolean, status: number): boolean {
-  if (wantsJson || !HTML_STATUSES.has(status)) return false
-  if (request.method !== 'GET' && request.method !== 'HEAD') return false
+  if (wantsJson || !errorPageVaries(request, status)) return false
   return /\btext\/html\b/i.test(request.headers.get('accept') ?? '')
+}
+
+/**
+ * Could the answer to this failed request be the HTML page or problem+json depending on the
+ * `Accept` header? Then the response, whichever it is, carries `Vary: Accept`, so a cache never
+ * hands the HTML page to an API client or the JSON body to a browser for the same URL.
+ *
+ * @example
+ * errorPageVaries(new Request('http://app.test/nope'), 404) // true
+ * errorPageVaries(new Request('http://app.test/nope', { method: 'POST' }), 404) // false
+ */
+export function errorPageVaries(request: Request, status: number): boolean {
+  if (!HTML_STATUSES.has(status)) return false
+  return request.method === 'GET' || request.method === 'HEAD'
 }
 
 /**
@@ -79,4 +93,20 @@ ${trace}
 </body>
 </html>
 `
+}
+
+/**
+ * The HTML page as a response: the error's own headers (a {@link StrutvaneError}'s `headers`,
+ * such as `Retry-After`), then the page's content type, CSP and `no-store` on top, so an error's
+ * headers can add to the page but never loosen its CSP or caching. `head` drops the body.
+ *
+ * @example
+ * const response = errorPageResponse(problem, normalizeError(error), request.method === 'HEAD')
+ */
+export function errorPageResponse(problem: Problem, error: unknown, head: boolean): Response {
+  const headers = new Headers(error instanceof StrutvaneError ? error.headers : {})
+  headers.set('content-type', 'text/html; charset=utf-8')
+  headers.set('content-security-policy', ERROR_PAGE_CSP)
+  headers.set('cache-control', 'no-store')
+  return new Response(head ? null : renderErrorPage(problem), { status: problem.status, headers })
 }

@@ -8,6 +8,7 @@
  *   `OPTIONS` on a path that does not exist stays a 404.
  */
 import { afterEach, describe, expect, it } from 'vitest'
+import { NotFoundError } from '../../src/core/errors/errors.ts'
 import { defineRoutes, Route } from '../../src/routing/route.ts'
 import { appFolder, buildApp, cleanupFolders } from '../commands/helpers.ts'
 
@@ -17,6 +18,17 @@ const web = defineRoutes([
   Route.get('/', (ctx) => ctx.html('<!doctype html><title>Welcome</title>')),
   Route.get('/items', (ctx) => ctx.json([])),
   Route.post('/items', (ctx) => ctx.json({ created: true })),
+  Route.get('/gone', () => {
+    // A not-found that carries its own headers (and tries to loosen the page's rules).
+    throw new NotFoundError('page', {
+      headers: {
+        'x-extra': 'kept',
+        link: '</help>; rel="help"',
+        'content-security-policy': 'default-src *',
+        'cache-control': 'public, max-age=3600',
+      },
+    })
+  }),
 ])
 
 function app() {
@@ -75,6 +87,43 @@ describe('a browser gets an HTML 404 page', () => {
     expect(response.status).toBe(404)
     expect(response.headers.get('content-type')).toBe('text/html; charset=utf-8')
     expect(await response.text()).toBe('')
+  })
+})
+
+describe('the 404 answer and caches (Vary: Accept)', () => {
+  it('the HTML page says it varies by Accept', async () => {
+    const response = await send('/nope', { headers: { accept: BROWSER } })
+    expect(response.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    expect(response.headers.get('vary')).toMatch(/\baccept\b/i)
+  })
+
+  it('so does the problem+json answer for the same URL', async () => {
+    const response = await send('/nope', { headers: { accept: 'application/json' } })
+    expect(response.headers.get('content-type')).toMatch(/^application\/problem\+json/)
+    expect(response.headers.get('vary')).toMatch(/\baccept\b/i)
+  })
+
+  it('a POST (never an HTML page) does not vary', async () => {
+    const response = await send('/nope', { method: 'POST', headers: { accept: BROWSER } })
+    expect(response.headers.get('vary')).toBeNull()
+  })
+
+  it("keeps the error's own headers on the HTML page, but never its CSP or caching", async () => {
+    const response = await send('/gone', { headers: { accept: BROWSER } })
+    expect(response.status).toBe(404)
+    expect(response.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    expect(response.headers.get('x-extra')).toBe('kept')
+    expect(response.headers.get('link')).toBe('</help>; rel="help"')
+    expect(response.headers.get('content-security-policy')).toContain("default-src 'none'")
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(response.headers.get('vary')).toMatch(/\baccept\b/i)
+    expect(response.headers.get('x-request-id')).toBeTruthy()
+  })
+
+  it("keeps the error's own headers on problem+json too", async () => {
+    const response = await send('/gone', { headers: { accept: 'application/json' } })
+    expect(response.headers.get('content-type')).toMatch(/^application\/problem\+json/)
+    expect(response.headers.get('x-extra')).toBe('kept')
   })
 })
 

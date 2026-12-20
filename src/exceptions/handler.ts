@@ -33,7 +33,7 @@ import {
 import { normalizeError, problemResponse, toProblemBody } from '../http/errors.ts'
 import { stackFrames } from './code-frame.ts'
 import { debugMember, renderDebugPage } from './debug-page.ts'
-import { ERROR_PAGE_CSP, renderErrorPage, wantsErrorPage } from './error-page.ts'
+import { errorPageResponse, errorPageVaries, wantsErrorPage } from './error-page.ts'
 import { buildReport } from './error-report.ts'
 
 /** 5xx codes the app answers on purpose; never reported as errors. */
@@ -360,17 +360,12 @@ export class ExceptionHandler implements ExceptionRenderer {
     }
     // A browser navigation to a page that does not exist gets a small HTML page (B-18); the
     // API, and every client that did not ask for HTML, keeps problem+json.
-    if (wantsErrorPage(info.request, this.#wantsJson(info), problem.status))
-      return new Response(info.request.method === 'HEAD' ? null : renderErrorPage(problem), {
-        status: problem.status,
-        headers: {
-          'content-type': 'text/html; charset=utf-8',
-          'content-security-policy': ERROR_PAGE_CSP,
-          'cache-control': 'no-store',
-          'x-request-id': info.requestId,
-        },
-      })
-    const response = problemResponse(problem, normalized)
+    // The problem's own headers (a StrutvaneError's `headers`) go out on both answers; the page's
+    // content type, CSP and cache rule are set after them, so an error can never loosen those.
+    const response = wantsErrorPage(info.request, this.#wantsJson(info), problem.status)
+      ? errorPageResponse(problem, normalized, info.request.method === 'HEAD')
+      : problemResponse(problem, normalized)
+    if (errorPageVaries(info.request, problem.status)) response.headers.append('Vary', 'Accept')
     response.headers.set('X-Request-Id', info.requestId)
     return response
   }
