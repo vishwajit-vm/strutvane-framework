@@ -40,11 +40,13 @@ import { camelCase } from '../core/inflection.ts'
 import { type AccessTarget, accessError } from '../database/access-errors.ts'
 import {
   type DatabaseSettings,
+  DEFAULT_SQLITE_FILE,
   databaseSettings,
   describeDatabase,
   migrationSettings,
   openDatabase,
 } from '../database/config.ts'
+import { type ConnectionTarget, connectionError } from '../database/connection-errors.ts'
 import type { Connection } from '../database/db/connection.ts'
 import {
   DEFAULT_CONNECTION,
@@ -350,12 +352,13 @@ async function withMigrationConnection<T>(
   work: (connection: Connection) => Promise<T>,
 ): Promise<T> {
   const env = commandEnv(ctx)
-  const { name, settings, migrationRole } = await commandDatabase(ctx, root, command)
+  const { name, settings, migrationRole, runtime } = await commandDatabase(ctx, root, command)
   ctx.out.info(`Database: ${describeDatabase(settings)}${name === undefined ? '' : ` (${name})`}`)
-  // A missing GRANT is a setup step with an exact fix, not "Unexpected error … report the bug"
-  // (acceptance B-14). Errors that already carry their own hint (a MigrationError says which
-  // statements of a MySQL migration are applied) are kept as they are.
-  const translate = accessTranslator(settings, migrationRole)
+  // A missing GRANT, a server that is down and a refused login are setup steps with an exact fix,
+  // not "Unexpected error … report the bug" (acceptance B-14, framework#60). Errors that already
+  // carry their own hint (a MigrationError says which statements of a MySQL migration are
+  // applied) are kept as they are.
+  const translate = accessTranslator(settings, migrationRole, runtime)
   let connection: Connection
   try {
     connection = await openDatabase(settings, {
@@ -378,17 +381,114 @@ async function withMigrationConnection<T>(
 
 /**
  * A missing GRANT becomes a {@link DatabaseAccessError} with the statement to run (acceptance
- * B-14); every other error, and one that already carries its own hint, is returned unchanged.
+ * B-14); a server that can't be reached or a refused login becomes a `DatabaseConnectionError`
+ * (`database_unreachable`, `database_login_failed`; framework#60). Every other error, and one
+ * that already carries its own hint, is returned unchanged.
+ *
+ * `settings` are the ones the command connected with (`DB_MIGRATION_*` applied); `runtime` the
+ * connection's own, which say which `.env` keys the developer set.
  */
 function accessTranslator(
   settings: DatabaseSettings,
   migrationRole: boolean,
+  runtime: DatabaseSettings,
 ): (error: unknown) => unknown {
-  const target = accessTarget(settings, migrationRole)
-  return (error) =>
-    target === undefined || (error instanceof Error && OWN_HINT.has(error.name))
-      ? error
-      : (accessError(error, target) ?? error)
+  const connection = connectionTarget(settings, runtime)
+  const target = accessTarget(settings, migrationRole, connection.secrets)
+  return (error) => {
+    if (error instanceof Error && OWN_HINT.has(error.name)) return error
+    // A refusal of rights first: MySQL's 1044 at connect time names the database, not the login.
+    const denied = target === undefined ? undefined : accessError(error, target)
+    return denied ?? connectionError(error, connection) ?? error
+  }
+}
+
+/**
+ * Where `settings` connect and which `.env` keys say so, for `DatabaseConnectionError`: only
+ * the host (and port), socket or SQLite file and the user name, never a password or a URL. Those
+ * go in `secrets`, so the driver's words can be checked for them. Exported for tests only.
+ *
+ * @internal
+ * @example
+ * connectionTarget(settings, runtime).keys // 'DB_HOST / DB_PORT'
+ */
+export function connectionTarget(
+  settings: DatabaseSettings,
+  runtime: DatabaseSettings,
+): ConnectionTarget {
+  const key = (name: string): string => `${settings.prefix ?? 'DB_'}${name}`
+  const urls = [settings.url, runtime.url, runtime.migration?.url]
+  const secrets = [
+    settings.password,
+    runtime.password,
+    runtime.migration?.password,
+    ...urls,
+    ...urls.map(urlPassword),
+  ].filter((value): value is string => value !== undefined && value !== '')
+  if (settings.connection === 'sqlite') {
+    const database = key('DATABASE')
+    return {
+      engine: 'sqlite',
+      where: settings.filename ?? DEFAULT_SQLITE_FILE,
+      username: '',
+      keys: database,
+      loginKeys: database,
+      secrets,
+    }
+  }
+  const migrationUrl = runtime.migration?.url !== undefined
+  const keys = migrationUrl
+    ? key('MIGRATION_URL')
+    : runtime.url !== undefined
+      ? key('URL')
+      : settings.socket !== undefined
+        ? key('SOCKET')
+        : `${key('HOST')} / ${key('PORT')}`
+  const loginKeys = migrationUrl
+    ? key('MIGRATION_URL')
+    : runtime.migration !== undefined
+      ? `${key('MIGRATION_USERNAME')} / ${key('MIGRATION_PASSWORD')}`
+      : runtime.url !== undefined
+        ? key('URL')
+        : `${key('USERNAME')} / ${key('PASSWORD')}`
+  return {
+    engine: settings.connection,
+    where: connectionWhere(settings),
+    username: connectionUser(settings),
+    keys,
+    loginKeys,
+    secrets,
+  }
+}
+
+/** The password inside a connection URL, decoded (`undefined` when there is none). */
+function urlPassword(url: string | undefined): string | undefined {
+  if (url === undefined || !URL.canParse(url)) return undefined
+  const { password } = new URL(url)
+  return password === '' ? undefined : safeDecode(password)
+}
+
+/**
+ * A URL part, percent-decoded; as written when it isn't valid percent-encoding (`%zz`), so a
+ * malformed `DB_URL` user or path never turns a connection error into a `URIError`.
+ */
+function safeDecode(part: string): string {
+  try {
+    return decodeURIComponent(part)
+  } catch {
+    return part
+  }
+}
+
+/** Host and port (a URL's own, without its credentials), the socket, or the driver's default. */
+function connectionWhere(settings: DatabaseSettings): string {
+  if (settings.url !== undefined && URL.canParse(settings.url)) {
+    const { host } = new URL(settings.url)
+    if (host !== '') return host
+  }
+  if (settings.socket !== undefined) return settings.socket
+  if (settings.url !== undefined) return settings.endpoint ?? 'the local socket'
+  return `${settings.host}:${settings.port}`
 }
 
 /** Errors that carry a hint of their own, which a GRANT message must not replace. */
@@ -399,6 +499,7 @@ const OWN_HINT: ReadonlySet<string> = new Set([
   'SeederError',
   'BootError',
   'DatabaseAccessError',
+  'DatabaseConnectionError',
 ])
 
 /**
@@ -408,11 +509,12 @@ const OWN_HINT: ReadonlySet<string> = new Set([
 function accessTarget(
   settings: DatabaseSettings,
   migrationRole: boolean,
+  secrets: readonly string[],
 ): AccessTarget | undefined {
   if (settings.connection === 'sqlite') return undefined
   let { database } = settings
   if (settings.url !== undefined) {
-    const path = decodeURIComponent(new URL(settings.url).pathname.replace(/^\//, ''))
+    const path = safeDecode(new URL(settings.url).pathname.replace(/^\//, ''))
     if (path !== '') database = path
   }
   return {
@@ -421,6 +523,7 @@ function accessTarget(
     username: connectionUser(settings),
     migrationRole,
     prefix: settings.prefix ?? 'DB_',
+    secrets,
   }
 }
 
@@ -431,7 +534,7 @@ function accessTarget(
 function connectionUser(settings: DatabaseSettings): string {
   if (settings.url !== undefined) {
     const url = new URL(settings.url)
-    if (url.username !== '') return decodeURIComponent(url.username)
+    if (url.username !== '') return safeDecode(url.username)
   }
   return settings.username
 }
@@ -472,6 +575,8 @@ async function commandDatabase(
   readonly settings: DatabaseSettings
   /** The owner credentials (`DB_MIGRATION_*`) replaced the runtime ones. */
   readonly migrationRole: boolean
+  /** The connection's own settings, before `DB_MIGRATION_*`: which `.env` keys are set. */
+  readonly runtime: DatabaseSettings
 }> {
   const found = await runtimeDatabase(ctx, root)
   // APP_ENV=testing without a test database of its own. A destructive command changes nothing.
@@ -493,6 +598,7 @@ async function commandDatabase(
     ...(found.name === undefined ? {} : { name: found.name }),
     settings,
     migrationRole: runsAsMigrationRole(found.settings, settings),
+    runtime: found.settings,
   }
 }
 
@@ -1022,8 +1128,8 @@ export async function seedV2(
   requireForce(ctx, appEnv, 'db:seed')
   const className = str(ctx.flags['class'])
   const replay = await replayProject(root, replayTimeout(ctx))
-  const { name, settings, migrationRole } = await commandDatabase(ctx, root, 'db:seed')
-  const translate = accessTranslator(settings, migrationRole)
+  const { name, settings, migrationRole, runtime } = await commandDatabase(ctx, root, 'db:seed')
+  const translate = accessTranslator(settings, migrationRole, runtime)
   let connection: Connection
   try {
     connection = await openDatabase(settings)

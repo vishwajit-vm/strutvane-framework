@@ -9,15 +9,28 @@
 export const EXIT: Readonly<{
   /** Success. */
   OK: 0
-  /** Generic failure (an unexpected error, a failed child process). */
+  /**
+   * Generic failure: an unexpected error, a failed child process, and a run that failed against
+   * the database (`MigrationError` `migration_*`, `SeederError`).
+   */
   FAILURE: 1
   /** Invalid usage: unknown command or flag, bad or missing argument. */
   USAGE: 2
-  /** Validation failed: model definition, config, env, registry diagnostics, doctor failures. */
+  /**
+   * Validation failed: model definition, config, env, registry diagnostics, doctor failures, and
+   * errors that carry their own fix in the app's files (`BootError`, `SchemaError`,
+   * `SandboxError`, the ORM's `OrmUsageError` such as `invalid_model_options`).
+   */
   VALIDATION: 3
   /** Conflict: merge conflicts were written, or a target file exists and is owned. */
   CONFLICT: 4
-  /** Database error (connection, migration failure). Used by framework-contributed commands. */
+  /**
+   * The database refused or could not be reached, so the command could not do its work:
+   * `database_permission_denied` (a missing GRANT), `database_unreachable` (the server is down,
+   * the host or port is wrong, the SQLite file can't be opened) and `database_login_failed` (a
+   * wrong user name or password). A migration or seeder that failed against the database is 1,
+   * not 5. Used by framework-contributed commands (`migrate`, `migrate:*`, `db:seed`).
+   */
   DATABASE: 5
   /** A pending action is required (stale registry with `--check`, unapplied migrations). */
   PENDING: 6

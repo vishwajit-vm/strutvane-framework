@@ -442,11 +442,17 @@ const messages = createCliMessages()
 /** Render the message and hint of a failure from the catalog. */
 export function renderMessages(failure: CliFailure): { message: string; hint?: string } {
   const params: ErrorParams = failure.params
-  const key = `cli.error.${failure.code}`
+  // A variant's own entry (`cli.error.<code>.<variant>`) wins over the plain one when it exists.
+  const pick = (kind: 'error' | 'hint'): string => {
+    const plain = `cli.${kind}.${failure.code}`
+    const variant = failure.variant === undefined ? undefined : `${plain}.${failure.variant}`
+    return variant !== undefined && messages.has(variant) ? variant : plain
+  }
+  const key = pick('error')
   const message = messages.has(key)
     ? messages.format(key, params)
     : String(params['detail'] ?? failure.code)
-  const hintKey = `cli.hint.${failure.code}`
+  const hintKey = pick('hint')
   return messages.has(hintKey) ? { message, hint: messages.format(hintKey, params) } : { message }
 }
 

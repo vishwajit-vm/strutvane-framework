@@ -15,6 +15,7 @@ import {
   permissionDenial,
 } from '../../src/database/access-errors.ts'
 import { databaseSettings, migrationSettings } from '../../src/database/config.ts'
+import { MAX_DETAIL_LENGTH, secretForms } from '../../src/database/connection-errors.ts'
 import { runsAsMigrationRole } from '../../src/runtime/schema-commands.ts'
 
 const pgError = (message: string, code: string): Error =>
@@ -28,6 +29,7 @@ const PG: AccessTarget = {
   username: 'crm_app',
   migrationRole: false,
   prefix: 'DB_',
+  secrets: [],
 }
 
 describe('permissionDenial: only a valid login refused its rights', () => {
@@ -201,6 +203,61 @@ describe('DatabaseAccessError in the CLI', () => {
     expect(error.hint).toMatch(/DB_MIGRATION_USERNAME/)
   })
 
+  test('--json data carries the grants, one complete statement each (framework#59)', () => {
+    /**
+     * Where the first statement of `text` ends: its `;` outside quotes, where a quote character
+     * inside quotes is doubled. The rule create-strutvane 0.5.5 reads `data.grants` with (each
+     * entry must be exactly one statement, else it falls back to the hint).
+     */
+    const firstStatementEnd = (text: string): number => {
+      let quote: string | undefined
+      for (let index = 0; index < text.length; index++) {
+        const char = text.charAt(index)
+        if (quote === undefined) {
+          if (char === ';') return index
+          if (`'"\``.includes(char)) quote = char
+        } else if (char === quote) {
+          if (text.charAt(index + 1) === quote) index++
+          else quote = undefined
+        }
+      }
+      return -1
+    }
+    const cases: readonly [AccessTarget, Error][] = [
+      [PG, pgError('permission denied for database "crm"', '42501')],
+      [{ ...PG, migrationRole: true }, pgError('permission denied for schema public', '42501')],
+      [{ ...PG, migrationRole: true }, pgError('permission denied for table posts', '42501')],
+      // Names with quotes and a `;`: still one statement each.
+      [
+        { ...PG, database: 'a;"b', username: 'r"; DROP' },
+        pgError('permission denied for database "a;"b"', '42501'),
+      ],
+      [
+        { ...PG, engine: 'mysql', database: 'crm_app' },
+        myError("CREATE command denied to user 'crm'@'172.18.0.1' for table 'x'", 1142),
+      ],
+    ]
+    for (const [target, driver] of cases) {
+      const error = new DatabaseAccessError(target, driver)
+      expect(error.grants.length, driver.message).toBeGreaterThan(0)
+      const data = toFailure(error).data as { grants?: unknown; hint?: unknown }
+      expect(data.grants).toEqual([...error.grants])
+      // Whose rights they are, so a tool can say who the statements are for.
+      expect((data as { grantsFor?: unknown }).grantsFor).toBe(
+        target.migrationRole ? 'migration' : 'runtime',
+      )
+      for (const grant of error.grants) {
+        expect(firstStatementEnd(grant), grant).toBe(grant.length - 1)
+        expect(grant).toBe(grant.trim())
+        // The same text the hint shows, so the two never disagree.
+        expect(data.hint).toContain(grant)
+      }
+    }
+    // No statement to give: an empty list, never a missing key (the hint says what to do).
+    const none = toFailure(new DatabaseAccessError(PG, pgError('must be owner of x', '42501')))
+    expect(none.data).toMatchObject({ code: 'database_permission_denied', grants: [] })
+  })
+
   test('anything else is left alone', () => {
     expect(accessError(new Error('boom'), PG)).toBeUndefined()
     const existing = new DatabaseAccessError(PG, pgError('x', '42501'))
@@ -258,5 +315,56 @@ describe('MySQL hints lead with a separate migration account, like PostgreSQL', 
     const error = new DatabaseAccessError({ ...PG, engine: 'mariadb', migrationRole: true }, denied)
     expect(error.hint).toMatch(/^Run as an account that may grant/)
     expect(error.hint).not.toContain('Migrations need an account')
+  })
+})
+
+describe('DatabaseAccessError: the driver text only when safe (re-review of 7847ffe)', () => {
+  const SECRET = 'pw-Ac42-unit' // trufflehog:ignore
+  const URL_SECRET = `postgres://crm_owner:${SECRET}@db.internal:5432/crm` // trufflehog:ignore
+  const WITH_SECRETS: AccessTarget = { ...PG, migrationRole: true, secrets: [SECRET, URL_SECRET] }
+
+  test('keeps no cause, so nothing that prints the error reaches the raw driver text', () => {
+    const error = new DatabaseAccessError(
+      WITH_SECRETS,
+      pgError('permission denied for schema public', '42501'),
+    )
+    expect(error.cause).toBeUndefined()
+    expect(Object.keys(error)).not.toContain('cause')
+    expect(error.message).toBe(
+      'PostgreSQL refused the migration role "crm_app" on database "crm": permission denied for schema public',
+    )
+  })
+
+  test('a configured secret in the driver text: only the driver code, the statement still found', () => {
+    const denied = pgError(`permission denied for schema public (${URL_SECRET})`, '42501')
+    const error = new DatabaseAccessError(WITH_SECRETS, denied)
+    expect(error.message).toMatch(
+      /^PostgreSQL refused the migration role "crm_app" on database "crm": 42501 \(driver message not shown\)$/,
+    )
+    expect(error.grants).toEqual(['GRANT USAGE, CREATE ON SCHEMA "public" TO "crm_app";'])
+    const all = [error.message, error.hint, error.stack ?? '', JSON.stringify(toFailure(error))]
+    for (const form of [...secretForms(SECRET), 'db.internal:5432/crm']) {
+      expect(all.join('\n')).not.toContain(form)
+    }
+  })
+
+  test('credentials of an unconfigured URL are removed; MySQL shows its code and errno', () => {
+    const denied = myError("Access denied for user 'u'@'%' via mysql://u:other@h/crm", 1044) // trufflehog:ignore
+    const error = new DatabaseAccessError({ ...WITH_SECRETS, engine: 'mysql' }, denied)
+    expect(error.message).toContain('via mysql://[redacted]@h/crm')
+    expect(error.message).not.toContain('other')
+    const withheld = new DatabaseAccessError(
+      { ...WITH_SECRETS, engine: 'mysql' },
+      myError(`Access denied for user 'u'@'%' ${SECRET}`, 1044),
+    )
+    expect(withheld.message).toMatch(/: ER_X \(errno 1044\) \(driver message not shown\)$/)
+  })
+
+  test('a driver text over the length limit is not shown (the installer still sees the refusal)', () => {
+    const long = `permission denied for schema public ${'x'.repeat(MAX_DETAIL_LENGTH)}`
+    const error = new DatabaseAccessError(WITH_SECRETS, pgError(long, '42501'))
+    expect(error.message).toMatch(/^PostgreSQL refused the migration role "crm_app"/)
+    expect(error.message).toMatch(/: 42501 \(driver message not shown\)$/)
+    expect(error.grants).toEqual(['GRANT USAGE, CREATE ON SCHEMA "public" TO "crm_app";'])
   })
 })

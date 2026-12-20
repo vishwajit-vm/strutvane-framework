@@ -465,6 +465,25 @@ function suite(engine: ServerEngine): void {
     opened.push(connection)
     return { connection, driver }
   }
+  /**
+   * Close every pool earlier tests opened and wait until the database has no session left but
+   * a fresh observer, before a test counts the sessions its own pool opens. An earlier pool is not
+   * idle just because its test ended: an acquire whose caller was aborted can't be cancelled
+   * (`Pool.connect()`), so on a slow machine it may still open a connection seconds later, inside
+   * the next test's count (seen on CI: two late idle connections next to this pool's three).
+   */
+  const quiet = async (): Promise<void> => {
+    for (const connection of opened.splice(0)) await connection.close()
+    // The observer too: a test that held a transaction on it while querying it made it open a
+    // second connection, and `sessions()` leaves out only the one it runs on.
+    await observer?.close()
+    observer = new Connection(await driverFor(engine, url()))
+    const left = async (): Promise<boolean> => (await sessions(engine, watch())).size === 0
+    if (!(await eventually(left, 15_000))) {
+      const rest = [...(await sessions(engine, watch()))].map(([id, what]) => `${id}: ${what}`)
+      throw new Error(`sessions of earlier tests are still open: ${rest.join(' | ')}`)
+    }
+  }
 
   beforeAll(async () => {
     database = await serverDatabase(engine)
@@ -660,6 +679,7 @@ function suite(engine: ServerEngine): void {
   test('aborts in waves never take more server connections than the pool plus maxCancels (server cancel on)', async () => {
     const poolSize = 3
     const maxCancels = 1
+    await quiet()
     const { connection, driver } = await open({ poolSize, maxCancels, cancel: true, backstopMs: 0 })
     let names: string[] = []
     const { peak, seen } = await peakNewSessions(engine, watch(), async () => {
@@ -953,6 +973,7 @@ function suite(engine: ServerEngine): void {
     // The pool's own limit (8 s) is longer than the statements' timeoutMs + 6 s: the places of
     // aborted statements must stay taken for as long as the server may still run them.
     const poolSize = 2
+    await quiet()
     const { connection } = await open({ poolSize, statementTimeoutMs: 8_000, backstopMs: 8_000 })
     let names: string[] = []
     const { peak, seen } = await peakNewSessions(engine, watch(), async () => {
@@ -1058,6 +1079,7 @@ function suite(engine: ServerEngine): void {
     const poolSize = 3
     // PostgreSQL's backstop is the pool's statement_timeout; MySQL/MariaDB's is the statement's
     // own time limit (MAX_EXECUTION_TIME / max_statement_time).
+    await quiet()
     const { connection, driver } = await open({ poolSize, statementTimeoutMs: 1_000 })
     let names: string[] = []
     const started = Date.now()
