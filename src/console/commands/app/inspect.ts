@@ -35,6 +35,7 @@ import {
 import { readAppMetadata } from '../../../http/app/manifest.ts'
 import { resourceTypeOf } from '../../../http/app/resource-catalog.ts'
 import type { AppMetadata } from '../../../schema/generate/metadata.ts'
+import { insecureAppUrl } from '../../../security/boot-guards.ts'
 import { kebabCase } from '../../../support/str.ts'
 import type { CommandContext } from '../../framework/command.ts'
 import { EXIT } from '../../framework/exit-codes.ts'
@@ -428,6 +429,20 @@ export function httpsProxyCheck(app: Application): AppDoctorCheck | undefined {
   }
 }
 
+/**
+ * A production app whose `APP_URL` is not https (acceptance B-11): a failure, with the text
+ * `node strut start` logs and `security:check` reports (`insecureAppUrl`).
+ *
+ * @example
+ * appUrlCheck(app) // { id: 'app-url-https', status: 'fail', … } or undefined
+ */
+export function appUrlCheck(app: Application): AppDoctorCheck | undefined {
+  const url = app.configRepository.string('app.url', 'http://localhost')
+  const finding = insecureAppUrl(app.environment, url)
+  if (finding === undefined) return undefined
+  return { id: 'app-url-https', status: 'fail', message: finding.message, hint: finding.hint }
+}
+
 /** `@strutvane/social-login` → `socialLogin` (the import name the hint suggests). */
 /** How many relative imports deep {@link providerSources} follows from `bootstrap/providers.ts`. */
 const PROVIDER_IMPORT_DEPTH = 3
@@ -498,6 +513,8 @@ export async function appDoctorChecks(
       status: 'ok',
       message: `The app boots (${app.routes.length} routes checked)`,
     })
+    const appUrl = appUrlCheck(app)
+    if (appUrl !== undefined) checks.push(appUrl)
     const proxy = httpsProxyCheck(app)
     if (proxy !== undefined) checks.push(proxy)
   } catch (error) {

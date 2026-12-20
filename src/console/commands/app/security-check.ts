@@ -40,6 +40,7 @@ import type { ConfigRepository } from '../../../foundation/config.ts'
 import { DatabaseManagerToken } from '../../../foundation/database-connections.ts'
 import { databaseFindings } from '../../../foundation/database-safety.ts'
 import { loadEnvSource } from '../../../foundation/env.ts'
+import { insecureAppUrl } from '../../../security/boot-guards.ts'
 import { keyProblem } from '../../../security/keyring.ts'
 import { cspWeakness } from '../../../security/secure-headers.ts'
 import type { AnyCommand, CommandContext } from '../../framework/command.ts'
@@ -170,7 +171,9 @@ export async function securityFindings(
     ? config.get('app.debug') === true
     : source['APP_DEBUG'] === 'true'
   const appUrl = setting(config, 'app.url', source['APP_URL'] ?? 'http://localhost')
-  const https = appUrl.startsWith('https://')
+  // Parsed as start parses it (B-11), so `HTTPS://…` passes and `https:garbage` does not.
+  const urlFinding = insecureAppUrl('production', appUrl)
+  const https = urlFinding === undefined
   const keyIssue = keyProblem(
     config.has('app.key') ? String(config.get('app.key') ?? '') : source['APP_KEY'],
   )
@@ -200,7 +203,8 @@ export async function securityFindings(
         : {
             check: 'https',
             status: 'fail',
-            detail: `production APP_URL is not https (${appUrl}).`,
+            // The text `start` logs (B-11): one finding, worded once (insecureAppUrl).
+            detail: `${urlFinding?.message ?? ''} ${urlFinding?.hint ?? ''}`.trim(),
           },
     production && !https
       ? {

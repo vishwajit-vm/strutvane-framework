@@ -5,14 +5,16 @@ Worktree `packages/_work/fw-057`. Source: `packages/_work/_acceptance/ACCEPTANCE
 versioned as 0.5.7. PR to `main`, not merged.
 
 ## Per defect
-- **B-11 (security, private file): done.** Reproduced by test on 0.5.6 (`startApplication` served production with an
-  http APP_URL). `checkServeGuards` (`src/security/boot-guards.ts`) runs in `startApplication` after boot, before the
-  port opens: `APP_ENV=production` + an APP_URL that is not an https URL → `BootError` `insecure_configuration`
-  (existing code), app shut down. `--allow-http` on `start`/`dev` (`allowHttp` option, passed through `serve-main`)
-  starts with a logged warning. Other environments unchanged; the deprecated v1 `startServer` path not covered.
-  Tests: `test/runtime/production-https.test.ts` (every non-https APP_URL shape, credentials never echoed, shutdown on
-  refusal, https gets `__Host-` Secure cookie, flag on both commands). `docs-agent-bugs.test.ts` force-debug case now
-  uses an https APP_URL. Docs: `docs/http.md` § Serving.
+- **B-11 (security, private file): done, as decided by the coordinator (20 Dec): log in 0.5.x, refuse in 0.6.**
+  Reproduced by test on 0.5.6 (`startApplication` served production with an http APP_URL, silently). One finding text,
+  `insecureAppUrl` (`src/security/boot-guards.ts`; origin only, never credentials or path), used by: `startApplication`
+  (`checkServeGuards`, after boot and before the port opens: one error-level log line; with `APP_REQUIRE_HTTPS` on, a
+  `BootError` `insecure_configuration` and the app shut down; `requiresHttps`: unset/empty/false/0/no/off is off, any
+  other value on, so a typo fails closed), `security:check` (`https` finding fails with the same text; parsed the same
+  way, so `HTTPS://` passes) and `doctor` (new app check `app-url-https`, fail). The first version's `--allow-http`
+  flag / `allowHttp` option were removed (nothing needs them now). Other environments unchanged; the deprecated v1
+  `startServer` path not covered. Tests: `test/runtime/production-https.test.ts`. Docs: `docs/http.md` § Serving.
+  The skeleton's `.env.example` could document `APP_REQUIRE_HTTPS` (skeleton repo).
 - **B-12: NOT done (held for 0.6 by the lead's 19 Dec decision, framework#55).** Reproduced on 0.5.6
   (`npm audit --omit=dev`: 4 moderate, esbuild <=0.24.2 via `@esbuild-kit/*` ← drizzle-kit 0.31.11, still the latest
   stable). The fix (optional peer + dev dependency, `loadDrizzleKit()` with the install command, tests) was made in
@@ -38,9 +40,10 @@ versioned as 0.5.7. PR to `main`, not merged.
   `cd s1-api`" part is create-strutvane's.
 
 ## RFC notes (public surface)
-- New CLI flag `--allow-http` (`start`, `dev`) and option `StartApplicationOptions.allowHttp` / `StartServerOptions.allowHttp`;
-  new exported `checkServeGuards` / `ServeGuardInput` in `src/security/boot-guards.ts` (not in a public entry).
-  Production start now refuses a non-https APP_URL (behaviour change; existing error code).
+- New env key `APP_REQUIRE_HTTPS` (opt-in refusal) and doctor check id `app-url-https`; `insecureAppUrl`,
+  `requiresHttps`, `checkServeGuards` / `ServeGuardInput` in `src/security/boot-guards.ts` (not in a public entry).
+  **Planned for 0.6:** the refusal becomes the default (production + non-https APP_URL → `insecure_configuration`),
+  `APP_REQUIRE_HTTPS` then only matters for its false values or is removed; needs an RFC / changelog action note.
 - `registeredLine` gains an optional 3rd argument; new `hasAdminUi` (internal module).
 - `TenantRequiredError` gains an optional 3rd constructor argument (exported from `/database`).
 - HTTP: HTML 404 page for browser navigations; `OPTIONS` → 204 + Allow. Worth a line in RFC-0003 (error shapes).

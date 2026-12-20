@@ -1,17 +1,21 @@
 /**
- * A production server must not start with an APP_URL that is not https (acceptance B-11, 0.5.7).
+ * A production app whose APP_URL is not https (acceptance B-11, 0.5.7).
  *
  * The session, CSRF and maintenance-bypass cookies are `Secure` (and `__Host-`) only when
  * `APP_URL` is https. `security:check` flagged an http production APP_URL, but `start` served
- * anyway. The whole class is covered: every APP_URL that is not an https URL (http, other
- * schemes, no scheme, garbage) is refused in production before the port opens, and the opt-out
- * is explicit, per start, and logged.
+ * without a word. In 0.5.x a patch must not stop a running deployment from starting, so:
+ * - `start` logs one error line (what is wrong, how to fix it, that 0.6 refuses);
+ * - `security:check` and `doctor` FAIL with the same text;
+ * - `APP_REQUIRE_HTTPS=true` opts in to the 0.6 refusal now (`insecure_configuration`).
+ * The whole class is covered: every APP_URL that is not an https URL (http, other schemes, no
+ * scheme, garbage), and no credential or path from APP_URL is ever printed.
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import { commands } from '../../src/commands.ts'
+import { appDoctorChecks } from '../../src/console/commands/app/inspect.ts'
+import { securityFindings } from '../../src/console/commands/app/security-check.ts'
 import { SessionCookieToken } from '../../src/http/session-cookie.ts'
 import { type StartedApplication, startApplication } from '../../src/runtime/server.ts'
-import { checkServeGuards } from '../../src/security/boot-guards.ts'
+import { checkServeGuards, insecureAppUrl, requiresHttps } from '../../src/security/boot-guards.ts'
 import { appFolder, buildApp, cleanupFolders } from '../commands/helpers.ts'
 
 let started: StartedApplication | undefined
@@ -34,72 +38,82 @@ const NOT_HTTPS = [
   'javascript:alert(1)',
 ] as const
 
-describe('checkServeGuards', () => {
-  it.each(NOT_HTTPS)('refuses production with APP_URL %j', (appUrl) => {
-    expect(() => checkServeGuards({ environment: 'production', appUrl })).toThrow(
-      expect.objectContaining({ code: 'insecure_configuration' }),
-    )
+const SECRET = 'hunter2-not-a-real-password' // trufflehog:ignore
+const WITH_SECRET = `http://admin:${SECRET}@app.example.com/private?token=${SECRET}`
+
+describe('insecureAppUrl / checkServeGuards', () => {
+  it.each(NOT_HTTPS)('production with APP_URL %j is a finding', (appUrl) => {
+    expect(insecureAppUrl('production', appUrl)).toBeDefined()
+    const lines = checkServeGuards({ environment: 'production', appUrl })
+    expect(lines).toHaveLength(1)
+    expect(() =>
+      checkServeGuards({ environment: 'production', appUrl, requireHttps: true }),
+    ).toThrow(expect.objectContaining({ code: 'insecure_configuration' }))
   })
 
   it.each(['https://app.example.com', 'HTTPS://app.example.com/', 'https://localhost:8443'])(
-    'serves production with APP_URL %j',
+    'production with APP_URL %j is fine',
     (appUrl) => {
-      expect(checkServeGuards({ environment: 'production', appUrl })).toEqual([])
+      expect(insecureAppUrl('production', appUrl)).toBeUndefined()
+      expect(checkServeGuards({ environment: 'production', appUrl, requireHttps: true })).toEqual(
+        [],
+      )
     },
   )
 
-  it.each(['local', 'testing', 'development'])('does not check APP_ENV=%s', (environment) => {
-    expect(checkServeGuards({ environment, appUrl: 'http://localhost' })).toEqual([])
+  it.each(['local', 'testing', 'development', 'staging'])('does not check APP_ENV=%s', (env) => {
+    expect(insecureAppUrl(env, 'http://localhost')).toBeUndefined()
+    expect(
+      checkServeGuards({ environment: env, appUrl: 'http://localhost', requireHttps: true }),
+    ).toEqual([])
   })
 
-  it('the refusal says how to fix it and names the opt-out', () => {
-    let message = ''
-    let hint = ''
-    try {
-      checkServeGuards({ environment: 'production', appUrl: 'http://localhost:3411' })
-    } catch (error) {
-      message = String((error as Error).message)
-      hint = String((error as { hint?: unknown }).hint)
-    }
-    expect(message).toContain('http://localhost:3411')
-    expect(hint).toContain('https')
-    expect(hint).toContain('TRUST_PROXY')
-    expect(hint).toContain('--allow-http')
+  it('the line names the fix, the proxy case, the 0.6 refusal and the opt-in', () => {
+    const [line] = checkServeGuards({ environment: 'production', appUrl: 'http://localhost:3411' })
+    expect(line).toContain('http://localhost:3411')
+    expect(line).toContain('Set APP_URL to the public https URL')
+    expect(line).toContain('TLS-terminating proxy')
+    expect(line).toContain('From 0.6 the server refuses to start')
+    expect(line).toContain('APP_REQUIRE_HTTPS=true')
   })
 
   it('never prints credentials or a path from APP_URL', () => {
-    const secret = 'hunter2-not-a-real-password' // trufflehog:ignore
-    const appUrl = `http://admin:${secret}@app.example.com/private?token=${secret}`
-    expect(() => checkServeGuards({ environment: 'production', appUrl })).toThrow(
-      expect.objectContaining({ message: expect.not.stringContaining(secret) }),
-    )
-    const warnings = checkServeGuards({ environment: 'production', appUrl, allowHttp: true })
-    expect(warnings.join('\n')).not.toContain(secret)
+    const line = checkServeGuards({ environment: 'production', appUrl: WITH_SECRET }).join('\n')
+    expect(line).not.toContain(SECRET)
+    expect(line).not.toContain('/private')
+    expect(() =>
+      checkServeGuards({ environment: 'production', appUrl: WITH_SECRET, requireHttps: true }),
+    ).toThrow(expect.objectContaining({ message: expect.not.stringContaining(SECRET) }))
   })
 
-  it('--allow-http starts with a warning, and only for that call', () => {
-    const warnings = checkServeGuards({
-      environment: 'production',
-      appUrl: 'http://localhost:3411',
-      allowHttp: true,
-    })
-    expect(warnings).toHaveLength(1)
-    expect(warnings[0]).toMatch(/--allow-http.*not Secure/)
-    expect(() =>
-      checkServeGuards({ environment: 'production', appUrl: 'http://localhost:3411' }),
-    ).toThrow()
+  it('APP_REQUIRE_HTTPS: off when unset or false-like, on otherwise (a typo fails closed)', () => {
+    for (const off of [undefined, '', ' ', 'false', 'FALSE', '0', 'no', 'off'])
+      expect(requiresHttps(off), String(off)).toBe(false)
+    for (const on of ['true', 'TRUE', '1', 'yes', 'on', 'ture'])
+      expect(requiresHttps(on), on).toBe(true)
   })
 })
 
 describe('startApplication in production', () => {
-  const production = (APP_URL: string) => {
+  const production = (APP_URL: string, extra: Record<string, string> = {}) => {
     const base = appFolder()
-    const built = buildApp(base, { env: { APP_ENV: 'production', APP_DEBUG: 'false', APP_URL } })
+    const built = buildApp(base, {
+      env: { APP_ENV: 'production', APP_DEBUG: 'false', APP_URL, ...extra },
+    })
     return { base, ...built }
   }
 
-  it('refuses an http APP_URL before the port opens, and shuts the app down', async () => {
-    const { base, app } = production('http://localhost:3411')
+  it('an http APP_URL starts (0.5.x) and logs one error line that names the fix', async () => {
+    const { base, app, logger } = production(WITH_SECRET)
+    started = await startApplication({ root: base, port: 0, load: async () => app })
+    const errors = logger.entries.filter((entry) => entry.level === 'error')
+    expect(errors).toHaveLength(1)
+    expect(errors[0]?.message).toContain('Set APP_URL to the public https URL')
+    expect(JSON.stringify(logger.entries)).not.toContain(SECRET)
+  })
+
+  it('APP_REQUIRE_HTTPS=true refuses before the port opens, and shuts the app down', async () => {
+    const { base, app } = production('http://localhost:3411', { APP_REQUIRE_HTTPS: 'true' })
     let shutdowns = 0
     const shutdown = app.shutdown.bind(app)
     app.shutdown = (options) => {
@@ -112,32 +126,63 @@ describe('startApplication in production', () => {
     expect(shutdowns).toBe(1)
   })
 
-  it('serves an https APP_URL with Secure __Host- cookies', async () => {
-    const { base, app } = production('https://app.example.com')
+  it('an https APP_URL serves Secure __Host- cookies and logs nothing about it', async () => {
+    const { base, app, logger } = production('https://app.example.com', {
+      APP_REQUIRE_HTTPS: 'true',
+    })
     started = await startApplication({ root: base, port: 0, load: async () => app })
-    expect(started.app.environment).toBe('production')
     const cookie = started.app.make(SessionCookieToken)
     expect(cookie.secure).toBe(true)
     expect(cookie.name.startsWith('__Host-')).toBe(true)
+    expect(logger.entries.some((entry) => /APP_URL/.test(entry.message))).toBe(false)
   })
+})
 
-  it('--allow-http serves and logs why it is unsafe', async () => {
-    const { base, app, logger } = production('http://localhost:3411')
-    started = await startApplication({
-      root: base,
-      port: 0,
-      load: async () => app,
-      allowHttp: true,
+describe('security:check and doctor fail with the same text', () => {
+  it('security:check: the https finding is the line start logs', async () => {
+    const { app } = buildApp(appFolder(), {
+      env: { APP_ENV: 'production', APP_DEBUG: 'false', APP_URL: 'http://app.example.com' },
     })
-    expect(
-      logger.entries.some((entry) => entry.level === 'warn' && /--allow-http/.test(entry.message)),
-    ).toBe(true)
+    try {
+      const findings = await securityFindings(app, { connect: false })
+      const https = findings.find((finding) => finding.check === 'https')
+      expect(https?.status).toBe('fail')
+      const [line] = checkServeGuards({
+        environment: 'production',
+        appUrl: 'http://app.example.com',
+      })
+      expect(https?.detail).toBe(line)
+    } finally {
+      await app.shutdown()
+    }
   })
 
-  it('start and dev take --allow-http', () => {
-    for (const name of ['start', 'dev']) {
-      const command = commands.find((candidate) => candidate.name === name)
-      expect(command?.flags, name).toHaveProperty('allow-http')
-    }
+  it('doctor: app-url-https fails with the same message and hint', async () => {
+    const base = appFolder()
+    const checks = await appDoctorChecks(base, [], {
+      load: async () =>
+        buildApp(base, {
+          env: { APP_ENV: 'production', APP_DEBUG: 'false', APP_URL: 'http://app.example.com' },
+        }).app,
+    })
+    const check = checks.find((candidate) => candidate.id === 'app-url-https')
+    const finding = insecureAppUrl('production', 'http://app.example.com')
+    expect(check).toEqual({
+      id: 'app-url-https',
+      status: 'fail',
+      message: finding?.message,
+      hint: finding?.hint,
+    })
+  })
+
+  it('doctor: nothing to report for an https production APP_URL', async () => {
+    const base = appFolder()
+    const checks = await appDoctorChecks(base, [], {
+      load: async () =>
+        buildApp(base, {
+          env: { APP_ENV: 'production', APP_DEBUG: 'false', APP_URL: 'https://app.example.com' },
+        }).app,
+    })
+    expect(checks.some((candidate) => candidate.id === 'app-url-https')).toBe(false)
   })
 })

@@ -75,52 +75,91 @@ export function checkBootGuards(input: BootGuardInput): BootGuardResult {
 }
 
 /**
+ * The finding for a production app whose `APP_URL` is not https, or `undefined` when there is
+ * none (not production, or an https URL). One text for `start`/`dev`, `security:check` and
+ * `doctor`, so the three never disagree (acceptance B-11).
+ *
+ * Why it matters: the session, CSRF and maintenance-bypass cookies get `Secure` and the
+ * `__Host-` prefix from an https `APP_URL`; with an http one they are sent without `Secure`.
+ * Behind a TLS-terminating proxy `APP_URL` is still the https address people open (and
+ * `TRUST_PROXY` tells the app about the proxy), so the proxy case needs no exception.
+ *
+ * Only the URL's origin is shown: user info, path and query are dropped, so a credential pasted
+ * into `APP_URL` is never printed or logged.
+ *
+ * @example
+ * insecureAppUrl('production', 'http://app.example.com') // { message: 'APP_ENV=production …', hint: 'Set APP_URL …' }
+ * insecureAppUrl('production', 'https://app.example.com') // undefined
+ */
+export function insecureAppUrl(
+  environment: string,
+  appUrl: string,
+): { readonly message: string; readonly hint: string } | undefined {
+  if (environment !== 'production') return undefined
+  const parsed = URL.canParse(appUrl) ? new URL(appUrl) : undefined
+  if (parsed?.protocol === 'https:') return undefined
+  const shown = parsed === undefined ? 'not a URL' : parsed.origin
+  return Object.freeze({
+    message: `APP_ENV=production with an APP_URL that is not https (${shown}): session and CSRF cookies can't be Secure.`,
+    hint: 'Set APP_URL to the public https URL people open; behind a TLS-terminating proxy that is still the https URL (and set TRUST_PROXY to the number of proxies). From 0.6 the server refuses to start like this; set APP_REQUIRE_HTTPS=true to get that refusal now.',
+  })
+}
+
+/** Values of `APP_REQUIRE_HTTPS` that mean "off". Any other non-empty value turns it on. */
+const OFF = new Set(['false', '0', 'no', 'off'])
+
+/**
+ * Is `APP_REQUIRE_HTTPS` on? Unset or empty, or one of false/0/no/off (any case), is off; any
+ * other value is on, so a typo (`ture`, `yes please`) fails closed.
+ *
+ * @example
+ * requiresHttps('true') // true
+ * requiresHttps(undefined) // false
+ */
+export function requiresHttps(value: string | undefined): boolean {
+  const text = (value ?? '').trim().toLowerCase()
+  return text !== '' && !OFF.has(text)
+}
+
+/**
  * What the serving guard looks at.
  *
  * @example
- * const input: ServeGuardInput = { environment: 'production', appUrl: 'https://app.example.com', allowHttp: false }
+ * const input: ServeGuardInput = { environment: 'production', appUrl: 'https://app.example.com', requireHttps: false }
  */
 export interface ServeGuardInput {
   /** `APP_ENV`. */
   readonly environment: string
   /** `config('app.url')` (`APP_URL`): the address people open, which decides `Secure` cookies. */
   readonly appUrl: string
-  /** `--allow-http` was given. Default `false`. */
-  readonly allowHttp?: boolean
+  /** `APP_REQUIRE_HTTPS=true`: refuse instead of logging. Default `false` (in 0.5.x). */
+  readonly requireHttps?: boolean
 }
 
 /**
  * The guard `node strut start` (and `dev`) runs before the port opens: in production the app's
- * address (`APP_URL`) must be https.
+ * address (`APP_URL`) should be https (see {@link insecureAppUrl} for why).
  *
- * Why: the session, CSRF and maintenance-bypass cookies get `Secure` and the `__Host-` prefix
- * from an https `APP_URL`. With an http one they are sent without `Secure`, so a production app
- * would hand out session cookies that travel in clear text. `node strut security:check` reports
- * that combination, but a server that starts anyway fails open; this makes it fail closed.
- * Behind a TLS-terminating proxy `APP_URL` is still the https address people open (and
- * `TRUST_PROXY` tells the app about the proxy), so the proxy case needs no exception.
+ * In 0.5.x a patch must not stop a running deployment from starting after `npm update`, so the
+ * finding is returned for the caller to log at error level; `APP_REQUIRE_HTTPS=true` opts in to
+ * the refusal now. From 0.6 the refusal is the default.
  *
- * Failure scenarios: production with a non-https or unparsable `APP_URL` → `BootError`
- * `insecure_configuration` (the port never opens). `--allow-http` starts anyway with a warning,
- * for a deliberate local try of a production build; cookies are then not `Secure`. Other
+ * Failure scenarios: production with a non-https or unparsable `APP_URL` → one error line (or,
+ * with `requireHttps`, a `BootError` `insecure_configuration`, and the port never opens). Other
  * environments are not checked (development serves http on purpose).
  *
- * @returns Warnings to log through the `Logger`.
+ * @returns Error lines to log through the `Logger`.
  * @example
- * for (const warning of checkServeGuards({ environment, appUrl })) logger.warn(warning)
+ * for (const line of checkServeGuards({ environment, appUrl })) logger.error(line)
  */
 export function checkServeGuards(input: ServeGuardInput): readonly string[] {
-  if (input.environment !== 'production') return []
-  const https = URL.canParse(input.appUrl) && new URL(input.appUrl).protocol === 'https:'
-  if (https) return []
-  const shown = URL.canParse(input.appUrl) ? new URL(input.appUrl).origin : 'not a URL'
-  if (input.allowHttp !== true)
+  const finding = insecureAppUrl(input.environment, input.appUrl)
+  if (finding === undefined) return []
+  if (input.requireHttps === true)
     throw new BootError(
       'insecure_configuration',
-      `The app refuses to start: APP_ENV=production with an APP_URL that is not https (${shown}), so session and CSRF cookies could not be Secure and would travel in clear text.`,
-      'Set APP_URL to the https address people open (behind a TLS-terminating proxy too, with TRUST_PROXY set to the number of proxies). To try a production build on this computer only, pass --allow-http.',
+      `The app refuses to start (APP_REQUIRE_HTTPS=true): ${finding.message}`,
+      finding.hint,
     )
-  return Object.freeze([
-    `Started with --allow-http: APP_ENV=production with an http APP_URL (${shown}). Cookies are not Secure; never expose this server to a network.`,
-  ])
+  return Object.freeze([`${finding.message} ${finding.hint}`])
 }

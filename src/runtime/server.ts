@@ -26,7 +26,7 @@ import { BootError } from '../foundation/boot-error.ts'
 import { hasBootstrapApp } from '../foundation/load.ts'
 import type { TrustProxy } from '../http/proxy.ts'
 import { hasBuiltUi } from '../http/static-files.ts'
-import { checkServeGuards } from '../security/boot-guards.ts'
+import { checkServeGuards, requiresHttps } from '../security/boot-guards.ts'
 import { type BootedProject, bootProject } from './boot.ts'
 import {
   type ProjectVite,
@@ -69,11 +69,6 @@ export interface StartServerOptions {
    * `--force-debug` flag the `debug_in_production` hint names). Default `false`.
    */
   readonly forceDebug?: boolean
-  /**
-   * Applications only: serve even when `APP_ENV=production` has an `APP_URL` that is not https
-   * (the `--allow-http` flag the refusal names). Default `false`.
-   */
-  readonly allowHttp?: boolean
 }
 
 /** A served project. */
@@ -166,12 +161,6 @@ export interface StartApplicationOptions {
   /** Boot even with APP_DEBUG=true in production (`--force-debug`). Default `false`. */
   readonly forceDebug?: boolean
   /**
-   * Serve even when `APP_ENV=production` has an `APP_URL` that is not https (`--allow-http`), for a
-   * deliberate local try of a production build. Default `false`: the start is refused, because
-   * cookies could not be `Secure` (see `checkServeGuards`).
-   */
-  readonly allowHttp?: boolean
-  /**
    * Serve the built UI from this folder next to the API. Default: `<root>/dist/web` when it holds
    * an `index.html` (the output of `node strut build`); `false` serves the API only.
    */
@@ -219,14 +208,15 @@ export async function startApplication(
   const viteReady = devVite?.status === 'ready' ? devVite : undefined
   if (viteReady !== undefined) app.serveUi({ fallthrough: true })
   else if (web !== undefined) app.serveUi({ files: web })
-  let servingWarnings: readonly string[] = []
+  let servingErrors: readonly string[] = []
   try {
     await app.boot()
-    // Before the port opens: production must not serve cookies that can't be Secure (B-11).
-    servingWarnings = checkServeGuards({
+    // Before the port opens: production with cookies that can't be Secure is logged as an error
+    // (B-11), or refused with APP_REQUIRE_HTTPS=true (the 0.6 default).
+    servingErrors = checkServeGuards({
       environment: app.environment,
       appUrl: app.configRepository.string('app.url', 'http://localhost'),
-      allowHttp: options.allowHttp === true,
+      requireHttps: requiresHttps(app.env('APP_REQUIRE_HTTPS')),
     })
   } catch (error) {
     // Close what the providers that did boot opened, so a failed start exits instead of hanging
@@ -235,7 +225,7 @@ export async function startApplication(
     throw error
   }
   const logger = app.make(LoggerToken)
-  for (const warning of servingWarnings) logger.warn(warning)
+  for (const line of servingErrors) logger.error(line)
   reportDevVite(devVite, options.root, logger)
   const configured = app.configRepository.has('app.port')
     ? Number(app.configRepository.get('app.port'))
@@ -420,7 +410,6 @@ export function startProject(
       ...(options.port === undefined ? {} : { port: options.port }),
       ...(options.hostname === undefined ? {} : { hostname: options.hostname }),
       ...(options.forceDebug === true ? { forceDebug: true } : {}),
-      ...(options.allowHttp === true ? { allowHttp: true } : {}),
       ...(options.web === undefined ? {} : { web: options.web }),
       ...(options.vite === true ? { vite: true } : {}),
     })

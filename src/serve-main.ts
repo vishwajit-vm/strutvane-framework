@@ -1,6 +1,5 @@
 /**
- * Process entry for `node strut dev`:
- * `node --watch-path=… serve-main.mjs <root> <port> <host> [--force-debug] [--allow-http]`.
+ * Process entry for `node strut dev`: `node --watch-path=… serve-main.mjs <root> <port> <host>`.
  * Node restarts this process when project files change (Vite, mounted inside it, watches `web/`
  * itself and hot-reloads the UI without a restart).
  *
@@ -9,7 +8,7 @@
 import { ServerListenError } from './runtime/serve.ts'
 import { startedUrl, startProject, stopOnSignals } from './runtime/server.ts'
 
-const [root = process.cwd(), port, hostname, ...switches] = process.argv.slice(2)
+const [root = process.cwd(), port, hostname, force] = process.argv.slice(2)
 try {
   const started = await startProject({
     root,
@@ -19,8 +18,7 @@ try {
     vite: true,
     ...(port ? { port: Number(port) } : {}),
     ...(hostname ? { hostname } : {}),
-    ...(switches.includes('--force-debug') ? { forceDebug: true } : {}),
-    ...(switches.includes('--allow-http') ? { allowHttp: true } : {}),
+    ...(force === '--force-debug' ? { forceDebug: true } : {}),
   })
   // A wildcard bind (APP_HOST=0.0.0.0 in Docker) is shown as APP_URL or localhost (D-14).
   process.stdout.write(`Strutvane dev server: ${startedUrl(started)}\n`)
