@@ -24,7 +24,12 @@ import type {
 } from '../../contracts/resource-catalog.ts'
 import { camelCase, singularize } from '../../core/inflection.ts'
 import { tenantColumn } from '../../database/orm/tenant-scope.ts'
-import { allTables, hasTable, tableState } from '../../database/schema/registry.ts'
+import {
+  allTables,
+  hasTable,
+  registeredSchema,
+  tableState,
+} from '../../database/schema/registry.ts'
 import type { ColumnDef, ColumnKind } from '../../schema/columns.ts'
 import { isInternalTable } from '../../schema/internal-tables.ts'
 import { ownerColumnOf } from './actor-owner.ts'
@@ -59,12 +64,40 @@ function describable(table: string): boolean {
 }
 
 /**
+ * What the catalog derives from one schema registration: the describable tables by type, and the
+ * descriptions made so far. Rebuilt when {@link registerSchema} installs a new snapshot or the
+ * ORM's tenant column changes, so every permission check doesn't rescan the whole schema.
+ */
+interface CatalogMemo {
+  readonly schema: unknown
+  readonly tenant: string | undefined
+  readonly byType: ReadonlyMap<string, readonly string[]>
+  readonly described: Map<string, ResourceDescription | undefined>
+}
+
+let memo: CatalogMemo | undefined
+
+function current(): CatalogMemo {
+  const schema = registeredSchema()
+  const tenant = tenantColumn()
+  if (memo !== undefined && memo.schema === schema && memo.tenant === tenant) return memo
+  const byType = new Map<string, string[]>()
+  for (const table of allTables()) {
+    if (!describable(table)) continue
+    const type = resourceTypeOf(table)
+    byType.set(type, [...(byType.get(type) ?? []), table])
+  }
+  memo = { schema, tenant, byType, described: new Map() }
+  return memo
+}
+
+/**
  * The describable tables whose resource type is `type`. More than one (`person` and `people`
  * both give `person`) means the type is ambiguous: the catalog then describes neither, so a
  * provider's rule for that type can't be applied to the wrong table (fails closed).
  */
-function tablesOfType(type: string): string[] {
-  return allTables().filter((name) => resourceTypeOf(name) === type && describable(name))
+function tablesOfType(type: string): readonly string[] {
+  return current().byType.get(type) ?? []
 }
 
 /**
@@ -75,15 +108,9 @@ function tablesOfType(type: string): string[] {
  * ambiguousResourceTypes() // [{ type: 'person', tables: ['people', 'persons'] }]
  */
 export function ambiguousResourceTypes(): { readonly type: string; readonly tables: string[] }[] {
-  const byType = new Map<string, string[]>()
-  for (const table of allTables()) {
-    if (!describable(table)) continue
-    const type = resourceTypeOf(table)
-    byType.set(type, [...(byType.get(type) ?? []), table])
-  }
-  return [...byType]
+  return [...current().byType]
     .filter(([, tables]) => tables.length > 1)
-    .map(([type, tables]) => ({ type, tables: tables.sort() }))
+    .map(([type, tables]) => ({ type, tables: [...tables].sort() }))
 }
 
 /**
@@ -94,6 +121,14 @@ export function ambiguousResourceTypes(): { readonly type: string; readonly tabl
  * describeTable('projects') // { type: 'project', table: 'projects', tenantColumn: 'tenant_id', … }
  */
 export function describeTable(table: string): ResourceDescription | undefined {
+  const { described } = current()
+  if (described.has(table)) return described.get(table)
+  const description = describe(table)
+  described.set(table, description)
+  return description
+}
+
+function describe(table: string): ResourceDescription | undefined {
   if (!describable(table)) return undefined
   if (tablesOfType(resourceTypeOf(table)).length !== 1) return undefined
   const state = tableState(table)
@@ -120,8 +155,9 @@ function columnType(column: ColumnDef): ResourceColumnType | undefined {
 }
 
 /**
- * The catalog the application binds under `ResourceCatalogToken`. It reads the registered schema
- * on every call (cheap, and always the schema of the current boot). An ambiguous type (two tables
+ * The catalog the application binds under `ResourceCatalogToken`. Its answers are derived once per
+ * schema registration (and tenant column) and reused, so they are always those of the current
+ * boot without rescanning the schema on every permission check. An ambiguous type (two tables
  * with one resource name) is described as `undefined`, like an unknown one.
  *
  * Trust: the token is a container binding, so code running in the app's process (a provider,

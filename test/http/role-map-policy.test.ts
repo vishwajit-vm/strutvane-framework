@@ -16,7 +16,7 @@ import type { Actor } from '../../src/contracts/actor.ts'
 import type { PermissionProvider } from '../../src/contracts/permission.ts'
 import type { QueryFilter } from '../../src/contracts/query-filter.ts'
 import type { ResourceDescription } from '../../src/contracts/resource-catalog.ts'
-import { registerSchema } from '../../src/database/schema/registry.ts'
+import { registeredSchema, registerSchema } from '../../src/database/schema/registry.ts'
 import type { AuthUser } from '../../src/foundation/registry.ts'
 import {
   ambiguousResourceTypes,
@@ -376,5 +376,29 @@ describe('the resource catalog fails closed on ambiguous names', () => {
     expect(catalog.describe('person')).toBeUndefined()
     expect(catalog.describe('ticket')?.table).toBe('tickets')
     expect(catalog.describe('orderItem')?.table).toBe('order_items')
+  })
+})
+
+describe('the resource catalog is derived once per schema registration', () => {
+  test('answers are reused until a new schema is registered, then rebuilt from it', () => {
+    const before = registeredSchema()
+    if (before === undefined) throw new Error('no schema registered')
+    const first = describeTable('tickets')
+    expect(first).toBeDefined()
+    // The same registration: the very same description, not a rescan.
+    expect(describeTable('tickets')).toBe(first)
+    expect(createResourceCatalog().describe('ticket')).toBe(first)
+    try {
+      // A new registration without tickets, and with only one of people/persons: rebuilt.
+      const { tickets: _tickets, persons: _persons, ...rest } = before.tables
+      registerSchema({ ...before, tables: rest })
+      expect(describeTable('tickets')).toBeUndefined()
+      expect(ambiguousResourceTypes()).toEqual([])
+      expect(describeTable('people')?.type).toBe('person')
+    } finally {
+      registerSchema(before)
+    }
+    expect(describeTable('tickets')).toEqual(first)
+    expect(describeTable('people')).toBeUndefined()
   })
 })
