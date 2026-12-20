@@ -14,6 +14,8 @@ import {
   grantStatements,
   permissionDenial,
 } from '../../src/database/access-errors.ts'
+import { databaseSettings, migrationSettings } from '../../src/database/config.ts'
+import { runsAsMigrationRole } from '../../src/runtime/schema-commands.ts'
 
 const pgError = (message: string, code: string): Error =>
   Object.assign(new Error(message), { code })
@@ -108,6 +110,21 @@ describe('grantStatements: the statement for each refusal', () => {
       ).toEqual([
         "GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON `crm`.* TO 'crm_app'@'%';",
       ])
+      // In GRANT … ON `db`.*, _ and % are wildcards: escaped, so only this database is granted.
+      expect(
+        grantStatements(
+          { ...PG, engine, database: 'crm_prod%' },
+          "Access denied for user 'crm_app'@'%' to database 'crm_prod%'",
+        ),
+      ).toEqual([])
+      expect(
+        grantStatements(
+          { ...PG, engine, database: 'crm_prod' },
+          "Access denied for user 'crm_app'@'%' to database 'crm_prod'",
+        ),
+      ).toEqual([
+        "GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON `crm\\_prod`.* TO 'crm_app'@'%';",
+      ])
       // No account in the message (1227): no statement; the hint says how to find it.
       expect(
         grantStatements({ ...PG, engine }, 'Access denied; you need the SUPER privilege(s)'),
@@ -188,5 +205,58 @@ describe('DatabaseAccessError in the CLI', () => {
     expect(accessError(new Error('boom'), PG)).toBeUndefined()
     const existing = new DatabaseAccessError(PG, pgError('x', '42501'))
     expect(accessError(existing, PG)).toBe(existing)
+  })
+})
+
+describe('the migration role is a separate owner only when it is a different named user', () => {
+  const base = {
+    DB_CONNECTION: 'pgsql',
+    DB_HOST: '127.0.0.1',
+    DB_DATABASE: 'crm',
+    DB_USERNAME: 'crm_app',
+    APP_ENV: 'local',
+  }
+  const role = (env: Record<string, string>): boolean => {
+    const settings = databaseSettings(env, process.cwd())
+    return runsAsMigrationRole(settings, migrationSettings(settings))
+  }
+
+  test('DB_MIGRATION_USERNAME naming another role is the owner role', () => {
+    expect(role({ ...base, DB_MIGRATION_USERNAME: 'crm_owner' })).toBe(true)
+    expect(role({ ...base, DB_MIGRATION_URL: 'postgres://crm_owner@127.0.0.1:5432/crm' })).toBe(
+      true,
+    )
+  })
+
+  test('the same user as DB_USERNAME, a user-less migration URL, or none: still the app role', () => {
+    expect(role(base)).toBe(false)
+    expect(role({ ...base, DB_MIGRATION_USERNAME: 'crm_app' })).toBe(false)
+    expect(role({ ...base, DB_MIGRATION_URL: 'postgres://127.0.0.1:5432/crm' })).toBe(false)
+    expect(
+      role({
+        ...base,
+        DB_URL: 'postgres://crm_app@127.0.0.1:5432/crm',
+        DB_MIGRATION_URL: 'postgres://crm_app@127.0.0.1:5432/crm',
+      }),
+    ).toBe(false)
+  })
+})
+
+describe('MySQL hints lead with a separate migration account, like PostgreSQL', () => {
+  const denied = myError("Access denied for user 'crm_app'@'%' to database 'crm'", 1044)
+
+  test("the app's own account: DB_MIGRATION_* first, the GRANT as the alternative", () => {
+    const error = new DatabaseAccessError({ ...PG, engine: 'mysql' }, denied)
+    expect(error.hint).toMatch(
+      /^Migrations need an account that owns the schema: set DB_MIGRATION_USERNAME/,
+    )
+    expect(error.hint).toContain("Or, to let the app's own account migrate, run")
+    expect(error.hint).toContain("TO 'crm_app'@'%';")
+  })
+
+  test('the migration account: the GRANT to run', () => {
+    const error = new DatabaseAccessError({ ...PG, engine: 'mariadb', migrationRole: true }, denied)
+    expect(error.hint).toMatch(/^Run as an account that may grant/)
+    expect(error.hint).not.toContain('Migrations need an account')
   })
 })

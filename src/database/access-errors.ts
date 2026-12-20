@@ -86,6 +86,15 @@ const MYSQL_HOST = /^[A-Za-z0-9_.%:-]{1,255}$/
 const MYSQL_MIGRATION_PRIVILEGES =
   'CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE'
 
+/**
+ * A database name as `GRANT … ON \`name\`.*` reads it: there `_` and `%` are wildcards (`crm_app`
+ * would also match `crmxapp`), so they are escaped as `\_` and `\%` to grant on exactly this
+ * database. Only names {@link MYSQL_NAME} accepts get here, so nothing else needs escaping.
+ */
+function mysqlGrantDatabase(name: string): string {
+  return name.replace(/[_%]/g, (wildcard) => `\\${wildcard}`)
+}
+
 /** The account in a MySQL denial message (`… user 'crm'@'172.18.0.1' …`), when it names one. */
 function mysqlAccount(message: string): { user: string; host: string } | undefined {
   const match = /user\s+'([^']*)'@'([^']*)'/i.exec(message)
@@ -124,7 +133,7 @@ export function grantStatements(target: AccessTarget, driverMessage: string): st
     )
       return []
     return [
-      `GRANT ${MYSQL_MIGRATION_PRIVILEGES} ON \`${target.database}\`.* TO '${account.user}'@'${account.host}';`,
+      `GRANT ${MYSQL_MIGRATION_PRIVILEGES} ON \`${mysqlGrantDatabase(target.database)}\`.* TO '${account.user}'@'${account.host}';`,
     ]
   }
   const role = pgIdent(target.username)
@@ -191,10 +200,18 @@ function hintFor(target: AccessTarget, grants: readonly string[]): string {
       : `Run ${runAs}: ${statements} Then run the command again, or set ${key('MIGRATION_USERNAME')} to a role that already owns the database.`
   }
   const runAs = 'as an account that may grant (for example root)'
-  const account = target.migrationRole ? key('MIGRATION_USERNAME') : key('USERNAME')
+  if (!target.migrationRole) {
+    // The app's own account was refused: like PostgreSQL, lead with a separate account for
+    // migrations, so the account the app runs as needs no schema rights.
+    const grant =
+      grants.length === 0
+        ? `Or give the account of ${key('USERNAME')} ${MYSQL_MIGRATION_PRIVILEGES} on \`${target.database}\` (${runAs}); SELECT CURRENT_USER(); as that login shows the account name the server uses.`
+        : `Or, to let the app's own account migrate, run ${runAs}: ${statements}`
+    return `Migrations need an account that owns the schema: ${owner}. ${grant}`
+  }
   return grants.length === 0
-    ? `Give the account of ${account} ${MYSQL_MIGRATION_PRIVILEGES} on \`${target.database}\` (${runAs}); run SELECT CURRENT_USER(); as that login to see the account name the server uses. Or ${owner}.`
-    : `Run ${runAs}: ${statements} Then run the command again. Or ${owner}.`
+    ? `Give the account of ${key('MIGRATION_USERNAME')} ${MYSQL_MIGRATION_PRIVILEGES} on \`${target.database}\` (${runAs}); run SELECT CURRENT_USER(); as that login to see the account name the server uses.`
+    : `Run ${runAs}: ${statements} Then run the command again.`
 }
 
 /**

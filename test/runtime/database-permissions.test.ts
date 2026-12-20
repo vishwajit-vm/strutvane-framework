@@ -138,6 +138,15 @@ describe.skipIf(pgSkip !== undefined)(
           /^Migrations need a role that owns the database: set DB_MIGRATION_USERNAME/,
         )
         expect(appRole.hint).not.toMatch(/CREATE ON SCHEMA|OWNER TO/)
+        // DB_MIGRATION_USERNAME set to the app's own role is still the app's role.
+        const sameRole = await refusal(root, 'migrate', {
+          ...env,
+          DB_MIGRATION_USERNAME: role,
+          DB_MIGRATION_PASSWORD: password,
+        })
+        expect(sameRole.grants).toEqual([])
+        expect(sameRole.message).not.toContain('the migration role')
+        expect(sameRole.hint).not.toMatch(/CREATE ON SCHEMA|OWNER TO/)
 
         // Following it: the owner role runs migrations, and gets the statement it needs.
         await admin(`GRANT CONNECT ON DATABASE "${database}" TO "${owner}"`)
@@ -203,7 +212,7 @@ for (const engine of ['mysql', 'mariadb'] as const) {
           expect(denied.grants).toHaveLength(1)
           expect(denied.grants[0]).toMatch(
             new RegExp(
-              `^GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON \`${database}\`\\.\\* TO '${user}'@'[^']+';$`,
+              `^GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON \`${database.replace(/[_%]/g, (c) => `\\\\${c}`)}\`\\.\\* TO '${user}'@'[^']+';$`,
             ),
           )
           expect(denied.grants[0]).not.toContain('ALL PRIVILEGES')

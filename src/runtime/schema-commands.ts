@@ -409,20 +409,51 @@ function accessTarget(
   migrationRole: boolean,
 ): AccessTarget | undefined {
   if (settings.connection === 'sqlite') return undefined
-  let { username, database } = settings
+  let { database } = settings
   if (settings.url !== undefined) {
-    const url = new URL(settings.url)
-    if (url.username !== '') username = decodeURIComponent(url.username)
-    const path = decodeURIComponent(url.pathname.replace(/^\//, ''))
+    const path = decodeURIComponent(new URL(settings.url).pathname.replace(/^\//, ''))
     if (path !== '') database = path
   }
   return {
     engine: settings.connection,
     database,
-    username,
+    username: connectionUser(settings),
     migrationRole,
     prefix: settings.prefix ?? 'DB_',
   }
+}
+
+/**
+ * The user `settings` log in as: the URL's user when the URL names one, else the username key.
+ * Empty when neither does (the driver then uses its own default, for example the OS user).
+ */
+function connectionUser(settings: DatabaseSettings): string {
+  if (settings.url !== undefined) {
+    const url = new URL(settings.url)
+    if (url.username !== '') return decodeURIComponent(url.username)
+  }
+  return settings.username
+}
+
+/**
+ * Whether migrations really run as a separate owner role: `DB_MIGRATION_*` is set, and resolves
+ * to a named user other than the runtime one. `DB_MIGRATION_USERNAME` equal to `DB_USERNAME`,
+ * or a `DB_MIGRATION_URL` without a user, is still the app's own role, and the GRANT hint must
+ * treat it as such (never offer it schema CREATE or table ownership; ADR-0007 rule 4).
+ * Exported for tests only.
+ *
+ * @internal
+ * @example
+ * runsAsMigrationRole(settings, migrationSettings(settings)) // false when DB_MIGRATION_USERNAME === DB_USERNAME
+ */
+export function runsAsMigrationRole(
+  settings: DatabaseSettings,
+  migrating: DatabaseSettings,
+): boolean {
+  if (settings.migration === undefined) return false
+  const { migration: _migration, ...runtime } = settings
+  const owner = connectionUser(migrating)
+  return owner !== '' && owner !== connectionUser(runtime)
 }
 
 /**
@@ -456,10 +487,11 @@ async function commandDatabase(
       if (problem !== undefined) ctx.out.warn(problem.describe())
     }
   }
+  const settings = migrationSettings(found.settings)
   return {
     ...(found.name === undefined ? {} : { name: found.name }),
-    settings: migrationSettings(found.settings),
-    migrationRole: found.settings.migration !== undefined,
+    settings,
+    migrationRole: runsAsMigrationRole(found.settings, settings),
   }
 }
 
