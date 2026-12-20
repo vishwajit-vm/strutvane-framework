@@ -31,10 +31,29 @@ One patch changeset, versioned as 0.5.6 (`chore: version 0.5.6`). PR to `main`, 
   without rights).
 - Docs: `docs/crud-api.md` (role-map fallback, hidden columns), `docs/database.md` (teams generators, GRANT hint), README.
 
-## Behaviour change to call out
-Generated resources without a policy file used to serve admins only. Now the role map decides: an app whose
-`config/auth.ts` grants `*` patterns (the skeleton's `member` role has `*.viewAny`, `*.view`, `*.create`, own update/delete)
-gives those roles access to such resources, as `config/auth.ts` documents. Write a policy file to keep a resource admin-only.
+## Review fixes (20 Dec, after the security review of 0e8f12f; neutral summary, details in the hub's private file)
+Same branch, version stays 0.5.6 (CHANGELOG entry rewritten). Commits 4c51fe2, 2b3caf9, 45cee28.
+- **Related checks** (`resource-controller.ts`: include, pivot parent, written FK): the related model's policy is resolved
+  as boot resolves it, from the controller that serves it (explicit `policy` ?? `app/policies` ?? `fallbackPolicy()`),
+  through a lazily built map bound as `ServedPoliciesToken` (`src/http/app/served-policies.ts`, `application.ts`
+  `#collectServedPolicies`); a model no route serves → `app/policies` ?? `ADMIN_ONLY`; two controllers with different
+  policies → `ADMIN_ONLY`. Test: `test/database/orm/related-policies.test.ts` (inline policy, stub `fallbackPolicy`, no route;
+  member denied include / FK / attach / detach; admin allowed).
+- **B-02 is opt-in** (coordinator decision for 0.5.x): default `generatedResources: 'admin-only'` (as 0.5.5);
+  `generatedResources: 'role-map'` in `config/auth.ts` turns the role map on (`src/http/app/generated-resources.ts`, boot
+  error `invalid_generated_resources` for any other value). `node strut permissions` lists per role (platform / in a team)
+  what the opt-in would open (`roleMapExposure` in `src/console/commands/app/inspect.ts`). `doctor` was not changed: the
+  permissions command is where the report lives.
+- **B-01 refusal scope** (coordinator decision): only tables a pending migration makes unscopable are refused; a table
+  already migrated without the column warns with the fix and never blocks; fresh/refresh check all; rollback never.
+- **make:policy team template**: only when the create migration is found and has `t.tenant(`; view/update/delete and the
+  list scope also require the row's tenant column to equal `currentTeam(user)` (fails closed without the column).
+- **Role-map policy**: a table the catalog can't describe → admins only, provider never asked; the actor passed to the
+  provider holds contract fields only; a resource name two tables share → undescribed + boot warning.
+- **GRANT hints**: PostgreSQL runtime role → lead with `DB_MIGRATION_USERNAME`, only `CONNECT` offered; schema `CREATE`
+  / ownership only for the migration role (also when set by `DB_MIGRATION_URL`). MySQL/MariaDB → the migration privilege set
+  for the account the server named; no statement when a name needs escaping.
+- `hasTeamRole` TSDoc states its reliance on the identity layer's team roles.
 
 ## RFC notes (public surface widened; needs an RFC / RFC-0003 + docs/17 entry)
 - New contract `ResourceCatalog` / `ResourceDescription` / `ResourceColumnType` (`/contracts`) and token
@@ -42,6 +61,10 @@ gives those roles access to such resources, as `config/auth.ts` documents. Write
 - New error codes: `database_permission_denied` (`DatabaseAccessError`), issue code `tenant_column_missing`.
 - New root exports `currentTeam`, `hasTeamRole` (`roleMapPolicy` stays internal); new CLI
   flags `make:migration --global`, `make:model --no-tenant`, `make:policy --template team`.
+- New `config/auth.ts` key `generatedResources: 'admin-only' | 'role-map'` and boot error code
+  `invalid_generated_resources`; internal tokens `GeneratedResourcesToken` (`strutvane.generatedResources`) and
+  `ServedPoliciesToken` (`strutvane.servedPolicies`) are not exported from a public entry. `policyStub` (console make)
+  takes a 4th `{ tenantColumn }` argument. `node strut permissions --json` gains `exposure` and `access`.
 
 ## Not in this branch (other repos / later)
 - **auth** must consume `ResourceCatalogToken` to build its role-map `schemas` (`tenantId` / `ownerId`); until then a
@@ -49,15 +72,17 @@ gives those roles access to such resources, as `config/auth.ts` documents. Write
 - **create-strutvane**: the installer half of B-14 (its own-server check output).
 - Framework items from the same report not taken here: B-11 (private file), B-12, B-18, B-23's `node strut setup` part, B-26.
 
-## Gate (20 Dec, finishing agent; the coordinator runs it 3x)
-At the 0.5.6 version commit (`npm ci` earlier on this merge, no dependency change since), `npm run ci` once through the slot
-runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4; container prefix `fwteams-gate`):
-exit 0 on the first run. 347 files, 7,227 passed, 39 skipped; coverage 96.09 / 90.73 / 96.83 / 97.27; build and dist
-smoke OK. Before it, the new real-server files alone (`database-permissions`, ORM `role-map-policy`, `resource-crud`):
-40/40. No `fwteams*` containers or volumes left.
+## Gate (20 Dec, after the review fixes, at 45cee28; the coordinator runs it 3x)
+`npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL, MySQL 8.4, MariaDB 11.4;
+prefix `fwteams-gate2`): lint and typecheck clean; tests 347/348 files passed, 7,255 passed, 39 skipped, 0 failed; coverage
+96.11 / 90.75 / 96.88 / 97.31. **Exit 1** from one vitest error: the fork worker running `test/http/request-timeout.test.ts`
+died with a native crash (exit code 3221225477, 0xC0000005) under load, before reporting. That file alone: 5/5 passed.
+The build and dist smoke (skipped by the stopped gate) were then run alone: OK. Not a clean single run, so the coordinator's
+3x is the evidence. Earlier, at 0e8f12f: exit 0, 7,227 passed. New/changed real-server files alone (`database-permissions`,
+ORM `related-policies`, ORM `role-map-policy`): 43/43. No `fwteams*` containers or volumes left.
 
 ## How to verify
-`STRUTVANE_TEST_CONTAINER_PREFIX=fwteams-t STRUTVANE_TEST_DOCKER=require npx vitest run test/runtime/database-permissions.test.ts test/database/orm/role-map-policy.test.ts test/database/orm/resource-crud.test.ts test/http/role-map-policy.test.ts test/console/make-teams.test.ts test/runtime/tenancy-check.test.ts`, then `npm ci && npm run ci`.
+`STRUTVANE_TEST_CONTAINER_PREFIX=fwteams-t STRUTVANE_TEST_DOCKER=require npx vitest run test/runtime/database-permissions.test.ts test/database/orm/related-policies.test.ts test/database/orm/role-map-policy.test.ts test/database/access-errors.test.ts test/commands/app-inspect.test.ts test/database/orm/resource-crud.test.ts test/http/role-map-policy.test.ts test/console/make-teams.test.ts test/runtime/tenancy-check.test.ts`, then `npm ci && npm run ci`.
 
 ---
 
