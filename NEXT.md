@@ -111,9 +111,12 @@ Worktree `packages/_work/fw-058`. Issues framework#59, #60, #62. One patch chang
 >
 > **Not changed:** a missing database (`3D000`, 1049) stays `internal_error` (a `database_missing` code is a candidate for a later release); a SQLite file that doesn't exist in an existing folder is still created.
 
-## Gate (20 Dec; the coordinator runs it 3x)
+## Gate (21 Dec, after the review fixes; the coordinator runs it 3x)
 `npm run ci` once through the slot runner with `STRUTVANE_TEST_DOCKER=require` (real PostgreSQL 18, MySQL 8.4, MariaDB 11.4;
-prefix `fw058-gate`) at 2a07231: **exit 0**. 352/352 files, 7,388 passed, 39 skipped; coverage 96.14 / 90.81 / 96.91 /
-97.32; build and dist smoke OK; 857 s. No `fw058*` containers or test volumes left. The first run (at 11a5599) failed one
-test: `test/core/error-codes-source.test.ts` read the TSDoc example `{ code: 'ECONNREFUSED' }` in
-`connection-errors.ts` as an uppercase error code; the example was reworded (2a07231), everything else passed (7,387).
+prefix `fw058-gate`) at a8a1bf1: **exit 0**. 352/352 files, 7,391 passed, 39 skipped; coverage 96.15 / 90.8 / 96.91 /
+97.33; build and dist smoke OK; 772 s. No `fw058*` containers left.
+
+Earlier (20 Dec, at 2a07231, before the review): exit 0, 7,388 passed, 39 skipped; coverage 96.14 / 90.81 / 96.91 / 97.32.
+The run before it (at 11a5599) failed one test only: the source scan `test/core/error-codes-source.test.ts` read a TSDoc
+example `{ code: 'ECONNREFUSED' }` as an uppercase error code (reworded; the review commit hit the same scan with an
+`ER_ACCESS_DENIED_ERROR` example, also reworded before the gate).
