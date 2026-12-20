@@ -118,7 +118,7 @@ function codeOf(error: Error, engine: ConnectionEngine): ConnectionFailureCode |
  * could not be reached or refused the login, and the driver error that says so.
  *
  * @example
- * connectionFailure(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED' }), 'pgsql')
+ * connectionFailure(socketError, 'pgsql') // socketError: node-postgres' "connect ECONNREFUSED …" error
  * // { code: 'database_unreachable', driverError: … }
  */
 export function connectionFailure(
