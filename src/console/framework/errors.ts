@@ -231,7 +231,8 @@ function isBootFailure(value: unknown): value is Error & { readonly provider: st
  * errors (`SchemaError`, `MigrationError`, `SandboxError`) that `migrate`, `make:migration` and the
  * replay sandbox throw, and a `SeederError` (a seeder that stopped on an ORM error, such as a
  * second `db:seed` meeting its own rows). They used to fall through to "Unexpected error … report
- * the bug", losing their hint.
+ * the bug", losing their hint. A `DatabaseAccessError` (a missing GRANT) exits with the database
+ * code (5).
  */
 const HINTED_ERRORS: ReadonlySet<string> = new Set([
   'BootError',
@@ -239,6 +240,9 @@ const HINTED_ERRORS: ReadonlySet<string> = new Set([
   'MigrationError',
   'SandboxError',
   'SeederError',
+  // The database refused a valid login the rights a command needs: its hint is the GRANT to run
+  // (acceptance B-14: it was "Unexpected error … report the bug").
+  'DatabaseAccessError',
 ])
 
 /** Hinted errors that mean a run failed against the database, not that the input was bad. */
@@ -304,7 +308,12 @@ export function toFailure(error: unknown): CliFailure {
     return {
       code: error.code,
       // A migration or a seeder that failed against the database is a failure, not bad input.
-      exitCode: FAILED_RUNS.has(error.name) ? EXIT.FAILURE : EXIT.VALIDATION,
+      exitCode:
+        error.name === 'DatabaseAccessError'
+          ? EXIT.DATABASE
+          : FAILED_RUNS.has(error.name)
+            ? EXIT.FAILURE
+            : EXIT.VALIDATION,
       params: {
         detail: `${where === undefined ? '' : `${where}: `}${error.message}
   → ${error.hint}`,

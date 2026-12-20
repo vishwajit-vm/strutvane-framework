@@ -1,0 +1,140 @@
+/**
+ * `access-errors.ts` (acceptance B-14): which driver errors are a missing GRANT, the statement each
+ * one needs, how names are quoted (a role or database name can hold quotes), and how the CLI
+ * renders the result. The real-server proof is `test/runtime/database-permissions.test.ts`.
+ */
+import { describe, expect, test } from 'vitest'
+import { toFailure } from '../../src/console/framework/errors.ts'
+import { EXIT } from '../../src/console/framework/exit-codes.ts'
+import { renderMessages } from '../../src/console/framework/run.ts'
+import {
+  type AccessTarget,
+  accessError,
+  DatabaseAccessError,
+  grantStatements,
+  permissionDenial,
+} from '../../src/database/access-errors.ts'
+
+const pgError = (message: string, code: string): Error =>
+  Object.assign(new Error(message), { code })
+const myError = (message: string, errno: number): Error =>
+  Object.assign(new Error(message), { errno, code: 'ER_X' })
+
+const PG: AccessTarget = {
+  engine: 'pgsql',
+  database: 'crm',
+  username: 'crm_app',
+  migrationRole: false,
+  prefix: 'DB_',
+}
+
+describe('permissionDenial: only a valid login refused its rights', () => {
+  test('PostgreSQL 42501 and the MySQL access-denied errnos, also inside a cause chain', () => {
+    expect(permissionDenial(pgError('permission denied for schema public', '42501'))).toBeDefined()
+    for (const errno of [1044, 1142, 1143, 1227])
+      expect(permissionDenial(myError('denied', errno)), String(errno)).toBeDefined()
+    const wrapped = new Error('outer', {
+      cause: new Error('mid', { cause: pgError('x', '42501') }),
+    })
+    expect(permissionDenial(wrapped)?.message).toBe('x')
+  })
+
+  test('not a wrong password, a missing database, a constraint, SQLite, or a non-error', () => {
+    for (const error of [
+      pgError('password authentication failed', '28P01'),
+      pgError('database "x" does not exist', '3D000'),
+      pgError('duplicate key', '23505'),
+      myError('Access denied for user (using password: YES)', 1045),
+      Object.assign(new Error('SQLITE_READONLY'), { code: 'SQLITE_READONLY' }),
+      { code: '42501', message: 'a plain object, not an Error' },
+      '42501',
+      null,
+    ])
+      expect(permissionDenial(error)).toBeUndefined()
+  })
+
+  test('a cause chain is followed only so far (no endless loop on a cycle)', () => {
+    const a = new Error('a')
+    const b = new Error('b', { cause: a })
+    Object.assign(a, { cause: b })
+    expect(permissionDenial(a)).toBeUndefined()
+  })
+})
+
+describe('grantStatements: the statement for each refusal', () => {
+  test('PostgreSQL: CONNECT, schema CREATE, table ownership, or none', () => {
+    expect(grantStatements(PG, 'permission denied for database "crm"')).toEqual([
+      'GRANT CONNECT ON DATABASE "crm" TO "crm_app";',
+    ])
+    expect(grantStatements(PG, 'permission denied for schema public')).toEqual([
+      'GRANT USAGE, CREATE ON SCHEMA "public" TO "crm_app";',
+    ])
+    expect(grantStatements(PG, 'permission denied for table posts')).toEqual([
+      'ALTER TABLE "posts" OWNER TO "crm_app";',
+    ])
+    expect(grantStatements(PG, 'must be owner of extension citext')).toEqual([])
+  })
+
+  test('MySQL and MariaDB: every right on the schema', () => {
+    for (const engine of ['mysql', 'mariadb'] as const)
+      expect(grantStatements({ ...PG, engine }, 'Access denied for user')).toEqual([
+        "GRANT ALL PRIVILEGES ON `crm`.* TO 'crm_app'@'%';",
+      ])
+  })
+
+  test('names with quotes are quoted, never closed early (copy-pasted SQL stays one statement)', () => {
+    const hostile: AccessTarget = {
+      ...PG,
+      database: 'a"; DROP DATABASE x; --',
+      username: `o'k"`,
+    }
+    expect(grantStatements(hostile, 'permission denied for database')).toEqual([
+      'GRANT CONNECT ON DATABASE "a""; DROP DATABASE x; --" TO "o\'k""";',
+    ])
+    expect(
+      grantStatements({ ...hostile, engine: 'mysql', database: 'a`b' }, 'Access denied'),
+    ).toEqual(["GRANT ALL PRIVILEGES ON `a``b`.* TO 'o''k\"'@'%';"])
+    // A schema name in the driver's message is taken only when it is a plain identifier.
+    expect(grantStatements(PG, 'permission denied for schema "we;ird"')).toEqual([])
+  })
+})
+
+describe('DatabaseAccessError in the CLI', () => {
+  test('stable code, the GRANT in the hint, exit code 5, never "report the bug"', () => {
+    const error = accessError(pgError('permission denied for schema public', '42501'), PG)
+    expect(error).toBeInstanceOf(DatabaseAccessError)
+    expect(error?.code).toBe('database_permission_denied')
+    expect(error?.message).toContain('"crm_app"')
+    expect(error?.hint).toContain('GRANT USAGE, CREATE ON SCHEMA "public" TO "crm_app";')
+    // The runtime role was refused: the hint offers the owner role through DB_MIGRATION_*.
+    expect(error?.hint).toContain('DB_MIGRATION_USERNAME')
+    const failure = toFailure(error)
+    expect(failure.exitCode).toBe(EXIT.DATABASE)
+    expect(failure.unexpected).toBe(false)
+    expect(failure.data).toMatchObject({ code: 'database_permission_denied' })
+    const { message } = renderMessages(failure)
+    expect(message).toContain('GRANT USAGE, CREATE ON SCHEMA')
+    expect(message).not.toMatch(/report the bug/)
+  })
+
+  test('the migration role and a named connection get their own keys in the hint', () => {
+    const error = new DatabaseAccessError(
+      { ...PG, migrationRole: true, prefix: 'DB_REPORTS_' },
+      pgError('permission denied for database "crm"', '42501'),
+    )
+    expect(error.message).toContain('the migration role')
+    expect(error.hint).toContain('DB_REPORTS_MIGRATION_USERNAME')
+  })
+
+  test('nothing to grant: the hint still says what to do', () => {
+    const error = new DatabaseAccessError(PG, pgError('must be owner of extension citext', '42501'))
+    expect(error.grants).toEqual([])
+    expect(error.hint).toMatch(/DB_MIGRATION_USERNAME/)
+  })
+
+  test('anything else is left alone', () => {
+    expect(accessError(new Error('boom'), PG)).toBeUndefined()
+    const existing = new DatabaseAccessError(PG, pgError('x', '42501'))
+    expect(accessError(existing, PG)).toBe(existing)
+  })
+})

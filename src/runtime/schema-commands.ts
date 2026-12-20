@@ -37,6 +37,7 @@ import { join } from 'node:path'
 import type { CommandContextLike, ContributedCommand } from '../commands.ts'
 import { ValidationError } from '../core/index.ts'
 import { camelCase } from '../core/inflection.ts'
+import { type AccessTarget, accessError } from '../database/access-errors.ts'
 import {
   type DatabaseSettings,
   databaseSettings,
@@ -348,18 +349,68 @@ async function withMigrationConnection<T>(
   work: (connection: Connection) => Promise<T>,
 ): Promise<T> {
   const env = commandEnv(ctx)
-  const { name, settings } = await commandDatabase(ctx, root, command)
+  const { name, settings, migrationRole } = await commandDatabase(ctx, root, command)
   ctx.out.info(`Database: ${describeDatabase(settings)}${name === undefined ? '' : ` (${name})`}`)
-  const connection = await openDatabase(settings, {
-    forMigrations: { lockTimeoutMs: migrationLockTimeoutMs(env) },
-  })
+  // A missing GRANT is a setup step with an exact fix, not "Unexpected error … report the bug"
+  // (acceptance B-14). Errors that already carry their own hint (a MigrationError says which
+  // statements of a MySQL migration are applied) are kept as they are.
+  const target = accessTarget(settings, migrationRole)
+  const translate = (error: unknown): unknown =>
+    target === undefined || (error instanceof Error && OWN_HINT.has(error.name))
+      ? error
+      : (accessError(error, target) ?? error)
+  let connection: Connection
+  try {
+    connection = await openDatabase(settings, {
+      forMigrations: { lockTimeoutMs: migrationLockTimeoutMs(env) },
+    })
+  } catch (error) {
+    throw translate(error)
+  }
   // `--seed`: a seeded model that declares this connection finds it by name too.
   if (name !== undefined) useConnection(connection, name)
   try {
     return await work(connection)
+  } catch (error) {
+    throw translate(error)
   } finally {
     if (name !== undefined) forgetConnection(name)
     await connection.close()
+  }
+}
+
+/** Errors that carry a hint of their own, which a GRANT message must not replace. */
+const OWN_HINT: ReadonlySet<string> = new Set([
+  'MigrationError',
+  'SchemaError',
+  'SandboxError',
+  'SeederError',
+  'BootError',
+  'DatabaseAccessError',
+])
+
+/**
+ * Who a refused command ran as (`undefined` for SQLite, which has no roles), for {@link DatabaseAccessError}'s GRANT. A URL's user and
+ * database win over the separate keys, as they do when connecting.
+ */
+function accessTarget(
+  settings: DatabaseSettings,
+  migrationRole: boolean,
+): AccessTarget | undefined {
+  if (settings.connection === 'sqlite') return undefined
+  let { username, database } = settings
+  if (settings.url !== undefined) {
+    const url = new URL(settings.url)
+    if (url.username !== '') username = decodeURIComponent(url.username)
+    const path = decodeURIComponent(url.pathname.replace(/^\//, ''))
+    if (path !== '') database = path
+  }
+  return {
+    engine: settings.connection,
+    database,
+    username,
+    migrationRole,
+    prefix: settings.prefix ?? 'DB_',
   }
 }
 
@@ -373,7 +424,12 @@ async function commandDatabase(
   ctx: CommandContextLike,
   root: string,
   command: string,
-): Promise<{ readonly name?: string; readonly settings: DatabaseSettings }> {
+): Promise<{
+  readonly name?: string
+  readonly settings: DatabaseSettings
+  /** The owner credentials (`DB_MIGRATION_*`) replaced the runtime ones. */
+  readonly migrationRole: boolean
+}> {
   const found = await runtimeDatabase(ctx, root)
   // APP_ENV=testing without a test database of its own. A destructive command changes nothing.
   // A test database that is set but not reached (the same one, or a URL that wins) refuses every
@@ -392,6 +448,7 @@ async function commandDatabase(
   return {
     ...(found.name === undefined ? {} : { name: found.name }),
     settings: migrationSettings(found.settings),
+    migrationRole: found.settings.migration?.username !== undefined,
   }
 }
 
