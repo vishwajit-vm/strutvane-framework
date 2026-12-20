@@ -53,6 +53,8 @@ describe('a browser gets an HTML 404 page', () => {
 
   it.each([
     ['the API prefix', '/api/nope', BROWSER, 'GET'],
+    ['the API prefix spelled with percent-escapes (/%61pi)', '/%61pi/nope', BROWSER, 'GET'],
+    ['the API prefix itself, percent-escaped', '/%61%70%69', BROWSER, 'GET'],
     ['an Accept without text/html', '/nope', '*/*', 'GET'],
     ['no Accept at all', '/nope', '', 'GET'],
     ['an Accept that names JSON too', '/nope', 'text/html, application/json', 'GET'],

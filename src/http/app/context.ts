@@ -14,6 +14,7 @@ import { StrutvaneError, UnauthenticatedError } from '../../core/errors/errors.t
 import { BootError } from '../../foundation/boot-error.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
 import { JsonLimitError, parseJsonSafely } from '../../security/safe-json.ts'
+import { routerPath } from '../router-path.ts'
 import { cookieValues, type SessionCookie, sessionCookieValue } from '../session-cookie.ts'
 import { plainRequestState, type RequestState } from './request-state.ts'
 
@@ -359,12 +360,15 @@ export class HttpContext {
    * `true` when the client wants JSON: an API path, or an `Accept` header naming JSON. The
    * exception handler uses it to choose problem+json or an HTML page.
    *
+   * The path is the router's own (`routerPath`, percent-decoded), so `/%61pi/…`, which the router
+   * serves as `/api/…`, is an API path here too and gets problem+json like any API request.
+   *
    * @example
    * if (ctx.wantsJson()) { … }
    */
   wantsJson(): boolean {
     const accept = this.request.headers.get('accept') ?? ''
-    const path = this.url.pathname
+    const path = routerPath(this.request)
     const api = this.state.apiPrefix
     return path === api || path.startsWith(`${api}/`) || /json/i.test(accept)
   }
