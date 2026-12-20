@@ -167,18 +167,80 @@ export interface ConnectionTarget {
 }
 
 /**
- * `scheme://user:password@` (or `scheme://user@`) in any text: the credentials part, up to the
- * LAST `@` before a space (greedy), so a password with an unencoded `@` or `/` is removed whole.
- * It may remove more than the credentials (fail closed), never less.
+ * The longest driver text that is checked and shown. A longer one is not shown at all (only the
+ * driver's code): it is not cut first, because a cut can split a secret so that the check misses
+ * it. Driver messages are a line or two; the limit also bounds the work done on hostile text.
  */
-const URL_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/)[^\s]*@/gi
-/** `password=…` in a libpq-style connection string. */
+export const MAX_DETAIL_LENGTH = 2_000
+
+/** A character of a URL scheme after its first letter (RFC 3986: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`). */
+const SCHEME_CHAR = /[A-Za-z0-9+.-]/
+const LETTER = /[A-Za-z]/
+const SPACE = /\s/
+
+/**
+ * `text` with the credentials part of every `scheme://user:password@` (or `scheme://user@`)
+ * replaced by `[redacted]`: everything from `://` up to the LAST `@` before the next space, so a
+ * password with an unencoded `@` or `/` is removed whole. It may remove more than the
+ * credentials (fail closed), never less.
+ *
+ * A single left-to-right scan with `indexOf` (no regular expression), linear in the length of
+ * `text`: a pattern with a greedy run before `@` backtracks quadratically on text such as
+ * `a://a://…`. Exported for tests only.
+ *
+ * @internal
+ * @example
+ * stripUrlCredentials('at mysql://root:p@ss@db:3306/x') // 'at mysql://[redacted]@db:3306/x'
+ */
+export function stripUrlCredentials(text: string): string {
+  let out = ''
+  let copied = 0 // text before this index is already in `out`
+  let floor = 0 // a scheme never starts before this index (it was scanned already)
+  let segmentEnd = -1 // the next whitespace (or the end) after the current `://`
+  let lastAt = -1 // the last `@` before `segmentEnd`
+  for (let index = text.indexOf('://'); index !== -1; index = text.indexOf('://', index + 3)) {
+    // The scheme: the run of scheme characters before `://`, starting at its first letter.
+    let start = index
+    while (start > floor && SCHEME_CHAR.test(text.charAt(start - 1))) start--
+    while (start < index && !LETTER.test(text.charAt(start))) start++
+    floor = index + 3
+    if (start === index) continue
+    if (index >= segmentEnd) {
+      // One forward pass to the next space, noting the last `@` on the way (a backward
+      // `lastIndexOf` could run past the segment, making the whole scan quadratic).
+      segmentEnd = index + 3
+      lastAt = -1
+      while (segmentEnd < text.length && !SPACE.test(text.charAt(segmentEnd))) {
+        if (text.charAt(segmentEnd) === '@') lastAt = segmentEnd
+        segmentEnd++
+      }
+    }
+    if (lastAt < index + 3) continue
+    out += `${text.slice(copied, index + 3)}[redacted]`
+    copied = lastAt
+    // Everything up to that `@` is gone; a later `://` in the same run has no `@` after it.
+    index = lastAt - 2
+    floor = lastAt
+  }
+  return out + text.slice(copied)
+}
+
+/** `password=…` / `pwd=…` in a libpq-style connection string (text is at most MAX_DETAIL_LENGTH long). */
 const KEYWORD_PASSWORD = /\b(password|pwd)\s*=\s*('[^']*'|"[^"]*"|\S+)/gi
 
 /** `decodeURIComponent`, or `undefined` for text that isn't valid percent-encoding. */
 function decoded(text: string): string | undefined {
   try {
     return decodeURIComponent(text)
+  } catch {
+    return undefined
+  }
+}
+
+/** `encodeURIComponent`, or `undefined` for text it refuses (a lone surrogate). */
+function encoded(text: string): string | undefined {
+  try {
+    return encodeURIComponent(text)
   } catch {
     return undefined
   }
@@ -201,15 +263,16 @@ function urlPasswordForm(secret: string): string {
  * secretForms("p'ss") // ["p'ss", "p%27ss", …]
  */
 export function secretForms(secret: string): string[] {
-  const forms = new Set([secret, encodeURIComponent(secret), urlPasswordForm(secret)])
+  const forms = new Set([secret, urlPasswordForm(secret)])
   const plain = decoded(secret)
   if (plain !== undefined) forms.add(plain)
-  forms.add(
-    encodeURIComponent(secret).replace(
-      /[!'()*~]/g,
-      (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
-    ),
-  )
+  const component = encoded(secret)
+  if (component !== undefined) {
+    forms.add(component)
+    forms.add(
+      component.replace(/[!'()*~]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`),
+    )
+  }
   return [...forms].filter((form) => form !== '')
 }
 
@@ -219,9 +282,10 @@ const lowerEscapes = (text: string): string =>
 
 /**
  * The driver's words with every credential removed, or `undefined` when a configured secret
- * still appears in them (the caller then shows the driver's error code instead). Never returns a
- * text with a secret in it, and never a text where a secret was cut out letter by letter (that
- * would show where the secret's letters are).
+ * still appears in them, or when they are longer than {@link MAX_DETAIL_LENGTH} (the caller then
+ * shows the driver's error code instead). Never returns a text with a secret in it, and never a
+ * text where a secret was cut out letter by letter (that would show where the secret's letters
+ * are).
  *
  * @example
  * redactDetail('connect to postgres://app:s3cret@db:5432/crm failed', [])
@@ -229,6 +293,8 @@ const lowerEscapes = (text: string): string =>
  * redactDetail('connect to postgres://app:s3cret@db:5432/crm failed', ['s3cret']) // undefined
  */
 export function redactDetail(text: string, secrets: readonly string[]): string | undefined {
+  // Too long to check safely and cheaply: not shown (never cut first, see MAX_DETAIL_LENGTH).
+  if (text.length > MAX_DETAIL_LENGTH) return undefined
   // Checked on the driver's own text (and on it percent-decoded, and with its escapes in one
   // case): a configured URL is withheld whole, even though removing its credentials alone would
   // hide the password (the URL is a connection string).
@@ -237,7 +303,7 @@ export function redactDetail(text: string, secrets: readonly string[]): string |
     .flatMap(secretForms)
     .some((form) => texts.some((item) => item.includes(lowerEscapes(form))))
   if (leaks) return undefined
-  return text.replace(URL_CREDENTIALS, '$1[redacted]@').replace(KEYWORD_PASSWORD, '$1=[redacted]')
+  return stripUrlCredentials(text).replace(KEYWORD_PASSWORD, '$1=[redacted]')
 }
 
 /** The driver's text: its message, or (an `AggregateError` without one) its errors' messages. */
@@ -276,7 +342,7 @@ export function driverCode(error: Error): string {
 }
 
 /** What a withheld message says: neutral, so it tells nothing about why. */
-const NOT_SHOWN = '(driver message not shown)'
+export const NOT_SHOWN = '(driver message not shown)'
 
 const ENGINE_NAMES: Readonly<Record<ConnectionEngine, string>> = {
   pgsql: 'PostgreSQL',

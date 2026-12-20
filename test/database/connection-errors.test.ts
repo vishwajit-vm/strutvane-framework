@@ -19,8 +19,10 @@ import {
   connectionFailure,
   DatabaseConnectionError,
   driverCode,
+  MAX_DETAIL_LENGTH,
   redactDetail,
   secretForms,
+  stripUrlCredentials,
 } from '../../src/database/connection-errors.ts'
 import { connectionTarget } from '../../src/runtime/schema-commands.ts'
 
@@ -345,6 +347,77 @@ describe('redactDetail: no secret ever gets through', () => {
       for (const form of secretForms(PASSWORD)) expect(all).not.toContain(form)
       expect(all).not.toContain('db.internal:5432/crm')
     }
+  })
+})
+
+describe('redactDetail: bounded work on any text (re-review of 7847ffe)', () => {
+  /** Milliseconds `run` takes. */
+  const timed = (run: () => unknown): number => {
+    const start = performance.now()
+    run()
+    return performance.now() - start
+  }
+  // A quadratic scan took seconds on these 100 KB texts (3.7 s and about 20 s); a linear one
+  // takes a few milliseconds. The bound is generous so a loaded machine doesn't flake.
+  const BOUND_MS = 250
+
+  test('removing URL credentials is linear: 100 KB of "a://", of letters, and of mixed runs', () => {
+    const hostile = [
+      'a://'.repeat(25_000),
+      'a'.repeat(100_000),
+      'a:// '.repeat(20_000),
+      `${'a://'.repeat(10)}@ `.repeat(4_000),
+      `x${'.'.repeat(100_000)}://`,
+    ]
+    for (const text of hostile)
+      expect(timed(() => stripUrlCredentials(text))).toBeLessThan(BOUND_MS)
+  })
+
+  test('the linear scan removes exactly what the URL-credentials pattern did', () => {
+    const cases: readonly [string, string][] = [
+      ['at mysql://root:p@ss@db:3306/x', 'at mysql://[redacted]@db:3306/x'],
+      [
+        'a postgres://u:p@h/db and mysql://x:y@z/w',
+        'a postgres://[redacted]@h/db and mysql://[redacted]@z/w',
+      ],
+      ['1abc://u:p@h', '1abc://[redacted]@h'],
+      ['foo_bar://u@h', 'foo_bar://[redacted]@h'],
+      ['a.b+c-d://u@h', 'a.b+c-d://[redacted]@h'],
+      ['x://a://b@c', 'x://[redacted]@c'],
+      ['m://u:p@h @x', 'm://[redacted]@h @x'],
+      ['p://u@h://v@w x://y', 'p://[redacted]@w x://y'],
+      ['no creds http://host/x', 'no creds http://host/x'],
+      ['://u@h', '://u@h'],
+      ['9://u@h', '9://u@h'],
+      ['', ''],
+    ]
+    for (const [text, expected] of cases) expect(stripUrlCredentials(text)).toBe(expected)
+  })
+
+  test('a driver text over the limit is not shown at all, never cut and then checked', () => {
+    const atLimit = `x${' '.repeat(MAX_DETAIL_LENGTH - 2)}y`
+    expect(redactDetail(atLimit, [])).toBe(atLimit)
+    expect(redactDetail(`${atLimit}z`, [])).toBeUndefined()
+    // A secret just past the limit: a cut-then-check would have shown the text before it.
+    const long = `${'n'.repeat(MAX_DETAIL_LENGTH)} ${PASSWORD}`
+    expect(redactDetail(long, [])).toBeUndefined()
+    const error = connectionError(driverError(long, { code: 'ECONNREFUSED' }), target('pgsql'))
+    expect(error?.detail).toBe('ECONNREFUSED (driver message not shown)')
+    expect(error?.message).not.toContain('nnnn')
+    // And hostile text over the limit costs nothing.
+    expect(timed(() => redactDetail('a://'.repeat(25_000), [PASSWORD]))).toBeLessThan(BOUND_MS)
+  })
+
+  test('a secret encodeURIComponent refuses (a lone surrogate) is still caught, never a throw', () => {
+    const lone = 'p\uD800w'
+    expect(() => secretForms(lone)).not.toThrow()
+    expect(secretForms(lone)).toContain(lone)
+    expect(redactDetail(`password authentication failed: ${lone}`, [lone])).toBeUndefined()
+    expect(redactDetail('connect ECONNREFUSED 127.0.0.1:5432', [lone])).toBe(
+      'connect ECONNREFUSED 127.0.0.1:5432',
+    )
+    const error = connectionError(refused(5432), target('pgsql', { secrets: [lone] }))
+    expect(error?.code).toBe('database_unreachable')
   })
 })
 

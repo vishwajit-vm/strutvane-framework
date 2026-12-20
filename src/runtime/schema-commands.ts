@@ -393,8 +393,8 @@ function accessTranslator(
   migrationRole: boolean,
   runtime: DatabaseSettings,
 ): (error: unknown) => unknown {
-  const target = accessTarget(settings, migrationRole)
   const connection = connectionTarget(settings, runtime)
+  const target = accessTarget(settings, migrationRole, connection.secrets)
   return (error) => {
     if (error instanceof Error && OWN_HINT.has(error.name)) return error
     // A refusal of rights first: MySQL's 1044 at connect time names the database, not the login.
@@ -509,6 +509,7 @@ const OWN_HINT: ReadonlySet<string> = new Set([
 function accessTarget(
   settings: DatabaseSettings,
   migrationRole: boolean,
+  secrets: readonly string[],
 ): AccessTarget | undefined {
   if (settings.connection === 'sqlite') return undefined
   let { database } = settings
@@ -522,6 +523,7 @@ function accessTarget(
     username: connectionUser(settings),
     migrationRole,
     prefix: settings.prefix ?? 'DB_',
+    secrets,
   }
 }
 
