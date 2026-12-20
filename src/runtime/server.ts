@@ -26,6 +26,7 @@ import { BootError } from '../foundation/boot-error.ts'
 import { hasBootstrapApp } from '../foundation/load.ts'
 import type { TrustProxy } from '../http/proxy.ts'
 import { hasBuiltUi } from '../http/static-files.ts'
+import { checkServeGuards, requiresHttps } from '../security/boot-guards.ts'
 import { type BootedProject, bootProject } from './boot.ts'
 import {
   type ProjectVite,
@@ -207,8 +208,16 @@ export async function startApplication(
   const viteReady = devVite?.status === 'ready' ? devVite : undefined
   if (viteReady !== undefined) app.serveUi({ fallthrough: true })
   else if (web !== undefined) app.serveUi({ files: web })
+  let servingErrors: readonly string[] = []
   try {
     await app.boot()
+    // Before the port opens: production with cookies that can't be Secure is logged as an error
+    // (B-11), or refused with APP_REQUIRE_HTTPS=true (the 0.6 default).
+    servingErrors = checkServeGuards({
+      environment: app.environment,
+      appUrl: app.configRepository.string('app.url', 'http://localhost'),
+      requireHttps: requiresHttps(app.env('APP_REQUIRE_HTTPS')),
+    })
   } catch (error) {
     // Close what the providers that did boot opened, so a failed start exits instead of hanging
     // on an open pool or timer (acceptance N-13).
@@ -216,6 +225,7 @@ export async function startApplication(
     throw error
   }
   const logger = app.make(LoggerToken)
+  for (const line of servingErrors) logger.error(line)
   reportDevVite(devVite, options.root, logger)
   const configured = app.configRepository.has('app.port')
     ? Number(app.configRepository.get('app.port'))

@@ -184,18 +184,63 @@ export function generateResourceRoutes(
   }
 }
 
+/** Options for {@link registeredLine}. */
+export interface RegisteredLineOptions {
+  /**
+   * The app has the admin UI (`@strutvane/ui`), so a resource also gets a screen and a menu entry.
+   * Default `true`. `false` for an API-only app (acceptance B-18): naming a UI page and a menu
+   * entry there sends people looking for screens that do not exist.
+   */
+  readonly ui?: boolean
+}
+
 /**
  * The DX contract's announcement for a new resource.
  *
  * @example
  * registeredLine(resource, '/api') // 'registered: API /api/customers · UI /customers · menu "Customers"'
  * registeredLine(pivot, '/api') // 'registered: API /api/product-tag (pivot table: no screen or menu entry)'
+ * registeredLine(resource, '/api', { ui: false }) // 'registered: API /api/customers'
  */
-export function registeredLine(resource: GeneratedResource, apiPrefix: string): string {
+export function registeredLine(
+  resource: GeneratedResource,
+  apiPrefix: string,
+  options: RegisteredLineOptions = {},
+): string {
   const prefix = `/${apiPrefix.replace(/^\/+|\/+$/g, '')}`.replace(/^\/$/, '')
+  if (options.ui === false) return `registered: API ${prefix}/${resource.route}`
   if (resource.pivot === true)
     return `registered: API ${prefix}/${resource.route} (pivot table: no screen or menu entry)`
   return `registered: API ${prefix}/${resource.route} · UI /${resource.route} · menu "${resource.menu}"`
+}
+
+/** The package that draws the admin screens and sidebar from the manifest. */
+const ADMIN_UI_PACKAGE = '@strutvane/ui'
+
+/**
+ * Does the app at `root` have the admin UI, i.e. does its `package.json` list `@strutvane/ui`
+ * (dependencies or devDependencies)? Read as data, never run. An unreadable or malformed
+ * `package.json` counts as "has a UI", the answer every app gave before 0.5.7, so a broken file
+ * never hides the UI line of a full app.
+ *
+ * @example
+ * hasAdminUi('/srv/shop') // false for an app made with `--stack api`
+ */
+export function hasAdminUi(root: string): boolean {
+  const file = join(root, 'package.json')
+  let manifest: unknown
+  try {
+    manifest = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return true
+  }
+  if (typeof manifest !== 'object' || manifest === null) return true
+  const lists = ['dependencies', 'devDependencies'].map(
+    (key) => (manifest as Readonly<Record<string, unknown>>)[key],
+  )
+  return lists.some(
+    (list) => typeof list === 'object' && list !== null && Object.hasOwn(list, ADMIN_UI_PACKAGE),
+  )
 }
 
 /**

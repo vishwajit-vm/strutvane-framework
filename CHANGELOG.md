@@ -1,5 +1,16 @@
 # @strutvane/framework
 
+## 0.5.7
+
+### Patch Changes
+
+- 16ae079: A production `APP_URL` check at start, and clearer answers for API-only apps and team seeders.
+  
+  - **Production checks `APP_URL` at start (B-11).** With `APP_ENV=production` and an `APP_URL` that is not an https URL, `node strut start` and `dev` log one error line saying so and how to fix it: set `APP_URL` to the public https URL people open (behind a TLS-terminating proxy that is still the https URL, with `TRUST_PROXY` set). The session, CSRF and maintenance-bypass cookies are `Secure` and `__Host-` only with an https `APP_URL`. One rule now decides "https" from `APP_URL` everywhere (the cookies, the start check, `security:check`, `doctor`): the URL is parsed, so the scheme counts in any letter case (`HTTPS://app.example.com` gets `Secure` `__Host-` cookies too) and a value that is not a URL is not https. `node strut security:check` and `node strut doctor` (new check `app-url-https`) fail with the same text. The app still starts in 0.5.x; from 0.6 it refuses. `APP_REQUIRE_HTTPS=true` (new, optional) gets the refusal now (`insecure_configuration`, before the port opens). Only the URL's origin is ever printed.
+  - **API-only apps (B-18).** `migrate` announces `registered: API /api/invoices` without a screen or menu entry when the app's `package.json` has no `@strutvane/ui`. A browser navigation (`GET`/`HEAD` with `text/html` in `Accept`, outside the API prefix and without `json` in `Accept`) to a page that does not exist gets a small HTML 404 page (status, title, trace id; no script, its own strict CSP) instead of a JSON document; the API and every other client keep problem+json. Such a 404 carries `Vary: Accept` (on the HTML page and on problem+json), and the HTML page keeps the error's own headers (its content type, CSP and `no-store` still win). `ctx.wantsJson()` reads the path the router serves (percent-decoded), so `/%61pi/…` counts as the API prefix like `/api/…`. `OPTIONS` on a path that has routes answers `204` with `Allow`, so a CORS preflight while CORS is off is no longer a `405` (still no CORS headers: the browser keeps blocking the cross-origin call); `OPTIONS` on an unknown path is a 404.
+  - **Seeders of team tables (B-26).** Seeders without `--tenant` run inside `runWithoutTenant('seeders', …)`, which covers hand-written SQL only; model queries and factories on a tenant table still need a tenant. The `tenant_required` error no longer suggests otherwise: inside such a scope it says so and names `node strut db:seed --class <SeederName> --tenant <tenant id>` (or `runWithTenant` inside the seeder), and `migrate`'s retry line for such a seeder names that command instead of "run migrate again". `TenantRequiredError` takes an optional third argument, the tenant-free scope's reason.
+  - **`node strut permissions` shows the columns the role map uses.** Per generated resource without a policy file it prints the tenant column and the inferred owner column (`owner_id`, else `user_id`, when it references `users`), or that the table can't be described (admins only); `--json` gains `columns`. Check the owner column before turning `generatedResources: 'role-map'` on: it is inferred, not declared.
+
 ## 0.5.6
 
 ### Patch Changes

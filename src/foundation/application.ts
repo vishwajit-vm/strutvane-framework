@@ -168,6 +168,7 @@ import { UrlGenerator, UrlGeneratorToken } from '../routing/url.ts'
 import { type AppFilesystemsConfig, storageFromConfig } from '../runtime/storage-config.ts'
 import type { ScheduleDefinition } from '../schedule/schedule.ts'
 import type { AppMetadata } from '../schema/generate/metadata.ts'
+import { isHttpsAppUrl } from '../security/app-url.ts'
 import { checkBootGuards } from '../security/boot-guards.ts'
 import { Encrypter, EncrypterToken } from '../security/encrypter.ts'
 import { HttpClient, HttpClientToken } from '../security/http.ts'
@@ -1093,7 +1094,8 @@ export class Application implements CoreApplication<object> {
       ? container.make(SessionCookieToken)
       : sessionCookieName({
           ...(config.has('session.cookie') ? { base: String(config.get('session.cookie')) } : {}),
-          secure: appUrl.startsWith('https:'),
+          // The one https rule (isHttpsAppUrl): `HTTPS://…` gets Secure + __Host- too.
+          secure: isHttpsAppUrl(appUrl),
         })
     if (!container.has(SessionCookieToken)) container.value(SessionCookieToken, sessionCookie)
     // TRUST_PROXY (config/app.ts `trustProxy`): the proxy count the generated config documents.
@@ -1684,6 +1686,14 @@ export class Application implements CoreApplication<object> {
       () =>
         this.#asTenant(hooked.tenant?.id, async () => {
           if (route === undefined || resolved === undefined) {
+            // OPTIONS on a path that exists (RFC 9110 §9.3.7), e.g. a CORS preflight while CORS
+            // is off (B-18): say which methods it has, with no CORS headers, so the browser still
+            // blocks the cross-origin request. A 405 there read as a server fault.
+            if (method === 'OPTIONS' && allowed.length > 0)
+              return new Response(null, {
+                status: 204,
+                headers: { Allow: [...allowed, 'OPTIONS'].join(', ') },
+              })
             if (allowed.length > 0)
               throw new StrutvaneError('method_not_allowed', {
                 status: 405,

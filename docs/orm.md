@@ -64,6 +64,7 @@ const page = await Post.query().with('author').orderBy('created_at', 'desc').pag
 ## Seeders and factories
 
 - Seeders and factories: `defineSeeder({ after, run({ db, env, tenantId, faker, call, skip }) })`, `defineFactory(Post, ({ faker, sequence }) => ({ … }))` with `count`, `state`, `for`, `has`, `recycle`. A seeder that has nothing to do calls `return skip('posts already has rows')` (what the `make:migration --seeder` stub does): it is reported as `Skipped PostSeeder (…)`, never as seeded, and is not recorded, so `migrate` offers it again next time.
+- **Seeders and tenancy (0.5.7, B-26).** Seeders run without a tenant unless `db:seed --tenant <id>` names one: they enter `runWithoutTenant('seeders', …)`, which lets their hand-written SQL name tenant tables, but **model queries and factories on a tenant table still need a tenant**. On `migrate` (no tenant) such a seeder fails with `tenant_required`; the message and the retry line say `node strut db:seed --class <SeederName> --tenant <tenant id>`. Seed a team table per team with that command, wrap the factory calls in `runWithTenant(teamId, () => …)` inside the seeder, or `skip()` when no tenant is active (what the 0.5.6 `make:migration --seeder` stub of a team table does).
 
 ## String primary keys
 

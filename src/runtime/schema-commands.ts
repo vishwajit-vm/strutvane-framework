@@ -108,6 +108,7 @@ import { importDefault, loadDotEnv } from './project.ts'
 import {
   apiPrefixOf,
   generateResourceRoutes,
+  hasAdminUi,
   RESOURCE_ROUTES_FILE,
   registeredLine,
 } from './resource-generation.ts'
@@ -752,7 +753,9 @@ async function announceResources(
       `routes/api.ts does not use ${RESOURCE_ROUTES_FILE}, so the generated CRUD API (${generation.resources.length} resource(s)) is not served. Add:\n  ${generation.unlinked.join('\n  ')}`,
     )
   const prefix = apiPrefixOf(root)
-  for (const resource of generation.added) ctx.out.success(registeredLine(resource, prefix))
+  // An API-only app (no @strutvane/ui) gets no screens or menu entries, so none are announced.
+  const ui = hasAdminUi(root)
+  for (const resource of generation.added) ctx.out.success(registeredLine(resource, prefix, { ui }))
 }
 
 async function seedWith(
@@ -859,9 +862,21 @@ async function seedNewInDevelopment(
     ctx.out.info(`${skippedLine(name, reason)}; migrate offers it again next time`)
   for (const { name, error } of result.failed)
     ctx.out.warn(
-      `${name} failed and was rolled back: ${error instanceof Error ? error.message : String(error)} Fix it (often its factory), then run node strut migrate again or node strut db:seed --class ${name}.`,
+      `${name} failed and was rolled back: ${error instanceof Error ? error.message : String(error)} ${seederRetryHint(name, error)}`,
     )
   return [...result.ran]
+}
+
+/**
+ * How to retry a seeder `migrate` ran and rolled back. A seeder that needs a tenant (a team
+ * table: `tenant_required`) can never succeed on `migrate`, which seeds without one, so it gets
+ * the `--tenant` command instead of "run migrate again" (acceptance B-26).
+ */
+export function seederRetryHint(name: string, error: unknown): string {
+  const code = typeof error === 'object' && error !== null ? Reflect.get(error, 'code') : undefined
+  if (code === 'tenant_required')
+    return `migrate seeds without a tenant, so seed this one per tenant: node strut db:seed --class ${name} --tenant <tenant id> (or make it skip() when no tenant is active).`
+  return `Fix it (often its factory), then run node strut migrate again or node strut db:seed --class ${name}.`
 }
 
 /** `migrate` for migration-first projects. */

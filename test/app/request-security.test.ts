@@ -453,7 +453,11 @@ describe('CORS', () => {
       preflight('https://app.example.com'),
     )
     expect(answer.headers.get('access-control-allow-origin')).toBeNull()
-    expect(answer.status).toBe(405)
+    // B-18 (0.5.7): a plain OPTIONS answer (204 + Allow), never a CORS grant; was a 405.
+    expect(answer.status).toBe(204)
+    expect(answer.headers.get('allow')).toContain('OPTIONS')
+    for (const [name] of answer.headers)
+      expect(name.toLowerCase().startsWith('access-control-'), name).toBe(false)
   })
 
   it('answers exact allowed origins only, with Vary: Origin', async () => {

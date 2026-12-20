@@ -33,8 +33,10 @@ import {
   readAuthConfig,
 } from '../../../http/app/generated-resources.ts'
 import { readAppMetadata } from '../../../http/app/manifest.ts'
-import { resourceTypeOf } from '../../../http/app/resource-catalog.ts'
+import { describeTable, resourceTypeOf } from '../../../http/app/resource-catalog.ts'
 import type { AppMetadata } from '../../../schema/generate/metadata.ts'
+import { isHttpsAppUrl } from '../../../security/app-url.ts'
+import { insecureAppUrl } from '../../../security/boot-guards.ts'
 import { kebabCase } from '../../../support/str.ts'
 import type { CommandContext } from '../../framework/command.ts'
 import { EXIT } from '../../framework/exit-codes.ts'
@@ -294,6 +296,52 @@ export async function roleMapExposure(app: Application): Promise<RoleMapExposure
   return rows
 }
 
+/** The tenant and owner columns the role map works with on one policy-less generated resource. */
+export interface ResourceColumnsRow {
+  readonly model: string
+  readonly table: string
+  /**
+   * `false` when the resource catalog can't describe the table (not in `.strutvane/schema.json`,
+   * internal, or a resource name two tables share): the role map never applies to it (admins only).
+   */
+  readonly described: boolean
+  /** The ORM's tenant column when tenancy is on and the table has it, else `null`. */
+  readonly tenantColumn: string | null
+  /**
+   * The inferred owner column: `owner_id`, else `user_id`, when it references `users` (the same
+   * rule the generated API stamps the signed-in user with), else `null`. Inferred, so check it.
+   */
+  readonly ownerColumn: string | null
+}
+
+/**
+ * Per policy-less generated resource, the tenant column and the inferred owner column the
+ * `ResourceCatalog` hands a `PermissionProvider` (team wildcards and `{ own: true }` grants are
+ * decided on them). Printed by `node strut permissions` so a developer can check the inference
+ * before turning `generatedResources: 'role-map'` on: a wrong owner column means "own rows"
+ * means someone else's rows.
+ *
+ * @example
+ * await resourceColumns(app) // [{ model: 'Ticket', table: 'tickets', described: true, tenantColumn: 'tenant_id', ownerColumn: 'owner_id' }]
+ */
+export async function resourceColumns(app: Application): Promise<ResourceColumnsRow[]> {
+  const registry = app.make(PolicyRegistryToken)
+  const rows: ResourceColumnsRow[] = []
+  for (const resource of readAppMetadata(app.basePath)?.resources ?? []) {
+    if (fallbackOf(app.basePath, resource.model) !== 'admins') continue
+    if ((await registry.discover({ name: resource.model })) !== undefined) continue
+    const description = describeTable(resource.table)
+    rows.push({
+      model: resource.model,
+      table: resource.table,
+      described: description !== undefined,
+      tenantColumn: description?.tenantColumn ?? null,
+      ownerColumn: description?.ownerColumn ?? null,
+    })
+  }
+  return rows
+}
+
 /** The role names of `config/auth.ts` (plain data), admin roles left out. */
 async function roleNames(app: Application): Promise<string[]> {
   // The same source the opt-in itself is read from: the config tree first, else config/auth.ts.
@@ -318,6 +366,8 @@ export async function runAppPermissions(
     readonly permissions: readonly string[]
     readonly rows: readonly AppPermissionRow[]
     readonly exposure: readonly RoleMapExposureRow[]
+    /** Tenant and inferred owner column per policy-less generated resource (0.5.7). */
+    readonly columns: readonly ResourceColumnsRow[]
     readonly access: GeneratedResourcesAccess
     /** Roles other than admin were found in the auth config (else the exposure report is empty for that reason). */
     readonly rolesFound: boolean
@@ -363,8 +413,33 @@ export async function runAppPermissions(
       exposure.map((row) => [row.role, row.where, row.model, row.abilities.join(', ')]),
     )
   }
+  // The columns the role map decides "this team" and "own rows" on: the owner one is inferred.
+  const columns = (await resourceColumns(app)).filter(
+    (row) => only === undefined || row.model === only,
+  )
+  if (columns.length > 0) {
+    out.line()
+    out.line(
+      "Columns the role map uses on resources without a policy file. The owner column is inferred (owner_id, else user_id referencing users): check it before turning generatedResources: 'role-map' on.",
+    )
+    out.table(
+      ['Model', 'Table', 'Tenant column', 'Owner column (inferred)'],
+      columns.map((row) =>
+        row.described
+          ? [row.model, row.table, row.tenantColumn ?? '-', row.ownerColumn ?? '-']
+          : [row.model, row.table, out.style.yellow('not described: admins only'), '-'],
+      ),
+    )
+  }
   return {
-    data: { permissions: rows.map((row) => row.permission), rows, exposure, access, rolesFound },
+    data: {
+      permissions: rows.map((row) => row.permission),
+      rows,
+      exposure,
+      columns,
+      access,
+      rolesFound,
+    },
   }
 }
 
@@ -417,7 +492,7 @@ function providerPackages(root: string, dependencies: readonly string[]): string
  */
 export function httpsProxyCheck(app: Application): AppDoctorCheck | undefined {
   const url = app.configRepository.has('app.url') ? String(app.configRepository.get('app.url')) : ''
-  if (!url.toLowerCase().startsWith('https:')) return undefined
+  if (!isHttpsAppUrl(url)) return undefined
   const { hops, ranges } = app.security.proxies
   if (hops > 0 || ranges.length > 0) return undefined
   return {
@@ -426,6 +501,20 @@ export function httpsProxyCheck(app: Application): AppDoctorCheck | undefined {
     message: `APP_URL is https (${url}) but no proxy is trusted (TRUST_PROXY=0)`,
     hint: 'If TLS ends at a load balancer or reverse proxy, trust it (TRUST_PROXY=<number of proxies>, or middleware.trustProxies({ at: [...] }) in bootstrap/app.ts) so client addresses and the https scheme are read from it. Leave it if the app serves TLS itself.',
   }
+}
+
+/**
+ * A production app whose `APP_URL` is not https (acceptance B-11): a failure, with the text
+ * `node strut start` logs and `security:check` reports (`insecureAppUrl`).
+ *
+ * @example
+ * appUrlCheck(app) // { id: 'app-url-https', status: 'fail', … } or undefined
+ */
+export function appUrlCheck(app: Application): AppDoctorCheck | undefined {
+  const url = app.configRepository.string('app.url', 'http://localhost')
+  const finding = insecureAppUrl(app.environment, url)
+  if (finding === undefined) return undefined
+  return { id: 'app-url-https', status: 'fail', message: finding.message, hint: finding.hint }
 }
 
 /** `@strutvane/social-login` → `socialLogin` (the import name the hint suggests). */
@@ -498,6 +587,8 @@ export async function appDoctorChecks(
       status: 'ok',
       message: `The app boots (${app.routes.length} routes checked)`,
     })
+    const appUrl = appUrlCheck(app)
+    if (appUrl !== undefined) checks.push(appUrl)
     const proxy = httpsProxyCheck(app)
     if (proxy !== undefined) checks.push(proxy)
   } catch (error) {
