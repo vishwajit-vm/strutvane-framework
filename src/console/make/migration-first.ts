@@ -200,8 +200,9 @@ export function policyStub(
 import type { ${model} } from '../models/${file}.ts'
 
 /**
- * Who may do what with \`${tableName} in a teams app. While this file exists it decides alone: the
- * role map of config/auth.ts no longer applies to ${model} (without the file, the role map does).
+ * Who may do what with \`${tableName} in a teams app. While this file exists it decides alone:
+ * without it, ${model} serves admins only (or follows the role map of config/auth.ts with
+ * generatedResources: 'role-map' there).
  *
  * Rows are already limited to the current team by the tenant scope (t.tenant() in the migration),
  * so these rules only say what each team role may do inside its team:
@@ -297,9 +298,9 @@ export default class ${model}Policy {
  * create, update or delete through the API (rows come from seeders or your own server code).`
     : ` * Admins may do everything; other signed-in users may list and view. Strutvane denies by
  * default: a method that is missing (create, update, delete) refuses everyone else. Add them as
- * your rules become clear. While this file exists it decides alone: the role map of
- * config/auth.ts no longer applies to ${model} (without the file, the role map does, and admins
- * may do everything).`
+ * your rules become clear. While this file exists it decides alone: without it, ${model} serves
+ * admins only (or follows the role map of config/auth.ts with generatedResources: 'role-map'
+ * there, admins always).`
   const before = readonly
     ? ''
     : `  before(user: AuthUser | null): boolean | undefined {

@@ -80,6 +80,7 @@ import { type HttpContext as Ctx, HttpContext, runWithHttpContext } from '../htt
 import { cspReportRoutes } from '../http/app/csp-report.ts'
 import { checkCsrf } from '../http/app/csrf.ts'
 import type { ExceptionRenderer, ExceptionRequestInfo } from '../http/app/errors.ts'
+import { GeneratedResourcesToken, readGeneratedResources } from '../http/app/generated-resources.ts'
 import {
   corsPreflightStage,
   decorateResponse,
@@ -107,7 +108,7 @@ import {
 } from '../http/app/middleware.ts'
 import { CORE_ALIASES } from '../http/app/protections.ts'
 import type { RequestState } from '../http/app/request-state.ts'
-import { createResourceCatalog } from '../http/app/resource-catalog.ts'
+import { ambiguousResourceTypes, createResourceCatalog } from '../http/app/resource-catalog.ts'
 import { checkResourceAccess, ResourceController } from '../http/app/resource-controller.ts'
 import {
   isInternalResource,
@@ -119,6 +120,7 @@ import {
   resolveRouteMiddleware,
 } from '../http/app/route-middleware.ts'
 import { type RouteSecurityProfile, securityProfile } from '../http/app/security-profile.ts'
+import { ServedPoliciesToken, type ServedPolicy } from '../http/app/served-policies.ts'
 import { RateLimitStoreToken, resolveLimiter } from '../http/app/throttle.ts'
 import { type WebUiAnswer, type WebUiOptions, webUiResponder } from '../http/app/web-ui.ts'
 import { matchesPathPattern } from '../http/csrf.ts'
@@ -1038,6 +1040,13 @@ export class Application implements CoreApplication<object> {
     // RFC-0009: the relations `migrate` allow-listed; skipped ones are logged once, here.
     loadRelationAllowList(this.basePath, logger)
     this.#tenantColumn = await configureTenancy(this.basePath, config)
+    // Who may use a policy-less generated resource (config/auth.ts generatedResources; 0.5.6).
+    container.value(GeneratedResourcesToken, await readGeneratedResources(this.basePath, config))
+    for (const { type, tables } of ambiguousResourceTypes())
+      logger.warn(
+        `The tables ${tables.join(' and ')} share the resource name "${type}", so the role map of config/auth.ts applies to neither (admins only) and a PermissionProvider is never asked about them. Rename one of the tables, or give each model a policy file (node strut make:policy).`,
+      )
+    container.value(ServedPoliciesToken, { policyFor: (model) => this.#servedPolicy(model) })
     // Every connection checks its settings on first use and its runtime role when it opens
     // (CONSISTENCY #132): production refuses, elsewhere the log says what production would refuse.
     const databaseSafety = {
@@ -1481,7 +1490,7 @@ export class Application implements CoreApplication<object> {
     const policy =
       controller.explicitPolicy() ??
       (await this.make(PolicyRegistryToken).discover(model)) ??
-      controller.fallbackPolicy()
+      this.#scope(() => controller.fallbackPolicy())
     if (policy === undefined)
       throw new BootError(
         'missing_policy',
@@ -1746,6 +1755,45 @@ export class Application implements CoreApplication<object> {
   }
 
   /**
+   * The policy `model` is served under, from the app's routes (built once, on first use; see
+   * `served-policies.ts`). Each controller class that serves a model resolves its policy like
+   * boot does: its own `policy`, else `app/policies`, else its `fallbackPolicy()`. Two classes
+   * with different policies, or one without any, give `null` (admins only for related checks).
+   */
+  async #servedPolicy(model: object): Promise<ServedPolicy> {
+    this.#served ??= this.#collectServedPolicies()
+    const served = await this.#served
+    return served.has(model) ? (served.get(model) ?? null) : undefined
+  }
+
+  #served: Promise<Map<object, Policy<unknown> | null>> | undefined
+
+  async #collectServedPolicies(): Promise<Map<object, Policy<unknown> | null>> {
+    const booted = this.#booted('related policies')
+    const registry = this.make(PolicyRegistryToken)
+    const byModel = new Map<object, Policy<unknown> | null>()
+    const seen = new Set<ControllerClass>()
+    for (const route of [...booted.routes, ...booted.fallbacks.map((fallback) => fallback.route)]) {
+      const action = route.action
+      if (action.kind !== 'controller' || seen.has(action.controller)) continue
+      seen.add(action.controller)
+      const controller: unknown = this.#scope(() =>
+        buildUnchecked(this.container, action.controller),
+      )
+      if (!(controller instanceof ResourceController)) continue
+      const model: object = controller.resourceModel()
+      const policy =
+        (controller.explicitPolicy() as Policy<unknown> | undefined) ??
+        (await registry.discover(controller.resourceModel())) ??
+        (this.#scope(() => controller.fallbackPolicy()) as Policy<unknown> | undefined) ??
+        null
+      // A second controller class for the same model must agree, or neither decides.
+      byModel.set(model, byModel.has(model) && byModel.get(model) !== policy ? null : policy)
+    }
+    return byModel
+  }
+
+  /**
    * Every resource a `ResourceController` serves under the API base path, with the actions that
    * have a route and the policy in force (the controller's, else the registered or discovered
    * one). Nested resources (`/posts/{post}/comments`) are left out: the manifest has no parent.
@@ -1784,14 +1832,14 @@ export class Application implements CoreApplication<object> {
       const metadata = controller.resourceMetadata()
       if (isInternalResource(metadata)) continue
       // The same order the controller uses to authorize (and boot to check): its own policy,
-      // else app/policies, else its fallback (the role map, admins always, for generated controllers). Leaving the
+      // else app/policies, else its fallback (admins only, or the role map with the opt-in, for generated controllers). Leaving the
       // fallback out hid every policy-less resource from admins whom the API serves
       // (acceptance F-02, 2026-12-01). Deny by default still holds: without one of the three the
       // resource is listed for nobody.
       const policy =
         (controller.explicitPolicy() as Policy<unknown> | undefined) ??
         (await registry.discover(controller.resourceModel())) ??
-        (controller.fallbackPolicy() as Policy<unknown> | undefined)
+        (this.#scope(() => controller.fallbackPolicy()) as Policy<unknown> | undefined)
       resources.push({ path, actions, metadata, policy })
     }
     return resources

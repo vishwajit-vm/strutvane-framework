@@ -5,20 +5,63 @@
  * without a provider lets only admins in. The HTTP proof on real engines is
  * `test/database/orm/role-map-policy.test.ts`.
  */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import fc from 'fast-check'
-import { describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { allows } from '../../src/auth/gate.ts'
 import type { Actor } from '../../src/contracts/actor.ts'
 import type { PermissionProvider } from '../../src/contracts/permission.ts'
 import type { QueryFilter } from '../../src/contracts/query-filter.ts'
 import type { ResourceDescription } from '../../src/contracts/resource-catalog.ts'
+import { registerSchema } from '../../src/database/schema/registry.ts'
 import type { AuthUser } from '../../src/foundation/registry.ts'
+import {
+  ambiguousResourceTypes,
+  createResourceCatalog,
+  describeTable,
+} from '../../src/http/app/resource-catalog.ts'
 import {
   actorOf,
   asType,
   roleMapPolicy,
   scopeFromFilter,
 } from '../../src/http/app/role-map-policy.ts'
+import { discoverMigrations, loadMigrations, replayMigrations } from '../../src/schema/replay.ts'
+import { schemaSnapshot } from '../../src/schema/snapshot.ts'
+
+const ROOT = join(import.meta.dirname, '..', '..')
+
+/** order_items and tickets, plus people/persons: two tables with one resource name. */
+const MIGRATION = `import { migration } from '${pathToFileURL(join(ROOT, 'src', 'entries', 'schema.ts')).href}'
+export default migration({
+  up(schema) {
+    schema.create('order_items', (t) => { t.id(); t.string('sku') })
+    schema.create('tickets', (t) => { t.id(); t.string('title') })
+    schema.create('people', (t) => { t.id(); t.string('name') })
+    schema.create('persons', (t) => { t.id(); t.string('name') })
+  },
+  down(schema) {
+    for (const table of ['persons', 'people', 'tickets', 'order_items']) schema.drop(table)
+  },
+})
+`
+
+beforeAll(async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'strut-role-map-'))
+  try {
+    writeFileSync(join(folder, '2026_12_20_000000_create_tables.ts'), MIGRATION)
+    const replay = await replayMigrations(await loadMigrations(discoverMigrations(folder)))
+    registerSchema(schemaSnapshot(replay.state))
+  } finally {
+    rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+afterAll(() => {
+  registerSchema({ version: 1, tables: {} })
+})
 
 const TICKETS: ResourceDescription = {
   type: 'ticket',
@@ -239,6 +282,21 @@ describe('actorOf: the contract shape, or anonymous', () => {
     expect(actorOf({ id: '1', roles: [], type: 'admin' } as never)?.type).toBe('user')
   })
 
+  test('only the contract fields reach the provider, whatever else the user object holds', () => {
+    const user = {
+      id: 7,
+      roles: ['member'],
+      tenantId: TEAM,
+      attrs: { plan: 'pro' },
+      email: 'ada@example.test',
+      password: 'hash',
+      session: { token: 'x' },
+    }
+    const actor = actorOf(user as never)
+    expect(Object.keys(actor ?? {}).sort()).toEqual(['attrs', 'id', 'roles', 'tenantId', 'type'])
+    expect(actor?.attrs).toEqual({ plan: 'pro' })
+  })
+
   test('without an id or a roles list it is anonymous', () => {
     for (const user of [
       null,
@@ -291,5 +349,32 @@ describe('roleMapPolicy', () => {
     asked.length = 0
     expect(await allows(closed, 'delete', admin, { id: 2 })).toBe(true)
     expect(asked).toEqual([])
+  })
+
+  test('a table the catalog does not describe is never put to the provider: admins only', async () => {
+    // Not in the schema, internal (users, sessions…), or a resource name two tables share.
+    for (const table of ['nope', 'users', 'sessions', 'people', 'persons']) {
+      asked.length = 0
+      const policy = roleMapPolicy(table, () => provider(true))
+      expect(await allows(policy, 'viewAny', member), table).toBe(false)
+      expect(await allows(policy, 'create', member), table).toBe(false)
+      expect(await allows(policy, 'view', member, { id: 1 }), table).toBe(false)
+      expect(await allows(policy, 'update', member, { id: 1 }), table).toBe(false)
+      expect(await policy.viewScope?.(member), table).toBe(false)
+      expect(asked, table).toEqual([])
+      expect(await allows(policy, 'delete', admin, { id: 1 }), table).toBe(true)
+    }
+  })
+})
+
+describe('the resource catalog fails closed on ambiguous names', () => {
+  test('two tables with one resource name: neither is described, and the clash is reported', () => {
+    expect(ambiguousResourceTypes()).toEqual([{ type: 'person', tables: ['people', 'persons'] }])
+    expect(describeTable('people')).toBeUndefined()
+    expect(describeTable('persons')).toBeUndefined()
+    const catalog = createResourceCatalog()
+    expect(catalog.describe('person')).toBeUndefined()
+    expect(catalog.describe('ticket')?.table).toBe('tickets')
+    expect(catalog.describe('orderItem')?.table).toBe('order_items')
   })
 })

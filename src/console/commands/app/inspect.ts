@@ -18,10 +18,20 @@
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { hasAdminRole } from '../../../auth/gate.ts'
 import { PolicyRegistryToken, policyFile } from '../../../auth/policies.ts'
+import type { Actor } from '../../../contracts/actor.ts'
+import { PermissionProviderToken } from '../../../core/tokens.ts'
 import type { Application } from '../../../foundation/application.ts'
 import { isBootError } from '../../../foundation/boot-error.ts'
+import type { AuthUser } from '../../../foundation/registry.ts'
+import {
+  type GeneratedResourcesAccess,
+  GeneratedResourcesToken,
+} from '../../../http/app/generated-resources.ts'
 import { readAppMetadata } from '../../../http/app/manifest.ts'
+import { resourceTypeOf } from '../../../http/app/resource-catalog.ts'
 import type { AppMetadata } from '../../../schema/generate/metadata.ts'
 import { kebabCase } from '../../../support/str.ts'
 import type { CommandContext } from '../../framework/command.ts'
@@ -118,7 +128,8 @@ export function runAppModels(
 
 /**
  * Who gets in when a model has no policy file. `routes/resources.gen.ts` serves a model with the
- * generated controller (fallback `ADMIN_ONLY`) unless `app/http/controllers/<model>.controller.ts`
+ * generated controller (fallback `ADMIN_ONLY`, or the role map with the `generatedResources:
+ * 'role-map'` opt-in of `config/auth.ts`) unless `app/http/controllers/<model>.controller.ts`
  * exists; that controller then decides with its own `fallbackPolicy()` (the `make:controller
  * --resource` stub answers `ADMIN_ONLY` too; a controller without one fails the boot with
  * `missing_policy`, so it never serves unguarded).
@@ -132,7 +143,7 @@ function noPolicyText(model: string, fallback: 'admins' | 'controller' | null): 
   const write = `node strut make:policy ${model}`
   return fallback === 'controller'
     ? `none: its controller's fallbackPolicy() decides (admins only in the generated stub); ${write} to open it up`
-    : `none: the role map of config/auth.ts decides, admins always (the generated controller's fallback; admins only without a permission provider); ${write} for rules of your own`
+    : `none: admins only (the generated controller's fallback), or the role map of config/auth.ts with generatedResources: 'role-map' there; ${write} for rules of your own`
 }
 
 /** One line of `node strut permissions`. */
@@ -140,8 +151,8 @@ export interface AppPermissionRow {
   /** `manage-customers` (an ability) or `Customer.update` (a policy ability). */
   readonly permission: string
   /**
-   * `fallback`: no policy file, so the controller's fallback applies (the role map, admins always,
-   * for generated controllers); `denied`: kept for apps whose resources.json lists a model no controller serves.
+   * `fallback`: no policy file, so the controller's fallback applies (admins only for generated
+   * controllers, or the role map with the opt-in); `denied`: kept for apps whose resources.json lists a model no controller serves.
    */
   readonly kind: 'ability' | 'policy' | 'fallback' | 'denied'
   /** Where it is defined, or why it is denied. */
@@ -191,6 +202,9 @@ export async function appPermissions(app: Application): Promise<AppPermissionRow
       routes: usedBy.get(ability) ?? [],
     })
   const registry = app.make(PolicyRegistryToken)
+  const access = app.container.has(GeneratedResourcesToken)
+    ? app.make(GeneratedResourcesToken)
+    : 'admin-only'
   for (const resource of readAppMetadata(app.basePath)?.resources ?? []) {
     const target = { name: resource.model }
     const policy = await registry.discover(target)
@@ -201,7 +215,9 @@ export async function appPermissions(app: Application): Promise<AppPermissionRow
         kind: 'fallback',
         source:
           fallback === 'admins'
-            ? `role map of config/auth.ts + admins (generated controller); app/policies/${kebabCase(resource.model)}.policy.ts replaces it`
+            ? access === 'role-map'
+              ? `role map of config/auth.ts + admins (generated controller, generatedResources: 'role-map'); app/policies/${kebabCase(resource.model)}.policy.ts replaces it`
+              : `admins only (generated controller); others denied until app/policies/${kebabCase(resource.model)}.policy.ts, or generatedResources: 'role-map' in config/auth.ts`
             : `its controller's fallbackPolicy(); others denied until app/policies/${kebabCase(resource.model)}.policy.ts`,
         routes: [],
       })
@@ -218,6 +234,86 @@ export async function appPermissions(app: Application): Promise<AppPermissionRow
   return rows
 }
 
+/** One line of the opt-in report: what a role reaches on a policy-less generated resource. */
+export interface RoleMapExposureRow {
+  /** The role name, from `config/auth.ts` `roles`. */
+  readonly role: string
+  /** `platform` (outside every team) or `team` (inside one). */
+  readonly where: 'platform' | 'team'
+  /** The model, e.g. `Ticket`. */
+  readonly model: string
+  /** What the role map grants there: `viewAny`, `create`, `view (some rows)`, … */
+  readonly abilities: readonly string[]
+}
+
+/** A stand-in team id: the provider decides by whether there is one, never by its value. */
+const SOME_TEAM = '00000000-0000-4000-8000-000000000000'
+
+/**
+ * What `generatedResources: 'role-map'` gives (or, when it is on, gives) each role of
+ * `config/auth.ts` on the generated resources that have no policy file: the provider is asked
+ * for every role, outside a team and inside one, about `viewAny` and `create`, and for the rows
+ * `view`, `update` and `delete` reach. Empty without a permission provider (then only admins get
+ * in either way). Admin roles are left out: they get everything regardless.
+ *
+ * @example
+ * await roleMapExposure(app) // [{ role: 'member', where: 'platform', model: 'Ticket', abilities: ['viewAny', 'view (all rows)'] }]
+ */
+export async function roleMapExposure(app: Application): Promise<RoleMapExposureRow[]> {
+  if (!app.container.has(PermissionProviderToken)) return []
+  const provider = app.make(PermissionProviderToken)
+  const roles = await roleNames(app.basePath)
+  const registry = app.make(PolicyRegistryToken)
+  const rows: RoleMapExposureRow[] = []
+  for (const resource of readAppMetadata(app.basePath)?.resources ?? []) {
+    if (fallbackOf(app.basePath, resource.model) !== 'admins') continue
+    if ((await registry.discover({ name: resource.model })) !== undefined) continue
+    const type = resourceTypeOf(resource.table)
+    for (const role of roles)
+      for (const where of ['platform', 'team'] as const) {
+        const actor: Actor = Object.freeze({
+          id: '0',
+          type: 'user',
+          roles: [role],
+          ...(where === 'team' ? { tenantId: SOME_TEAM } : {}),
+          attrs: {},
+        })
+        const abilities: string[] = []
+        for (const ability of ['viewAny', 'create'])
+          if ((await provider.can(actor, `${type}.${ability}`)).allowed) abilities.push(ability)
+        for (const ability of ['view', 'update', 'delete']) {
+          const filter = await provider.filterFor(actor, `${type}.${ability}`, type)
+          if (filter.op === 'false') continue
+          abilities.push(`${ability} (${filter.op === 'true' ? 'all rows' : 'some rows'})`)
+        }
+        if (abilities.length > 0) rows.push({ role, where, model: resource.model, abilities })
+      }
+  }
+  return rows
+}
+
+/** The role names of `config/auth.ts` (plain data), admin roles left out. */
+async function roleNames(root: string): Promise<string[]> {
+  const file = join(root, 'config', 'auth.ts')
+  if (!existsSync(file)) return []
+  let roles: unknown
+  try {
+    const module = (await import(pathToFileURL(file).href)) as { readonly default?: unknown }
+    roles =
+      typeof module.default === 'object' && module.default !== null
+        ? Reflect.get(module.default, 'roles')
+        : undefined
+  } catch {
+    return []
+  }
+  if (typeof roles !== 'object' || roles === null) return []
+  return Object.keys(roles)
+    .filter(
+      (role) => !hasAdminRole({ id: '0', type: 'user', roles: [role], attrs: {} } as AuthUser),
+    )
+    .sort()
+}
+
 /** `node strut permissions` for a booted application. */
 export async function runAppPermissions(
   ctx: Pick<CommandContext, 'out'>,
@@ -227,6 +323,8 @@ export async function runAppPermissions(
   readonly data: {
     readonly permissions: readonly string[]
     readonly rows: readonly AppPermissionRow[]
+    readonly exposure: readonly RoleMapExposureRow[]
+    readonly access: GeneratedResourcesAccess
   }
 }> {
   const rows = (await appPermissions(app)).filter(
@@ -242,7 +340,26 @@ export async function runAppPermissions(
       row.routes.join(', '),
     ]),
   )
-  return { data: { permissions: rows.map((row) => row.permission), rows } }
+  // What the generatedResources opt-in gives each role, before anyone turns it on.
+  const exposure = (await roleMapExposure(app)).filter(
+    (row) => only === undefined || row.model === only,
+  )
+  const access = app.container.has(GeneratedResourcesToken)
+    ? app.make(GeneratedResourcesToken)
+    : 'admin-only'
+  if (exposure.length > 0) {
+    out.line()
+    out.line(
+      access === 'role-map'
+        ? "generatedResources: 'role-map' (config/auth.ts): these roles reach resources that have no policy file:"
+        : "With generatedResources: 'role-map' in config/auth.ts, these roles would reach resources that have no policy file (today: admins only):",
+    )
+    out.table(
+      ['Role', 'Where', 'Model', 'Abilities'],
+      exposure.map((row) => [row.role, row.where, row.model, row.abilities.join(', ')]),
+    )
+  }
+  return { data: { permissions: rows.map((row) => row.permission), rows, exposure, access } }
 }
 
 function requireMetadata(root: string): AppMetadata {

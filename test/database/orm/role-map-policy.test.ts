@@ -1,7 +1,8 @@
 /**
- * Acceptance B-02 (2026-12-15): a generated CRUD resource without `app/policies/<model>.policy.ts`
- * is governed by the role map (the bound `PermissionProvider`), admins always, instead of
- * "admins only". With teams on, the team owner got 403 on every request and the platform admin
+ * Acceptance B-02 (2026-12-15): with `generatedResources: 'role-map'` in `config/auth.ts` (opt in,
+ * 0.5.6), a generated CRUD resource without `app/policies/<model>.policy.ts` is governed by the
+ * role map (the bound `PermissionProvider`), admins always. Without the opt-in it stays admins
+ * only, as before. With teams on, the team owner got 403 on every request and the platform admin
  * `tenant_required`, so a new resource was usable by nobody.
  *
  * The provider here plays `@strutvane/auth`'s documented role-map rules with the framework's
@@ -176,13 +177,23 @@ function write(root: string, path: string, content: string): void {
   writeFileSync(file, content)
 }
 
-function appFolder(): string {
+/** `generatedResources` in config/auth.ts: the opt-in, the default (no key), or a typo. */
+type Access = 'role-map' | 'default' | 'rolemap'
+
+function appFolder(access: Access): string {
   const root = mkdtempSync(join(tmpdir(), 'sv-rolemap-'))
   folders.push(root)
   write(root, 'database/migrations/2026_01_01_000000_create_users_table.ts', USERS)
   write(root, 'database/migrations/2026_01_02_000000_create_tickets_table.ts', TICKETS)
   write(root, 'database/migrations/2026_01_03_000000_create_countries_table.ts', COUNTRIES)
   write(root, 'config/tenancy.ts', "export default { enabled: true, column: 'tenant_id' }\n")
+  write(
+    root,
+    'config/auth.ts',
+    access === 'default'
+      ? 'export default { defaultRoles: [] }\n'
+      : `export default { generatedResources: '${access}' }\n`,
+  )
   return root
 }
 
@@ -324,8 +335,9 @@ describe.each(ENGINES)('the role map governs generated resources ($name)', (engi
   const withApp = async (
     permissions: 'role-map' | 'none' | QueryFilter,
     body: (app: Application, ids: { a1: number; a2: number; b3: number }) => Promise<void>,
+    access: Access = 'role-map',
   ): Promise<void> => {
-    const root = appFolder()
+    const root = appFolder(access)
     const { env, drop } = await engine.database()
     try {
       await migrate(root, env)
@@ -417,6 +429,53 @@ describe.each(ENGINES)('the role map governs generated resources ($name)', (engi
         // The platform admin is outside every team: team rows stay closed (fail closed).
         ;(await as(app, ADMIN).getJson('/api/tickets')).assertProblem(403, 'tenant_required')
       }),
+  )
+
+  test.skipIf(engine.skipped !== undefined)(
+    title('without the opt-in, policy-less resources serve admins only, as in 0.5.5'),
+    () =>
+      withApp(
+        'role-map',
+        async (app, { a1 }) => {
+          // The provider would grant the owner everything; without the opt-in it is never asked.
+          const owner = as(app, OWNER_A)
+          ;(await owner.getJson('/api/tickets')).assertStatus(403)
+          ;(await owner.postJson('/api/tickets', { title: 'x' })).assertStatus(403)
+          // A row the user may not view answers like a missing one (no enumeration).
+          for (const response of [
+            await owner.getJson(`/api/tickets/${a1}`),
+            await owner.patchJson(`/api/tickets/${a1}`, { title: 'y' }),
+            await owner.deleteJson(`/api/tickets/${a1}`),
+          ])
+            expect([403, 404]).toContain(response.status)
+          const kept = await runWithConnection(
+            () => app.make(DatabaseConnectionToken),
+            () => runWithTenant(A, async () => (await Ticket.find(a1))?.title),
+          )
+          expect(kept).toBe('a1')
+          ;(await as(app, MEMBER_A).getJson('/api/tickets')).assertStatus(403)
+          ;(await as(app, ADMIN).getJson('/api/countries')).assertStatus(200)
+        },
+        'default',
+      ),
+  )
+
+  test.skipIf(engine.skipped !== undefined)(
+    title('a generatedResources value that is not one of the two names stops the boot'),
+    async () => {
+      const root = appFolder('rolemap')
+      const { env, drop } = await engine.database()
+      try {
+        await migrate(root, env)
+        const app = application(root, env, 'role-map')
+        await expect(app.boot()).rejects.toMatchObject({
+          name: 'BootError',
+          code: 'invalid_generated_resources',
+        })
+      } finally {
+        await drop()
+      }
+    },
   )
 
   test.skipIf(engine.skipped !== undefined)(

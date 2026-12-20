@@ -1,11 +1,12 @@
 /**
- * The policy of a generated CRUD resource that has no `app/policies/<model>.policy.ts`
- * (acceptance B-02, 2026-12-15): **the role map decides**, through the bound
+ * The policy of a generated CRUD resource that has no `app/policies/<model>.policy.ts`, when the
+ * app opts in with `generatedResources: 'role-map'` in `config/auth.ts` (acceptance B-02,
+ * 2026-12-15; `generated-resources.ts`): **the role map decides**, through the bound
  * `PermissionProvider` (`@strutvane/auth` builds it from `config/auth.ts` `roles`).
  *
- * Before, such a resource answered only admins (`ADMIN_ONLY`), although `config/auth.ts` says the
- * roles are "what each role may do": with teams on, the team `owner` (`'*'`) got 403 on every
- * request and the platform admin `tenant_required`, so a new resource was usable by nobody.
+ * Without the opt-in such a resource answers only admins (`ADMIN_ONLY`): with teams on, the team
+ * `owner` (`'*'`) gets 403 on every request and the platform admin `tenant_required`, so a new
+ * resource is usable by nobody until a policy file or the opt-in exists.
  *
  * | Ability | Asks the provider |
  * |---|---|
@@ -42,9 +43,9 @@ const TENANT_ALIAS = 'tenantId'
 const OWNER_ALIAS = 'ownerId'
 
 /**
- * The actor a provider expects, from the request's user: the user itself when it has the
- * contract's shape (an id and a list of roles), else `null` (anonymous), which every
- * deny-by-default provider refuses.
+ * The actor a provider expects, built from the request's user: only the contract's fields (`id`,
+ * `type`, `roles`, `tenantId`, `attrs`), checked one by one, when the user has an id and a list
+ * of roles; else `null` (anonymous), which every deny-by-default provider refuses.
  *
  * @example
  * actorOf({ id: '7', type: 'user', roles: ['owner'], tenantId: 't1', attrs: {} })
@@ -57,10 +58,9 @@ export function actorOf(user: AuthUser | null): Actor | null {
   const type: unknown = Reflect.get(user, 'type')
   const tenantId: unknown = Reflect.get(user, 'tenantId')
   const attrs: unknown = Reflect.get(user, 'attrs')
-  // Spread first, so the checked fields below win; an invalid tenantId is dropped, never kept.
-  const { tenantId: _ignored, ...rest } = user as object as Record<string, unknown>
+  // The contract's fields only: anything else on the user object (an e-mail, a session, a
+  // password hash a custom resolver left there) never reaches the provider.
   return Object.freeze({
-    ...rest,
     id: String(id),
     type: type === 'service' || type === 'system' ? type : 'user',
     roles: roles.filter((role): role is string => typeof role === 'string'),
@@ -266,10 +266,12 @@ export function roleMapPolicy(
 ): Policy<unknown> {
   const type = resourceTypeOf(table)
   const permission = (ability: string): Permission => `${type}.${ability}`
-  // Described on use: the schema is registered at boot, after controllers are created.
-  const description = (): ResourceDescription =>
-    describeTable(table) ?? { type, table, columns: [] }
+  // Described on use: the schema is registered at boot, after controllers are created. A table
+  // the catalog doesn't describe (not in the schema, internal, or its type shared with another
+  // table) is never put to the provider: only admins get in (L-1).
   const ask = async (user: AuthUser | null, ability: string, record?: unknown) => {
+    const description = describeTable(table)
+    if (description === undefined) return false
     const resource: ResourceRef | undefined =
       record === undefined
         ? undefined
@@ -278,7 +280,7 @@ export function roleMapPolicy(
             return {
               type,
               ...(id === undefined ? {} : { id }),
-              record: recordFor(description(), record),
+              record: recordFor(description, record),
             }
           })()
     const permissions = provider()
@@ -300,12 +302,13 @@ export function roleMapPolicy(
     }
 
     async viewScope(user: AuthUser | null): Promise<ViewScope> {
+      const description = describeTable(table)
       const permissions = provider()
-      if (permissions === undefined) return false
+      if (description === undefined || permissions === undefined) return false
       const actor = actorOf(user)
       return scopeFromFilter(
         await permissions.filterFor(actor, permission('view'), type),
-        description(),
+        description,
         actor,
       )
     }

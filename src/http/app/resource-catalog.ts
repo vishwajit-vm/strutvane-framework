@@ -53,16 +53,50 @@ export function resourceTypeOf(table: string): string {
   return camelCase(singularize(table))
 }
 
+/** Whether a table is one the catalog may describe: in the schema, and not internal. */
+function describable(table: string): boolean {
+  return hasTable(table) && !isInternalTable(table) && tableState(table).internal !== true
+}
+
 /**
- * Describe one table, or `undefined` when it is not in the schema or is internal.
+ * The describable tables whose resource type is `type`. More than one (`person` and `people`
+ * both give `person`) means the type is ambiguous: the catalog then describes neither, so a
+ * provider's rule for that type can't be applied to the wrong table (fails closed).
+ */
+function tablesOfType(type: string): string[] {
+  return allTables().filter((name) => resourceTypeOf(name) === type && describable(name))
+}
+
+/**
+ * Tables whose resource type another table shares, each pair once, for a boot or `migrate`
+ * warning: the role map treats neither as described (admins only), until one is renamed.
+ *
+ * @example
+ * ambiguousResourceTypes() // [{ type: 'person', tables: ['people', 'persons'] }]
+ */
+export function ambiguousResourceTypes(): { readonly type: string; readonly tables: string[] }[] {
+  const byType = new Map<string, string[]>()
+  for (const table of allTables()) {
+    if (!describable(table)) continue
+    const type = resourceTypeOf(table)
+    byType.set(type, [...(byType.get(type) ?? []), table])
+  }
+  return [...byType]
+    .filter(([, tables]) => tables.length > 1)
+    .map(([type, tables]) => ({ type, tables: tables.sort() }))
+}
+
+/**
+ * Describe one table, or `undefined` when it is not in the schema, is internal, or shares its
+ * resource type with another table (ambiguous: see {@link ambiguousResourceTypes}).
  *
  * @example
  * describeTable('projects') // { type: 'project', table: 'projects', tenantColumn: 'tenant_id', … }
  */
 export function describeTable(table: string): ResourceDescription | undefined {
-  if (!hasTable(table) || isInternalTable(table)) return undefined
+  if (!describable(table)) return undefined
+  if (tablesOfType(resourceTypeOf(table)).length !== 1) return undefined
   const state = tableState(table)
-  if (state.internal === true) return undefined
   const columns: ResourceColumn[] = []
   for (const column of state.columns) {
     const type = columnType(column)
@@ -87,7 +121,12 @@ function columnType(column: ColumnDef): ResourceColumnType | undefined {
 
 /**
  * The catalog the application binds under `ResourceCatalogToken`. It reads the registered schema
- * on every call (cheap, and always the schema of the current boot).
+ * on every call (cheap, and always the schema of the current boot). An ambiguous type (two tables
+ * with one resource name) is described as `undefined`, like an unknown one.
+ *
+ * Trust: the token is a container binding, so code running in the app's process (a provider,
+ * a package) can rebind it. That code can already do anything the app can; the catalog is not a
+ * boundary against it, only a description for the provider.
  *
  * @example
  * createResourceCatalog().describe('project')
@@ -96,8 +135,8 @@ export function createResourceCatalog(): ResourceCatalog {
   return Object.freeze({
     describe(type: string): ResourceDescription | undefined {
       if (typeof type !== 'string' || type === '') return undefined
-      const table = allTables().find((name) => resourceTypeOf(name) === type)
-      return table === undefined ? undefined : describeTable(table)
+      const tables = tablesOfType(type)
+      return tables.length === 1 && tables[0] !== undefined ? describeTable(tables[0]) : undefined
     },
   })
 }
