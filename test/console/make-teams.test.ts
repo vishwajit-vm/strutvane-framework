@@ -229,6 +229,16 @@ describe('make:policy and make:model in a teams app (B-03)', () => {
     expect(read(root, 'app/policies/country.policy.ts')).toContain('hasAdminRole')
   })
 
+  test('make:model --no-migration writes the admin policy: there is no migration to check', async () => {
+    const root = teamsApp()
+    const r = await cli(['make:model', 'Invoice', '--no-migration', '--no-test'], { cwd: root })
+    expect(r.code, r.stdout + r.stderr).toBe(0)
+    expect(existsSync(join(root, MIGRATION('invoices')))).toBe(false)
+    const policy = read(root, 'app/policies/invoice.policy.ts')
+    expect(policy).toContain('hasAdminRole')
+    expect(policy).not.toContain('hasTeamRole')
+  })
+
   test('make:seeder --model for a team table writes the team seeder', async () => {
     const root = teamsApp({ 'app/models/project.ts': 'export class Project {}\n' })
     await cli(['make:migration', 'create_projects_table'], { cwd: root })

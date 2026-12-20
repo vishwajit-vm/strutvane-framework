@@ -626,6 +626,8 @@ export const makeModelCommand: AnyCommand = defineCommand({
       const teamTable =
         tenancy !== undefined &&
         (plan.existingMigration === undefined ? !global : isTeamTable(projectRoot, table))
+      const writesOrHasMigration =
+        plan.existingMigration !== undefined || ctx.flags.migration === true
       const seederPath = `database/seeders/${n.kebab}.seeder.ts`
       const files = plan.files
         .filter((file) => file.overwrite !== true)
@@ -642,9 +644,16 @@ export const makeModelCommand: AnyCommand = defineCommand({
         else
           files.push({
             path: policyPath,
-            content: policyStub(table, teamTable ? 'team' : 'default', undefined, {
-              tenantColumn: appTenancy(projectRoot)?.column ?? 'tenant_id',
-            }),
+            // The team template only for a table whose create migration exists or is written
+            // now with t.tenant() (M-2); --no-migration leaves nothing to check it against.
+            content: policyStub(
+              table,
+              teamTable && writesOrHasMigration ? 'team' : 'default',
+              undefined,
+              {
+                tenantColumn: appTenancy(projectRoot)?.column ?? 'tenant_id',
+              },
+            ),
           })
       }
       // The feature test `--test` (default on) promises (acceptance J-14: none was written).
