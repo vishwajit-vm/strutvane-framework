@@ -201,6 +201,57 @@ describe('DatabaseAccessError in the CLI', () => {
     expect(error.hint).toMatch(/DB_MIGRATION_USERNAME/)
   })
 
+  test('--json data carries the grants, one complete statement each (framework#59)', () => {
+    /**
+     * Where the first statement of `text` ends: its `;` outside quotes, where a quote character
+     * inside quotes is doubled. The rule create-strutvane 0.5.5 reads `data.grants` with (each
+     * entry must be exactly one statement, else it falls back to the hint).
+     */
+    const firstStatementEnd = (text: string): number => {
+      let quote: string | undefined
+      for (let index = 0; index < text.length; index++) {
+        const char = text.charAt(index)
+        if (quote === undefined) {
+          if (char === ';') return index
+          if (`'"\``.includes(char)) quote = char
+        } else if (char === quote) {
+          if (text.charAt(index + 1) === quote) index++
+          else quote = undefined
+        }
+      }
+      return -1
+    }
+    const cases: readonly [AccessTarget, Error][] = [
+      [PG, pgError('permission denied for database "crm"', '42501')],
+      [{ ...PG, migrationRole: true }, pgError('permission denied for schema public', '42501')],
+      [{ ...PG, migrationRole: true }, pgError('permission denied for table posts', '42501')],
+      // Names with quotes and a `;`: still one statement each.
+      [
+        { ...PG, database: 'a;"b', username: 'r"; DROP' },
+        pgError('permission denied for database "a;"b"', '42501'),
+      ],
+      [
+        { ...PG, engine: 'mysql', database: 'crm_app' },
+        myError("CREATE command denied to user 'crm'@'172.18.0.1' for table 'x'", 1142),
+      ],
+    ]
+    for (const [target, driver] of cases) {
+      const error = new DatabaseAccessError(target, driver)
+      expect(error.grants.length, driver.message).toBeGreaterThan(0)
+      const data = toFailure(error).data as { grants?: unknown; hint?: unknown }
+      expect(data.grants).toEqual([...error.grants])
+      for (const grant of error.grants) {
+        expect(firstStatementEnd(grant), grant).toBe(grant.length - 1)
+        expect(grant).toBe(grant.trim())
+        // The same text the hint shows, so the two never disagree.
+        expect(data.hint).toContain(grant)
+      }
+    }
+    // No statement to give: an empty list, never a missing key (the hint says what to do).
+    const none = toFailure(new DatabaseAccessError(PG, pgError('must be owner of x', '42501')))
+    expect(none.data).toMatchObject({ code: 'database_permission_denied', grants: [] })
+  })
+
   test('anything else is left alone', () => {
     expect(accessError(new Error('boom'), PG)).toBeUndefined()
     const existing = new DatabaseAccessError(PG, pgError('x', '42501'))

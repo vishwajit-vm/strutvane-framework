@@ -1,0 +1,294 @@
+/**
+ * "The database server is down" and "the login was refused", told as what they are, with stable
+ * codes (framework#60).
+ *
+ * Both used to reach the CLI as `internal_error` ("Unexpected error … report the bug", exit 1),
+ * so tools such as create-strutvane had to match the driver's own words to tell them apart. Neither
+ * is a framework bug, and both have a clear fix: start the server or point the settings at it; fix
+ * the user name or password.
+ *
+ * | Code | Engine | Recognised by |
+ * |---|---|---|
+ * | `database_unreachable` | PostgreSQL, MySQL, MariaDB | a socket error `code` (`ECONNREFUSED`, `ETIMEDOUT`, `EHOSTUNREACH`, `ENETUNREACH`, `ENOTFOUND`, `EAI_AGAIN`, `ECONNRESET`), PostgreSQL `57P03` (starting up, shutting down), node-postgres' "Connection terminated…" / "timeout expired", mysql2's `PROTOCOL_CONNECTION_LOST` |
+ * | `database_unreachable` | SQLite | `node:sqlite` result codes `SQLITE_CANTOPEN` (14: the folder is missing, the path is a folder, no permission), `SQLITE_NOTADB` (26: not a SQLite file) and `SQLITE_READONLY` (8: the file or folder may not be written), extended codes included |
+ * | `database_login_failed` | PostgreSQL | SQLSTATE `28P01` (wrong password) and `28000` (no such role, or no `pg_hba.conf` entry) |
+ * | `database_login_failed` | MySQL, MariaDB | errno 1045 (`ER_ACCESS_DENIED_ERROR`) and 1698 (`ER_ACCESS_DENIED_NO_PASSWORD_ERROR`) |
+ *
+ * SQLite has no logins, so it never gets `database_login_failed`. A SQLite file that does not
+ * exist yet in an existing folder is not an error: SQLite creates it, as before.
+ *
+ * **Secrets never leave.** {@link DatabaseConnectionError} carries where the server is (host and
+ * port, socket or SQLite file), the user name and which `.env` keys to check, never a password,
+ * `DB_URL` or a connection string. The driver's own words are kept only after
+ * {@link redactDetail}: credentials in any `scheme://user:password@` are removed, and when a
+ * configured secret (password, URL) still appears, the whole text is replaced by the driver's
+ * error code. In that case the driver's error is not kept as `cause` either.
+ *
+ * The HTTP layer is unchanged: a request that cannot reach the database stays a 500 whose problem
+ * says nothing about hosts or users.
+ *
+ * @module
+ */
+
+/** How deep a `cause` chain is followed (a wrapper around the driver's error). */
+const MAX_DEPTH = 5
+
+/** The two stable codes of {@link DatabaseConnectionError}. */
+export type ConnectionFailureCode = 'database_unreachable' | 'database_login_failed'
+
+/** The engines a connection can use. */
+export type ConnectionEngine = 'pgsql' | 'mysql' | 'mariadb' | 'sqlite'
+
+/** Socket errors that mean the server did not answer (Node's `code` on the driver's error). */
+const NETWORK_CODES: ReadonlySet<string> = new Set([
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNRESET',
+])
+
+/**
+ * node-postgres' own words for a server that closed or never opened the connection (pg 8.x
+ * `lib/client.js`, pg-pool `index.js`): these errors have no `code`.
+ */
+const PG_TERMINATED =
+  /^(?:Connection terminated(?: unexpectedly| due to connection timeout)?|timeout expired|timeout exceeded when trying to connect)$/
+
+/** PostgreSQL SQLSTATEs of a refused login. */
+const PG_LOGIN: ReadonlySet<string> = new Set(['28P01', '28000'])
+/** MySQL / MariaDB errnos of a refused login. */
+const MYSQL_LOGIN: ReadonlySet<number> = new Set([1045, 1698])
+/** SQLite primary result codes for a file that can't be used: CANTOPEN, NOTADB, READONLY. */
+const SQLITE_UNUSABLE: ReadonlySet<number> = new Set([14, 26, 8])
+
+/** The fields of a driver error read here (each checked before use). */
+interface DriverFields {
+  readonly code?: unknown
+  readonly errno?: unknown
+  readonly errcode?: unknown
+  readonly cause?: unknown
+}
+
+/** `error`, then its causes, then (one level) an `AggregateError`'s errors. Cycle-safe, bounded. */
+function candidates(error: unknown): Error[] {
+  const found: Error[] = []
+  const seen = new Set<unknown>()
+  let current: unknown = error
+  for (
+    let depth = 0;
+    depth < MAX_DEPTH && current instanceof Error && !seen.has(current);
+    depth++
+  ) {
+    seen.add(current)
+    found.push(current)
+    if (current instanceof AggregateError)
+      for (const inner of current.errors) if (inner instanceof Error) found.push(inner)
+    current = (current as DriverFields).cause
+  }
+  return found
+}
+
+function codeOf(error: Error, engine: ConnectionEngine): ConnectionFailureCode | undefined {
+  const { code, errno, errcode } = error as DriverFields
+  if (engine === 'sqlite') {
+    // node:sqlite: code ERR_SQLITE_ERROR and the SQLite result code (extended codes keep the
+    // primary one in the low byte: 526 is SQLITE_CANTOPEN_ISDIR).
+    return code === 'ERR_SQLITE_ERROR' &&
+      typeof errcode === 'number' &&
+      SQLITE_UNUSABLE.has(errcode & 0xff)
+      ? 'database_unreachable'
+      : undefined
+  }
+  if (engine === 'pgsql' && typeof code === 'string' && PG_LOGIN.has(code))
+    return 'database_login_failed'
+  if (engine !== 'pgsql' && typeof errno === 'number' && MYSQL_LOGIN.has(errno))
+    return 'database_login_failed'
+  if (typeof code === 'string' && NETWORK_CODES.has(code)) return 'database_unreachable'
+  if (engine === 'pgsql' && (code === '57P03' || PG_TERMINATED.test(error.message)))
+    return 'database_unreachable'
+  if (engine !== 'pgsql' && code === 'PROTOCOL_CONNECTION_LOST') return 'database_unreachable'
+  return undefined
+}
+
+/**
+ * Whether `error` (or its `cause` chain, or an `AggregateError`'s errors) means the database
+ * could not be reached or refused the login, and the driver error that says so.
+ *
+ * @example
+ * connectionFailure(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED' }), 'pgsql')
+ * // { code: 'database_unreachable', driverError: … }
+ */
+export function connectionFailure(
+  error: unknown,
+  engine: ConnectionEngine,
+): { readonly code: ConnectionFailureCode; readonly driverError: Error } | undefined {
+  const list = candidates(error)
+  // A refused login wins over a socket error further down the same chain.
+  for (const wanted of ['database_login_failed', 'database_unreachable'] as const) {
+    for (const candidate of list)
+      if (codeOf(candidate, engine) === wanted) return { code: wanted, driverError: candidate }
+  }
+  return undefined
+}
+
+/**
+ * Who could not connect, and where: what {@link DatabaseConnectionError} reports. Built from the
+ * settings the command used; nothing here may be a secret except {@link secrets}, which is only
+ * used to keep secrets out of the driver's words.
+ *
+ * @example
+ * const target: ConnectionTarget = { engine: 'pgsql', where: '127.0.0.1:5432', username: 'app', keys: 'DB_HOST / DB_PORT', loginKeys: 'DB_USERNAME / DB_PASSWORD', secrets: [password] }
+ */
+export interface ConnectionTarget {
+  readonly engine: ConnectionEngine
+  /** Host and port, socket path, the URL's host, or the SQLite file. Never credentials. */
+  readonly where: string
+  /** The user the command signed in as (`''` for SQLite, or when the driver picks its default). */
+  readonly username: string
+  /** The `.env` keys that say where the server is (`DB_HOST / DB_PORT`, `DB_URL`, `DB_DATABASE`). */
+  readonly keys: string
+  /** The `.env` keys of the login (`DB_USERNAME / DB_PASSWORD`, `DB_MIGRATION_URL`, …). */
+  readonly loginKeys: string
+  /** Values that must never be shown: passwords and URLs of this connection. */
+  readonly secrets: readonly string[]
+}
+
+/** `scheme://user:password@` (or `scheme://user@`) in any text: the credentials part. */
+const URL_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi
+/** `password=…` in a libpq-style connection string. */
+const KEYWORD_PASSWORD = /\b(password|pwd)\s*=\s*('[^']*'|"[^"]*"|\S+)/gi
+
+/** The forms a secret may take in a driver's text: as set, and URL-decoded / URL-encoded. */
+function secretForms(secret: string): string[] {
+  const forms = new Set([secret])
+  try {
+    forms.add(decodeURIComponent(secret))
+  } catch {
+    // Not URL-encoded text: the value as set is enough.
+  }
+  forms.add(encodeURIComponent(secret))
+  return [...forms].filter((form) => form !== '')
+}
+
+/**
+ * The driver's words with every credential removed, or `undefined` when a configured secret
+ * still appears in them (the caller then shows the driver's error code instead). Never returns a
+ * text with a secret in it, and never a text where a secret was cut out letter by letter (that
+ * would show where the secret's letters are).
+ *
+ * @example
+ * redactDetail('connect to postgres://app:s3cret@db:5432/crm failed', [])
+ * // 'connect to postgres://[redacted]@db:5432/crm failed'
+ * redactDetail('connect to postgres://app:s3cret@db:5432/crm failed', ['s3cret']) // undefined
+ */
+export function redactDetail(text: string, secrets: readonly string[]): string | undefined {
+  // Checked on the driver's own text: a configured URL is withheld whole, even though removing
+  // its credentials alone would hide the password (the URL is a connection string).
+  const leaks = secrets.flatMap(secretForms).some((form) => text.includes(form))
+  if (leaks) return undefined
+  return text.replace(URL_CREDENTIALS, '$1[redacted]@').replace(KEYWORD_PASSWORD, '$1=[redacted]')
+}
+
+/** The driver's text: its message, or (an `AggregateError` with none) its errors' messages. */
+function driverText(error: Error): string {
+  if (error.message.trim() !== '') return error.message.trim()
+  if (error instanceof AggregateError) {
+    const inner = new Set(
+      error.errors
+        .filter((item): item is Error => item instanceof Error)
+        .map((item) => item.message.trim())
+        .filter((message) => message !== ''),
+    )
+    if (inner.size > 0) return [...inner].join('; ')
+  }
+  const { code } = error as DriverFields
+  return typeof code === 'string' ? code : error.name
+}
+
+/** The driver's error code for the withheld case (`ECONNREFUSED`, `28P01`, `errno 1045`). */
+function driverCode(error: Error): string {
+  const { code, errno, errcode } = error as DriverFields
+  if (typeof errno === 'number' && errno > 0) return `errno ${errno}`
+  if (typeof errcode === 'number') return `SQLite code ${errcode}`
+  return typeof code === 'string' ? code : error.name
+}
+
+const ENGINE_NAMES: Readonly<Record<ConnectionEngine, string>> = {
+  pgsql: 'PostgreSQL',
+  mysql: 'MySQL',
+  mariadb: 'MariaDB',
+  sqlite: 'SQLite',
+}
+
+/**
+ * The database could not be reached (`database_unreachable`) or refused the login
+ * (`database_login_failed`). The CLI renders it from its catalog (`cli.error.<code>`,
+ * `cli.hint.<code>`, RFC-0003) and exits with its database code (5), never "report the bug".
+ *
+ * Every field is safe to print: see the module notes for how secrets are kept out.
+ *
+ * @example
+ * throw new DatabaseConnectionError('database_unreachable', target, driverError)
+ */
+export class DatabaseConnectionError extends Error {
+  override readonly name = 'DatabaseConnectionError'
+  /** A stable code tools can match on. */
+  readonly code: ConnectionFailureCode
+  /** `pgsql`, `mysql`, `mariadb` or `sqlite`. */
+  readonly engine: ConnectionEngine
+  /** The engine's display name (`PostgreSQL`). */
+  readonly engineName: string
+  /** Where the command tried to connect (see {@link ConnectionTarget.where}). */
+  readonly where: string
+  /** The user it signed in as (`''` when none was set, and for SQLite). */
+  readonly username: string
+  /** The `.env` keys to check: where the server is, or the login. */
+  readonly keys: string
+  /** The driver's own words without credentials, or its error code when they held a secret. */
+  readonly detail: string
+
+  constructor(code: ConnectionFailureCode, target: ConnectionTarget, driverError: Error) {
+    const redacted = redactDetail(driverText(driverError), target.secrets)
+    const detail =
+      redacted ??
+      `${driverCode(driverError)} (the driver's message was withheld: it contained a secret)`
+    const engineName = ENGINE_NAMES[target.engine]
+    super(
+      code === 'database_login_failed'
+        ? `The ${engineName} server at ${target.where} refused the login for user "${target.username}": ${detail}`
+        : target.engine === 'sqlite'
+          ? `Could not open the SQLite database ${target.where}: ${detail}`
+          : `Could not reach the ${engineName} server at ${target.where}: ${detail}`,
+      // The driver's error stays reachable for --verbose only when its words held no secret.
+      redacted === undefined ? undefined : { cause: driverError },
+    )
+    this.code = code
+    this.engine = target.engine
+    this.engineName = engineName
+    this.where = target.where
+    this.username = target.username
+    this.keys = code === 'database_login_failed' ? target.loginKeys : target.keys
+    this.detail = detail
+  }
+}
+
+/**
+ * `error` as a {@link DatabaseConnectionError} when it is (or wraps) an unreachable database or a
+ * refused login, else `undefined`.
+ *
+ * @example
+ * throw connectionError(error, target) ?? error
+ */
+export function connectionError(
+  error: unknown,
+  target: ConnectionTarget,
+): DatabaseConnectionError | undefined {
+  if (error instanceof DatabaseConnectionError) return error
+  const found = connectionFailure(error, target.engine)
+  return found === undefined
+    ? undefined
+    : new DatabaseConnectionError(found.code, target, found.driverError)
+}
