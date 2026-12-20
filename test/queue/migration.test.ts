@@ -3,8 +3,7 @@
  * v2 migrator applies and rolls it back on every engine, and the queue's drivers and stores work
  * on the tables it creates (not only on `createQueueTables`' hand-written DDL).
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
@@ -17,13 +16,14 @@ import { DatabaseOutboxStore } from '../../src/queue/outbox.ts'
 import { DatabaseFailedJobStore, DatabaseQueueLockStore } from '../../src/queue/stores.ts'
 import { queueTablesMigration } from '../../src/queue/tables.ts'
 import { discoverMigrations, loadMigrations, replayMigrations } from '../../src/schema/replay.ts'
+import { makeTempDir, removeTempDir } from '../helpers/temp-dir.ts'
 import { ENGINES, engineTitle, type OpenDatabase } from '../migrations/v2/engines.ts'
 
 const ROOT = join(import.meta.dirname, '..', '..')
 
 /** The generated migration, with its package import pointed at this checkout's source. */
 function migrationFolder(): string {
-  const folder = mkdtempSync(join(tmpdir(), 'strut-queue-migration-'))
+  const folder = makeTempDir('strut-queue-migration-')
   const source = queueTablesMigration().replace(
     "'@strutvane/framework/schema'",
     `'${pathToFileURL(join(ROOT, 'src', 'entries', 'schema.ts')).href}'`,
@@ -43,8 +43,9 @@ for (const engine of ENGINES) {
         folder = migrationFolder()
       })
       afterEach(async () => {
+        // Removed after the file even when close() throws (`makeTempDir`); this frees it early.
         await db.close()
-        rmSync(folder, { recursive: true, force: true })
+        removeTempDir(folder)
       })
 
       test('migrates, serves every queue store, and rolls back', async () => {

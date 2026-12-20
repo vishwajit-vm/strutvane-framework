@@ -106,7 +106,7 @@ export class SandboxError extends Error {
   readonly hint: string
   /** The migration file concerned, when known. */
   readonly migration: string | undefined
-  /** `file:line:col` of a static-gate finding. */
+  /** `file:line:col` of a static-gate finding, or of the migration line a replay failed on. */
   readonly location: string | undefined
 
   constructor(
@@ -188,12 +188,23 @@ export async function replayInSandbox(
     // when it is one of the migrations we sent.
     const named = message.error.migration
     const migration = named !== undefined && manifest.entries.includes(named) ? named : undefined
+    // A location is kept only when it is `<that migration>:<line>:<column>`, nothing else.
+    const claimed = message.error.location ?? ''
+    const location =
+      migration !== undefined &&
+      claimed.startsWith(`${migration}:`) &&
+      /^\d{1,7}:\d{1,7}$/.test(claimed.slice(migration.length + 1))
+        ? claimed
+        : undefined
     const hint = message.error.hint
     throw new SandboxError(
       'replay_failed',
       `${migration === undefined ? 'Replaying the migrations' : migration} failed: ${fromChild(message.error.message)}`,
       hint === undefined ? 'Fix the migration and run the command again.' : fromChild(hint),
-      migration === undefined ? {} : { migration },
+      {
+        ...(migration === undefined ? {} : { migration }),
+        ...(location === undefined ? {} : { location }),
+      },
     )
   }
   return replayRecorded(message.migrations)
@@ -550,7 +561,7 @@ function isWorkerMessage(value: unknown): value is WorkerMessage {
   const fields = error as Record<string, unknown>
   return (
     typeof fields['message'] === 'string' &&
-    ['code', 'hint', 'migration'].every(
+    ['code', 'hint', 'migration', 'location'].every(
       (key) => fields[key] === undefined || typeof fields[key] === 'string',
     )
   )

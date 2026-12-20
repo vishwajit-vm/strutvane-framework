@@ -26,7 +26,7 @@ import { type ServerDatabase, serverDatabase } from '../helpers/server-database.
 
 const dirs: string[] = []
 afterAll(() => {
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /**

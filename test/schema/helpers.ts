@@ -2,8 +2,7 @@
  * Shared helpers for the schema pipeline tests: the replayed fixtures, temp folders and the
  * source of a migration file.
  */
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { ArtifactOptions } from '../../src/schema/generate/artifacts.ts'
@@ -13,6 +12,7 @@ import {
   type Replay,
   replayMigrations,
 } from '../../src/schema/replay.ts'
+import { makeTempDir as makeTrackedTempDir, removeTempDir } from '../helpers/temp-dir.ts'
 
 /** The repository root. */
 export const REPO_ROOT: string = fileURLToPath(new URL('../..', import.meta.url))
@@ -41,16 +41,19 @@ export async function replayApp(root: string): Promise<Replay> {
 
 const tempDirs: string[] = []
 
-/** A fresh folder in the OS temp directory, removed by {@link cleanupTempDirs}. */
+/**
+ * A fresh folder in the OS temp directory, removed by {@link cleanupTempDirs}, and in any case
+ * after the test file (the shared `test/helpers/temp-dir.ts` tracks it).
+ */
 export function makeTempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), `sv-schema-${prefix}-`))
+  const dir = makeTrackedTempDir(`sv-schema-${prefix}-`)
   tempDirs.push(dir)
   return dir
 }
 
 /** Remove every temp folder this test file created. */
 export function cleanupTempDirs(): void {
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const dir of tempDirs.splice(0)) removeTempDir(dir)
 }
 
 /** A migration file body with the given `up` and `down` statements, as `make:migration` starts it. */

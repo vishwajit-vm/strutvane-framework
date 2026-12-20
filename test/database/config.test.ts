@@ -18,7 +18,7 @@ import { trustedSql } from '../../src/database/sql/fragment.ts'
 import { serverDatabase, skipReason } from '../helpers/server-database.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'sv-db-config-'))
-afterAll(() => rmSync(root, { recursive: true, force: true }))
+afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
 
 const problems = (env: Record<string, string>): string[] => {
   try {

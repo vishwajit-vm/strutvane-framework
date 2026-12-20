@@ -28,14 +28,17 @@ import { planMigration } from '../../src/migrations/planner.ts'
 import { defineModel } from '../../src/model/define-model.ts'
 import { field } from '../../src/model/field.ts'
 import { frameworkProvider } from '../../src/provider.ts'
+import { dockerEnv } from '../helpers/db-servers.ts'
 
 const url = process.env['SOAK_DB']
 const container = process.env['SOAK_PG_CONTAINER']
 const enabled = url?.startsWith('postgres') === true && container !== undefined
 
 const Note = defineModel('Note', { title: field.string(80).filterable() })
+// The container is the caller's own (SOAK_PG_CONTAINER): it is paused, stopped and started, but
+// never removed here, so its volumes are the caller's to keep or remove.
 const docker = (...args: string[]): void => {
-  execFileSync('docker', args, { stdio: 'ignore' })
+  execFileSync('docker', args, { stdio: 'ignore', env: dockerEnv() })
 }
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 

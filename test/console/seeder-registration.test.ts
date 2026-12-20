@@ -268,7 +268,7 @@ describe('Biome accepts the patched file', () => {
   const require = createRequire(import.meta.url)
   const biomeBin = join(dirname(require.resolve('@biomejs/biome/package.json')), 'bin', 'biome')
   const dir = mkdtempSync(join(tmpdir(), 'sv-seeder-biome-'))
-  afterAll(() => rmSync(dir, { recursive: true, force: true }))
+  afterAll(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
 
   test('check (format, lint, organizeImports) passes with the starter settings', () => {
     // The formatter and import settings of create-strutvane's biome.json.

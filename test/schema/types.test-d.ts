@@ -14,6 +14,7 @@ import type {
   SlugColumnBuilder,
   StringColumnBuilder,
 } from '../../src/schema/blueprint.ts'
+import type { SchemaBuilder } from '../../src/schema/migration.ts'
 import type {
   NewPost,
   PostJson,
@@ -91,6 +92,29 @@ describe('migration builder types', () => {
       t.uuid('project_id').constrained('projects')
       // @ts-expect-error a UUID foreign key holds text, not a number
       t.foreignUuid('project_id').default(1)
+    }
+    expectTypeOf(misuse).toBeFunction()
+  })
+
+  test('Laravel and Knex names that the builders do not have fail to compile (D-19)', () => {
+    // The runtime explains these too (method-guard.ts); the guard must not loosen the types.
+    const misuse = (t: Blueprint, schema: SchemaBuilder): void => {
+      // @ts-expect-error there is no name column type: t.string('name')
+      t.name()
+      // @ts-expect-error there is no email column type: t.string('email')
+      t.email('email')
+      // @ts-expect-error columns are required by default; there is no notNullable()
+      t.string('title').notNullable()
+      // @ts-expect-error Laravel's increments is t.id()
+      t.increments('id')
+      // @ts-expect-error integers are signed; there is no unsigned()
+      t.integer('votes').unsigned()
+      // @ts-expect-error Knex's references().on() is constrained()
+      t.foreignId('user_id').references('id')
+      // @ts-expect-error Knex's createTable is schema.create
+      schema.createTable('posts')
+      // @ts-expect-error the recorder's bookkeeping is not part of the schema builder
+      schema.seal()
     }
     expectTypeOf(misuse).toBeFunction()
   })

@@ -17,7 +17,7 @@ import { linkDirectory, linkFolder, removeLinks } from '../../helpers/linked-roo
 const roots: string[] = []
 afterAll(() => {
   removeLinks() // the links first, so removing a project never follows one
-  for (const root of roots) rmSync(root, { recursive: true, force: true })
+  for (const root of roots) rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 const NAME = '2026_01_01_000000_create_tags_table.ts'

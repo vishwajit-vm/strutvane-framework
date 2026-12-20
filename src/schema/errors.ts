@@ -32,6 +32,8 @@ export type SchemaErrorCode =
   | 'index_not_portable'
   | 'invalid_tenancy'
   | 'invalid_snapshot'
+  | 'unknown_method'
+  | 'migration_error'
 
 /**
  * A schema problem, with what went wrong and how to fix it.
@@ -46,6 +48,11 @@ export class SchemaError extends Error {
   readonly hint: string
   /** The migration file this happened in, once known (filled in by the replayer). */
   migration: string | undefined
+  /**
+   * `file.ts:line:column` of the migration line that caused it, when the replayer could read it
+   * from the stack (a call such as `t.increments('id')` inside `up()`).
+   */
+  location: string | undefined
   /** The table the problem is about, when one is (`table_exists` from `schema.create`). */
   readonly table: string | undefined
 
@@ -60,6 +67,7 @@ export class SchemaError extends Error {
     this.code = code
     this.hint = hint
     this.migration = undefined
+    this.location = undefined
     this.table = options.table
   }
 
@@ -70,7 +78,8 @@ export class SchemaError extends Error {
    * error.describe() // '[UNKNOWN_TABLE] in 2026_01_03_….ts: There is no table "post". Hint: Did you mean "posts"?'
    */
   describe(): string {
-    const where = this.migration === undefined ? '' : ` in ${this.migration}`
+    const file = this.location ?? this.migration
+    const where = file === undefined ? '' : ` in ${file}`
     return `[${this.code}]${where}: ${this.message} Hint: ${this.hint}`
   }
 }

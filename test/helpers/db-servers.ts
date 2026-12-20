@@ -2,9 +2,17 @@
  * Vitest global setup: throwaway MySQL 8.4, MariaDB 11.4 and PostgreSQL 18 servers for the run.
  *
  * Rules (ADR-0006: Docker is local-only and nothing Docker-related is committed):
- * - Each container gets a **unique name per run** (`strutvane-fw-test-<engine>-<random>`), so two
- *   runs (or two worktrees) never collide, and this file only ever removes the containers it
- *   started itself, by exact name. It never lists, stops or removes any other container.
+ * - Each container gets a **unique name per run** (`<prefix>-<engine>-<random>`, the prefix being
+ *   `strutvane-fw-test` unless `STRUTVANE_TEST_CONTAINER_PREFIX` says otherwise), so two runs (or
+ *   two worktrees) never collide, and this file only ever removes the containers it started
+ *   itself, by exact name. It never lists, stops or removes any other container.
+ * - Containers are removed **with their anonymous volumes** (`docker rm -f -v`): the MySQL,
+ *   MariaDB and PostgreSQL images declare a `VOLUME` for their data, and a plain `docker rm -f`
+ *   left one orphaned volume per server per run on developer machines. Each container also
+ *   carries the label `strutvane.test=1`, so a stray one (a run killed before its teardown) can
+ *   be found with `docker ps -a --filter label=strutvane.test=1`.
+ * - Every `docker` call runs with `DOCKER_CLI_HINTS=false`, so the CLI's tips never mix into the
+ *   output the setup reads.
  * - Servers bind to 127.0.0.1 on a free port, with a random password that lives only in memory.
  * - Every test file creates its own database on the server ({@link serverDatabase}), so files run
  *   in parallel without sharing tables.
@@ -21,6 +29,7 @@
  * | | `require` | Every server must start (unless switched off below); otherwise the run fails at setup. |
  * | | anything else | Refused at setup (a typo must not change what runs). |
  * | `STRUTVANE_TEST_MYSQL`, `STRUTVANE_TEST_MARIADB`, `STRUTVANE_TEST_POSTGRES` | `off` | Skip that one server. |
+ * | `STRUTVANE_TEST_CONTAINER_PREFIX` | unset / a name matching `^[a-z0-9][a-z0-9_.-]{0,40}$` | The start of every container name (default `strutvane-fw-test`), so a run can tell its containers apart (an agent's prefix, say). Anything else is refused at setup. |
  * | `CI` (set by CI services) | set, not `false`/`0` | On **Linux** this acts like `require`: Linux runners always run Linux containers, so a server that can't start there is a broken runner or image and must fail loudly, never silently drop the real-server coverage. On Windows and macOS runners `auto` applies. |
  *
  * @module
@@ -87,6 +96,83 @@ const SERVERS: readonly ServerSpec[] = [
   },
 ]
 
+/** The container name prefix when `STRUTVANE_TEST_CONTAINER_PREFIX` is not set. */
+export const DEFAULT_CONTAINER_PREFIX = 'strutvane-fw-test'
+
+/**
+ * What a prefix may look like: Docker's own name rules (letters, digits, `_`, `.`, `-`; starting
+ * with a letter or digit), lower case only, and short enough to leave room for the rest.
+ */
+const CONTAINER_PREFIX = /^[a-z0-9][a-z0-9_.-]{0,40}$/
+
+/** The label on every test container: `docker ps -a --filter label=strutvane.test=1` finds them. */
+export const TEST_CONTAINER_LABEL = 'strutvane.test=1'
+
+/**
+ * Read `STRUTVANE_TEST_CONTAINER_PREFIX`. Unset (or empty) is {@link DEFAULT_CONTAINER_PREFIX};
+ * a value outside `^[a-z0-9][a-z0-9_.-]{0,40}$` is refused, so a typo or a shell-quoting accident
+ * can never produce a name Docker rejects halfway through a run, or one that matches someone
+ * else's containers by accident.
+ *
+ * @example
+ * containerPrefix({ STRUTVANE_TEST_CONTAINER_PREFIX: 'agent-7' }) // 'agent-7'
+ * containerPrefix({}) // 'strutvane-fw-test'
+ */
+export function containerPrefix(env: Readonly<Record<string, string | undefined>>): string {
+  const value = env['STRUTVANE_TEST_CONTAINER_PREFIX'] ?? ''
+  if (value === '') return DEFAULT_CONTAINER_PREFIX
+  if (CONTAINER_PREFIX.test(value)) return value
+  throw new Error(
+    `STRUTVANE_TEST_CONTAINER_PREFIX=${JSON.stringify(value)} is not a usable container name prefix. Use 1 to 41 lower-case letters, digits, "_", "." or "-", starting with a letter or digit (for example "agent-7"), or unset it for the default "${DEFAULT_CONTAINER_PREFIX}".`,
+  )
+}
+
+/**
+ * The environment for every `docker` call: the caller's, with `DOCKER_CLI_HINTS=false` so the
+ * CLI's "What's next" tips never mix into output the setup reads or reports.
+ */
+export function dockerEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...env, DOCKER_CLI_HINTS: 'false' }
+}
+
+/**
+ * The `docker run` arguments for one throwaway test container: removed when it stops, detached,
+ * named, labelled {@link TEST_CONTAINER_LABEL}, with its environment and loopback-only ports.
+ *
+ * @example
+ * dockerRunArgs({ name: 'strutvane-fw-test-postgres-1', image: 'postgres:18-alpine', ports: ['127.0.0.1:5000:5432'] })
+ */
+export function dockerRunArgs(options: {
+  readonly name: string
+  readonly image: string
+  readonly env?: readonly string[]
+  readonly ports: readonly string[]
+  readonly args?: readonly string[]
+}): string[] {
+  return [
+    'run',
+    '--rm',
+    '-d',
+    '--name',
+    options.name,
+    '--label',
+    TEST_CONTAINER_LABEL,
+    ...(options.env ?? []).flatMap((entry) => ['-e', entry]),
+    ...options.ports.flatMap((port) => ['-p', port]),
+    options.image,
+    ...(options.args ?? []),
+  ]
+}
+
+/**
+ * The `docker rm` arguments for a container this run started: forced, and **with its anonymous
+ * volumes** (`-v`). `--rm` alone does not cover a forced removal of a running container, so the
+ * database images' data volumes would otherwise be left behind on every run.
+ */
+export function dockerRemoveArgs(name: string): string[] {
+  return ['rm', '-f', '-v', name]
+}
+
 /** How the run treats Docker, from `STRUTVANE_TEST_DOCKER` (see the module docs). */
 export type DockerMode = 'auto' | 'off' | 'require'
 
@@ -152,6 +238,7 @@ export async function resolveServers(
   suffix: string,
 ): Promise<{ readonly infos: readonly ServerInfo[]; readonly started: readonly string[] }> {
   const mode = dockerMode(outside.env)
+  const prefix = containerPrefix(outside.env)
   const strict = mustStart(mode, outside.env, outside.platform)
   const started: string[] = []
   if (mode === 'off')
@@ -166,7 +253,7 @@ export async function resolveServers(
     servers.map(async (server): Promise<ServerInfo> => {
       if (outside.env[server.offSwitch] === 'off') return { skipped: `${server.offSwitch}=off` }
       if (unusable !== undefined) return { skipped: `${unusable} (needed for ${server.image})` }
-      const name = `strutvane-fw-test-${server.key}-${suffix}`
+      const name = `${prefix}-${server.key}-${suffix}`
       started.push(name)
       try {
         return { url: await outside.start(server, name) }
@@ -230,22 +317,16 @@ export default async function setup(project: TestProject): Promise<() => Promise
 async function startServer(server: ServerSpec, name: string): Promise<string> {
   const port = await freePort()
   const password = randomBytes(18).toString('base64url')
-  const env = server.env(password).flatMap((entry) => ['-e', entry])
   try {
     await run(
       'docker',
-      [
-        'run',
-        '--rm',
-        '-d',
-        '--name',
+      dockerRunArgs({
         name,
-        ...env,
-        '-p',
-        `127.0.0.1:${port}:${server.port}`,
-        server.image,
-      ],
-      { timeout: 600_000 },
+        image: server.image,
+        env: server.env(password),
+        ports: [`127.0.0.1:${port}:${server.port}`],
+      }),
+      { timeout: 600_000, env: dockerEnv() },
     )
   } catch (error) {
     // Node's message repeats the whole command line, password included: report Docker's own
@@ -276,6 +357,7 @@ async function dockerUnusable(): Promise<string | undefined> {
     // silently skips every real-server suite (outside Linux CI and `require`).
     const { stdout } = await run('docker', ['version', '--format', '{{.Server.Os}}'], {
       timeout: DOCKER_PROBE_TIMEOUT_MS,
+      env: dockerEnv(),
     })
     os = stdout.trim()
   } catch (error) {
@@ -288,10 +370,13 @@ async function dockerUnusable(): Promise<string | undefined> {
     : `Docker runs ${os === '' ? 'non-Linux' : os} containers here; the test servers need Linux containers`
 }
 
-/** Remove one container this run started, by exact name; "no such container" is fine. */
-async function removeOwnContainer(name: string): Promise<void> {
+/**
+ * Remove one container this run started, by exact name, with its anonymous volumes; "no such
+ * container" is fine.
+ */
+export async function removeOwnContainer(name: string): Promise<void> {
   try {
-    await run('docker', ['rm', '-f', name], { timeout: 60_000 })
+    await run('docker', dockerRemoveArgs(name), { timeout: 60_000, env: dockerEnv() })
   } catch {
     // Already gone.
   }

@@ -10,8 +10,7 @@
  *   for the tests that load the app the way `node strut` does, in this process or another.
  */
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createAppCommands } from '../../src/console/commands/app/index.ts'
@@ -27,6 +26,7 @@ import type { MiddlewareConfig } from '../../src/http/app/middleware.ts'
 import { defineRoutes, Route, type RouteList, type RoutesSource } from '../../src/routing/route.ts'
 import { MemoryLogger } from '../app/helpers.ts'
 import { type CliResult, cli } from '../console/helpers.ts'
+import { makeTempDir, removeTempDir } from '../helpers/temp-dir.ts'
 
 export { MemoryLogger }
 
@@ -55,10 +55,13 @@ export const testEnv: Readonly<Record<string, string>> = Object.freeze({
 
 const temporary: string[] = []
 
-/** Remove every temporary folder made so far (call in `afterEach`). */
+/**
+ * Remove every temporary folder made so far (call in `afterEach`). A folder Windows still holds
+ * is removed after the test file instead (`makeTempDir`), as is any folder of a file that never
+ * calls this.
+ */
 export function cleanupFolders(): void {
-  for (const folder of temporary.splice(0))
-    rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
+  for (const folder of temporary.splice(0)) removeTempDir(folder)
 }
 
 /** Write files (relative POSIX paths) under `root`, creating folders. */
@@ -72,7 +75,7 @@ export function writeFiles(root: string, files: Readonly<Record<string, string>>
 
 /** A temporary app root: a `bootstrap/app.ts` marker plus `files`. */
 export function appFolder(files: Readonly<Record<string, string>> = {}): string {
-  const root = mkdtempSync(join(tmpdir(), 'strut-cmd-'))
+  const root = makeTempDir('strut-cmd-')
   temporary.push(root)
   writeFiles(root, {
     'bootstrap/app.ts':

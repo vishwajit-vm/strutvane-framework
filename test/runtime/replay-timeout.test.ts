@@ -20,7 +20,7 @@ import { migrationReplayTimeoutMs } from '../../src/runtime/migrations.ts'
 
 const folders: string[] = []
 afterAll(() => {
-  for (const folder of folders) rmSync(folder, { recursive: true, force: true })
+  for (const folder of folders) rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
 })
 
 describe('migrationReplayTimeoutMs', () => {

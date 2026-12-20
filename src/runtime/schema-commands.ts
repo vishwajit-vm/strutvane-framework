@@ -503,6 +503,11 @@ function reporter(ctx: CommandContextLike): (event: MigrationEvent) => void {
           `Resuming ${event.migration} after statement ${event.from} (MySQL applies schema changes one statement at a time)`,
         )
         break
+      case 'already-applied':
+        ctx.out.warn(
+          `${event.migration}: statement ${event.index + 1} had already taken effect when the last run was interrupted; recorded it and moved on`,
+        )
+        break
       case 'rolled-back':
         ctx.out.success(`Rolled back ${event.migration}`)
         break

@@ -154,10 +154,18 @@ describe('the recorder', () => {
         t.enum('kind', ['a', 'b'])
       })
     }, EMPTY_SCHEMA)
-    expect(Reflect.get(held as object, 'operations')).toBeUndefined()
+    // The guarded builder answers every unknown name with a function that explains the mistake
+    // (D-19), never with the recorder's own list.
+    const leaked: unknown = Reflect.get(held as object, 'operations')
+    expect(Array.isArray(leaked)).toBe(false)
+    expect(() => Reflect.apply(leaked as () => unknown, held, [])).toThrow(
+      expect.objectContaining({ code: 'unknown_method' }),
+    )
     expect(operations.map((op) => op.type)).toEqual(['createTable'])
-    // What was returned is a copy: the recorder's own list can't be reached through it.
-    operations.push({ type: 'dropTable', table: 'tags', ifExists: false })
-    expect(Reflect.apply(Reflect.get(held as object, 'recorded'), held, [])).toHaveLength(1)
+    // The recorder's own bookkeeping (seal, recorded) is hidden from the migration as well.
+    for (const name of ['recorded', 'seal'])
+      expect(() => Reflect.apply(Reflect.get(held as object, name), held, [])).toThrow(
+        expect.objectContaining({ code: 'unknown_method' }),
+      )
   })
 })

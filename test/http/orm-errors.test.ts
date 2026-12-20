@@ -3,10 +3,7 @@
  * never the ORM's own message (acceptance FW-10, security review F-L4: before this, every
  * `OrmError` was a 500 that flooded the error log and could name real columns).
  */
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterAll, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test } from 'vitest'
 import {
   ReferenceViolationError,
   registerSchema,
@@ -33,6 +30,7 @@ import { normalizeError, singularLabelOf, uniqueCombinationIssue } from '../../s
 import { defineRoutes, Route } from '../../src/routing/route.ts'
 import { testClient } from '../../src/testing/app-client.ts'
 import { APP_KEY } from '../app/helpers.ts'
+import { makeTempDir } from '../helpers/temp-dir.ts'
 
 const driver = new Error('UNIQUE constraint failed: customers.email')
 const CASES: readonly {
@@ -180,28 +178,29 @@ const CASES: readonly {
   },
 ]
 
-const roots: string[] = []
-afterAll(() => {
-  for (const root of roots) rmSync(root, { recursive: true, force: true })
+const apps: Application[] = []
+// Each app writes its error log under its folder: shut it down (which closes the log file) before
+// the folder is removed, or Windows refuses to delete the open file and the folder is left behind.
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map((app) => app.shutdown()))
 })
 
 /** An application serving only `routes`, in a temporary folder removed after the file. */
 function appWith(routes: ReturnType<typeof defineRoutes>): Application {
-  const root = mkdtempSync(join(tmpdir(), 'sv-orm-errors-'))
-  roots.push(root)
-  return Application.configure({
+  const root = makeTempDir('sv-orm-errors-')
+  const app = Application.configure({
     basePath: root,
     env: { APP_ENV: 'testing', APP_DEBUG: 'false', APP_KEY },
   })
     .withRouting({ api: routes })
     .create()
+  apps.push(app)
+  return app
 }
 
 const response = (res: { readonly json: unknown }) => expect(res.json)
 
 function app(): Application {
-  const root = mkdtempSync(join(tmpdir(), 'sv-orm-errors-'))
-  roots.push(root)
   const routes = defineRoutes([
     ...CASES.map((item) =>
       Route.get(`/${item.name}`, () => {
@@ -212,12 +211,7 @@ function app(): Application {
       throw new LazyLoadingError('posts', 'author')
     }),
   ])
-  return Application.configure({
-    basePath: root,
-    env: { APP_ENV: 'testing', APP_DEBUG: 'false', APP_KEY },
-  })
-    .withRouting({ api: routes })
-    .create()
+  return appWith(routes)
 }
 
 describe('ORM errors as problems', () => {

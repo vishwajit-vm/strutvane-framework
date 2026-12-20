@@ -24,7 +24,7 @@ const ENTRY = (name: string): string =>
 
 const dirs: string[] = []
 afterAll(() => {
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 })
 
 const read = (root: string, rel: string): string =>

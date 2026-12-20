@@ -56,7 +56,7 @@ function errorWithStack(name: string, message: string, frames: readonly string[]
 }
 
 const temp = mkdtempSync(join(tmpdir(), 'strutvane-frames-'))
-afterAll(() => rmSync(temp, { recursive: true, force: true }))
+afterAll(() => rmSync(temp, { recursive: true, force: true, maxRetries: 5 }))
 
 describe('stack frames', () => {
   it('parse V8 frames, skip node: internals and keep file URLs as paths', () => {
@@ -132,7 +132,7 @@ describe('stack frames', () => {
   it('quote the lines around the throwing line, never big or missing files', () => {
     const base = join(temp, 'app-root')
     const file = join(base, 'app', 'thrower.ts')
-    rmSync(base, { recursive: true, force: true })
+    rmSync(base, { recursive: true, force: true, maxRetries: 5 })
     writeFileSync(join(temp, 'outside.ts'), 'x')
     const lines = Array.from({ length: 20 }, (_, index) => `line ${index + 1}`)
     lines[9] = `throw new Error('${'x'.repeat(400)}')`
