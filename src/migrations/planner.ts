@@ -534,6 +534,48 @@ function intermediateOf(
   return out
 }
 
+/** The drizzle-kit version range this planner was written and tested against (package.json peer). */
+const DRIZZLE_KIT_RANGE = '^0.31.11'
+
+/**
+ * Load drizzle-kit for the v1 (model-first) planner, with a fix-it message when it is missing.
+ *
+ * Why it is an optional peer dependency (acceptance B-12, 0.5.7): drizzle-kit 0.31 depends on
+ * `@esbuild-kit/*`, which pins an esbuild with a published advisory and has no fixed release, so
+ * as a runtime dependency it put "moderate severity vulnerabilities" into `npm audit` of every new
+ * app. Only this deprecated planner (`migrateProject`, the v1 `createTestApp`) uses it; apps that
+ * write migrations with the Schema builder never load it. So the framework no longer installs it,
+ * and an app that still plans model-first migrations installs it itself.
+ *
+ * Failure scenarios: drizzle-kit not installed → an `Error` naming the command that installs it
+ * (the original error is its `cause`); any other load failure (a broken install) is rethrown
+ * unchanged, so it is never reported as "missing".
+ *
+ * @deprecated Part of the drizzle-based v1 (model-first) migration planning; see {@link planMigration}.
+ * @param importer - Imports `drizzle-kit/api` (a parameter so the missing case can be tested).
+ * @example
+ * const kit = await loadDrizzleKit(() => import('drizzle-kit/api'))
+ */
+export async function loadDrizzleKit<T>(importer: () => Promise<T>): Promise<T> {
+  try {
+    return await importer()
+  } catch (error) {
+    if (!isMissingDrizzleKit(error)) throw error
+    throw new Error(
+      `Model-first migration planning (migrateProject, the v1 createTestApp) needs drizzle-kit, which @strutvane/framework no longer installs since 0.5.7. Install it in this project: npm install --save-dev drizzle-kit@"${DRIZZLE_KIT_RANGE}". Apps that write migrations with the Schema builder (node strut make:migration) do not need it.`,
+      { cause: error },
+    )
+  }
+}
+
+/** `true` when `error` is Node's "cannot find package drizzle-kit" (ESM or CommonJS spelling). */
+function isMissingDrizzleKit(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const code = (error as { readonly code?: unknown }).code
+  if (code !== 'ERR_MODULE_NOT_FOUND' && code !== 'MODULE_NOT_FOUND') return false
+  return /['"]drizzle-kit(?:\/[^'"]*)?['"]/.test(error.message)
+}
+
 /**
  * Invariant guard: a diff handed to drizzle-kit must not contain anything its prompts fire on
  * (a table both created and deleted, or a table both gaining and losing columns).
@@ -580,7 +622,7 @@ async function drizzleDiff(
 ): Promise<string[]> {
   assertPromptFree(from, to)
   // Loaded on demand: drizzle-kit is large and only migration planning needs it, never a request.
-  const kit = await import('drizzle-kit/api')
+  const kit = await loadDrizzleKit(() => import('drizzle-kit/api'))
   if (dialect === 'postgres') {
     const a = kit.generateDrizzleJson(compilePg(from, { naming: fromNaming }))
     const b = kit.generateDrizzleJson(compilePg(to, { naming: toNaming }))
