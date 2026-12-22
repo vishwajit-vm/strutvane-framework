@@ -25,7 +25,10 @@ Worktree `packages/_work/fw-sp65`, from `origin/main` d4cbe72. Patch changeset
 1. CI ubuntu (node 24 + 26) green on this commit, especially the mariadb block of
    `transaction-server-rollback.test.ts`. If MariaDB still hangs: run it alone with Docker
    (`npx vitest run test/database/orm/transaction-server-rollback.test.ts`), check which connection is the victim.
-2. Local gate 3x green (only 1 done; run 2 was in progress at the stop, on bf5abe2).
+2. Local gate 3x green. Run 1 green; run 2 (bf5abe2, 02:57-03:22) FAILED: 6 tests timed out under machine load
+   (5+ other gates running), none in the database layer: logging `process.test.ts` SIGTERM flush, `make.test.ts`
+   x2 (generated files type-check), `package-migrations.test.ts`, `seeding.test.ts`, `server-limits.test.ts`
+   (19700 vs 20000). Re-run the gate 3x on a quiet machine before merging.
 3. `security (audit, secrets)` fails on every branch: new high advisory for `mysql2` <=3.24.6 (fix 3.27.0,
    outside the range): separate dependency-bump PR. Unrelated to this PR.
 4. Review, then merge (the lead/coordinator). Do not run `changeset version` here.
