@@ -1,3 +1,63 @@
+# feat/database-missing-64: `database_missing` for the CLI (framework#64, from `origin/main` d4cbe72, 0.5.8)
+
+Worktree `packages/_work/fw-dbmissing`. One patch changeset (`.changeset/database-missing-64.md`), **not versioned**
+(0.5.8 is still staged; `changeset version` is the release step). PR to `main`, not merged.
+
+## Done
+- `src/database/connection-errors.ts`: `database_missing` joins `ConnectionFailureCode`. PostgreSQL `3D000`, MySQL/MariaDB
+  errno 1049 (never SQLite). Order in a chain: login refused > missing > unreachable. `ConnectionTarget` gains `database`,
+  `databaseKeys`, `owner?`. `DatabaseConnectionError` gains `database` (`''` for other codes) and frozen `statements`.
+  `createDatabaseStatements(engine, name, owner?)` (internal, exported for tests): PostgreSQL `CREATE DATABASE "n" [OWNER "r"];`
+  (`"` doubled; refused: empty, `\p{Cc}\p{Cf}\p{Zl}\p{Zp}`, ill-formed, > 63 bytes); MySQL/MariaDB
+  ``CREATE DATABASE `n` CHARACTER SET utf8mb4;`` (backtick doubled; refused also: > 64 chars, trailing space, non-BMP).
+  A statement only when the server's English message names exactly the configured database (fail closed).
+- `src/runtime/schema-commands.ts` `connectionTarget`: `database` decoded as the driver does (node-postgres `decodeURI`,
+  so `%3B` stays as written; mysql2 `decodeURIComponent`; PostgreSQL URL without a path → the user's name), `databaseKeys`
+  (`DB_MIGRATION_URL` / `DB_URL` / `DB_DATABASE`), `owner` only for a PostgreSQL owner role (`runsAsMigrationRole`).
+- CLI (`src/console/framework/errors.ts`, `messages.ts`): exit 5, `data` `{ code, engine, where, database, keys, statements }`;
+  catalog `cli.error.database_missing`, `cli.hint.database_missing` (with `{statement}`), `cli.hint.database_missing.manual`
+  (variant when `statements` is `[]`). `exit-codes.ts` TSDoc lists it. Docs: `docs/database.md`.
+- Tests: `test/database/database-missing.test.ts` (classification, quoting with hostile names + read-back of the created
+  name, refusals, 2,000-run fuzz, CLI data/message/hint, no secrets, look-alikes, `connectionTarget`);
+  `test/runtime/database-missing.test.ts` (real PostgreSQL 18 / MySQL 8.4 / MariaDB 11.4: hostile name by keys and URL in
+  `migrate:status`, `migrate`, `db:seed`; the statement run as the admin, then the command succeeds; PostgreSQL owner role:
+  `OWNER`, then the role migrates). One 0.5.8 assertion (3D000 → not mapped) now expects `database_missing`.
+
+## Security review (security-reviewer agent, 23 Dec, read-only): no critical/high/medium; lows fixed
+- L1 names printed unfiltered: the name in the message and `data.database`, and the driver's words (`detail`, every
+  code), now write `\p{Cc}\p{Cf}\p{Zl}\p{Zp}` as `\u{…}` (`displayName`).
+- L2/L3 a 3D000/1049 for another database, or an unreadable (translated) message: `database` is the server's reported
+  name when readable; a statement only when the reported name equals the configured one (unreadable → none, `manual`).
+- L4 MySQL: no statement for a name with a backslash (some clients read it as an escape inside backticks).
+- L5 a configured secret inside the database or owner name: `database` `''` ("(name not shown)"), no statement.
+- Info not acted on: non-UTF8 PostgreSQL clusters; with no `DB_MIGRATION_*` the created database belongs to the admin
+  (the next run then gets the GRANT hint); `OWNER` needs the admin to be able to `SET ROLE` to it on PostgreSQL 16+.
+
+## Verification (23 Dec, coordinator-agent runs; mark *(agent-reported)* until re-run)
+- Real servers, `STRUTVANE_TEST_DOCKER=require`: `test/runtime/database-missing.test.ts` +
+  `database-connection-errors.test.ts` 16/16 (PostgreSQL 18, MySQL 8.4, MariaDB 11.4), on the final code.
+- Local gate `npm run ci`, run 1 green (01:19-01:38 IST): 354 files, 7,434 passed, 39 skipped, coverage
+  96.15/90.83/96.9/97.33, build + dist smoke. That tree differs from the PR commit only by one reworded test comment.
+- Later runs on the PR commit failed only on load timeouts in unrelated suites, while other sessions' gates held the CPU
+  at ~93%: `testing-database.test.ts` (PostgreSQL migrate, 180 s; Docker Desktop then answered 500 to every API call),
+  `generated-typecheck.test.ts` (tsc, 347 s; again 393 s in run 4), and in run 4 also `entries` type exports (tsc,
+  286 s) and `testing-database.test.ts` "DB_TEST_DATABASE is not set" (child `strut` processes, 24 s). Each passes
+  alone (`testing-database.test.ts` 10 passed, 1 skipped, Docker off) and in CI. Docker was not restarted (shared).
+  **Still to do: the gate 3x in a row on a quiet machine.**
+- PR CI: every `verify` job green (ubuntu 24/26 with the real servers: `database-missing.test.ts` 4/4), `repeat` 3x
+  green, package-check green. **`security` fails on `npm audit`: a new high advisory for mysql2 <=3.24.6
+  (GHSA-f763-mv98-7rv9, fixed in 3.27.0, outside the current range). Not caused by this branch; `main` needs a
+  dependency fix PR first.** The secrets scan step was skipped because the audit step failed before it.
+
+## Known limits / follow-ups
+- MySQL answers a login with no rights on a missing database with 1044, not 1049: stays `database_permission_denied`.
+- `accessTarget` (GRANT hints) still decodes the URL path with `decodeURIComponent` and defaults a path-less PostgreSQL URL
+  to `DB_DATABASE`; node-postgres differs in both (pre-existing, not changed here).
+- create-strutvane: read `database_missing` and offer `data.statements` during setup (issue text). Hub docs/09 §1.4 and
+  RFC-0027 addendum: exit 5 also covers `database_missing`. strutvane-docs: list the code.
+
+---
+
 # fix/0.5.8-cli-errors: CLI database errors (0.5.8, from `origin/main` 6e21c65, 0.5.7)
 
 Worktree `packages/_work/fw-058`. Issues framework#59, #60, #62. One patch changeset

@@ -354,10 +354,10 @@ async function withMigrationConnection<T>(
   const env = commandEnv(ctx)
   const { name, settings, migrationRole, runtime } = await commandDatabase(ctx, root, command)
   ctx.out.info(`Database: ${describeDatabase(settings)}${name === undefined ? '' : ` (${name})`}`)
-  // A missing GRANT, a server that is down and a refused login are setup steps with an exact fix,
-  // not "Unexpected error … report the bug" (acceptance B-14, framework#60). Errors that already
-  // carry their own hint (a MigrationError says which statements of a MySQL migration are
-  // applied) are kept as they are.
+  // A missing GRANT, a server that is down, a refused login and a missing database are setup
+  // steps with an exact fix, not "Unexpected error … report the bug" (acceptance B-14,
+  // framework#60, framework#64). Errors that already carry their own hint (a MigrationError says
+  // which statements of a MySQL migration are applied) are kept as they are.
   const translate = accessTranslator(settings, migrationRole, runtime)
   let connection: Connection
   try {
@@ -381,9 +381,10 @@ async function withMigrationConnection<T>(
 
 /**
  * A missing GRANT becomes a {@link DatabaseAccessError} with the statement to run (acceptance
- * B-14); a server that can't be reached or a refused login becomes a `DatabaseConnectionError`
- * (`database_unreachable`, `database_login_failed`; framework#60). Every other error, and one
- * that already carries its own hint, is returned unchanged.
+ * B-14); a server that can't be reached, a refused login or a missing database becomes a
+ * `DatabaseConnectionError` (`database_unreachable`, `database_login_failed`, framework#60;
+ * `database_missing`, framework#64). Every other error, and one that already carries its own
+ * hint, is returned unchanged.
  *
  * `settings` are the ones the command connected with (`DB_MIGRATION_*` applied); `runtime` the
  * connection's own, which say which `.env` keys the developer set.
@@ -405,8 +406,9 @@ function accessTranslator(
 
 /**
  * Where `settings` connect and which `.env` keys say so, for `DatabaseConnectionError`: only
- * the host (and port), socket or SQLite file and the user name, never a password or a URL. Those
- * go in `secrets`, so the driver's words can be checked for them. Exported for tests only.
+ * the host (and port), socket or SQLite file, the user name, the database asked for and (for a
+ * PostgreSQL owner role) who should own it, never a password or a URL. Those go in `secrets`, so
+ * the driver's words can be checked for them. Exported for tests only.
  *
  * @internal
  * @example
@@ -433,6 +435,9 @@ export function connectionTarget(
       username: '',
       keys: database,
       loginKeys: database,
+      // SQLite has no separate databases: a missing file is created, never `database_missing`.
+      database: '',
+      databaseKeys: database,
       secrets,
     }
   }
@@ -451,13 +456,48 @@ export function connectionTarget(
       : runtime.url !== undefined
         ? key('URL')
         : `${key('USERNAME')} / ${key('PASSWORD')}`
+  // The key that names the database: the URL the command connected with, else DB_DATABASE.
+  const databaseKeys = migrationUrl
+    ? key('MIGRATION_URL')
+    : runtime.url !== undefined
+      ? key('URL')
+      : key('DATABASE')
+  // A database created for migrations that sign in as an owner role belongs to that role
+  // (PostgreSQL only; ADR-0007: the app's own role owns nothing).
+  const owner =
+    settings.connection === 'pgsql' && runsAsMigrationRole(runtime, settings)
+      ? connectionUser(settings)
+      : undefined
   return {
     engine: settings.connection,
     where: connectionWhere(settings),
     username: connectionUser(settings),
     keys,
     loginKeys,
+    database: connectionDatabase(settings),
+    databaseKeys,
+    ...(owner === undefined ? {} : { owner }),
     secrets,
+  }
+}
+
+/**
+ * The database `settings` ask the server for, decoded the way the driver decodes it: a URL's
+ * path, else `DB_DATABASE`. node-postgres (pg-connection-string) decodes the path with
+ * `decodeURI`, which keeps escapes such as `%3B` and `%2F` as written; mysql2 decodes it with
+ * `decodeURIComponent`. A PostgreSQL URL without a path asks for the database named like the
+ * user (the libpq rule node-postgres follows); a MySQL one asks for none.
+ */
+function connectionDatabase(settings: DatabaseSettings): string {
+  if (settings.url === undefined) return settings.database
+  if (!URL.canParse(settings.url)) return ''
+  const raw = new URL(settings.url).pathname.replace(/^\//, '')
+  if (raw === '') return settings.connection === 'pgsql' ? connectionUser(settings) : ''
+  if (settings.connection !== 'pgsql') return safeDecode(raw)
+  try {
+    return decodeURI(raw)
+  } catch {
+    return raw
   }
 }
 
