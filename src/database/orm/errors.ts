@@ -142,6 +142,34 @@ export class TenantMismatchError extends OrmError {
 }
 
 /**
+ * A statement was refused because the database server already rolled the whole transaction back
+ * (a MySQL/MariaDB deadlock, errno 1213, or lock-wait timeout, errno 1205). Code
+ * `transaction_rolled_back`; `cause` is the server's original error, so the transient-error check
+ * (which follows `cause`) still classifies it as "retry the whole transaction" (HTTP 503).
+ *
+ * **Why it exists (framework#65):** after such an error the connection is no longer in a
+ * transaction. Without this refusal, code that caught the error and carried on would run its
+ * later statements in autocommit mode, one by one, and the final COMMIT would be a no-op: writes
+ * before the error lost, writes after it committed without atomicity.
+ *
+ * @example
+ * try { await Post.create({ title: 'Hi' }) }
+ * catch (error) { if (error instanceof OrmError && error.code === 'transaction_rolled_back') … }
+ */
+export class TransactionRolledBackError extends OrmError {
+  override readonly name = 'TransactionRolledBackError'
+
+  constructor(original: unknown) {
+    const reason = original instanceof Error ? original.message : String(original)
+    super(
+      'transaction_rolled_back',
+      `This statement was not run: the database already rolled the whole transaction back (${reason}). Let the error reach transaction(…) and retry the whole transaction.`,
+    )
+    this.cause = original
+  }
+}
+
+/**
  * The developer used the ORM wrongly in a way we can name precisely (unknown relation, a
  * cursor on a nullable column, a page size out of range…). The message says how to fix it.
  *
