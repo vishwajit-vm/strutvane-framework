@@ -45,13 +45,12 @@ async function serverId(db: Connection, engine: Engine): Promise<number> {
   return Number(rows[0]?.['id'])
 }
 
-/** Wait until the server connection `id` is blocked on a row lock. */
-async function waitUntilBlocked(probe: Connection, engine: Engine, id: number): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt++) {
+/** Wait until the PostgreSQL backend `id` is blocked on a row lock. */
+async function waitUntilBlocked(probe: Connection, id: number): Promise<void> {
+  const deadline = Date.now() + 20_000
+  while (Date.now() < deadline) {
     const { rows } = await probe.run(
-      engine.dialect === 'postgres'
-        ? sql`SELECT count(*) AS n FROM pg_locks WHERE pid = ${id} AND NOT granted`
-        : sql`SELECT COUNT(*) AS n FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = ${id} AND trx_state = 'LOCK WAIT'`,
+      sql`SELECT count(*) AS n FROM pg_locks WHERE pid = ${id} AND NOT granted`,
     )
     if (Number(rows[0]?.['n']) > 0) return
     await sleep(25)
@@ -144,7 +143,12 @@ function suite(engine: Engine): void {
         // Many rows: B is the heavier transaction, so InnoDB picks A as the deadlock victim.
         await other.run(sql`UPDATE sp65 SET v = ${2} WHERE id >= ${2} AND id <= ${ROWS}`)
         bHasRest.resolve()
-        await waitUntilBlocked(watch, engine, aId)
+        // PostgreSQL aborts whichever waiter's deadlock check runs first (the one that waited
+        // first), so A must really be waiting. InnoDB picks the lighter transaction whatever the
+        // order, so MySQL/MariaDB only need A to be on its way (MariaDB's INNODB_TRX did not
+        // report the wait reliably in CI).
+        if (engine.dialect === 'postgres') await waitUntilBlocked(watch, aId)
+        else await sleep(500)
         await other.run(sql`UPDATE sp65 SET v = ${2} WHERE id = ${1}`)
       })
       const [outcome, otherOutcome] = await Promise.allSettled([first, second])
