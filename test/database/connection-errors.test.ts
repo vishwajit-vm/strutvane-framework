@@ -41,6 +41,8 @@ const target = (
   username: engine === 'sqlite' ? '' : 'crm_app',
   keys: engine === 'sqlite' ? 'DB_DATABASE' : 'DB_HOST / DB_PORT',
   loginKeys: engine === 'sqlite' ? 'DB_DATABASE' : 'DB_USERNAME / DB_PASSWORD',
+  database: engine === 'sqlite' ? '' : 'crm',
+  databaseKeys: 'DB_DATABASE',
   secrets: [PASSWORD, URL_SECRET],
   ...extra,
 })
@@ -96,9 +98,9 @@ describe('connectionFailure: which driver errors are which', () => {
     ],
     [
       'pgsql',
-      'missing database',
+      'missing database (its own code since framework#64)',
       driverError('database "crm" does not exist', { code: '3D000' }),
-      undefined,
+      'database_missing',
     ],
     ['pgsql', 'MySQL errno on PostgreSQL', driverError('x', { errno: 1045 }), undefined],
     ['mysql', 'server down', refused(3306), 'database_unreachable'],

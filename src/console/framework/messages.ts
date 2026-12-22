@@ -158,6 +158,15 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
     'The {engine} server at {where} refused the login for user "{user}": {detail}',
   'cli.hint.database_login_failed':
     'Check the user name and password in {keys} in .env (the account must exist on the server and be allowed to sign in from this machine), then run the command again.',
+  // framework#64: the database itself does not exist (exit 5). {statement} is the one CREATE
+  // DATABASE statement, for a database administrator to run (the app never creates databases,
+  // ADR-0007); the `manual` variant is for a name no statement can be written for safely.
+  'cli.error.database_missing':
+    'The {engine} server at {where} has no database {database}: {detail}',
+  'cli.hint.database_missing':
+    'Create it as a database administrator (the app never creates databases): {statement} Or point {keys} in .env at a database that exists. Then run the command again.',
+  'cli.hint.database_missing.manual':
+    'Create the database as a database administrator (the app never creates databases, and no statement is shown for this name), or point {keys} in .env at a database that exists. Then run the command again.',
   'cli.error.internal_error': 'Unexpected error: {detail}',
   'cli.hint.internal_error': 'Run again with --verbose for the stack trace, and report the bug.',
 })
