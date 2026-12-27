@@ -691,18 +691,25 @@ export function migrationSettings(settings: DatabaseSettings): DatabaseSettings 
 /**
  * The settings without secrets, for logs and `about`: engine, host, port, database, user, TLS.
  *
+ * A connection URL loses its password **and its query string and fragment**: drivers accept the
+ * password as a parameter too (`?password=…`), and other parameters can carry credentials or
+ * tokens. Nothing in the query is needed to say which server and database this is; the TLS mode
+ * is shown from the settings instead.
+ *
  * @example
  * describeDatabase(settings) // 'mysql://root@127.0.0.1:3306/app (TLS: verify-full)'
  */
 export function describeDatabase(settings: DatabaseSettings): string {
   if (settings.connection === 'sqlite') return `sqlite:${settings.filename ?? DEFAULT_SQLITE_FILE}`
+  const tls = settings.sslMode === undefined ? '' : ` (TLS: ${settings.sslMode})`
   if (settings.url !== undefined) {
     const url = new URL(settings.url)
     url.password = ''
-    return url.toString()
+    url.search = ''
+    url.hash = ''
+    return `${url.toString()}${tls}`
   }
   const where = settings.socket ?? `${settings.host}:${settings.port}`
-  const tls = settings.sslMode === undefined ? '' : ` (TLS: ${settings.sslMode})`
   return `${settings.connection}://${settings.username}@${where}/${settings.database}${tls}`
 }
 
