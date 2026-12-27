@@ -20,11 +20,12 @@
  *   links" privilege (administrator or Developer Mode), which narrows who can use that window;
  *   keep the directory writable only by the app's own account to close it.
  *
- * On every platform the opened file must be a regular file, and a file to be replaced is
- * truncated only **after** every check, never by the open itself.
+ * On every platform the opened file must be a regular file; for writing, it must also have
+ * exactly one hard link (another name for the same data could sit outside the directory). A file
+ * to be replaced is truncated only **after** every check, never by the open itself.
  *
- * Known limits: a **hard link** in the file's place is not detected (it is a regular file), and a
- * directory on the way (`storage/logs` as a link to another disk) is followed on purpose.
+ * Known limit: a directory on the way (`storage/logs` as a link to another disk) is followed on
+ * purpose.
  *
  * New files are created with mode `0o640` by default (owner read/write, group read, nothing for
  * others; the process umask can only remove bits). Logs and task output can hold personal data.
@@ -58,9 +59,12 @@ export interface SafeFileOptions {
 export const DEFAULT_FILE_MODE = 0o640
 
 /** Why {@link openRegularFile} refused a path. */
-export type UnsafeFileCode = 'file_is_symlink' | 'file_not_regular'
+export type UnsafeFileCode = 'file_is_symlink' | 'file_not_regular' | 'file_hard_linked'
 
-/** Thrown when a path is a symbolic link or not a regular file. The message names the file. */
+/**
+ * Thrown when a path is a symbolic link or not a regular file, or (for writing) has more than one
+ * hard link. The message names the file.
+ */
 export class UnsafeFileError extends Error {
   override readonly name = 'UnsafeFileError'
   readonly code: UnsafeFileCode
@@ -80,10 +84,11 @@ export class UnsafeFileError extends Error {
 const LINK_REFUSED: ReadonlySet<string> = new Set(['ELOOP', 'EMLINK'])
 
 /**
- * Open `path` for `intent`, refusing a symbolic link at the file itself and anything that is not
- * a regular file. `append` and `truncate` create a missing file; `read` does not.
+ * Open `path` for `intent`, refusing a symbolic link at the file itself, anything that is not a
+ * regular file, and (for `append` and `truncate`) a file with more than one hard link. `append`
+ * and `truncate` create a missing file; `read` does not.
  *
- * @throws {@link UnsafeFileError} naming the file when it is a link or not a regular file; any
+ * @throws {@link UnsafeFileError} naming the file when it is refused (see above); any
  *   other open error unchanged (`ENOENT`, `EACCES`, `EISDIR`…).
  *
  * @example
@@ -105,6 +110,11 @@ export async function openRegularFile(
     .catch((error: unknown) => closeAndThrow(handle, toError(error)))
   if (!opened.isFile())
     return closeAndThrow(handle, refusal('file_not_regular', path, intent, options))
+  // A file with a second hard link is the same data under another name, possibly outside this
+  // directory: writing (or emptying) it would change that other file too. Checked before any
+  // truncation. Reading it is harmless.
+  if (intent !== 'read' && opened.nlink > 1)
+    return closeAndThrow(handle, refusal('file_hard_linked', path, intent, options))
   if (intent === 'truncate')
     await handle.truncate(0).catch((error: unknown) => closeAndThrow(handle, toError(error)))
   return handle
@@ -188,7 +198,12 @@ function refusal(
   options: SafeFileOptions,
   cause?: unknown,
 ): UnsafeFileError {
-  const what = code === 'file_is_symlink' ? 'it is a symbolic link' : 'it is not a regular file'
+  const what =
+    code === 'file_is_symlink'
+      ? 'it is a symbolic link'
+      : code === 'file_hard_linked'
+        ? 'it has more than one hard link'
+        : 'it is not a regular file'
   const verb = intent === 'read' ? 'read' : 'write'
   const hint = options.hint === undefined ? '' : ` ${options.hint}`
   return new UnsafeFileError(

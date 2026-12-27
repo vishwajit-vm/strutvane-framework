@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process'
 import {
   constants,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -167,6 +168,34 @@ describe('regular files', () => {
     expect((await regularFileStats(target))?.size).toBe(9)
     expect(await regularFileStats(join(dir, 'nope'))).toBeUndefined()
     expect(await regularFileStats(dir)).toBeUndefined()
+  })
+})
+
+describe('a file with a second hard link', () => {
+  test.each(strategies)(
+    '%s: refused for append and truncate, the data untouched',
+    async (_n, flag) => {
+      const { dir, target } = fixture()
+      const path = join(dir, 'app.log')
+      linkSync(target, path)
+      for (const intent of ['append', 'truncate'] as const) {
+        const error = await refusal(
+          openRegularFile(path, intent, { noFollow: flag, label: 'log file' }),
+        )
+        expect(error.code).toBe('file_hard_linked')
+        expect(error.message).toContain(`"${path}": it has more than one hard link`)
+      }
+      expect(readFileSync(target, 'utf8')).toBe('original\n')
+    },
+  )
+
+  test.each(strategies)('%s: still readable', async (_n, flag) => {
+    const { dir, target } = fixture()
+    const path = join(dir, 'app.log')
+    linkSync(target, path)
+    const handle = await openRegularFile(path, 'read', { noFollow: flag })
+    expect((await handle.readFile()).toString('utf8')).toBe('original\n')
+    await handle.close()
   })
 })
 

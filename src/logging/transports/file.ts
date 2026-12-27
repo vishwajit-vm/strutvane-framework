@@ -8,9 +8,9 @@
  *
  * @module
  */
-import { mkdir, stat } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { openRegularFile } from '../../support/safe-file.ts'
+import { openRegularFile, regularFileStats } from '../../support/safe-file.ts'
 import {
   applyRetention,
   DEFAULT_LOG_BASE,
@@ -139,7 +139,8 @@ export function fileTransport(options: FileTransportOptions): FileTransport {
         newest = parsed.part
     }
     part = newest
-    const existing = await stat(join(options.dir, nameFor(day, part))).catch(() => undefined)
+    // lstat, not stat: a link in the part's place is not measured (the open refuses it anyway).
+    const existing = await regularFileStats(join(options.dir, nameFor(day, part)))
     if (existing && existing.size >= maxFileBytes) part++
     await openPart(day, existing && existing.size < maxFileBytes ? existing.size : 0)
   }
