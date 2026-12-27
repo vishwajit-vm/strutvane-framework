@@ -71,8 +71,15 @@ Worktree `packages/_work/fw-mysql2`, from `origin/main` d4cbe72. PR framework#69
 - After the refactor, 3x in a row (`npm ci` + `npm run ci`, real MySQL 8.4 / MariaDB 11.4 / PostgreSQL 18 in Docker):
   run 1, 2 and 3 each exit 0, 354 files, 7424 passed, 39 skipped.
 
+- After the security review fixes (fde7d5d), first 3x attempt: run 1 and 2 exit 0 (7437 passed, 40 skipped), run 3
+  failed on a load-sensitive test (abort-server, server cancel on, mysql) that passed alone (56 passed); count restarted.
+  The restarted runs were stopped from outside when the machine overheated (no test failures).
+- From 2026-12-28 the coordinator stopped local full gates (CPU limit). Instead, targeted unit runs with Docker off
+  (STRUTVANE_TEST_DOCKER=off, capped wrapper, 6 cores): 17 related files, 16 passed + 1 skipped file, 802 tests passed,
+  34 skipped; biome check and tsc --noEmit exit 0. Full verification (all OS, real servers, repeat 3x) is GitHub CI.
+
 ## Next
-- Push, check PR CI (ubuntu real servers). Coordinator: review hub PR #76 (RFC-0007 amendment 1), then merge #69.
+- Check PR CI on fde7d5d+ (ubuntu real servers, repeat 3x; re-run macOS jobs cancelled with 0 steps). Coordinator: review hub PR #76 (RFC-0007 amendment 1), then merge #69.
 - Follow-ups (other repos): skeleton/installer `.env`/`.env.example` gain the two keys (#132); decide whether the
   local Docker MySQL uses `DB_SSLMODE=require` or `DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true`. auth#42's integration job
   likely needs the same opt-in for its test servers.
