@@ -8,7 +8,7 @@
  *
  * @module
  */
-import { mkdir, open, stat } from 'node:fs/promises'
+import { mkdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   applyRetention,
@@ -19,15 +19,18 @@ import {
   logFileName,
   parseLogFileName,
 } from '../files.ts'
+import { openAppendNoFollow } from './open-append.ts'
 import type { Batch, FileWriter, FileWriterFactory, Transport } from './types.ts'
 
 /**
  * Strutvane's own append-only writer (ADR-0015: as fast as sonic-boom or faster, no dependency).
- * It opens with flag `a` (O_APPEND). Each batch is ONE logical write of whole lines, and partial
- * writes are completed in a loop, so we never leave a line half-written.
+ * It opens with O_APPEND and refuses a symbolic link in the file's place (`O_NOFOLLOW` where the
+ * platform has it, an `lstat` check on Windows: `open-append.ts`). Each batch is ONE logical write
+ * of whole lines, and partial writes are completed in a loop, so we never leave a line
+ * half-written.
  */
 export const appendFileWriter: FileWriterFactory = async (path) => {
-  const handle = await open(path, 'a')
+  const handle = await openAppendNoFollow(path)
   return {
     async append(text: string): Promise<void> {
       // The buffer's own length is the exact byte count (the caller's `bytes` is only used for
