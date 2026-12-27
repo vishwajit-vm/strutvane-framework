@@ -8,7 +8,8 @@
  * @module
  */
 import type { LogError } from '../../contracts/index.ts'
-import { REDACTED, redactString } from './redact-patterns.ts'
+import { redactThenTruncate } from './redact-bounded.ts'
+import { REDACTED } from './redact-patterns.ts'
 
 /**
  * Key **fragments** that mark a value as sensitive. A key matches when its normalised form
@@ -231,19 +232,16 @@ function setOwn(target: Record<string, unknown>, key: string, value: unknown): v
 
 /**
  * Serialise an Error (stack, code and cause chain) without ever throwing. Every text goes through
- * the secret patterns (`redactString`): a message or stack often quotes a connection string, a
+ * the secret patterns (`redactThenTruncate`): a message or stack often quotes a connection string, a
  * header or a URL with a token, and no key name marks those as sensitive.
  */
 export function serializeError(error: Error, depth = 0): LogError {
   const code = (error as { code?: unknown }).code
   const cause = (error as { cause?: unknown }).cause
   const text = (value: unknown): string => {
-    const raw = String(value)
-    return redactString(
-      raw.length > MAX_STRING
-        ? `${raw.slice(0, MAX_STRING)}…[truncated ${raw.length - MAX_STRING} chars]`
-        : raw,
-    )
+    // Redact, then cut (`redact-bounded.ts`): never the other way round, which could leave half
+    // of a secret that crosses the cut in plain text.
+    return redactThenTruncate(String(value), MAX_STRING)
   }
   return {
     name: text(error.name),
@@ -271,12 +269,8 @@ export function toLoggable(
     switch (typeof v) {
       case 'string':
         // Secret patterns (JWTs, URL credentials, card numbers…) are hidden in values too, with
-        // the same rules as the logging pipeline (`redact-patterns.ts`).
-        return redactString(
-          v.length > MAX_STRING
-            ? `${v.slice(0, MAX_STRING)}…[truncated ${v.length - MAX_STRING} chars]`
-            : v,
-        )
+        // the same rules as the logging pipeline (`redact-patterns.ts`), redacted before the cut.
+        return redactThenTruncate(v, MAX_STRING)
       case 'number':
         return Number.isFinite(v) ? v : String(v)
       case 'boolean':
