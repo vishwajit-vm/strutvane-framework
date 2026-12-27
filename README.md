@@ -184,6 +184,7 @@ Middleware and protections (`csrf`, `auth`, `can`, `throttle`, `signed`, `idempo
 ### Security
 
 - **Deny by default:** without a bound `PermissionProvider` (`@strutvane/auth`) the HTTP app refuses to start outside `APP_ENV=local`.
+- **No admin without sign-in:** a UI served without a `PermissionProvider` stops the boot (`admin_requires_auth`) outside `APP_ENV=local`/`testing`, where it answers this machine only.
 - **Tenancy, twice:** a tenant filter in every statement *and* PostgreSQL row-level security; rows outside the tenant or the policy are 404, like missing rows.
 - **Never trusted:** the payload's tenant, system fields, unknown keys, client file names, browser MIME types and `X-Forwarded-*` headers unless `trustProxy` says a proxy you run sets them.
 - **Bounded:** page sizes, offsets, includes, upload size and time, statement timeouts and server socket limits.
