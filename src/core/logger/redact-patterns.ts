@@ -103,6 +103,16 @@ const PATTERNS: readonly PatternDef[] = [
     re: /(?<![a-z0-9+.-])(?=([a-z0-9+.-]+))\1:\/\/[^\s/?#"'<>`]*/gi,
     replace: redactUserinfo,
   },
+  // The same rule for a password holding a character that ends the authority above (`?`, `#`,
+  // quotes, `<`, `>`, a backtick): `postgres://app:p?ss@db` would otherwise keep `p?ss`. Here the
+  // password runs to the first `@`, `/` or space. Linear time: the scheme starts only where a run
+  // starts and is taken whole, and the user and password exclude `/`, which every `://` holds, so
+  // successive attempts scan separate stretches of text. Disabled together with the rule above.
+  {
+    rule: 'urlCredentials',
+    re: /(?<![a-z0-9+.-])((?=([a-z0-9+.-]+))\2:\/\/[^\s:/@]+):[^\s@/]+@/gi,
+    replace: `$1:${REDACTED}@`,
+  },
   // Secret query parameters inside any text: ?token=…, &X-Amz-Signature=…, #access_token=…
   // The name may carry a prefix (api_key, client_secret, refresh_token); only the value is hidden.
   {

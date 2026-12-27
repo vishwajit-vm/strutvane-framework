@@ -119,6 +119,22 @@ describe('the shared URL-password rule (logs and debug page)', () => {
       `redis://u:${PASSWORD}:x@y@cache:6379/0`,
       'redis://u:[REDACTED]@cache:6379/0',
     ],
+    [
+      'a password with "?"',
+      `postgres://app:p?ss${PASSWORD}@db/x`,
+      'postgres://app:[REDACTED]@db/x',
+    ],
+    [
+      'a password with "#"',
+      `postgres://app:p#ss${PASSWORD}@db/x`,
+      'postgres://app:[REDACTED]@db/x',
+    ],
+    [
+      'a password with a quote',
+      `postgres://app:a"b${PASSWORD}@db/x`,
+      'postgres://app:[REDACTED]@db/x',
+    ],
+    ['a password with "<"', `postgres://app:x<y${PASSWORD}@db/x`, 'postgres://app:[REDACTED]@db/x'],
     ['no password', 'https://example.com/path?a=1', 'https://example.com/path?a=1'],
   ])('%s', (_name, input, expected) => {
     expect(maskUrl(input)).toBe(expected)
@@ -132,6 +148,10 @@ describe('the shared URL-password rule (logs and debug page)', () => {
     ['a long user part, no colon', `x://${'u'.repeat(600_000)}`],
     ['a long password, no "@"', `x://u:${'p'.repeat(600_000)}`],
     ['digit runs, no "://"', '1-'.repeat(300_000)],
+    ['a password of "?" stops, no "@"', `a://u:${'p?'.repeat(300_000)}`],
+    ['a user of "?" stops, no colon', `x://${'u?'.repeat(300_000)}`],
+    ['schemes after "?", no password', '?x://'.repeat(150_000)],
+    ['users with colons, no "@"', 'x://u:p?'.repeat(80_000)],
   ])('runs in linear time on a long hostile input (%s)', (_name, hostile) => {
     expect(timeOf(hostile, maskUrl)).toBeLessThan(1_000)
   })
