@@ -10,6 +10,7 @@
  */
 import { mkdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
+import { openRegularFile } from '../../support/safe-file.ts'
 import {
   applyRetention,
   DEFAULT_LOG_BASE,
@@ -19,18 +20,25 @@ import {
   logFileName,
   parseLogFileName,
 } from '../files.ts'
-import { openAppendNoFollow } from './open-append.ts'
 import type { Batch, FileWriter, FileWriterFactory, Transport } from './types.ts'
+
+/** How to fix a refused log file: part of the error message. */
+const LOG_FILE_HINT =
+  'Replace it with a regular file (or remove it), or point the channel at the real directory ' +
+  'with LOG_PATH; to send logs to the terminal, use the stderr channel instead.'
 
 /**
  * Strutvane's own append-only writer (ADR-0015: as fast as sonic-boom or faster, no dependency).
- * It opens with O_APPEND and refuses a symbolic link in the file's place (`O_NOFOLLOW` where the
- * platform has it, an `lstat` check on Windows: `open-append.ts`). Each batch is ONE logical write
- * of whole lines, and partial writes are completed in a loop, so we never leave a line
- * half-written.
+ * It opens with O_APPEND, creates new files with mode `0o640`, and refuses a symbolic link or
+ * anything but a regular file in the file's place (`support/safe-file.ts`). Each batch is ONE
+ * logical write of whole lines, and partial writes are completed in a loop, so we never leave a
+ * line half-written.
  */
 export const appendFileWriter: FileWriterFactory = async (path) => {
-  const handle = await openAppendNoFollow(path)
+  const handle = await openRegularFile(path, 'append', {
+    label: 'log file',
+    hint: LOG_FILE_HINT,
+  })
   return {
     async append(text: string): Promise<void> {
       // The buffer's own length is the exact byte count (the caller's `bytes` is only used for
