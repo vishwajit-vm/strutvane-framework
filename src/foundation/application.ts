@@ -76,7 +76,7 @@ import { leaveTenantFreeScope, runWithTenant } from '../database/orm/tenancy.ts'
 import { runWithoutTenant } from '../database/orm/tenant-scope.ts'
 import { ExceptionHandler, ExceptionsConfig } from '../exceptions/handler.ts'
 import { ExceptionHandlerToken } from '../exceptions/report.ts'
-import { type AdminExposure, adminExposure, isLoopbackClient } from '../http/app/admin-guard.ts'
+import { type AdminExposure, adminExposure, isLocalRequest } from '../http/app/admin-guard.ts'
 import { type HttpContext as Ctx, HttpContext, runWithHttpContext } from '../http/app/context.ts'
 import { cspReportRoutes } from '../http/app/csp-report.ts'
 import { checkCsrf } from '../http/app/csrf.ts'
@@ -1629,6 +1629,7 @@ export class Application implements CoreApplication<object> {
     const ids = this.make(IdGeneratorToken)
     return {
       ip: client.ip ?? 'unknown',
+      peer: info.ip,
       secure: client.secure,
       host: client.host,
       nonce: createCspNonce(),
@@ -1733,7 +1734,7 @@ export class Application implements CoreApplication<object> {
 
   /** May this request get the UI and the manifest (the admin guard, RFC-0030 §4)? */
   #adminAllowed(ctx: Ctx): boolean {
-    return this.#adminExposure === 'everyone' || isLoopbackClient(ctx.ip)
+    return this.#adminExposure === 'everyone' || isLocalRequest(ctx.state.peer, ctx.request.headers)
   }
 
   /**

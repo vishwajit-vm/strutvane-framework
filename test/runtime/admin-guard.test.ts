@@ -21,6 +21,7 @@ import { defineConfig } from '../../src/foundation/config.ts'
 import {
   ADMIN_WITHOUT_SIGN_IN_ENVIRONMENTS,
   adminExposure,
+  isLocalRequest,
   isLoopbackClient,
 } from '../../src/http/app/admin-guard.ts'
 import { defineRoutes, Route } from '../../src/routing/route.ts'
@@ -74,6 +75,8 @@ function buildApp(root: string, APP_ENV: string, signIn: boolean): Application {
 }
 
 const html = { accept: 'text/html' }
+/** What a browser on this machine sends. */
+const fromHere = { ...html, host: 'localhost:3000' }
 
 describe('adminExposure', () => {
   it.each(['production', 'staging', '', 'Production', 'prod'])(
@@ -153,6 +156,44 @@ describe('isLoopbackClient', () => {
   })
 })
 
+describe('isLocalRequest: a browser on this machine, nothing else', () => {
+  const headers = (extra: Record<string, string> = {}) =>
+    new Headers({ host: 'localhost:3000', ...extra })
+
+  it.each([
+    'localhost',
+    'localhost:3000',
+    'app.localhost:5173',
+    '127.0.0.1:3000',
+    '[::1]:3000',
+    'LOCALHOST',
+  ])('Host %s from a loopback peer is local', (host) =>
+    expect(isLocalRequest('127.0.0.1', new Headers({ host }))).toBe(true),
+  )
+
+  it('a peer that is not loopback is never local, whatever the headers say', () => {
+    expect(isLocalRequest('192.168.1.20', headers())).toBe(false)
+    expect(isLocalRequest(undefined, headers())).toBe(false)
+    expect(isLocalRequest('192.168.1.20', headers({ 'x-forwarded-for': '127.0.0.1' }))).toBe(false)
+  })
+
+  it.each(['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip', 'via'])(
+    'a tunnel or proxy on this machine (%s) is not local',
+    (name) => expect(isLocalRequest('127.0.0.1', headers({ [name]: '203.0.113.7' }))).toBe(false),
+  )
+
+  it.each([
+    'evil.example',
+    'evil.example:3000',
+    'localhost.evil.example',
+    '127.0.0.1.nip.io',
+    '',
+    '[::1',
+  ])('DNS rebinding: Host %j is not local', (host) =>
+    expect(isLocalRequest('127.0.0.1', new Headers(host === '' ? {} : { host }))).toBe(false),
+  )
+})
+
 describe('node strut start with a built UI', () => {
   it('production without sign-in refuses before the port opens, and shuts the app down', async () => {
     const root = appWithUi()
@@ -202,16 +243,26 @@ describe('node strut start with a built UI', () => {
       expect(local.status).toBe(200)
       expect(await local.text()).toContain('<title>Admin</title>')
       for (const ip of [undefined, 'unknown', '192.168.1.20', '203.0.113.7']) {
-        const page = await app.handle(new Request('http://localhost/', { headers: html }), {
+        const page = await app.handle(new Request('http://localhost/', { headers: fromHere }), {
           ...(ip === undefined ? {} : { ip }),
         })
         expect(page.status, String(ip)).toBe(404)
         expect(await page.text(), String(ip)).not.toContain('<title>Admin</title>')
         const manifest = await app.handle(
-          new Request('http://localhost/.well-known/strutvane.json'),
+          new Request('http://localhost/.well-known/strutvane.json', { headers: fromHere }),
           ip === undefined ? {} : { ip },
         )
         expect(manifest.status, String(ip)).toBe(404)
+      }
+      // A forged forwarded address or a rebinding Host from this machine never gets the UI (the
+      // host check of the app may already answer 400 for a Host that is not APP_URL's).
+      for (const extra of [{ 'x-forwarded-for': '127.0.0.1' }, { host: 'evil.example:3000' }]) {
+        const page = await app.handle(
+          new Request('http://localhost/', { headers: { ...fromHere, ...extra } }),
+          { ip: '127.0.0.1' },
+        )
+        expect([400, 404], JSON.stringify(extra)).toContain(page.status)
+        expect(await page.text()).not.toContain('<title>Admin</title>')
       }
       // The API itself is not the guard's business: its own rules answer.
       const api = await app.handle(new Request('http://localhost/api/hello'), {
@@ -219,10 +270,8 @@ describe('node strut start with a built UI', () => {
       })
       expect(api.status).toBe(200)
       const manifest = await app.handle(
-        new Request('http://localhost/.well-known/strutvane.json'),
-        {
-          ip: '127.0.0.1',
-        },
+        new Request('http://localhost/.well-known/strutvane.json', { headers: fromHere }),
+        { ip: '127.0.0.1' },
       )
       expect(manifest.status).toBe(200)
     },
@@ -260,8 +309,8 @@ describe('the v1 runtime (createHttpApp, node strut start of a v1 project)', () 
     try {
       const get = (path: string, clientAddress: string | undefined) =>
         project.http.fetch(
-          new Request(`http://localhost${path}`, { headers: html }),
-          clientAddress === undefined ? {} : { clientAddress },
+          new Request(`http://localhost${path}`, { headers: fromHere }),
+          clientAddress === undefined ? {} : { ip: clientAddress },
         )
       expect((await get('/', '127.0.0.1')).status).toBe(200)
       expect((await get('/.well-known/strutvane.json', '::1')).status).toBe(200)

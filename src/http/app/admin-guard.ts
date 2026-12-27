@@ -7,8 +7,13 @@
  *
  * | `APP_ENV` | A UI is served (`serveUi`: `dist/web` in `node strut start`, Vite in `dev`) |
  * |---|---|
- * | `local`, `testing` | served only to clients on this machine (loopback); everyone else gets a 404 for the UI and the manifest, also when the address is unknown (fail closed) |
+ * | `local`, `testing` | served only to a browser on this machine ({@link isLocalRequest}); everyone else gets a 404 for the UI and the manifest, also when the address is unknown (fail closed) |
  * | anything else (`staging`, `production`, unset = production) | **the boot stops** with `admin_requires_auth`. There is no override: an admin without accounts is reachable by anyone who finds the URL |
+ *
+ * Limits: only a UI served through `serveUi` (or `createHttpApp`'s `staticFiles` /
+ * `uiFallthrough`) counts; a UI an app serves from its own route is the app's business. Vite's
+ * HMR websocket in `node strut dev` is answered by Vite itself. In Docker dev the browser's
+ * address is the bridge gateway, so the UI is a 404 there until sign-in is installed (fail safe).
  *
  * With sign-in nothing changes: the UI shell is static, the manifest and every API call are
  * authorised per actor (deny by default), and the UI shows sign-in to anyone without a session.
@@ -93,4 +98,55 @@ export function isLoopbackClient(address: string | undefined): boolean {
   if (address === undefined) return false
   const value = address.trim().toLowerCase()
   return LOOPBACK_V4.test(value) || LOOPBACK_V6.has(value)
+}
+
+/** Host names that only resolve to this machine: `localhost`, `*.localhost` (RFC 6761), loopback IPs. */
+function isLocalHostName(host: string): boolean {
+  const name = host.toLowerCase()
+  return (
+    name === 'localhost' ||
+    name.endsWith('.localhost') ||
+    LOOPBACK_V4.test(name) ||
+    LOOPBACK_V6.has(name)
+  )
+}
+
+/** The host name of a `Host` header without its port (`[::1]:3000` → `[::1]`). */
+function hostNameOf(header: string): string {
+  const value = header.trim()
+  if (value.startsWith('[')) {
+    const end = value.indexOf(']')
+    return end === -1 ? value : value.slice(0, end + 1)
+  }
+  const colon = value.lastIndexOf(':')
+  return colon === -1 ? value : value.slice(0, colon)
+}
+
+/** Headers a proxy, tunnel or forwarder adds: a request that carries one came from elsewhere. */
+const FORWARDING_HEADERS: readonly string[] = [
+  'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-real-ip',
+  'via',
+]
+
+/**
+ * Is this request from a browser on this machine? All three must hold (fail closed):
+ * - the TCP peer from the socket is loopback (never an address from a header, so `trustProxy`
+ *   cannot widen it);
+ * - no forwarding header: a tunnel (ngrok, `ssh -R`, port forwarding) or a local reverse proxy
+ *   also connects from 127.0.0.1, but carries what it forwarded;
+ * - the `Host` names this machine (`localhost`, `*.localhost`, a loopback IP): a page that
+ *   re-points its own domain at 127.0.0.1 (DNS rebinding) still sends its own name.
+ *
+ * @example
+ * isLocalRequest('127.0.0.1', new Headers({ host: 'localhost:3000' })) // true
+ * isLocalRequest('127.0.0.1', new Headers({ host: 'evil.example:3000' })) // false
+ */
+export function isLocalRequest(peer: string | undefined, headers: Headers): boolean {
+  if (!isLoopbackClient(peer)) return false
+  if (FORWARDING_HEADERS.some((name) => headers.has(name))) return false
+  const host = headers.get('host')
+  return host !== null && isLocalHostName(hostNameOf(host))
 }

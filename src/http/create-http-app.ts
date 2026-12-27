@@ -55,7 +55,7 @@ import {
   signedFilePrefix,
 } from '../storage/serve-signed.ts'
 import { DatabaseToken, ModelRegistryToken } from '../tokens.ts'
-import { adminExposure, isLoopbackClient } from './app/admin-guard.ts'
+import { adminExposure, isLocalRequest } from './app/admin-guard.ts'
 import { type CsrfOptions, csrfProtection, exactOrigin, resolveCsrf } from './csrf.ts'
 import { DOCS_PAGE_CSP, renderDocsPage } from './docs-page.ts'
 import { normalizeError, problemResponse, toProblemBody } from './errors.ts'
@@ -496,11 +496,11 @@ export function createHttpApp(app: Application, options: HttpAppOptions): HttpAp
   }
 
   /** May this request get the UI and the manifest (the admin guard, RFC-0030 §4)? */
-  const adminAllowed = (state: RequestState | undefined): boolean =>
-    exposure === 'everyone' || isLoopbackClient(state?.clientAddress)
+  const adminAllowed = (env: HttpBindings | undefined, request: Request): boolean =>
+    exposure === 'everyone' || isLocalRequest(peerAddress(env), request.headers)
 
   http.get(MANIFEST_PATH, async (c) => {
-    if (!adminAllowed(c.get('sv'))) throw new StrutvaneError('not_found', { status: 404 })
+    if (!adminAllowed(c.env, c.req.raw)) throw new StrutvaneError('not_found', { status: 404 })
     const manifest = await buildManifest(c.get('sv').actor, {
       app: { name: info.title, apiVersion: basePath.split('/').pop() ?? 'v1' },
       resources,
@@ -544,7 +544,7 @@ export function createHttpApp(app: Application, options: HttpAppOptions): HttpAp
 
   http.notFound(async (c) => {
     const s = c.get('sv') as RequestState | undefined
-    const ui = adminAllowed(s)
+    const ui = adminAllowed(c.env, c.req.raw)
     const served = ui && staticFiles ? await staticFiles(c.req.raw) : undefined
     if (served) return served
     const problem = toProblemBody(new StrutvaneError('not_found', { status: 404 }), {
