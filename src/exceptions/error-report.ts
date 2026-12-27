@@ -102,8 +102,29 @@ const isSensitiveName = sensitiveKeyMatcher([...DEFAULT_SENSITIVE_KEYS, 'key'], 
   words: [...DEFAULT_SENSITIVE_WORDS, 'code', 'state'],
 })
 const CREDENTIAL_VALUE = /^\s*(?:bearer|basic|digest|token|negotiate|apikey)\s+\S/i
-const JWT = /eyJ[\w-]{4,}\.[\w-]{4,}\.[\w-]*/g
-const URL_PASSWORD = /([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+):[^\s@/]+@/gi
+/**
+ * A JWT inside free text: three base64url segments, the first holding the encoded `{"` header
+ * (`eyJ`). Internal: exported only for the timing test (`src/exceptions/index.ts` doesn't re-export
+ * it).
+ *
+ * Linear time: a match may only start where a base64url run starts (the lookbehind), each segment is taken whole
+ * (lookahead + backreference: JavaScript's atomic group), and a lookahead checks that the first
+ * run holds `eyJ` and four more characters. The simpler `eyJ[\w-]{4,}\.…` restarted at every
+ * `eyJ` inside one long run (`eyJeyJeyJ…`), which is quadratic. A token glued to a longer run
+ * (`xyzeyJ….….…`) is hidden together with the glued prefix: more hidden, never less.
+ */
+export const JWT_IN_TEXT: RegExp =
+  /(?<![\w-])(?=[\w-]*?eyJ[\w-]{4})(?=([\w-]+))\1\.(?=([\w-]{4,}))\2\.[\w-]*/g
+/**
+ * A password in a URL (`scheme://user:password@`). Internal: exported only for the timing test.
+ *
+ * Linear time: a match may only start where a run of scheme characters starts (the lookbehind),
+ * and that run is taken whole (lookahead + backreference: JavaScript's atomic group), so a long run
+ * with no `://` (`aaaa…`) is scanned once instead of once per position. A scheme glued to a longer
+ * run (`xpostgres://…`, `1postgres://…`) still matches, from the start of that run.
+ */
+export const URL_PASSWORD: RegExp =
+  /(?<![a-z0-9+.-])((?=([a-z0-9+.-]+))\2:\/\/[^\s:/@]+):[^\s@/]+@/gi
 
 /**
  * Gather the redacted report for an error thrown while handling `info.request`.
@@ -207,7 +228,7 @@ export function redactHeaders(headers: Headers): [string, string][] {
 export function redactText(text: string): string {
   // The page's own rules first (their output is what the debug page tests pin), then every
   // pattern the logs hide (redact-patterns.ts), so the page never shows more than a log line.
-  return redactString(text.replace(URL_PASSWORD, `$1:${REDACTED}@`).replace(JWT, REDACTED))
+  return redactString(text.replace(URL_PASSWORD, `$1:${REDACTED}@`).replace(JWT_IN_TEXT, REDACTED))
 }
 
 function looksLikeCredential(value: string): boolean {
