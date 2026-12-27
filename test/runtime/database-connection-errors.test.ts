@@ -10,8 +10,13 @@
  *   SQLite with a missing folder, a folder as the file, and a file that is not a database.
  * - **Refused login** (the run's Docker servers; skipped with the reason without them): a wrong
  *   password for the server's real account, by URL, by keys and by `DB_MIGRATION_*`.
+ * - **MySQL sign-in without TLS** (framework#70, RFC-0007 amendment 1): a new MySQL 8.4 account
+ *   (default `caching_sha2_password`, nothing cached, no TLS) is `database_public_key_required`
+ *   without an opt-in, and signs in with `DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true`, a pinned
+ *   `DB_SERVER_PUBLIC_KEY` or `DB_SSLMODE=require`; a wrong pinned key is a refused login. A new
+ *   MariaDB account needs none of it.
  */
-import { randomBytes } from 'node:crypto'
+import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -22,7 +27,7 @@ import { toFailure } from '../../src/console/framework/errors.ts'
 import { EXIT } from '../../src/console/framework/exit-codes.ts'
 import { renderMessages } from '../../src/console/framework/run.ts'
 import { DatabaseConnectionError } from '../../src/database/connection-errors.ts'
-import { serverInfo, skipReason } from '../helpers/server-database.ts'
+import { serverDatabase, serverInfo, skipReason } from '../helpers/server-database.ts'
 
 const MIGRATION = `import { migration } from '@strutvane/framework/schema'
 export default migration({
@@ -82,7 +87,7 @@ async function failure(
   root: string,
   name: string,
   env: Readonly<Record<string, string>>,
-  code: 'database_unreachable' | 'database_login_failed',
+  code: 'database_unreachable' | 'database_login_failed' | 'database_public_key_required',
   secrets: readonly string[],
 ): Promise<{ error: DatabaseConnectionError; message: string; hint: string; data: unknown }> {
   const thrown: unknown = await run(root, name, env).then(
@@ -237,6 +242,10 @@ for (const engine of ['postgres', 'mysql', 'mariadb'] as const) {
         const user = decodeURIComponent(admin.username)
         const root = project()
         const secrets = [wrong, realPassword, info.url]
+        // On MySQL 8 a wrong password always takes the full sign-in, which needs the server's
+        // public key without TLS (framework#70): allowed here, a local throw-away server, so the
+        // server's refusal is what is tested. Without it see mysql-public-key.test.ts.
+        const optIn = engine === 'postgres' ? {} : { DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'true' }
 
         const url = new URL(info.url)
         url.password = encodeURIComponent(wrong)
@@ -244,7 +253,7 @@ for (const engine of ['postgres', 'mysql', 'mariadb'] as const) {
         const byUrl = await failure(
           root,
           'migrate:status',
-          { DB_CONNECTION: connection, DB_URL: url.toString() },
+          { DB_CONNECTION: connection, DB_URL: url.toString(), ...optIn },
           'database_login_failed',
           [...secrets, url.toString()],
         )
@@ -268,6 +277,7 @@ for (const engine of ['postgres', 'mysql', 'mariadb'] as const) {
           DB_DATABASE: database,
           DB_USERNAME: user,
           DB_PASSWORD: wrong,
+          ...optIn,
         }
         const byKeys = await failure(root, 'migrate', keys, 'database_login_failed', secrets)
         expect(byKeys.hint).toContain('DB_USERNAME / DB_PASSWORD in .env')
@@ -286,6 +296,195 @@ for (const engine of ['postgres', 'mysql', 'mariadb'] as const) {
           secrets,
         )
         expect(byMigration.hint).toContain('DB_MIGRATION_USERNAME / DB_MIGRATION_PASSWORD in .env')
+      })
+    },
+  )
+}
+
+/**
+ * A new account with every right on a new database: its first sign-in is a full one (the server
+ * has nothing cached for it), which on MySQL 8 without TLS needs the server's public key.
+ */
+async function freshAccount(engine: 'mysql' | 'mariadb'): Promise<{
+  readonly url: URL
+  readonly password: string
+  readonly admin: (sql: string) => Promise<unknown>
+  drop(): Promise<void>
+}> {
+  const info = serverInfo(engine)
+  if (!('url' in info)) throw new Error(info.skipped)
+  const mysql = await import('mysql2/promise')
+  // The admin connection signs in as root on a local throw-away server: retrieval is safe here.
+  const admin = async (sql: string): Promise<unknown> => {
+    const connection = await mysql.createConnection({
+      uri: info.url,
+      connectTimeout: 60_000,
+      allowPublicKeyRetrieval: true,
+    })
+    try {
+      const [rows] = await connection.query(sql)
+      return rows
+    } finally {
+      await connection.end()
+    }
+  }
+  const db = await serverDatabase(engine)
+  const url = new URL(db.url)
+  const database = url.pathname.slice(1)
+  const user = `sv_pk_${randomBytes(4).toString('hex')}`
+  const password = secret()
+  await admin(`CREATE USER '${user}'@'%' IDENTIFIED BY '${password}'`)
+  await admin(`GRANT ALL PRIVILEGES ON \`${database}\`.* TO '${user}'@'%'`)
+  url.username = user
+  url.password = password
+  return {
+    url,
+    password,
+    admin,
+    async drop() {
+      await db.drop()
+      await admin(`DROP USER IF EXISTS '${user}'@'%'`)
+    },
+  }
+}
+
+{
+  const skipped = skipReason('mysql')
+  describe.skipIf(skipped !== undefined)(
+    `mysql: a sign-in without TLS that needs the server's public key${skipped === undefined ? '' : ` (skipped: ${skipped})`}`,
+    () => {
+      test('no opt-in: database_public_key_required with the three fixes, even for a wrong password', async () => {
+        const account = await freshAccount('mysql')
+        try {
+          const root = project()
+          const info = serverInfo('mysql')
+          const secrets = [account.password, account.url.toString(), 'url' in info ? info.url : '']
+          const env = { DB_CONNECTION: 'mysql', DB_URL: account.url.toString() }
+          const refused = await failure(
+            root,
+            'migrate',
+            env,
+            'database_public_key_required',
+            secrets,
+          )
+          expect(refused.data).toEqual({
+            code: 'database_public_key_required',
+            engine: 'mysql',
+            where: account.url.host,
+            user: decodeURIComponent(account.url.username),
+            keys: 'DB_SSLMODE / DB_SERVER_PUBLIC_KEY / DB_ALLOW_PUBLIC_KEY_RETRIEVAL',
+          })
+          expect(refused.message).toMatch(
+            /needs its RSA public key to sign in user "sv_pk_[0-9a-f]+", and the connection has no TLS: PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED \(driver message not shown\)$/,
+          )
+          for (const fix of [
+            'DB_SSLMODE=require',
+            'DB_SERVER_PUBLIC_KEY',
+            'DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true',
+          ])
+            expect(refused.hint).toContain(fix)
+
+          // A wrong password takes the full sign-in too, so it gets the same answer.
+          const wrong = new URL(account.url)
+          wrong.password = secret()
+          await failure(
+            root,
+            'migrate:status',
+            { DB_CONNECTION: 'mysql', DB_URL: wrong.toString() },
+            'database_public_key_required',
+            [...secrets, wrong.toString(), decodeURIComponent(wrong.password)],
+          )
+        } finally {
+          await account.drop()
+        }
+      })
+
+      test('DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true signs in', async () => {
+        const account = await freshAccount('mysql')
+        try {
+          await run(project(), 'migrate', {
+            DB_CONNECTION: 'mysql',
+            DB_URL: account.url.toString(),
+            DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'true',
+          })
+        } finally {
+          await account.drop()
+        }
+      })
+
+      test('a pinned DB_SERVER_PUBLIC_KEY signs in; a wrong pinned key is a refused login', async () => {
+        const account = await freshAccount('mysql')
+        const other = await freshAccount('mysql')
+        try {
+          const rows = (await account.admin(
+            "SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'",
+          )) as readonly { readonly Value: string }[]
+          const pem = rows[0]?.Value ?? ''
+          expect(pem).toContain('-----BEGIN PUBLIC KEY-----')
+          const root = project()
+          writeFileSync(join(root, 'mysql-public.pem'), pem)
+          await run(root, 'migrate', {
+            DB_CONNECTION: 'mysql',
+            DB_URL: account.url.toString(),
+            DB_SERVER_PUBLIC_KEY: 'mysql-public.pem',
+          })
+
+          // Another server's key: the server can't read the password, so it refuses the login.
+          const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+          const wrongRoot = project()
+          writeFileSync(
+            join(wrongRoot, 'wrong.pem'),
+            publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+          )
+          const info = serverInfo('mysql')
+          await failure(
+            wrongRoot,
+            'migrate:status',
+            {
+              DB_CONNECTION: 'mysql',
+              DB_URL: other.url.toString(),
+              DB_SERVER_PUBLIC_KEY: 'wrong.pem',
+            },
+            'database_login_failed',
+            [other.password, other.url.toString(), 'url' in info ? info.url : ''],
+          )
+        } finally {
+          await account.drop()
+          await other.drop()
+        }
+      })
+
+      test('DB_SSLMODE=require signs in (MySQL 8 offers TLS with its own certificate)', async () => {
+        const account = await freshAccount('mysql')
+        try {
+          await run(project(), 'migrate', {
+            DB_CONNECTION: 'mysql',
+            DB_URL: account.url.toString(),
+            DB_SSLMODE: 'require',
+          })
+        } finally {
+          await account.drop()
+        }
+      })
+    },
+  )
+}
+
+{
+  const skipped = skipReason('mariadb')
+  describe.skipIf(skipped !== undefined)(
+    `mariadb: a new account signs in without TLS and without a public key${skipped === undefined ? '' : ` (skipped: ${skipped})`}`,
+    () => {
+      test('no opt-in needed (MariaDB does not ask for the key by default)', async () => {
+        const account = await freshAccount('mariadb')
+        try {
+          await run(project(), 'migrate', {
+            DB_CONNECTION: 'mariadb',
+            DB_URL: account.url.toString(),
+          })
+        } finally {
+          await account.drop()
+        }
       })
     },
   )

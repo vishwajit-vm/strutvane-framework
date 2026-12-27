@@ -1,4 +1,4 @@
-# fix/mysql2-3.27: mysql2 floor >=3.27.0 (GHSA-f763-mv98-7rv9), 2026-12-23
+# fix/mysql2-3.27: mysql2 floor >=3.27.0 (GHSA-f763-mv98-7rv9) + MySQL sign-in without TLS (#70), 2026-12-27
 
 Worktree `packages/_work/fw-mysql2`, from `origin/main` d4cbe72. PR framework#69, not merged (the coordinator merges;
 `changeset version` not run). (The 0.5.8 notes are in git history: `git show d4cbe72:NEXT.md`.)
@@ -15,17 +15,46 @@ Worktree `packages/_work/fw-mysql2`, from `origin/main` d4cbe72. PR framework#69
   values; DDL writes backslash-bearing values as hex literals. Apps calling `query(sql, values)` on old mysql2 were exposed.
 - Advisory note: the GitHub advisory lists the first patched version as 3.25.0; 3.27.0 (2026-12-15) was chosen as floor.
 
-## Gate (local) and CI: BLOCKED, do not merge yet
-- Local run 1 (loaded laptop): exit 1; 6269 passed, 2 failed, 1170 skipped of 7441; tsc no errors. Failures: make.test.ts
-  "generated files type-check" (120 s timeout); abort-server.test.ts killQuery bound (16.9 s vs 15 s; re-run alone: passes).
-- **GitHub CI on 4b1619f: security PASSES, but verify ubuntu node 24/26 and repeat FAIL.** The real MySQL test server never
-  becomes ready: mysql2 3.27 refuses caching_sha2_password public-key retrieval over non-TLS by default ("Connect over TLS
-  (ssl), provide serverPublicKey, or set allowPublicKeyRetrieval to true").
-- Real behaviour change, not load: test/helpers/db-servers.ts:428 `mysql.createConnection(url)` and the production pool in
-  src/database/db/mysql-driver.ts:505 pass none of these, so an app on MySQL 8 without TLS may also fail to connect.
+## Done 2026-12-27: framework#70 on this branch (RFC-0007 amendment 1, hub PR #76, not merged)
+- Cause verified from mysql2's release notes: **3.26.0 (2026-11-30)** "require opt-in to retrieve the server RSA public
+  key without TLS" (error code `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`). A socket or TLS counts as secure for mysql2; MariaDB's
+  default plugins don't ask for the key. Note: on MySQL 8 a **wrong password** also takes the full sign-in, so without
+  an opt-in it also reports the key error, not 1045.
+- New `.env` keys (per connection prefix too; env only): `DB_SERVER_PUBLIC_KEY` (PEM file path; checked: readable,
+  PEM public key, RSA, not a private key, <= 16 KiB) and `DB_ALLOW_PUBLIC_KEY_RETRIEVAL` (off by default; anything but
+  true/1, false/0 or empty is a problem). URL params `allowPublicKeyRetrieval` / `serverPublicKey` are refused, naming
+  the keys (mysql2 applies URL params over options). `security:check` adds a note when retrieval is on for plaintext
+  to another machine.
+- Structure (the lead: SOLID, scalable): `src/database/env-values.ts` holds the shared `DB_*` parsers (`value`, `flag`,
+  `wholeNumberOf`, `fileOf`; moved out of `config.ts`, so `DB_SSL_CA` and `DB_SERVER_PUBLIC_KEY` read files the same
+  way); `src/database/mysql-public-key.ts` holds every MySQL specific (read the keys, refuse URL params, option mapping,
+  security:check note, PEM check); `config.ts` only calls it for `mysql`/`mariadb` (`DatabaseSettings extends
+  MysqlPublicKeySettings`; `mysqlOptions` spreads `mysqlPublicKeyOptions`, exported @internal for tests), so the
+  PostgreSQL and SQLite paths are unchanged. Classification stays in `connection-errors.ts`, text in the CLI catalog.
+- New CLI code `database_public_key_required` (exit 5, `src/database/connection-errors.ts`, catalog in
+  `src/console/framework/messages.ts`): only the driver code is shown; the hint names `{prefix}SSLMODE=require`,
+  `{prefix}SERVER_PUBLIC_KEY`, `{prefix}ALLOW_PUBLIC_KEY_RETRIEVAL=true`. `DatabaseConnectionError.prefix` added.
+- Tests: the test servers' readiness ping allows retrieval (local throw-away servers; it also warms the root cache);
+  `database-permissions` and `database-connection-errors` (refused login) opt in for the accounts they create;
+  new `test/database/mysql-public-key.test.ts` (15 unit tests: flag fail-closed, prefix, PEM checks, URL refusal,
+  security:check, error mapping, CLI render) and a real-server block in `test/runtime/database-connection-errors.test.ts`
+  (MySQL 8.4: no opt-in -> the new code, also for a wrong password; opt-in, pinned key and `DB_SSLMODE=require` sign in;
+  a wrong pinned key -> `database_login_failed`; MariaDB: a new account needs nothing). Focused real-server run: 18 passed.
+- Unrelated flake fixed: `test/schedule/locks.test.ts` "withoutOverlapping across connections" used a 100 ms sleep that
+  raced under load (timed out at 180 s on MariaDB in a gate run); it now waits for the first task to start.
+- Docs: `docs/database.md` (keys, codes table, new section "MySQL sign-in without TLS"); changeset rewritten (floor +
+  opt-in + upgrade note).
+
+## Gate (local, real servers via Docker)
+- First attempt: exit 1, 1 failed (the schedule-lock race above), 7421 passed. Count restarted after the fix.
+- Run 1 (before the module refactor): exit 0, 7422 passed, 39 skipped (354 files). Run 2 was stopped for the
+  refactor; the count restarted after it.
+- After the refactor, 3x in a row (`npm ci` + `npm run ci`, real MySQL 8.4 / MariaDB 11.4 / PostgreSQL 18 in Docker):
+  run 1, 2 and 3 each exit 0, 354 files, 7424 passed, 39 skipped.
 
 ## Next
-- Decide (coordinator/lead): (a) tests: `allowPublicKeyRetrieval: true` for the local throw-away test servers only;
-  (b) framework: expose `serverPublicKey` and an explicit opt-in `allowPublicKeyRetrieval` (env key, default off, risk
-  documented); say in the changeset that non-TLS MySQL 8 needs TLS or one of them. Then re-run CI.
+- Push, check PR CI (ubuntu real servers). Coordinator: review hub PR #76 (RFC-0007 amendment 1), then merge #69.
+- Follow-ups (other repos): skeleton/installer `.env`/`.env.example` gain the two keys (#132); decide whether the
+  local Docker MySQL uses `DB_SSLMODE=require` or `DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true`. auth#42's integration job
+  likely needs the same opt-in for its test servers.
 - Other repos whose origin/main lockfile resolves mysql2 3.24.6 (dev-only): charts, dashboards, queue-dashboard.
