@@ -18,6 +18,7 @@
  * @module
  */
 
+import { REDACT_LOOKAHEAD, redactThenTruncate } from '../core/logger/redact-bounded.ts'
 import { redactString } from '../core/logger/redact-patterns.ts'
 import {
   DEFAULT_SENSITIVE_KEYS,
@@ -115,16 +116,6 @@ const CREDENTIAL_VALUE = /^\s*(?:bearer|basic|digest|token|negotiate|apikey)\s+\
  */
 export const JWT_IN_TEXT: RegExp =
   /(?<![\w-])(?=[\w-]*?eyJ[\w-]{4})(?=([\w-]+))\1\.(?=([\w-]{4,}))\2\.[\w-]*/g
-/**
- * A password in a URL (`scheme://user:password@`). Internal: exported only for the timing test.
- *
- * Linear time: a match may only start where a run of scheme characters starts (the lookbehind),
- * and that run is taken whole (lookahead + backreference: JavaScript's atomic group), so a long run
- * with no `://` (`aaaa…`) is scanned once instead of once per position. A scheme glued to a longer
- * run (`xpostgres://…`, `1postgres://…`) still matches, from the start of that run.
- */
-export const URL_PASSWORD: RegExp =
-  /(?<![a-z0-9+.-])((?=([a-z0-9+.-]+))\2:\/\/[^\s:/@]+):[^\s@/]+@/gi
 
 /**
  * Gather the redacted report for an error thrown while handling `info.request`.
@@ -155,9 +146,9 @@ export function buildReport(
   const code = errorCode(error)
   return {
     exception: cut(error instanceof Error ? error.name : typeof error, MAX_NAME),
-    message: redactText(cut(error instanceof Error ? error.message : String(error), MAX_MESSAGE)),
+    message: redactThenCut(error instanceof Error ? error.message : String(error), MAX_MESSAGE),
     code,
-    hint: isBootError(error) ? redactText(cut(error.hint, MAX_MESSAGE)) : undefined,
+    hint: isBootError(error) ? redactThenCut(error.hint, MAX_MESSAGE) : undefined,
     frames,
     hiddenFrames: split.hidden + Math.max(0, split.app.length - MAX_FRAMES),
     request: {
@@ -226,9 +217,29 @@ export function redactHeaders(headers: Headers): [string, string][] {
  * redactText('connect postgres://app:hunter2@db failed') // 'connect postgres://app:[REDACTED]@db failed' // trufflehog:ignore
  */
 export function redactText(text: string): string {
-  // The page's own rules first (their output is what the debug page tests pin), then every
-  // pattern the logs hide (redact-patterns.ts), so the page never shows more than a log line.
-  return redactString(text.replace(URL_PASSWORD, `$1:${REDACTED}@`).replace(JWT_IN_TEXT, REDACTED))
+  // The page's own JWT rule first (its `[REDACTED]` is what the debug page tests pin), then every
+  // pattern the logs hide (redact-patterns.ts, which also hides URL passwords), so the page never
+  // shows more than a log line.
+  return redactString(text.replace(JWT_IN_TEXT, REDACTED))
+}
+
+/**
+ * Redact `text`, then cut it to `max` characters with the page's note: never the other way round,
+ * which could leave the start of a secret that crosses the cut (a URL password without its `@`)
+ * unrecognised. Reuses `redactThenTruncate`, so only a bounded window is read.
+ */
+function redactThenCut(text: string, max: number): string {
+  // The page's JWT rule runs on the same bounded window `redactThenTruncate` reads.
+  const windowEnd = max + REDACT_LOOKAHEAD
+  const window = text.length > windowEnd ? text.slice(0, windowEnd) : text
+  const unread = text.length - window.length
+  let noted = false
+  const out = redactThenTruncate(window.replace(JWT_IN_TEXT, REDACTED), max, undefined, (n) => {
+    noted = true
+    return cutNote(n + unread)
+  })
+  // Redaction can shrink the window below `max`: the unread rest still needs its note.
+  return noted || unread === 0 ? out : `${out}${cutNote(unread)}`
 }
 
 function looksLikeCredential(value: string): boolean {
@@ -241,6 +252,11 @@ function errorCode(error: unknown): string | undefined {
   return typeof code === 'string' ? cut(code, MAX_NAME) : undefined
 }
 
+/** The page's note after a cut: how many characters were left out. */
+function cutNote(dropped: number): string {
+  return `… [${dropped} more characters]`
+}
+
 function cut(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}… [${text.length - max} more characters]` : text
+  return text.length > max ? `${text.slice(0, max)}${cutNote(text.length - max)}` : text
 }
