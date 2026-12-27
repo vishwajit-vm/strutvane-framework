@@ -9,7 +9,7 @@
  *
  * @module
  */
-import { readFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, openSync, readSync, type Stats, statSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import type { EnvProblem, EnvSource } from '../core/index.ts'
 
@@ -63,25 +63,70 @@ export function wholeNumberOf(
 
 /**
  * A key that names a file (`DB_SSL_CA`, `DB_SERVER_PUBLIC_KEY`): its text, read from a path
- * relative to the project root or absolute; `undefined` when the key is empty. A file that can't
- * be read is a problem: `cannot read the <what> file <path>`.
+ * relative to the project root or absolute; `undefined` when the key is empty.
+ *
+ * The file must be a regular file of at most `maxBytes` bytes, checked on the opened descriptor
+ * before anything is read, and only that many bytes are read: a directory, a device, a pipe or an
+ * oversized file is a problem naming the key, never a hang or a large allocation. The path is
+ * opened non-blocking where the platform supports it, so a pipe can't stall the open itself.
+ * Problems: `cannot read the <what> file <path>`, `<path> is not a regular file`,
+ * `<path> is larger than <limit>`.
  *
  * @example
- * fileOf(env, 'DB_SSL_CA', root, 'CA certificate', problems) // the PEM text
+ * fileOf(env, 'DB_SSL_CA', root, { what: 'CA certificate', maxBytes: 1_048_576 }, problems)
  */
 export function fileOf(
   env: EnvSource,
   key: string,
   root: string,
-  what: string,
+  limits: { readonly what: string; readonly maxBytes: number },
   problems: EnvProblem[],
 ): { readonly path: string; readonly text: string } | undefined {
   const path = value(env, key)
   if (path === undefined) return undefined
-  try {
-    return { path, text: readFileSync(isAbsolute(path) ? path : resolve(root, path), 'utf8') }
-  } catch {
-    problems.push({ key, message: `cannot read the ${what} file ${path}` })
+  const absolute = isAbsolute(path) ? path : resolve(root, path)
+  const problem = (message: string): undefined => {
+    problems.push({ key, message })
     return undefined
   }
+  // Checked before opening too: opening a pipe for reading can wait for a writer.
+  let before: Stats
+  try {
+    before = statSync(absolute)
+  } catch {
+    return problem(`cannot read the ${limits.what} file ${path}`)
+  }
+  if (!before.isFile()) return problem(`${path} is not a regular file`)
+  let descriptor: number
+  try {
+    descriptor = openSync(absolute, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+  } catch {
+    return problem(`cannot read the ${limits.what} file ${path}`)
+  }
+  try {
+    // The descriptor is what is read: checked again, so a swap after the first check is caught.
+    const opened = fstatSync(descriptor)
+    if (!opened.isFile()) return problem(`${path} is not a regular file`)
+    if (opened.size > limits.maxBytes)
+      return problem(`${path} is larger than ${sizeText(limits.maxBytes)}`)
+    const buffer = Buffer.alloc(opened.size)
+    let filled = 0
+    while (filled < buffer.length) {
+      const read = readSync(descriptor, buffer, filled, buffer.length - filled, filled)
+      if (read === 0) break
+      filled += read
+    }
+    return { path, text: buffer.subarray(0, filled).toString('utf8') }
+  } catch {
+    return problem(`cannot read the ${limits.what} file ${path}`)
+  } finally {
+    closeSync(descriptor)
+  }
+}
+
+/** `16384` → `16 KiB`, `1048576` → `1 MiB`. */
+function sizeText(bytes: number): string {
+  return bytes >= 1_048_576 && bytes % 1_048_576 === 0
+    ? `${String(bytes / 1_048_576)} MiB`
+    : `${String(Math.ceil(bytes / 1024))} KiB`
 }

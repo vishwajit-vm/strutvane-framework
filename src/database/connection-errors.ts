@@ -182,7 +182,18 @@ export interface ConnectionTarget {
   readonly secrets: readonly string[]
   /** The connection's key prefix (`DB_`, `DB_REPORTS_`), for the keys a hint names. Default `DB_`. */
   readonly prefix?: string
+  /**
+   * A MySQL server public key is pinned (`DB_SERVER_PUBLIC_KEY`): a refused login may also mean the
+   * key no longer matches the server, so its hint says to check that too.
+   */
+  readonly pinnedPublicKey?: boolean
 }
+
+/**
+ * The catalog variants a {@link DatabaseConnectionError} may ask for (`cli.hint.<code>.<variant>`):
+ * `pinned_key` for a refused login while a server public key is pinned.
+ */
+export type ConnectionFailureVariant = 'pinned_key'
 
 /**
  * The longest driver text that is checked and shown. A longer one is not shown at all (only the
@@ -399,6 +410,8 @@ export class DatabaseConnectionError extends Error {
   readonly keys: string
   /** The connection's key prefix (`DB_`, `DB_REPORTS_`): hints build exact key names from it. */
   readonly prefix: string
+  /** The catalog variant of the hint, when the failure needs a more specific one. */
+  readonly variant?: ConnectionFailureVariant
   /**
    * What the driver said, safe to print: for a refused login only its error code; otherwise its
    * words without credentials, or its error code when a configured secret appeared in them.
@@ -437,6 +450,8 @@ export class DatabaseConnectionError extends Error {
           ? target.loginKeys
           : target.keys
     this.prefix = prefix
+    if (code === 'database_login_failed' && target.pinnedPublicKey === true)
+      this.variant = 'pinned_key'
     this.detail = detail
   }
 }

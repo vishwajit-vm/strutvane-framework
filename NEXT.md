@@ -45,6 +45,25 @@ Worktree `packages/_work/fw-mysql2`, from `origin/main` d4cbe72. PR framework#69
 - Docs: `docs/database.md` (keys, codes table, new section "MySQL sign-in without TLS"); changeset rewritten (floor +
   opt-in + upgrade note).
 
+## Done 2026-12-27 (later): security review follow-ups (6 items, each with tests)
+1. MySQL/MariaDB URL parameters are an allowlist (`src/database/mysql-url.ts`): only `connectTimeout`, `socketPath`
+   (exact spelling) and the TLS mode (handled by `splitUrlTls`). Everything else is a problem naming the parameter. The
+   test reads mysql2's `validOptions` from the installed `lib/connection_config.js`, so a new mysql2 option is refused by
+   default. `charset`/`timezone` are refused too (the session pins utf8mb4 and UTC).
+2. Hint, docs and changeset order the fixes: `DB_SSLMODE=verify-full` (with `DB_SSL_CA`; the cert must name the host),
+   then `DB_SERVER_PUBLIC_KEY`, then retrieval. `require` is noted as only protecting against passive listeners.
+3. `security:check` (`tlsReport`) fails for plaintext to another machine while retrieval is on, in any environment and
+   even with `DB_UNSAFE_NO_TLS` (documented in the table in `config.ts` and in docs/database.md).
+4. `fileOf` (`src/database/env-values.ts`): stat, then open non-blocking + `fstatSync`, a regular file is required,
+   size <= limit is checked before reading, and at most that many bytes are read. Limits: `DB_SERVER_PUBLIC_KEY` 16 KiB,
+   `DB_SSL_CA` 1 MiB. Tests: a large file, a folder, `/dev/zero` and a FIFO (POSIX only; skipped on Windows).
+5. `database_login_failed` gets the hint variant `pinned_key` (`cli.hint.database_login_failed.pinned_key`) when
+   `DB_SERVER_PUBLIC_KEY` is set (`ConnectionTarget.pinnedPublicKey` -> `DatabaseConnectionError.variant`).
+6. Sizes are measured in bytes (fstat), not characters; the character check was removed from `publicKeyProblem`.
+- Wiring: `test/database/mysql-public-key-wiring.test.ts` (mysql2 replaced by a recorder) shows the probe of
+  `openDatabase` (and the migration connection) and `killQuery` (default and injected connector) get the options.
+- Hub RFC PR #76 updated to match (a7994cf).
+
 ## Gate (local, real servers via Docker)
 - First attempt: exit 1, 1 failed (the schedule-lock race above), 7421 passed. Count restarted after the fix.
 - Run 1 (before the module refactor): exit 0, 7422 passed, 39 skipped (354 files). Run 2 was stopped for the

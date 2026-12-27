@@ -437,7 +437,7 @@ async function freshAccount(engine: 'mysql' | 'mariadb'): Promise<{
             publicKey.export({ type: 'spki', format: 'pem' }).toString(),
           )
           const info = serverInfo('mysql')
-          await failure(
+          const refused = await failure(
             wrongRoot,
             'migrate:status',
             {
@@ -448,6 +448,8 @@ async function freshAccount(engine: 'mysql' | 'mariadb'): Promise<{
             'database_login_failed',
             [other.password, other.url.toString(), 'url' in info ? info.url : ''],
           )
+          // The hint also says to check that the pinned key still matches the server.
+          expect(refused.hint).toContain('DB_SERVER_PUBLIC_KEY')
         } finally {
           await account.drop()
           await other.drop()

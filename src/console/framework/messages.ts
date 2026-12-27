@@ -163,7 +163,11 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.database_public_key_required':
     'The {engine} server at {where} needs its RSA public key to sign in user "{user}", and the connection has no TLS: {detail}',
   'cli.hint.database_public_key_required':
-    "Asking the server for its key over plain text would let someone on the network path swap it and recover the password, so it is off. Do one of these in .env, then run the command again: set {prefix}SSLMODE=require or verify-full (MySQL 8 offers TLS by default); or set {prefix}SERVER_PUBLIC_KEY to a file with the server's public key in PEM (the server's public_key.pem, or SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'); or, only for a server on this machine or a network you trust, set {prefix}ALLOW_PUBLIC_KEY_RETRIEVAL=true. A wrong password also ends here (it always takes the full sign-in), so check the password once this is fixed.",
+    "Do one of these in .env, then run the command again: set {prefix}SSLMODE=verify-full (with {prefix}SSL_CA for a private CA; the server's certificate must name its host, which MySQL's auto-generated one doesn't); or set {prefix}SERVER_PUBLIC_KEY to a file with the server's public key in PEM (its public_key.pem, or SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'); or, only for a server on this machine or a network you trust, set {prefix}ALLOW_PUBLIC_KEY_RETRIEVAL=true. {prefix}SSLMODE=require also signs in, but it does not check the server's certificate, so it only protects against passive listeners. A wrong password also ends here (it always takes the full sign-in), so check the password once this is fixed.",
+  // The login was refused while a pinned key is set: a key that no longer matches the server
+  // (a new server, a rotated key) is refused like a wrong password.
+  'cli.hint.database_login_failed.pinned_key':
+    "Check the user name and password in {keys} in .env (the account must exist on the server and be allowed to sign in from this machine), and check that the key in {prefix}SERVER_PUBLIC_KEY is still the server's current public key (it changes with a new server or a rotated key). Then run the command again.",
   'cli.error.internal_error': 'Unexpected error: {detail}',
   'cli.hint.internal_error': 'Run again with --verbose for the stack trace, and report the bug.',
 })

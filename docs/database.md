@@ -79,13 +79,17 @@ export default migration({
 
 MySQL 8's default sign-in, `caching_sha2_password`, needs the server's RSA public key for a full sign-in (the first one after the server starts, or after the account changed) when the connection has no TLS. Since mysql2 3.26.0 the client no longer asks the server for that key over plain text unless it opts in, because someone on the network path could answer with their own key and recover the password; the framework requires mysql2 3.27.0 or later (GHSA-f763-mv98-7rv9). Without one of the fixes below, such a sign-in fails: the database commands report `database_public_key_required` (exit 5). A connection over TLS or a socket (`DB_SOCKET`) is not affected, and neither is MariaDB with its default sign-in plugins. Because the server caches a successful sign-in, the failure can come and go: it shows after a server restart or for a new account.
 
-| Fix | `.env` | When |
+| Fix (in this order) | `.env` | When |
 |---|---|---|
-| TLS (recommended) | `DB_SSLMODE=require`, or `verify-full` with `DB_SSL_CA` | Always works; MySQL 8 offers TLS by default with its own certificate (`require` doesn't check it) |
-| A pinned key | `DB_SERVER_PUBLIC_KEY=storage/mysql-public.pem` (relative to the project root, or absolute) | No TLS, but you can copy the server's public key: its `public_key.pem`, or `SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'`. The file must hold an RSA public key in PEM (`-----BEGIN PUBLIC KEY-----`); a private key, another key type or an unreadable file stops the connection with the key named |
-| Ask the server | `DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true` (default `false`; anything but `true`/`1`, `false`/`0` or empty is refused) | Only for a server on this machine (a local Docker database) or a network you trust. `node strut security:check` says so in its warning for plaintext to another machine |
+| Verified TLS (recommended) | `DB_SSLMODE=verify-full`, with `DB_SSL_CA` for a private CA | Protects the password and the data. The server's certificate must name the host you connect to: MySQL's auto-generated certificate doesn't, so give the server one for its host name (managed databases already have one) |
+| A pinned key | `DB_SERVER_PUBLIC_KEY=storage/mysql-public.pem` (relative to the project root, or absolute) | No TLS, but you can copy the server's public key: its `public_key.pem`, or `SHOW STATUS LIKE 'Caching_sha2_password_rsa_public_key'`. The file must be a regular file of at most 16 KiB holding an RSA public key in PEM (`-----BEGIN PUBLIC KEY-----`); anything else (a private key, another key type, a folder, an unreadable file) stops the connection with the key named. When the key no longer matches the server (a new server, a rotated key), the login is refused, and the hint says to check the key too |
+| Ask the server | `DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true` (default `false`; anything but `true`/`1`, `false`/`0` or empty is refused) | Only for a server on this machine (a local Docker database) or a network you trust. To a server on another machine over plaintext, `node strut security:check` **fails**, in every environment and even with `DB_UNSAFE_NO_TLS=true` |
 
-Both keys exist per connection (`DB_<NAME>_SERVER_PUBLIC_KEY`, `DB_<NAME>_ALLOW_PUBLIC_KEY_RETRIEVAL`), are read from `.env` only, and apply to the migration connection (`DB_MIGRATION_*`) and the server-cancel connection too. A connection URL's own `allowPublicKeyRetrieval` or `serverPublicKey` parameter is refused, naming these keys: mysql2 would apply it over the framework's settings.
+`DB_SSLMODE=require` also signs in, but it does not check the server's certificate, so it only protects against passive listeners; use `verify-full` across any network you don't own.
+
+Both keys exist per connection (`DB_<NAME>_SERVER_PUBLIC_KEY`, `DB_<NAME>_ALLOW_PUBLIC_KEY_RETRIEVAL`), are read from `.env` only, only for MySQL and MariaDB, and apply to the migration connection (`DB_MIGRATION_*`) and the server-cancel connection too. `DB_SSL_CA` follows the same file rules with a 1 MiB limit (enough for a provider's CA bundle).
+
+**Parameters in a MySQL/MariaDB URL.** mysql2 reads every query parameter of `DB_URL` / `DB_MIGRATION_URL` as a connection option, so the framework accepts only `connectTimeout`, `socketPath` and the TLS mode (`sslmode`, `ssl-mode`, `ssl`). Any other parameter, including `allowPublicKeyRetrieval` and `serverPublicKey` and any option a later mysql2 adds, is refused with the parameter named; set the matching `.env` key instead. PostgreSQL URLs are unchanged.
 
 ## Tenancy
 

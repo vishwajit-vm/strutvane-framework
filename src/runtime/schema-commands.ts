@@ -460,6 +460,7 @@ export function connectionTarget(
     loginKeys,
     secrets,
     prefix: settings.prefix ?? 'DB_',
+    ...(settings.serverPublicKey !== undefined ? { pinnedPublicKey: true } : {}),
   }
 }
 

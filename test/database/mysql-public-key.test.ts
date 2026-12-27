@@ -9,10 +9,12 @@
  * file that isn't an RSA public key in PEM, or a private key is a problem naming the key; a URL
  * can't turn retrieval on behind the keys' back.
  */
+import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, test } from 'vitest'
 import { toFailure } from '../../src/console/framework/errors.ts'
 import { EXIT } from '../../src/console/framework/exit-codes.ts'
@@ -25,6 +27,7 @@ import {
   DatabaseConnectionError,
 } from '../../src/database/connection-errors.ts'
 import { mysqlPublicKeyOptions, publicKeyProblem } from '../../src/database/mysql-public-key.ts'
+import { connectionTarget } from '../../src/runtime/schema-commands.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'sv-mysql-pk-'))
 afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
@@ -134,7 +137,7 @@ describe('DB_SERVER_PUBLIC_KEY', () => {
       ],
       [file('ec.pem', EC_SPKI), /ec\.pem holds a ec key; MySQL needs the server's RSA public key/],
       [file('private.pem', RSA_PRIVATE), /private\.pem holds a private key/],
-      [file('huge.pem', `${RSA_SPKI}${' '.repeat(20_000)}`), /huge\.pem is too large/],
+      [file('huge.pem', `${RSA_SPKI}${' '.repeat(20_000)}`), /huge\.pem is larger than 16 KiB/],
     ]
     for (const [path, message] of cases) {
       const found = problems({ ...local, DB_SERVER_PUBLIC_KEY: path })
@@ -226,9 +229,33 @@ describe('security:check', () => {
         root,
       ),
     )
-    expect(on.status).toBe('warn')
+    // Retrieval over plaintext to another machine fails, in any environment.
+    expect(on.status).toBe('fail')
     expect(on.detail).toContain('DB_ALLOW_PUBLIC_KEY_RETRIEVAL is on')
+    const production = tlsReport(
+      databaseSettings(
+        {
+          ...remote,
+          APP_ENV: 'production',
+          DB_SSLMODE: 'disable',
+          DB_UNSAFE_NO_TLS: 'true',
+          DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'true',
+        },
+        root,
+      ),
+    )
+    expect(production.status).toBe('fail')
+    // DB_UNSAFE_NO_TLS alone still only warns (unchanged).
+    expect(
+      tlsReport(
+        databaseSettings(
+          { ...remote, APP_ENV: 'production', DB_SSLMODE: 'disable', DB_UNSAFE_NO_TLS: 'true' },
+          root,
+        ),
+      ).status,
+    ).toBe('warn')
     const off = tlsReport(databaseSettings({ ...remote, DB_SSLMODE: 'disable' }, root))
+    expect(off.status).toBe('warn')
     expect(off.detail).not.toContain('ALLOW_PUBLIC_KEY_RETRIEVAL')
     expect(
       tlsReport(databaseSettings({ ...local, DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'true' }, root)).status,
@@ -316,5 +343,169 @@ describe('database_public_key_required', () => {
     const { hint } = renderMessages(toFailure(error))
     expect(hint).toContain('DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true')
     expect(hint).not.toContain('evil')
+  })
+})
+
+describe('key and CA files: bounded, regular files only', () => {
+  test('the size is measured in bytes, not characters', () => {
+    // 9,000 two-byte characters: 18,000 bytes, over the 16 KiB limit, though fewer characters.
+    const wide = file('wide.pem', `${RSA_SPKI}${'é'.repeat(9_000)}`)
+    expect(problems({ ...local, DB_SERVER_PUBLIC_KEY: wide })).toEqual([
+      `DB_SERVER_PUBLIC_KEY: ${wide} is larger than 16 KiB`,
+    ])
+  })
+
+  test('a folder is not a regular file (key and CA)', () => {
+    mkdirSync(join(root, 'a-folder'), { recursive: true })
+    expect(problems({ ...local, DB_SERVER_PUBLIC_KEY: 'a-folder' })).toEqual([
+      'DB_SERVER_PUBLIC_KEY: a-folder is not a regular file',
+    ])
+    expect(problems({ ...local, DB_SSL_CA: 'a-folder' })).toEqual([
+      'DB_SSL_CA: a-folder is not a regular file',
+    ])
+  })
+
+  test('DB_SSL_CA: a bundle up to 1 MiB is read, a bigger file is refused before reading', () => {
+    const bundle = file('bundle.pem', `${'# a long CA bundle comment line\n'.repeat(20_000)}`)
+    expect(databaseSettings({ ...local, DB_SSL_CA: bundle }, root).sslCa).toHaveLength(640_000)
+    const big = file('big-ca.pem', 'x'.repeat(1_048_577))
+    expect(problems({ ...local, DB_SSL_CA: big })).toEqual([
+      `DB_SSL_CA: ${big} is larger than 1 MiB`,
+    ])
+    expect(problems({ ...local, DB_SSL_CA: 'no-such-ca.pem' })).toEqual([
+      'DB_SSL_CA: cannot read the CA certificate file no-such-ca.pem',
+    ])
+  })
+
+  test.skipIf(process.platform === 'win32')(
+    'a device or a named pipe is refused without blocking (POSIX)',
+    () => {
+      expect(problems({ ...local, DB_SERVER_PUBLIC_KEY: '/dev/zero' })).toEqual([
+        'DB_SERVER_PUBLIC_KEY: /dev/zero is not a regular file',
+      ])
+      const fifo = join(root, 'key.fifo')
+      execFileSync('mkfifo', [fifo])
+      // No writer ever opens it: reading it would wait forever.
+      expect(problems({ ...local, DB_SSL_CA: fifo })).toEqual([
+        `DB_SSL_CA: ${fifo} is not a regular file`,
+      ])
+    },
+  )
+})
+
+/**
+ * mysql2's option names, read from the installed mysql2 (its `validOptions` table is not exported),
+ * so every option it knows, including one a later version adds, is checked against the allowlist.
+ */
+function mysql2OptionNames(): string[] {
+  const require = createRequire(import.meta.url)
+  const source = readFileSync(
+    join(dirname(require.resolve('mysql2')), 'lib', 'connection_config.js'),
+    'utf8',
+  )
+  const table = /const validOptions = \{([\s\S]*?)\};/.exec(source)?.[1] ?? ''
+  return [...table.matchAll(/^\s*([A-Za-z]+): 1,?$/gm)].map((match) => match[1] ?? '')
+}
+
+describe('MySQL URL parameters: an allowlist', () => {
+  test('every mysql2 option is refused in a URL except connectTimeout, socketPath and ssl', () => {
+    const names = mysql2OptionNames()
+    // A sanity floor, so a changed mysql2 source layout can't make this test pass vacuously.
+    expect(names.length).toBeGreaterThan(50)
+    for (const name of ['debug', 'multipleStatements', 'enableCleartextPlugin', 'authPlugins'])
+      expect(names).toContain(name)
+    for (const name of names) {
+      const found = problems({ ...local, DB_URL: `mysql://app@127.0.0.1/app?${name}=1` })
+      if (name === 'connectTimeout' || name === 'socketPath' || name === 'ssl')
+        expect(found, name).toEqual([])
+      else {
+        expect(found, name).toHaveLength(1)
+        expect(found[0], name).toContain(`DB_URL: has a "${name}" parameter; `)
+      }
+    }
+  })
+
+  test('names that mysql2 does not know, or spells differently, are refused too', () => {
+    for (const name of ['connecttimeout', 'SOCKETPATH', 'hostaddr', 'somethingNew'])
+      expect(
+        problems({ ...local, DB_URL: `mysql://app@127.0.0.1/app?${name}=1` }),
+        name,
+      ).toHaveLength(1)
+  })
+
+  test('the accepted ones still work, and the migration URL follows the same rule', () => {
+    const url = 'mysql://app@127.0.0.1/app?connectTimeout=60000&socketPath=/run/mysqld.sock'
+    expect(problems({ ...local, DB_URL: url })).toEqual([])
+    expect(
+      problems({ ...local, DB_MIGRATION_URL: 'mysql://owner@127.0.0.1/app?debug=true' }),
+    ).toEqual([
+      'DB_MIGRATION_URL: has a "debug" parameter; MySQL connection URLs accept only connectTimeout, socketPath and the TLS mode; remove it',
+    ])
+    expect(problems({ ...local, DB_URL: 'mysql://app@127.0.0.1/app?charset=latin1' })).toEqual([
+      'DB_URL: has a "charset" parameter; the framework sets it on every connection (UTC, utf8mb4); remove it',
+    ])
+  })
+
+  test('an extra connection names its own key', () => {
+    expect(() =>
+      databaseSettings(
+        {
+          APP_ENV: 'local',
+          DB_REPORTS_DRIVER: 'mariadb',
+          DB_REPORTS_URL: 'mariadb://app@127.0.0.1/r?multipleStatements=true',
+        },
+        root,
+        { prefix: 'DB_REPORTS_', driverKey: 'DB_REPORTS_DRIVER' },
+      ),
+    ).toThrow(/DB_REPORTS_URL/)
+  })
+})
+
+describe('hints', () => {
+  test('database_public_key_required lists verified TLS first, the pinned key second', () => {
+    const error = connectionError(publicKeyRefused(), target())
+    if (error === undefined) throw new Error('not recognised')
+    const { hint } = renderMessages(toFailure(error))
+    if (hint === undefined) throw new Error('no hint')
+    const order = [
+      'DB_SSLMODE=verify-full',
+      'DB_SERVER_PUBLIC_KEY',
+      'DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true',
+      'DB_SSLMODE=require',
+    ].map((text) => hint.indexOf(text))
+    expect(order.every((index) => index >= 0)).toBe(true)
+    expect([...order].sort((a, b) => a - b)).toEqual(order)
+    expect(hint).toContain('only protects against passive listeners')
+  })
+
+  test('a refused login with a pinned key also says to check the key', () => {
+    const accessDenied = Object.assign(new Error("Access denied for user 'app'"), {
+      code: 'ER_ACCESS_DENIED_ERROR',
+      errno: 1045,
+    })
+    const pinned = connectionError(accessDenied, {
+      ...target('DB_REPORTS_'),
+      pinnedPublicKey: true,
+    })
+    if (pinned === undefined) throw new Error('not recognised')
+    expect(pinned.code).toBe('database_login_failed')
+    const failure = toFailure(pinned)
+    expect(failure.variant).toBe('pinned_key')
+    expect(renderMessages(failure).hint).toContain('DB_REPORTS_SERVER_PUBLIC_KEY')
+
+    const plain = connectionError(accessDenied, target())
+    if (plain === undefined) throw new Error('not recognised')
+    expect(toFailure(plain).variant).toBeUndefined()
+    expect(renderMessages(toFailure(plain)).hint).not.toContain('SERVER_PUBLIC_KEY')
+  })
+
+  test('the CLI target says whether a key is pinned', () => {
+    const pinned = databaseSettings(
+      { ...local, DB_SERVER_PUBLIC_KEY: file('target.pem', RSA_SPKI) },
+      root,
+    )
+    expect(connectionTarget(pinned, pinned).pinnedPublicKey).toBe(true)
+    const none = databaseSettings(local, root)
+    expect(connectionTarget(none, none).pinnedPublicKey).toBeUndefined()
   })
 })

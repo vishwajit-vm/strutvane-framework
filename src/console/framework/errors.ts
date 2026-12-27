@@ -282,6 +282,16 @@ const CONNECTION_CODES: ReadonlySet<string> = new Set([
   'database_public_key_required',
 ])
 
+/** Hint variants a `DatabaseConnectionError` may ask for (anything else is ignored). */
+const CONNECTION_VARIANTS: ReadonlySet<string> = new Set(['pinned_key'])
+
+/** The error's catalog variant: `sqlite` for SQLite, else a known variant it carries, if any. */
+function connectionVariant(error: ConnectionErrorLike): string | undefined {
+  if (error.engine === 'sqlite') return 'sqlite'
+  const variant: unknown = Reflect.get(error, 'variant')
+  return typeof variant === 'string' && CONNECTION_VARIANTS.has(variant) ? variant : undefined
+}
+
 /** Codes whose `--json` `data` names the user the command signed in as. */
 const SIGN_IN_CODES: ReadonlySet<string> = new Set([
   'database_login_failed',
@@ -421,6 +431,7 @@ export function toFailure(error: unknown): CliFailure {
   // message and hint, and the database exit code. Never a password or a URL: only where, who and
   // which .env keys to check.
   if (isConnectionError(error)) {
+    const variant = connectionVariant(error)
     return {
       code: error.code,
       exitCode: EXIT.DATABASE,
@@ -435,7 +446,7 @@ export function toFailure(error: unknown): CliFailure {
       issues: [],
       error,
       unexpected: false,
-      ...(error.engine === 'sqlite' ? { variant: 'sqlite' } : {}),
+      ...(variant === undefined ? {} : { variant }),
       data: {
         code: error.code,
         engine: error.engine,

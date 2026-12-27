@@ -8,7 +8,7 @@
  * | `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD` | discrete settings with local-friendly defaults |
  * | `DB_SOCKET` | a Unix socket (MySQL/MariaDB socket file, or the PostgreSQL socket directory) |
  * | `DB_SSLMODE` | `disable`, `prefer`, `require`, `verify-ca` or `verify-full` (libpq's names) |
- * | `DB_SSL_CA` | path to the CA certificate that signs the server's certificate |
+ * | `DB_SSL_CA` | path to the CA certificate (or bundle, at most 1 MiB) that signs the server's certificate |
  * | `DB_SERVER_PUBLIC_KEY` | MySQL/MariaDB: path to the server's RSA public key (PEM), for a sign-in without TLS (`mysql-public-key.ts`) |
  * | `DB_ALLOW_PUBLIC_KEY_RETRIEVAL` | MySQL/MariaDB: `true` lets the client ask the server for that key without TLS (default `false`; `mysql-public-key.ts`) |
  * | `DB_QUERY_CANCEL` | `true` cancels an aborted statement on the server too (default `false`; keep it off behind PgBouncer transaction pooling or a MySQL proxy until proven there) |
@@ -48,8 +48,8 @@ import {
   mysqlPublicKeyOptions,
   publicKeyRetrievalNote,
   readMysqlPublicKey,
-  refuseMysqlUrlParams,
 } from './mysql-public-key.ts'
+import { refuseMysqlUrlParams } from './mysql-url.ts'
 
 /** The `DB_CONNECTION` values (Laravel's names). */
 export type DatabaseConnectionName = 'mysql' | 'mariadb' | 'pgsql' | 'sqlite'
@@ -318,6 +318,12 @@ function isLocalEndpoint(endpoint: string): boolean {
   )
 }
 
+/**
+ * `DB_SSL_CA`: at most 1 MiB. A CA bundle (a cloud provider's regional bundle, the Mozilla roots)
+ * is a few hundred KiB at most; anything bigger is not a certificate file.
+ */
+const CA_FILE_LIMITS = { what: 'CA certificate', maxBytes: 1_048_576 } as const
+
 /** The longest `DB_STATEMENT_TIMEOUT_MS`: one day, like `timeout(ms)`. */
 const MAX_STATEMENT_TIMEOUT_MS = 86_400_000
 
@@ -342,8 +348,12 @@ const MAX_STATEMENT_TIMEOUT_MS = 86_400_000
  *
  * **MySQL sign-in without TLS** (RFC-0007 amendment 1): for MySQL and MariaDB only,
  * `DB_SERVER_PUBLIC_KEY` (a pinned RSA public key) and `DB_ALLOW_PUBLIC_KEY_RETRIEVAL` (off by
- * default) are read by `mysql-public-key.ts`, and a URL's own `allowPublicKeyRetrieval` /
- * `serverPublicKey` parameters are refused. TLS (`DB_SSLMODE=require`) stays the recommended fix.
+ * default) are read by `mysql-public-key.ts`. TLS with `DB_SSLMODE=verify-full` stays the
+ * recommended fix.
+ *
+ * **MySQL URL parameters** (`mysql-url.ts`): a MySQL/MariaDB URL may carry only `connectTimeout`,
+ * `socketPath` and the TLS mode; any other parameter is a problem naming it, because mysql2 would
+ * apply it as a connection option over the framework's settings.
  *
  * **Query cancel** (RFC-0014 §4): `DB_QUERY_CANCEL=true` turns on server-side cancel of a
  * statement whose `withSignal()`/`timeout()` fires mid-statement; it is off by default. Off, the
@@ -436,7 +446,7 @@ export function databaseSettings(
       key: key('SSLMODE'),
       message: 'must be disable, prefer, require, verify-ca or verify-full',
     })
-  const sslCa = fileOf(env, key('SSL_CA'), root, 'CA certificate', problems)?.text
+  const sslCa = fileOf(env, key('SSL_CA'), root, CA_FILE_LIMITS, problems)?.text
   const mysqlPublicKey = mysqlFamily ? readMysqlPublicKey(env, key, root, problems) : {}
   const unsafeNoTls = flag(env, key('UNSAFE_NO_TLS'), problems)
   const unsafePrivilegedRole = flag(env, key('UNSAFE_PRIVILEGED_ROLE'), problems)
@@ -710,6 +720,7 @@ export interface LazyDatabaseOptions {
  * | `require` to another machine (encrypted, certificate not checked) | warn |
  * | plaintext to another machine, outside production or accepted with `DB_UNSAFE_NO_TLS` | warn |
  * | plaintext to another machine in production, not accepted | fail (the app refuses it too) |
+ * | plaintext to another machine with MySQL public key retrieval on (`DB_ALLOW_PUBLIC_KEY_RETRIEVAL`), in any environment, accepted or not | fail |
  *
  * @example
  * tlsReport(settings) // { status: 'pass', detail: 'verify-full to db.example.com' }
@@ -743,8 +754,11 @@ export function tlsReport(settings: DatabaseSettings): {
   const unsafeKey = `${settings.prefix ?? 'DB_'}UNSAFE_NO_TLS`
   const accepted = settings.unsafeNoTls === true
   const note = publicKeyRetrievalNote(settings, settings.prefix ?? 'DB_')
+  // Public key retrieval over plaintext to another machine always fails, whatever the
+  // environment and DB_UNSAFE_NO_TLS say (it exposes the password, not just the data).
+  const fails = (settings.production === true && !accepted) || note !== ''
   return {
-    status: settings.production === true && !accepted ? 'fail' : 'warn',
+    status: fails ? 'fail' : 'warn',
     mode,
     detail: `${mode} to ${where}, another machine: the connection is not encrypted${accepted ? ` (accepted with ${unsafeKey})` : ''}.${note} Use verify-full.`,
   }
