@@ -281,7 +281,11 @@ function bootErrorParams(error: Error): Record<string, string> {
 
 /** The fields of the framework's `DatabaseConnectionError` the CLI renders. */
 interface ConnectionErrorLike extends Error {
-  readonly code: 'database_unreachable' | 'database_login_failed' | 'database_public_key_required'
+  readonly code:
+    | 'database_unreachable'
+    | 'database_login_failed'
+    | 'database_missing'
+    | 'database_public_key_required'
   readonly engine: string
   readonly engineName: string
   readonly where: string
@@ -293,6 +297,7 @@ interface ConnectionErrorLike extends Error {
 const CONNECTION_CODES: ReadonlySet<string> = new Set([
   'database_unreachable',
   'database_login_failed',
+  'database_missing',
   'database_public_key_required',
 ])
 
@@ -323,10 +328,10 @@ function prefixOf(error: ConnectionErrorLike): string {
 
 /**
  * `true` for the framework's `DatabaseConnectionError` (framework#60): the database could not be
- * reached, refused the login, or needs its public key for a sign-in without TLS (framework#70).
- * Matched by name, code and its documented string fields, never with `instanceof` (the framework
- * is loaded from the project). Every field is already free of
- * secrets (the framework redacts the driver's words).
+ * reached, refused the login, does not exist (framework#64), or needs its public key for a
+ * sign-in without TLS (framework#70). Matched by name, code and its documented string fields,
+ * never with `instanceof` (the framework is loaded from the project). Every field is already free
+ * of secrets (the framework redacts the driver's words).
  */
 function isConnectionError(error: unknown): error is ConnectionErrorLike {
   if (!(error instanceof Error) || error.name !== 'DatabaseConnectionError') return false
@@ -338,6 +343,21 @@ function isConnectionError(error: unknown): error is ConnectionErrorLike {
       (name) => typeof fields[name] === 'string',
     )
   )
+}
+
+/**
+ * A missing database's name and its `CREATE DATABASE` statements (framework#64), read field by
+ * field: the name as a string (else `''`), the statements as the strings among them (else `[]`).
+ * Each statement is one complete statement, for a database administrator to run.
+ */
+function missingOf(error: Error): { database: string; statements: string[] } {
+  const { database, statements } = error as { database?: unknown; statements?: unknown }
+  return {
+    database: typeof database === 'string' ? database : '',
+    statements: Array.isArray(statements)
+      ? statements.filter((statement): statement is string => typeof statement === 'string')
+      : [],
+  }
 }
 
 /**
@@ -444,11 +464,16 @@ export function toFailure(error: unknown): CliFailure {
       },
     }
   }
-  // The database is down, or refused the login (framework#60): its own code, the catalog's
-  // message and hint, and the database exit code. Never a password or a URL: only where, who and
-  // which .env keys to check.
+  // The database is down, refused the login (framework#60) or does not exist (framework#64): its
+  // own code, the catalog's message and hint, and the database exit code. Never a password or a
+  // URL: only where, who, which database and which .env keys to check.
   if (isConnectionError(error)) {
-    const variant = connectionVariant(error)
+    const missing = error.code === 'database_missing' ? missingOf(error) : undefined
+    // A missing database whose name no statement can be written for: the hint says it in words.
+    const variant =
+      error.engine !== 'sqlite' && missing !== undefined && missing.statements.length === 0
+        ? 'manual'
+        : connectionVariant(error)
     return {
       code: error.code,
       exitCode: EXIT.DATABASE,
@@ -459,6 +484,13 @@ export function toFailure(error: unknown): CliFailure {
         keys: error.keys,
         detail: error.detail,
         prefix: prefixOf(error),
+        ...(missing === undefined
+          ? {}
+          : {
+              // Quoted, or "(name not shown)" when the framework withheld it.
+              database: missing.database === '' ? '(name not shown)' : `"${missing.database}"`,
+              statement: missing.statements.join(' '),
+            }),
       },
       issues: [],
       error,
@@ -469,7 +501,11 @@ export function toFailure(error: unknown): CliFailure {
         engine: error.engine,
         where: error.where,
         ...(SIGN_IN_CODES.has(error.code) ? { user: error.username } : {}),
+        ...(missing === undefined ? {} : { database: missing.database }),
         keys: error.keys,
+        // The CREATE DATABASE statement, one complete statement each like `grants`: tools show
+        // it with the hint, for a database administrator to run (framework#64).
+        ...(missing === undefined ? {} : { statements: missing.statements }),
       },
     }
   }
