@@ -104,6 +104,24 @@ describe('databaseSettings', () => {
       ),
     ).toBe('sqlite::memory:')
   })
+
+  test('the description drops the URL query and fragment, where a password can also travel', () => {
+    const settings = databaseSettings(
+      { DB_URL: 'postgres://app@db.internal:5432/shop?password=s3cret&application_name=x#s3cret' },
+      root,
+    )
+    const text = describeDatabase(settings)
+    expect(text).not.toContain('s3cret')
+    expect(text).not.toContain('?')
+    expect(text).not.toContain('#')
+    expect(text.startsWith('postgres://app@db.internal:5432/shop')).toBe(true)
+    // The TLS mode a URL asked for still shows, taken from the settings rather than the query.
+    expect(
+      describeDatabase(
+        databaseSettings({ DB_URL: 'postgres://app@db.internal:5432/shop?sslmode=require' }, root),
+      ),
+    ).toBe('postgres://app@db.internal:5432/shop (TLS: require)')
+  })
 })
 
 describe('query cancel keys (RFC-0014 §4)', () => {
