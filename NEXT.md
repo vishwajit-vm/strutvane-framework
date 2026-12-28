@@ -1,3 +1,38 @@
+# fix/v2-read-hooks: `resource.beforeQuery` and `resource.serialize` on the v2 `ResourceController`
+
+Worktree `packages/_work/fw-read-hooks`, branch cut from `origin/fix/v2-hooks-44` (stacked on framework#80, both touch
+the controller). PR base `fix/v2-hooks-44`; retarget to `main` once #80 merges. Patch changeset `.changeset/v2-read-hooks.md`.
+Not merged, not versioned.
+
+## Done
+- `src/http/app/filter-scope.ts`: the one QueryFilter <-> Constraint translation. `scopeFromFilter` / `asType` moved here
+  from `role-map-policy.ts` (re-exported there, same functions), plus `filterOfConstraints` (exact, deep-frozen),
+  `withoutKnown` (identity substitution of the policy filter, exact under AND), `matchesConstraints` (in-memory twin
+  over the catalog's described columns), `constraintsOfScope`, `NO_ROWS`.
+- `src/http/app/read-hooks.ts`: `queryHookScope` (v1 payload `{ resource, action, actor, filter }`, `filter` = the
+  policy's list scope; result ANDed, never wider; undescribed table -> nothing; non-filter / malformed -> 500),
+  `assertInQueryScope` (404 before a change), `assertStillInQueryScope` (403 inside the write's transaction, re-read
+  only when narrowed), `withIncludeQueryHooks` (includes, `viewAny`, SQL + per row), `serializeForResponse` /
+  `serializeAllForResponse` (v1 payload `{ resource, type, actor, record }`; own fields to the model's handlers,
+  included rows one by one to the related model's, put back). No handler registered: nothing runs, nothing copied.
+- `ResourceController`: index (SQL + per-row), includes, show/update/destroy/restore (404), store/update after write
+  (403 rollback), written foreign keys (422 `not_found`), pivot parents (403); every record a response returns is
+  serialised. Hook checks are `#private` (a subclass overriding a protected step can't skip them).
+- Tests: `test/database/orm/v2-read-hooks.test.ts` (SQLite + PostgreSQL/MySQL/MariaDB; failed on the base, passes
+  now), `test/http/read-hooks.test.ts`, `test/http/filter-scope.test.ts` (properties). Docs: `docs/crud-api.md`.
+
+## Decisions taken here (for review)
+- `action` per check mirrors v1's ACTION_PERMISSIONS: `viewAny` (index, includes), `view` (bound record, foreign keys),
+  then `update` / `delete` / `restore` / `create`; pivot parents `update`.
+- `filter` in the payload is the policy's list scope for every action (v2 policies decide other actions per record).
+- Unsupported filter parts narrow (role-map rules), they don't throw: same semantics as `roleMapPolicy`.
+
+## Next
+1. Coordinator review; CI on all OS; retarget the PR to `main` after #80 merges.
+2. Hub docs/17 §4: rows `resource.beforeQuery` / `resource.serialize` should say the v2 runtime runs them (blueprint-sync).
+
+---
+
 # fix/v2-hooks-44: `manifest.build` and `resource.beforeWrite` on the v2 Application (framework#44)
 
 Worktree `packages/_work/fw-hooks-44`, from `origin/main` e4231e8. Patch changeset `.changeset/v2-hooks-44.md`.

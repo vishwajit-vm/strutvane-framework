@@ -19,6 +19,10 @@
  *   written; a refusal stores nothing (`runBeforeWrite`);
  * - **field-level read rules:** the policy's `readableFields(user)` limits what lists, single
  *   records and included relations return, and what may be filtered, sorted or searched;
+ * - **package read hooks** (integration map §4, `read-hooks.ts`): `resource.beforeQuery` handlers
+ *   narrow the rows every action may touch (ANDed with the policy's scope, never wider), and
+ *   `resource.serialize` handlers shape every record a response returns, included rows too (e.g.
+ *   `@strutvane/auth`'s field-level read rules);
  * - **deny by default:** the policy is the controller's `policy`, else the registered or
  *   discovered one (`app/policies/post.policy.ts`); a missing method denies.
  *
@@ -61,7 +65,17 @@ import { MetadataRequest } from '../../validation/from-metadata.ts'
 import { uniqueCombinationIssue } from '../errors.ts'
 import { actorOwnedColumns, ownerValue } from './actor-owner.ts'
 import type { HttpContext } from './context.ts'
+import { NO_ROWS } from './filter-scope.ts'
 import { generatedResourcesAccess } from './generated-resources.ts'
+import {
+  assertInQueryScope,
+  assertStillInQueryScope,
+  type QueryAction,
+  queryHookScope,
+  serializeAllForResponse,
+  serializeForResponse,
+  withIncludeQueryHooks,
+} from './read-hooks.ts'
 import type {
   Constraint,
   IncludeAccess,
@@ -95,9 +109,6 @@ export type RecordOf<TModel> = TModel extends ResourceModel<infer TRecord> ? TRe
 
 /** A policy that denies everything: what a resource without any policy gets. */
 const DENY_ALL: Policy<unknown> = Object.freeze({})
-
-/** "Any of nothing": a constraint no row meets (a list scope of `'none'`). */
-const NO_ROWS: Constraint = Object.freeze({ anyOf: Object.freeze([]) })
 
 /**
  * Admins may do everything, everyone else nothing (blueprint §5). Admin means `hasAdminRole()`:
@@ -150,6 +161,23 @@ async function relatedPolicy(model: ResourceModel<ResourceRecord>): Promise<Poli
     : undefined
   if (served !== undefined) return served ?? ADMIN_ONLY
   return (await container.make(PolicyRegistryToken).discover(model)) ?? ADMIN_ONLY
+}
+
+/**
+ * `resource.beforeQuery` for a related row (a written foreign key, a pivot's parent): is `record`
+ * inside what the related resource's handlers allow for `action`? The payload's `filter` is the
+ * related policy's list scope (`scopeOf`, the controller's `scopeConstraints`).
+ */
+async function inRelatedHookScope(
+  ctx: HttpContext,
+  model: ResourceModel<ResourceRecord>,
+  policy: Policy<unknown>,
+  record: unknown,
+  action: QueryAction,
+  scopeOf: (policy: Policy<unknown>, user: AuthUser | null) => Promise<readonly Constraint[]>,
+): Promise<boolean> {
+  const hook = await queryHookScope(ctx, model, action, () => scopeOf(policy, ctx.user))
+  return hook.matches(record)
 }
 
 /**
@@ -219,20 +247,22 @@ export abstract class ResourceController<
   async index(ctx: HttpContext): Promise<Response> {
     const policy = await this.resolvedPolicy()
     await authorize(policy, 'viewAny', ctx.user)
-    const access = await this.readAccess(ctx, policy)
-    const constraints = [
-      ...(await this.scopeConstraints(policy, ctx.user)),
-      ...(await this.indexConstraints(ctx)),
-    ]
+    const access = await withIncludeQueryHooks(ctx, this.model, await this.readAccess(ctx, policy))
+    const scope = await this.scopeConstraints(policy, ctx.user)
+    // `resource.beforeQuery` (v1's list action is `viewAny`): ANDed with the scope, never wider.
+    const hook = await queryHookScope(ctx, this.model, 'viewAny', async () => scope)
+    const constraints = [...scope, ...hook.constraints, ...(await this.indexConstraints(ctx))]
     const page = await this.model.paginate(ctx.query, constraints, access)
-    // The scope is `view` in SQL; `view` itself still has the last word on every row.
+    // The scope is `view` in SQL; `view` itself still has the last word on every row, and so do
+    // the hook's conditions, checked once more in memory.
     const data: RecordOf<TModel>[] = []
     for (const record of page.data as readonly RecordOf<TModel>[])
-      if (await allows(policy, 'view', ctx.user, record)) data.push(record)
-    // A row dropped here means viewScope and view disagree: a total would count rows the caller
-    // can't see, so it is left out rather than reported.
+      if (hook.matches(record) && (await allows(policy, 'view', ctx.user, record)))
+        data.push(record)
+    // A row dropped here means the SQL and the in-memory checks disagree: a total would count
+    // rows the caller can't see, so it is left out rather than reported.
     const meta = data.length === page.data.length ? page.meta : withoutTotals(page.meta)
-    return ctx.json({ data, meta })
+    return ctx.json({ data: await serializeAllForResponse(ctx, this.model, data), meta })
   }
 
   /**
@@ -243,8 +273,13 @@ export abstract class ResourceController<
    */
   async show(ctx: HttpContext): Promise<Response> {
     const record = await this.visible(ctx)
+    await this.#assertInHookScope(ctx, record, ['view'])
     await this.present(ctx, record)
-    return ctx.json({ data: record }, 200, this.truncatedHeader(ctx))
+    return ctx.json(
+      { data: await serializeForResponse(ctx, this.model, record) },
+      200,
+      this.truncatedHeader(ctx),
+    )
   }
 
   /**
@@ -269,10 +304,16 @@ export abstract class ResourceController<
       )) as RecordOf<TModel>
       // `view` only: a policy may allow creating rows it never lets anyone change.
       await this.assertStillReachable(ctx, created, ['view'])
+      // v1 checks a created row against the `create` filter (hook included): so does v2.
+      await this.#assertStillInHookScope(ctx, created, ['view', 'create'])
       return created
     })
     await this.present(ctx, record, false)
-    return ctx.json({ data: record }, 201, this.locationHeader(ctx, record))
+    return ctx.json(
+      { data: await serializeForResponse(ctx, this.model, record) },
+      201,
+      this.locationHeader(ctx, record),
+    )
   }
 
   /**
@@ -283,6 +324,7 @@ export abstract class ResourceController<
    */
   async update(ctx: HttpContext): Promise<Response> {
     const record = await this.visible(ctx)
+    await this.#assertInHookScope(ctx, record, ['view', 'update'])
     await authorize(await this.resolvedPolicy(), 'update', ctx.user, record)
     const request = this.updateRequest ?? this.defaultRequest('update')
     const input = this.massAssignable(await request.validate(ctx))
@@ -296,9 +338,14 @@ export abstract class ResourceController<
     await this.model.transaction(async () => {
       await this.withConflictHandling(() => record.updateFromValidated(values))
       await this.assertStillReachable(ctx, record, ['view', 'update'])
+      await this.#assertStillInHookScope(ctx, record, ['view', 'update'])
     })
     await this.present(ctx, record)
-    return ctx.json({ data: record }, 200, this.truncatedHeader(ctx))
+    return ctx.json(
+      { data: await serializeForResponse(ctx, this.model, record) },
+      200,
+      this.truncatedHeader(ctx),
+    )
   }
 
   /**
@@ -309,6 +356,7 @@ export abstract class ResourceController<
    */
   async destroy(ctx: HttpContext): Promise<Response> {
     const record = await this.visible(ctx)
+    await this.#assertInHookScope(ctx, record, ['view', 'delete'])
     await authorize(await this.resolvedPolicy(), 'delete', ctx.user, record)
     await this.assertPivotParentsUpdatable(ctx, [this.pivotKeysOf(record)])
     try {
@@ -333,6 +381,7 @@ export abstract class ResourceController<
    */
   async restore(ctx: HttpContext): Promise<Response> {
     const record = await this.visible(ctx)
+    await this.#assertInHookScope(ctx, record, ['view', 'restore'])
     await authorize(await this.resolvedPolicy(), 'restore', ctx.user, record)
     if (this.model.metadata().softDeletes !== true || typeof record.restore !== 'function')
       throw new NotFoundError(this.label())
@@ -340,7 +389,58 @@ export abstract class ResourceController<
       await record.restore?.()
     })
     await this.present(ctx, record)
-    return ctx.json({ data: record }, 200, this.truncatedHeader(ctx))
+    return ctx.json(
+      { data: await serializeForResponse(ctx, this.model, record) },
+      200,
+      this.truncatedHeader(ctx),
+    )
+  }
+
+  /**
+   * `resource.beforeQuery` on the bound record, before any change: outside what the handlers
+   * allow for any of `actions` answers like a missing record (404), as v1's scoped lookup does.
+   * Private on purpose (like `runBeforeWrite`): a subclass overriding a protected step can't skip it.
+   */
+  async #assertInHookScope(
+    ctx: HttpContext,
+    record: RecordOf<TModel>,
+    actions: readonly QueryAction[],
+  ): Promise<void> {
+    const policy = await this.resolvedPolicy()
+    await assertInQueryScope(
+      ctx,
+      this.model,
+      record,
+      actions,
+      () => this.scopeConstraints(policy, ctx.user),
+      () => new NotFoundError(this.label()),
+    )
+  }
+
+  /**
+   * `resource.beforeQuery` after a write, inside its transaction: a row the write moved outside
+   * what the handlers allow is refused with a 403, which rolls the write back (v1 uses the same
+   * filter as the write's check).
+   */
+  async #assertStillInHookScope(
+    ctx: HttpContext,
+    record: RecordOf<TModel>,
+    actions: readonly QueryAction[],
+  ): Promise<void> {
+    const policy = await this.resolvedPolicy()
+    await assertStillInQueryScope(
+      ctx,
+      this.model,
+      record,
+      actions,
+      () => this.scopeConstraints(policy, ctx.user),
+      () =>
+        new ForbiddenError({
+          cause: new PolicyDenial(
+            `After this write a resource.beforeQuery handler no longer allows this ${this.label()} for the user (${actions.join(', ')}), so the write was rolled back.`,
+          ),
+        }),
+    )
   }
 
   /**
@@ -414,7 +514,8 @@ export abstract class ResourceController<
       await this.model.present(record, new URLSearchParams(), { readable, includes: new Map() })
       return
     }
-    const shown = await this.model.present(record, ctx.query, await this.readAccess(ctx, policy))
+    const access = await withIncludeQueryHooks(ctx, this.model, await this.readAccess(ctx, policy))
+    const shown = await this.model.present(record, ctx.query, access)
     if (shown !== undefined && shown.truncated.length > 0)
       truncatedIncludes.set(ctx, shown.truncated)
   }
@@ -485,7 +586,14 @@ export abstract class ResourceController<
             ? null
             : await target.model.resolveRouteBinding(String(value), target.key)
         const policy = target === undefined ? ADMIN_ONLY : await relatedPolicy(target.model)
-        if (parent === null || !(await allows(policy, 'update', ctx.user, parent)))
+        if (
+          parent === null ||
+          target === undefined ||
+          !(await allows(policy, 'update', ctx.user, parent)) ||
+          !(await inRelatedHookScope(ctx, target.model, policy, parent, 'update', (p, u) =>
+            this.scopeConstraints(p, u),
+          ))
+        )
           throw new ForbiddenError({
             cause: new PolicyDenial(
               `${this.label()} links ${field.references} rows, and changing a link needs update on both linked rows; ${target?.model.name ?? field.references} ${String(value)} can't be updated by this user.`,
@@ -559,24 +667,32 @@ export abstract class ResourceController<
       if (field.references === undefined || !Object.hasOwn(input, field.name)) continue
       const value = input[field.name]
       if (value === null || value === undefined) continue
-      if (!(await this.referenceVisible(field.name, value, ctx.user)))
+      if (!(await this.referenceVisible(field.name, value, ctx)))
         issues.push({ path: [field.name], code: 'not_found' })
     }
     if (issues.length > 0) throw new ValidationError(issues)
   }
 
-  /** Does `value` in the foreign key `column` name a row `user` may view? Fails closed. */
+  /**
+   * Does `value` in the foreign key `column` name a row the user may view (the related policy's
+   * `view`, and the related resource's `resource.beforeQuery` handlers for `view`, as v1's
+   * reference checks)? Fails closed.
+   */
   private async referenceVisible(
     column: string,
     value: unknown,
-    user: AuthUser | null,
+    ctx: HttpContext,
   ): Promise<boolean> {
     const target = this.model.reference?.(column)
     if (target === undefined || (typeof value !== 'string' && typeof value !== 'number'))
       return false
     const found = await target.model.resolveRouteBinding(String(value), target.key)
     if (found === null) return false
-    return allows(await relatedPolicy(target.model), 'view', user, found)
+    const policy = await relatedPolicy(target.model)
+    if (!(await allows(policy, 'view', ctx.user, found))) return false
+    return inRelatedHookScope(ctx, target.model, policy, found, 'view', (p, u) =>
+      this.scopeConstraints(p, u),
+    )
   }
 
   /**

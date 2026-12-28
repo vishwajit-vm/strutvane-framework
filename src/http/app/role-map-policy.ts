@@ -30,13 +30,18 @@
 import { hasAdminRole, type Policy, type ViewScope } from '../../auth/gate.ts'
 import type { Actor, Permission } from '../../contracts/actor.ts'
 import type { PermissionProvider, ResourceRef } from '../../contracts/permission.ts'
-import type { FilterOperand, QueryFilter } from '../../contracts/query-filter.ts'
 import type { ResourceColumnType, ResourceDescription } from '../../contracts/resource-catalog.ts'
 import { PermissionProviderToken } from '../../core/tokens.ts'
 import { currentApplication } from '../../foundation/current.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
+import { asType, scopeFromFilter } from './filter-scope.ts'
 import { describeTable, resourceTypeOf } from './resource-catalog.ts'
-import type { Constraint, ResourceValue } from './resource-model.ts'
+
+/**
+ * The filter translation lives in `filter-scope.ts` (shared with the v2 `resource.beforeQuery`
+ * wiring); re-exported here, where it was first written.
+ */
+export { asType, scopeFromFilter } from './filter-scope.ts'
 
 /** The aliases the contract reserves (`contracts/resource-catalog.ts`, "Field names"). */
 const TENANT_ALIAS = 'tenantId'
@@ -96,51 +101,6 @@ function normalise(value: unknown, type: ResourceColumnType): unknown {
   return asType(value, type) ?? null
 }
 
-const INTEGER_TEXT = /^-?(?:0|[1-9]\d*)$/
-const NUMBER_TEXT = /^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$/
-const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-/**
- * `value` exactly as a column of `type` holds it, or `undefined` when it can't be one without
- * guessing. Strict on purpose: `Number('')` is 0 and `Number(' 7 ')` is 7, so a lenient
- * conversion could turn an empty actor id into a match on row 0; an integer past 2^53 can't be
- * compared exactly in JavaScript; and a non-UUID text compared with a PostgreSQL uuid column is a
- * server error. Every `undefined` makes the condition match nothing (fail closed).
- *
- * @example
- * asType('7', 'integer') // 7
- * asType('', 'integer') // undefined
- */
-export function asType(
-  value: unknown,
-  type: ResourceColumnType,
-): string | number | boolean | undefined {
-  switch (type) {
-    case 'integer': {
-      const number =
-        typeof value === 'bigint'
-          ? Number(value)
-          : typeof value === 'string' && INTEGER_TEXT.test(value)
-            ? Number(value)
-            : value
-      return typeof number === 'number' && Number.isSafeInteger(number) ? number : undefined
-    }
-    case 'float': {
-      const number = typeof value === 'string' && NUMBER_TEXT.test(value) ? Number(value) : value
-      return typeof number === 'number' && Number.isFinite(number) ? number : undefined
-    }
-    case 'boolean':
-      if (value === true || value === 1 || value === 1n) return true
-      if (value === false || value === 0 || value === 0n) return false
-      return undefined
-    case 'uuid':
-      return typeof value === 'string' && UUID_TEXT.test(value) ? value : undefined
-    default:
-      if (typeof value === 'string') return value
-      return typeof value === 'number' && Number.isFinite(value) ? String(value) : undefined
-  }
-}
-
 /** The id of a record, as text, for the `ResourceRef`. */
 function idOf(record: unknown): string | undefined {
   if (typeof record !== 'object' || record === null) return undefined
@@ -148,90 +108,6 @@ function idOf(record: unknown): string | undefined {
   return typeof id === 'string' || typeof id === 'number' || typeof id === 'bigint'
     ? String(id)
     : undefined
-}
-
-/** What a filter field names in SQL: the alias's column, or a described column. */
-function columnFor(description: ResourceDescription, field: string): string | undefined {
-  if (field === TENANT_ALIAS) return description.tenantColumn
-  if (field === OWNER_ALIAS) return description.ownerColumn
-  return description.columns.some((column) => column.name === field) ? field : undefined
-}
-
-/** An operand's value for `actor`; `undefined` when it has none (then the condition fails). */
-function operandValue(operand: FilterOperand, actor: Actor | null): ResourceValue | undefined {
-  if (typeof operand !== 'object') return operand
-  if (actor === null) return undefined
-  const key = operand.$actor
-  if (key === 'id') return actor.id
-  if (key === 'tenantId') return actor.tenantId
-  const value: unknown = actor.attrs[key.slice('attrs.'.length)]
-  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-    ? value
-    : undefined
-}
-
-/** The value as the column stores it (an integer column compares numbers), or `undefined`. */
-function asColumnValue(
-  description: ResourceDescription,
-  column: string,
-  value: ResourceValue,
-): ResourceValue | undefined {
-  const type = description.columns.find((candidate) => candidate.name === column)?.type
-  return type === undefined ? undefined : asType(value, type)
-}
-
-/** A filter as list conditions: `true`, `false`, or constraints (ANDed). */
-type Scope = boolean | readonly Constraint[]
-
-/**
- * Turn a provider's row filter into the list conditions a policy's `viewScope` returns, or
- * narrower (see the module docs). Exported for its tests.
- *
- * @example
- * scopeFromFilter({ op: 'eq', field: 'ownerId', value: { $actor: 'id' } }, projects, actor)
- * // [{ column: 'owner_id', equals: 7 }]
- */
-export function scopeFromFilter(
-  filter: QueryFilter,
-  description: ResourceDescription,
-  actor: Actor | null,
-): Scope {
-  switch (filter.op) {
-    case 'true':
-      return true
-    case 'false':
-      return false
-    case 'and': {
-      const all: Constraint[] = []
-      for (const part of filter.filters) {
-        const scope = scopeFromFilter(part, description, actor)
-        if (scope === false) return false
-        if (scope !== true) all.push(...scope)
-      }
-      return all.length === 0 ? true : all
-    }
-    case 'or': {
-      const any: Constraint[] = []
-      for (const part of filter.filters) {
-        const scope = scopeFromFilter(part, description, actor)
-        if (scope === true) return true
-        // An alternative of several conditions can't sit in anyOf: dropping it only narrows.
-        if (scope !== false && scope.length === 1 && scope[0] !== undefined) any.push(scope[0])
-      }
-      if (any.length === 0) return false
-      return any.length === 1 && any[0] !== undefined ? [any[0]] : [{ anyOf: any }]
-    }
-    case 'eq': {
-      const column = columnFor(description, filter.field)
-      const value = operandValue(filter.value, actor)
-      if (column === undefined || value === undefined || value === null) return false
-      const stored = asColumnValue(description, column, value)
-      return stored === undefined ? false : [{ column, equals: stored }]
-    }
-    default:
-      // Any other operator can't be written as list conditions: no rows (fail closed).
-      return false
-  }
 }
 
 /**
