@@ -10,8 +10,10 @@
  * @module
  */
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
-import { createWriteStream, mkdirSync, type WriteStream } from 'node:fs'
+import type { WriteStream } from 'node:fs'
+import { mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { openRegularFile } from '../support/safe-file.ts'
 import { windowsSystemTool } from './system-tool.ts'
 import type { OutputTarget } from './task.ts'
 
@@ -59,6 +61,11 @@ export interface ProcessResult {
   readonly timedOut: boolean
   /** Set when the program couldn't start or its pipes failed (`ENOENT`, `EACCES`, `EMFILE`). */
   readonly error?: { readonly code: string; readonly message: string }
+  /**
+   * Set when the output file couldn't be opened (the run itself goes on): a permission problem,
+   * or a symbolic link or non-regular file in its place (`file_is_symlink`, `file_not_regular`).
+   */
+  readonly outputError?: { readonly code: string; readonly message: string }
   /** The tail of stdout and stderr, interleaved as they arrived. */
   readonly output: string
 }
@@ -101,17 +108,41 @@ class Tail {
   }
 }
 
-function openOutput(target: OutputTarget | undefined): WriteStream | undefined {
-  if (target === undefined) return undefined
+/** The output file's stream, or why there is none. */
+interface OpenedOutput {
+  readonly stream?: WriteStream
+  readonly error?: { readonly code: string; readonly message: string }
+}
+
+/** How to fix a refused output file: part of the error message. */
+const OUTPUT_FILE_HINT =
+  'Replace it with a regular file (or remove it), or send the output to another path.'
+
+/**
+ * Open the task's output file. Never rejects: a full disk or a permission problem must not stop
+ * the run (its outcome is decided by the process, and the logs still get the output tail). The
+ * file is opened through `support/safe-file.ts`: a symbolic link or anything but a regular file in
+ * its place is refused, and `sendOutputTo` empties the file only after those checks.
+ */
+async function openOutput(target: OutputTarget | undefined): Promise<OpenedOutput> {
+  if (target === undefined) return {}
   try {
-    mkdirSync(dirname(target.path), { recursive: true })
-    const stream = createWriteStream(target.path, { flags: target.append ? 'a' : 'w' })
-    // A full disk or a permission problem must not crash the scheduler: the run's outcome is
-    // decided by the process, and the logs still get the output tail.
+    await mkdir(dirname(target.path), { recursive: true })
+    const handle = await openRegularFile(target.path, target.append ? 'append' : 'truncate', {
+      label: 'task output file',
+      hint: OUTPUT_FILE_HINT,
+    })
+    const stream = handle.createWriteStream()
     stream.on('error', () => undefined)
-    return stream
-  } catch {
-    return undefined
+    return { stream }
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code
+    return {
+      error: {
+        code: typeof code === 'string' ? code : 'output_failed',
+        message: error instanceof Error ? error.message : String(error),
+      },
+    }
   }
 }
 
@@ -134,12 +165,13 @@ function errorCode(error: unknown): string {
  * @example
  * const result = await runProcess({ file: 'pg_dump', args: ['--file', 'b.sql'], cwd: root }, { timeoutMs: 600_000 })
  */
-export function runProcess(
+export async function runProcess(
   spec: ProcessSpec,
   options: ProcessRunOptions = {},
 ): Promise<ProcessResult> {
   const tail = new Tail(options.captureBytes ?? DEFAULT_CAPTURE_BYTES)
-  const output = openOutput(options.output)
+  const opened = await openOutput(options.output)
+  const output = opened.stream
   return new Promise<ProcessResult>((resolve) => {
     let timedOut = false
     let failure: { code: string; message: string } | undefined
@@ -156,6 +188,7 @@ export function runProcess(
           signal: exit?.signal ?? null,
           timedOut,
           ...(failure === undefined ? {} : { error: failure }),
+          ...(opened.error === undefined ? {} : { outputError: opened.error }),
           output: tail.toString(),
         }),
       )

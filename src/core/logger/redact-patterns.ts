@@ -93,11 +93,25 @@ const PATTERNS: readonly PatternDef[] = [
   //   runs to the LAST `@` of the authority. `/`, `?` and `#` end the authority, as in every URL
   //   parser, so a URL with a port and an `@` later in its path or query keeps its host.
   // - Linear time: the match is the whole authority (no backtracking over the password), and the
-  //   scheme is bounded and must start a word, so a long hostile string costs one pass.
+  //   scheme may only start where a run of scheme characters starts (the lookbehind) and is taken
+  //   whole (lookahead + backreference: JavaScript's atomic group), so a long hostile string costs
+  //   one pass. Any run counts as the scheme, however long and whatever its first character
+  //   (`1postgres://`, `-mysql://`, a 40-character prefix): more is hidden, never less.
+  // - The debug page uses this same rule (`redactText` in `src/exceptions/error-report.ts`).
   {
     rule: 'urlCredentials',
-    re: /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/?#"'<>`]*/gi,
+    re: /(?<![a-z0-9+.-])(?=([a-z0-9+.-]+))\1:\/\/[^\s/?#"'<>`]*/gi,
     replace: redactUserinfo,
+  },
+  // The same rule for a password holding a character that ends the authority above (`?`, `#`,
+  // quotes, `<`, `>`, a backtick): a URL whose password is `p?ss` would otherwise keep it in clear. Here
+  // the password runs to the first `@`, `/` or space. Linear time: the scheme starts only where a run
+  // starts and is taken whole, and the user and password exclude `/`, which every `://` holds, so
+  // successive attempts scan separate stretches of text. Disabled together with the rule above.
+  {
+    rule: 'urlCredentials',
+    re: /(?<![a-z0-9+.-])((?=([a-z0-9+.-]+))\2:\/\/[^\s:/@]+):[^\s@/]+@/gi,
+    replace: `$1:${REDACTED}@`,
   },
   // Secret query parameters inside any text: ?token=…, &X-Amz-Signature=…, #access_token=…
   // The name may carry a prefix (api_key, client_secret, refresh_token); only the value is hidden.
