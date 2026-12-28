@@ -142,6 +142,14 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.boot_failed': '{detail}',
   'cli.hint.boot_failed':
     'A service the app needs at startup failed. Check that it is running and that its settings in .env and config/ are right.',
+  // framework#61: start/dev refuse a production APP_URL that is not https. Worded exactly as the
+  // BootError the framework throws (src/security/boot-guards.ts); a test keeps the two identical.
+  // `origin` is only the URL's origin, `not set`, `empty`, `not a URL` or `a <scheme> URL`: never a
+  // credential, path or query.
+  'cli.error.app_url_not_https':
+    "The app refuses to start: APP_ENV=production with an APP_URL that is not https ({origin}): session and CSRF cookies can't be Secure.",
+  'cli.hint.app_url_not_https':
+    'Set APP_URL to the public https URL people open. Behind a TLS-terminating proxy that is still the https URL (and set TRUST_PROXY to the number of proxies). Only if a proxy in front rewrites the scheme and makes the cookies Secure itself, set APP_REQUIRE_HTTPS=false to start anyway.',
   'cli.error.boot_timeout': '{detail}',
   'cli.hint.boot_timeout':
     'Check that the database and other services in .env are reachable from this machine.',

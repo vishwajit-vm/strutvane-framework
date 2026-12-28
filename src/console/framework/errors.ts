@@ -265,6 +265,20 @@ function isBootErrorLike(
   )
 }
 
+/**
+ * The string values of a BootError's `params` (RFC-0003 catalog parameters), read by shape so a
+ * framework copy loaded from the project works too. Anything that is not a plain string is left
+ * out: params reach the terminal and `--json`, and a catalog formats only what it expects.
+ */
+function bootErrorParams(error: Error): Record<string, string> {
+  const params: unknown = (error as { params?: unknown }).params
+  if (typeof params !== 'object' || params === null) return {}
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(params))
+    if (typeof value === 'string' && key !== 'detail') out[key] = value
+  return out
+}
+
 /** The fields of the framework's `DatabaseConnectionError` the CLI renders. */
 interface ConnectionErrorLike extends Error {
   readonly code: 'database_unreachable' | 'database_login_failed' | 'database_public_key_required'
@@ -410,6 +424,9 @@ export function toFailure(error: unknown): CliFailure {
             ? EXIT.FAILURE
             : EXIT.VALIDATION,
       params: {
+        // A BootError's catalog values (`params.origin` of `app_url_not_https`), for a code with
+        // its own `cli.error.<code>` entry; `detail` (message + hint) stays the fallback.
+        ...bootErrorParams(error),
         detail: `${where === undefined ? '' : `${where}: `}${error.message}
   → ${error.hint}`,
       },
