@@ -96,6 +96,15 @@ export {
   runWithModelEvents,
 } from './orm/events.ts'
 export { loadMany, Model, ModelBase, type ModelClass, type ModelInstance } from './orm/model.ts'
+export {
+  type AnyModelClass,
+  type PackageAggregateSpec,
+  type PackageModelInstance,
+  type PackageModelOptions,
+  type PackageQuery,
+  type PackageRow,
+  packageModel,
+} from './orm/package-model.ts'
 export type { CursorPage, Page } from './orm/pagination.ts'
 export type { RelationKind } from './orm/relation-methods.ts'
 export type { BelongsTo, BelongsToMany, HasMany } from './orm/relations.ts'
@@ -106,6 +115,7 @@ export {
 } from './orm/resource.ts'
 export type { RelationContract, RelationShape } from './orm/runtime.ts'
 export { currentTenant, runWithTenant } from './orm/tenancy.ts'
+export { type TenantMode, tenantColumn, tenantMode } from './orm/tenancy-reads.ts'
 export { runWithoutTenant, TenantScopeMissingError, unsafeRaw } from './orm/tenant-scope.ts'
 export type {
   AggregatableColumnOf,
@@ -123,6 +133,7 @@ export {
   type JsonValue,
   type RowOf,
   registerSchema,
+  type TableInfo,
   type TableName,
 } from './schema/registry.ts'
 export type { SchemaSnapshot } from './schema/snapshot.ts'
