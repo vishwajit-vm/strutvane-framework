@@ -507,6 +507,8 @@ export class Application implements CoreApplication<object> {
   #tenantColumn: string | undefined
   /** The merged environment (process env, `.env`, the `env` option), read once at boot. */
   #env: EnvSource | undefined
+  /** The default connection's `DB_*` values (set when the kernel boots; see databaseEnv()). */
+  #databaseEnv: (() => EnvSource) | undefined
   /** The app's model classes by table (RFC-0029 §6), bound to `ModelCatalogToken`. */
   readonly #modelCatalog: AppModelCatalog = new AppModelCatalog({
     served: () => this.#servedOnce(),
@@ -867,6 +869,25 @@ export class Application implements CoreApplication<object> {
   }
 
   /**
+   * The env the app's default database connection is built from: the merged environment, then
+   * `config/database.ts` over the `DB_*` keys, then the test database when `APP_ENV=testing`. The
+   * same values, by the same code path, that the app's own connection uses, so a package that
+   * opens its own connection (backup's `BACKUP_DB_*`, which inherit `DB_*`) never maps the config
+   * differently and never targets the wrong database (RFC-0029 §5.1).
+   *
+   * It holds every secret `app.env()` holds (`DB_PASSWORD`, `APP_KEY`): never log it;
+   * `describeDatabase()` is the safe form. Throws `not_booted` before the app boots.
+   *
+   * @example
+   * const settings = databaseSettings(app.databaseEnv(), app.basePath, { prefix: 'BACKUP_DB_' })
+   */
+  databaseEnv(): Readonly<Record<string, string | undefined>> {
+    const read = this.#databaseEnv
+    if (read === undefined) throw notBooted('app.databaseEnv()')
+    return Object.freeze({ ...read() })
+  }
+
+  /**
    * Add a package's message catalogs (RFC-0003): its error titles and texts in every language it
    * ships. Call it in a provider's `register()` or `boot()`. Package messages only fill keys the
    * app and the framework don't define, so an app can always reword them in its own catalog.
@@ -1069,6 +1090,7 @@ export class Application implements CoreApplication<object> {
       warn: (message: string) => logger.warn(message),
     }
     const defaultDatabase = (): EnvSource => databaseEnv(config, boot.env, environment)
+    this.#databaseEnv = defaultDatabase
     bindDatabase(container, { basePath: this.basePath, env: defaultDatabase, ...databaseSafety })
     bindDatabaseManager(container, {
       basePath: this.basePath,

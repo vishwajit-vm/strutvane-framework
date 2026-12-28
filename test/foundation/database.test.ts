@@ -3,7 +3,7 @@
  * loading `.strutvane/schema.json`, the tenancy switch, and the model connection outside an app.
  * The end-to-end proof (rows over HTTP on every engine) is test/database/orm/app-database.test.ts.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
@@ -17,6 +17,7 @@ import {
   relationAllowListVersion,
 } from '../../src/database/orm/relation-allow-list.ts'
 import { allTables, registerSchema } from '../../src/database/schema/registry.ts'
+import { sql } from '../../src/database/sql/fragment.ts'
 import { Application } from '../../src/foundation/application.ts'
 import { loadConfig } from '../../src/foundation/config.ts'
 import {
@@ -291,5 +292,59 @@ describe('the model connection inside and outside an application', () => {
     // After boot it resolves, without opening anything.
     expect(app.run(() => defaultConnection())).toBe(app.make(DatabaseConnectionToken))
     await app.shutdown()
+  })
+})
+
+describe('app.databaseEnv() (RFC-0029 §5.1)', () => {
+  const app = (
+    root: string,
+    env: Readonly<Record<string, string>>,
+    database?: Record<string, unknown>,
+  ): Application =>
+    Application.configure({ basePath: root, env: { APP_KEY, ...env } })
+      .withConfig(database === undefined ? {} : { database: defineConfig(() => database) })
+      .create()
+
+  test('throws not_booted before boot', () => {
+    expect(() => app(folder(), { APP_ENV: 'local' }).databaseEnv()).toThrow(
+      expect.objectContaining({ code: 'not_booted' }),
+    )
+  })
+
+  test('the values the default connection opened: config over .env, password from config', async () => {
+    const root = folder()
+    const booted = app(
+      root,
+      { APP_ENV: 'local', DB_CONNECTION: 'sqlite', DB_DATABASE: 'database/env.sqlite' },
+      { database: 'database/config.sqlite', password: 'cfg-only-password' },
+    )
+    await booted.boot()
+    const env = booted.databaseEnv()
+    expect(env['DB_DATABASE']).toBe('database/config.sqlite')
+    expect(env['DB_PASSWORD']).toBe('cfg-only-password')
+    expect(env['DB_CONNECTION']).toBe('sqlite')
+    expect(Object.isFrozen(env)).toBe(true)
+    // The same path as bindDatabase: the connection opened the file databaseEnv() names.
+    mkdirSync(join(root, 'database'), { recursive: true })
+    await booted.make(DatabaseConnectionToken).run(sql`SELECT 1`)
+    expect(existsSync(join(root, 'database', 'config.sqlite'))).toBe(true)
+    expect(existsSync(join(root, 'database', 'env.sqlite'))).toBe(false)
+    await booted.shutdown()
+  })
+
+  test('APP_ENV=testing switches to the test database, as the connection does', async () => {
+    const root = folder()
+    const booted = app(
+      root,
+      { APP_ENV: 'testing', DB_CONNECTION: 'sqlite' },
+      { database: 'database/app.sqlite', test_database: 'database/app_test.sqlite' },
+    )
+    await booted.boot()
+    expect(booted.databaseEnv()['DB_DATABASE']).toBe('database/app_test.sqlite')
+    mkdirSync(join(root, 'database'), { recursive: true })
+    await booted.make(DatabaseConnectionToken).run(sql`SELECT 1`)
+    expect(existsSync(join(root, 'database', 'app_test.sqlite'))).toBe(true)
+    expect(existsSync(join(root, 'database', 'app.sqlite'))).toBe(false)
+    await booted.shutdown()
   })
 })
