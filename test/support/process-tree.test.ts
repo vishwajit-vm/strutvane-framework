@@ -4,13 +4,14 @@
  *
  * - A child whose grandchild ignores SIGTERM: the whole tree is gone after `graceMs`, even the
  *   grandchild that outlives its parent (POSIX: the group gets SIGKILL; Windows: taskkill /T /F).
- * - Calling it twice is safe; a child that already exited resolves at once.
+ * - Calling it twice is safe; a child that already exited resolves at once and is sent **no**
+ *   signal (its id, and its old group's, may belong to another process by then).
  * - A child that never started (no pid) resolves.
  * - It stays a leaf: only Node built-ins and the system-tool leaf.
  */
 import { type ChildProcess, spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { killProcessTree } from '../../src/index.ts'
 
 /** Is a process with this pid running? Signal 0 checks without sending. */
@@ -60,6 +61,10 @@ async function eventually(check: () => boolean, ms: number): Promise<boolean> {
   return check()
 }
 
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
 describe('killProcessTree', () => {
   test('ends the child and a grandchild that ignores SIGTERM, within the grace', async () => {
     const { child, grandchild } = await startTree()
@@ -86,6 +91,34 @@ describe('killProcessTree', () => {
     await expect(killProcessTree(child, { graceMs: 5_000 })).resolves.toBeUndefined()
     expect(Date.now() - again).toBeLessThan(2_000)
   }, 30_000)
+
+  test('a child that already exited is sent no signal, to it or to its old group', async () => {
+    const child = spawn(process.execPath, ['-e', ''], {
+      stdio: 'ignore',
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+    })
+    await new Promise((resolve) => child.once('exit', resolve))
+    const groupSignals = vi.spyOn(process, 'kill')
+    const childSignals = vi.spyOn(child, 'kill')
+    await expect(killProcessTree(child, { graceMs: 1_000 })).resolves.toBeUndefined()
+    expect(groupSignals).not.toHaveBeenCalled()
+    expect(childSignals).not.toHaveBeenCalled()
+  })
+
+  test('the same for any exit state Node reports: exit code or signal', async () => {
+    const groupSignals = vi.spyOn(process, 'kill').mockImplementation(() => true)
+    for (const state of [
+      { exitCode: 0, signalCode: null },
+      { exitCode: null, signalCode: 'SIGTERM' as const },
+    ]) {
+      const kill = vi.fn(() => true)
+      const exited = { pid: 4_242_424, ...state, kill } as unknown as ChildProcess
+      await killProcessTree(exited, { graceMs: 1_000 })
+      expect(kill).not.toHaveBeenCalled()
+    }
+    expect(groupSignals).not.toHaveBeenCalled()
+  })
 
   test('a child that never started resolves', async () => {
     const child = spawn('strutvane-no-such-program-rfc29', [], { stdio: 'ignore' })

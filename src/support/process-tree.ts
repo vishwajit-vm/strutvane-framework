@@ -35,20 +35,27 @@ const POLL_MS = 50
  * safe. It resolves once the tree is gone or the grace period is over (after the SIGKILL is sent);
  * callers keep their own timeouts.
  *
+ * **A child that already exited gets no signal at all**, not even to its old group: once Node has
+ * reaped it, its id may belong to another process (or group) of the machine. Group signals are
+ * only sent after a SIGTERM that reached the child while it was alive (the group then still has
+ * the id). So call it while the child runs, and clear your timer when the child exits.
+ *
  * @example
  * const child = spawn('pg_dump', args, { detached: process.platform !== 'win32' })
  * const timer = setTimeout(() => void killProcessTree(child, { graceMs: 2_000 }), 60_000)
+ * child.once('exit', () => clearTimeout(timer))
  */
 export async function killProcessTree(
   child: ChildProcess,
   options: KillProcessTreeOptions = {},
 ): Promise<void> {
   const pid = child.pid
-  if (pid === undefined) return // never started
+  // Never started, or already exited: its id may now be another process's, so signal nothing.
+  if (pid === undefined || !running(child)) return
   const graceMs = Math.max(0, options.graceMs ?? DEFAULT_KILL_GRACE_MS)
   try {
     if (process.platform === 'win32') {
-      if (running(child)) await taskkill(pid)
+      await taskkill(pid)
       // taskkill unavailable or refused: end the direct child at least. Never retry taskkill by
       // bare name: that would bring back the working-directory lookup the absolute path avoids.
       if (running(child)) child.kill('SIGTERM')
@@ -56,7 +63,9 @@ export async function killProcessTree(
       if (running(child)) child.kill('SIGKILL')
       return
     }
-    signalTree(child, pid, 'SIGTERM')
+    // The SIGTERM reaches the group while the child (its leader) is alive, so the group id is
+    // still this tree's; it stays so while any member is left, which is all the poll watches.
+    if (!signalTree(child, pid, 'SIGTERM')) return
     await waitFor(() => running(child) || groupAlive(pid), graceMs)
     if (running(child) || groupAlive(pid)) signalTree(child, pid, 'SIGKILL')
   } catch {
@@ -69,12 +78,17 @@ function running(child: ChildProcess): boolean {
   return child.exitCode === null && child.signalCode === null
 }
 
-/** POSIX: signal the group the child leads; fall back to the child alone. */
-function signalTree(child: ChildProcess, pid: number, signal: NodeJS.Signals): void {
+/**
+ * POSIX: signal the group the child leads; fall back to the child alone. `true` when the group
+ * was signalled (it leads one, so later group checks are about this tree), `false` otherwise.
+ */
+function signalTree(child: ChildProcess, pid: number, signal: NodeJS.Signals): boolean {
   try {
     process.kill(-pid, signal)
+    return true
   } catch {
     if (running(child)) child.kill(signal)
+    return false
   }
 }
 
