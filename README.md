@@ -177,7 +177,7 @@ export default Application.configure({ basePath: dirname(import.meta.dirname) })
   .create()
 ```
 
-Middleware and protections (`csrf`, `auth`, `can`, `throttle`, `signed`, `idempotent`), `FormRequest`, typed route names and config keys, maintenance mode, encryption and a security kit. Facades live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`, `Queue`, `Bus`, `Mail`, `Notification`). `Hash` is not available yet: every member throws `facade_not_available`. `node strut list` shows every command.
+Middleware and protections (`csrf`, `auth`, `can`, `throttle`, `signed`, `idempotent`), `FormRequest`, typed route names and config keys, maintenance mode, encryption and a security kit. Facades live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`, `Queue`, `Bus`, `Mail`, `Notification`). `Hash` is not available yet: every member throws `facade_not_available`. `node strut list` shows every command. `node strut` keeps Node's compile cache in `node_modules/.cache/strutvane/compile-cache`, so commands after the first start faster (`STRUTVANE_COMPILE_CACHE=off` turns it off, for example in an immutable production image).
 
 → [docs/http.md](docs/http.md) · site: [Routing](https://strutvane-docs.vercel.app/docs/latest/routing/), [Facades](https://strutvane-docs.vercel.app/docs/latest/facades/), [Console](https://strutvane-docs.vercel.app/docs/latest/strut-console/)
 
