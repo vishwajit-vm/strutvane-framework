@@ -95,6 +95,7 @@ export {
   modelEventName,
   runWithModelEvents,
 } from './orm/events.ts'
+export { canonicalKeyText } from './orm/key-text.ts'
 export { loadMany, Model, ModelBase, type ModelClass, type ModelInstance } from './orm/model.ts'
 export type { CursorPage, Page } from './orm/pagination.ts'
 export type { RelationKind } from './orm/relation-methods.ts'
