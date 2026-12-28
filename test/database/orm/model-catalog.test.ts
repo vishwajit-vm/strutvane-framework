@@ -8,6 +8,8 @@
  * - A table served behind a route gate (`can:billing`) answers `undefined`: the API serves it to
  *   admins only, so an add-on must not authorize it under the class's own policy.
  * - A model no route serves is found once the app registers it in a provider's `register()`.
+ * - The entry's policy is the one the API serves under: a controller's own `policy` wins over the
+ *   policy registered for the class, and a registered-only model gets the registered one.
  * - Two classes for one table answer `undefined`, with one warning.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -15,7 +17,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
-import { hasAdminRole } from '../../../src/auth/gate.ts'
+import { hasAdminRole, type Policy } from '../../../src/auth/gate.ts'
+import { PolicyRegistryToken } from '../../../src/auth/policies.ts'
 import { type CommandContextLike, commands } from '../../../src/commands.ts'
 import { LoggerToken } from '../../../src/core/tokens.ts'
 import {
@@ -27,7 +30,10 @@ import {
 } from '../../../src/database/index.ts'
 import { Application } from '../../../src/foundation/application.ts'
 import { ModelCatalogToken } from '../../../src/foundation/model-catalog.ts'
-import { resourceController } from '../../../src/http/app/resource-controller.ts'
+import {
+  ResourceController,
+  resourceController,
+} from '../../../src/http/app/resource-controller.ts'
 import { defineRoutes, Route } from '../../../src/routing/route.ts'
 import { APP_KEY, MemoryLogger } from '../../app/helpers.ts'
 import { serverDatabase, skipReason } from '../../helpers/server-database.ts'
@@ -40,6 +46,16 @@ class VisibleTag extends Model('tags', { fillable: ['name'] }) {
   static readonly globalScopes = {
     visible: (query) => query.where('name', '!=', 'hidden'),
   } satisfies Scopes<'tags'>
+}
+
+/** The policy the tags controller serves under (its own `policy`). */
+const CONTROLLER_POLICY: Policy<unknown> = Object.freeze({ viewAny: () => true, view: () => true })
+/** A different policy registered for the class: what a second discovery would have found. */
+const REGISTERED_POLICY: Policy<unknown> = Object.freeze({ viewAny: () => false })
+
+class TagController extends ResourceController<typeof VisibleTag> {
+  protected readonly model = VisibleTag
+  protected override readonly policy = CONTROLLER_POLICY
 }
 
 const migration = (table: string, body: string): string =>
@@ -120,7 +136,7 @@ async function migrate(root: string, env: Readonly<Record<string, string>>): Pro
 function application(
   root: string,
   env: Readonly<Record<string, string>>,
-  register: readonly { readonly table: string; readonly options: object }[],
+  register: readonly { readonly name: string; readonly table: string; readonly options: object }[],
 ): { readonly app: Application; readonly logger: MemoryLogger } {
   const logger = new MemoryLogger()
   const app = Application.configure({
@@ -133,11 +149,17 @@ function application(
         register: (registering: Application) => {
           for (const model of register) registering.make(ModelCatalogToken).register(model)
         },
+        // The policy registry is bound at kernel boot: register the class policies there.
+        boot: (booting: Application) => {
+          const policies = booting.make(PolicyRegistryToken)
+          policies.register(VisibleTag, REGISTERED_POLICY)
+          policies.register(Category, REGISTERED_POLICY)
+        },
       },
     ])
     .withRouting({
       api: defineRoutes([
-        Route.apiResource('tags', resourceController(VisibleTag)),
+        Route.apiResource('tags', TagController),
         Route.apiResource('products', resourceController(Product)).middleware('can:billing'),
       ]),
     })
@@ -196,6 +218,8 @@ describe.each(ENGINES)('the model catalog on a real app ($name)', (engine) => {
 
         const tags = await catalog.forTable('tags')
         expect(tags?.model).toBe(VisibleTag)
+        // The controller's own policy, not the one registered for the class.
+        expect(tags?.policy).toBe(CONTROLLER_POLICY)
         const viaCatalog = await app.run(() => tags?.model.query().find(hidden))
         const viaGeneric = await app.run(() => packageModel('tags').query().find(hidden))
         expect(viaCatalog).toBeUndefined() // the served class's global scope hides it ...
@@ -205,7 +229,9 @@ describe.each(ENGINES)('the model catalog on a real app ($name)', (engine) => {
         // Served to admins only (a route gate): no class, so an add-on refuses the table.
         expect(await catalog.forTable('products')).toBeUndefined()
         // No route serves categories, but the app registered the class.
-        expect((await catalog.forTable('categories'))?.model).toBe(Category)
+        const categories = await catalog.forTable('categories')
+        expect(categories?.model).toBe(Category)
+        expect(categories?.policy).toBe(REGISTERED_POLICY)
         expect(await catalog.forTable('product_tag')).toBeUndefined()
       } finally {
         await drop()

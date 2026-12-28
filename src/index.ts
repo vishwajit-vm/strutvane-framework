@@ -174,6 +174,7 @@ export { app, config, now, redirect } from './foundation/helpers.ts'
 export { loadApplication } from './foundation/load.ts'
 export {
   type ModelCatalog,
+  type ModelCatalogEntry,
   ModelCatalogToken,
   type RegistrableModel,
 } from './foundation/model-catalog.ts'

@@ -28,6 +28,7 @@
 import {
   allows,
   authorize,
+  DENY_ALL_POLICY,
   hasAdminRole,
   listScope,
   needsViewScope,
@@ -89,7 +90,7 @@ export abstract class Controller {}
 export type RecordOf<TModel> = TModel extends ResourceModel<infer TRecord> ? TRecord : never
 
 /** A policy that denies everything: what a resource without any policy gets. */
-const DENY_ALL: Policy<unknown> = Object.freeze({})
+const DENY_ALL: Policy<unknown> = DENY_ALL_POLICY
 
 /** "Any of nothing": a constraint no row meets (a list scope of `'none'`). */
 const NO_ROWS: Constraint = Object.freeze({ anyOf: Object.freeze([]) })

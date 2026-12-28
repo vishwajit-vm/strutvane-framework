@@ -14,14 +14,23 @@
  * - models the app registers for tables no route serves (`register()`, in a provider's
  *   `register()`).
  *
+ * **The policy comes with the class:** each entry carries the policy the API serves the table
+ * under, resolved exactly as the API resolves it (the controller's own `policy`, else
+ * `app/policies`, else its `fallbackPolicy()`). A registered model no route serves gets its
+ * `app/policies` policy, else one that allows nothing. Add-ons authorize with this policy only:
+ * a policy found another way (a second discovery, a guess from the class name) may not be the
+ * one the API enforces.
+ *
  * **Fail closed:** `forTable()` answers `undefined` when no class is known, when two different
- * classes claim the table (one warning names both), or when the API serves the table to admins
- * only (a route gate, or controllers that disagree on the policy). An add-on must then refuse the
- * table, never fall back to a generic class. `forTable()` before boot throws `not_booted`;
- * `register()` once the kernel booted throws `model_catalog_frozen`.
+ * classes claim the table (one warning names both; a served resource that isn't an ORM class
+ * counts as a class too), or when the API serves the table to admins only (a route gate, or
+ * controllers that disagree on the policy). An add-on must then refuse the table, never fall back
+ * to a generic class. Entries are frozen and shared. `forTable()` before boot throws
+ * `not_booted`; `register()` once the kernel booted throws `model_catalog_frozen`.
  *
  * @module
  */
+import { DENY_ALL_POLICY, type Policy } from '../auth/gate.ts'
 import { type Token, token } from '../core/index.ts'
 import { ModelBase } from '../database/orm/model.ts'
 import type { AnyModelClass } from '../database/orm/package-model.ts'
@@ -35,8 +44,27 @@ import { BootError } from './boot-error.ts'
  * const model: RegistrableModel = Invoice
  */
 export interface RegistrableModel {
+  /** The class name (`Invoice`): what `app/policies` discovery looks up. */
+  readonly name: string
   readonly table: string
   readonly options: object
+}
+
+/**
+ * One table's answer: the app's model class and the policy the API serves it under (frozen).
+ *
+ * @example
+ * const { model, policy } = found
+ */
+export interface ModelCatalogEntry {
+  /** The app's class for the table: its global scopes, accessors, events and connection apply. */
+  readonly model: AnyModelClass
+  /**
+   * The policy to authorize every add-on action on the table with, and the only one: the
+   * served controller's policy, else `app/policies`, else the controller's fallback. A
+   * registered model no route serves gets its `app/policies` policy, else one that allows nothing.
+   */
+  readonly policy: Policy<unknown>
 }
 
 /**
@@ -47,6 +75,7 @@ export interface RegistrableModel {
  * const found = await app.make(ModelCatalogToken).forTable('invoices')
  * if (found === undefined) throw new NotFoundError() // refuse, never guess
  * const invoice = await found.model.query().find(subjectId)
+ * await authorize(found.policy, user, 'view', invoice) // the API's policy, never another
  */
 export interface ModelCatalog {
   /**
@@ -54,7 +83,7 @@ export interface ModelCatalog {
    * no class is known, when two classes claim the table, or when the API serves it to admins
    * only (a route gate, or controllers that disagree). Throws `not_booted` before boot.
    */
-  forTable(table: string): Promise<{ readonly model: AnyModelClass } | undefined>
+  forTable(table: string): Promise<ModelCatalogEntry | undefined>
   /**
    * Add a model no route serves. App code only, in a provider's `register()`: after the kernel
    * booted it throws `model_catalog_frozen`, so one check can't see one class and a later check
@@ -83,10 +112,12 @@ export interface ModelCatalogSource {
   readonly assertBooted: () => void
   /** Where the one ambiguity warning goes. */
   readonly warn: (message: string) => void
+  /** The `app/policies` policy of a registered model no route serves (`PolicyRegistry.discover`). */
+  readonly discover: (model: RegistrableModel) => Promise<Policy<unknown> | undefined>
 }
 
 /** One table's answer. */
-type Entry = { readonly model: AnyModelClass } | undefined
+type Entry = ModelCatalogEntry | undefined
 
 /**
  * The catalog the application binds. One build, on the first `forTable()`, shared by concurrent
@@ -140,19 +171,25 @@ export class AppModelCatalog implements ModelCatalog {
 
   async #build(): Promise<ReadonlyMap<string, Entry>> {
     const served = await this.#source.served()
-    const classes = new Map<string, Set<RegistrableModel>>()
+    // Every class that claims a table: ORM classes, and served resources that aren't ORM classes
+    // (a v1 model or a custom ResourceModel), which can't be handed out but still claim it.
+    const classes = new Map<string, Set<object>>()
+    const policies = new Map<object, Policy<unknown>>()
     const restricted = new Set<string>()
-    const add = (model: RegistrableModel): void => {
-      const known = classes.get(model.table)
-      if (known === undefined) classes.set(model.table, new Set([model]))
+    const add = (table: string, model: object): void => {
+      const known = classes.get(table)
+      if (known === undefined) classes.set(table, new Set([model]))
       else known.add(model)
     }
     for (const [model, policy] of served) {
-      if (!isModelClass(model)) continue // a v1 model or a custom ResourceModel: not an ORM class
-      add(model)
-      if (policy === null) restricted.add(model.table)
+      const table = isModelClass(model) ? model.table : servedTable(model)
+      // No readable table: it can't be looked up by table, so it can't be confused with one.
+      if (table === undefined) continue
+      add(table, model)
+      if (policy === null) restricted.add(table)
+      else policies.set(model, policy as Policy<unknown>)
     }
-    for (const model of this.#registered) add(model)
+    for (const model of this.#registered) add(model.table, model)
     const entries = new Map<string, Entry>()
     for (const [table, models] of classes) {
       if (models.size > 1) {
@@ -163,10 +200,12 @@ export class AppModelCatalog implements ModelCatalog {
         continue
       }
       const [model] = models
-      entries.set(
-        table,
-        model === undefined || restricted.has(table) ? undefined : { model: asAnyModel(model) },
-      )
+      if (model === undefined || !isModelClass(model) || restricted.has(table)) {
+        entries.set(table, undefined)
+        continue
+      }
+      const policy = policies.get(model) ?? (await this.#source.discover(model)) ?? DENY_ALL_POLICY
+      entries.set(table, Object.freeze({ model: asAnyModel(model), policy }))
     }
     return entries
   }
@@ -175,6 +214,21 @@ export class AppModelCatalog implements ModelCatalog {
 /** Whether `value` is a class built with `Model(…)` / `packageModel(…)`. */
 function isModelClass(value: unknown): value is RegistrableModel {
   return typeof value === 'function' && value.prototype instanceof ModelBase
+}
+
+/**
+ * The table of a served resource that isn't an ORM class (`metadata().table`), or `undefined`
+ * when it has none it can tell (a broken `metadata()` claims nothing).
+ */
+function servedTable(model: object): string | undefined {
+  try {
+    const metadata: unknown = Reflect.get(model, 'metadata')
+    if (typeof metadata !== 'function') return undefined
+    const table: unknown = Reflect.get(Reflect.apply(metadata, model, []) ?? {}, 'table')
+    return typeof table === 'string' && table !== '' ? table : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**

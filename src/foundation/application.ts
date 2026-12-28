@@ -507,7 +507,7 @@ export class Application implements CoreApplication<object> {
   #tenantColumn: string | undefined
   /** The merged environment (process env, `.env`, the `env` option), read once at boot. */
   #env: EnvSource | undefined
-  /** The default connection's `DB_*` values (set when the kernel boots; see databaseEnv()). */
+  /** The env the default connection is built from (set when the kernel boots; see databaseEnv()). */
   #databaseEnv: (() => EnvSource) | undefined
   /** The app's model classes by table (RFC-0029 §6), bound to `ModelCatalogToken`. */
   readonly #modelCatalog: AppModelCatalog = new AppModelCatalog({
@@ -516,6 +516,7 @@ export class Application implements CoreApplication<object> {
       this.#booted('the model catalog')
     },
     warn: (message) => this.make(LoggerToken).warn(message),
+    discover: (model) => this.make(PolicyRegistryToken).discover(model),
   })
   /** Message catalogs packages added with {@link Application.addMessages}. */
   readonly #packageMessages = new PackageMessages()
