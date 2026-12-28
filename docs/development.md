@@ -23,10 +23,9 @@ Shared configs (`tsconfig.base.json`, `biome.base.json`, `vitest.shared.ts`, CI 
 
 ## Command start-up time (issue #35)
 
-Every `node strut <command>` is a fresh Node process that loads the CLI and, for most commands, the app's `bootstrap/app.ts` with the whole framework behind it. Three things keep that start short; each has a test, so a change that undoes one fails the gate:
+Every `node strut <command>` is a fresh Node process that loads the CLI and, for most commands, the app's `bootstrap/app.ts` with the whole framework behind it. Two things keep that start short; each has a test, so a change that undoes one fails the gate:
 
 - **Heavy packages load on first use.** A package only some commands need is never imported for its values at module load: synchronous code uses `lazyRequire()` from `src/support/lazy.ts`, or `lazyImport()` for a package that also has a CommonJS build and that other code loads with `import` (drizzle-orm: `lazyImport` gives the same module instance as `import`, `require` would load a second copy). Async code uses `await import()`. The packages: drizzle-orm and drizzle-kit (v1 migration planning only), the database drivers (`pg`, `mysql2`, `@libsql/client`, `@electric-sql/pglite`, once a connection opens), `oxc-parser`, `magicast`, `@clack/prompts`, `diff`, `node-diff3`, `busboy`. Kept so by `test/support/lazy-boot-deps.test.ts` (a source scan), `test/console/command-boot.test.ts` (real processes in a skeleton-shaped app, under a module-load hook) and `scripts/smoke-dist.mjs` (the built CLI and the built root, `/database` and `/schema` entries).
-- **Node's compile cache.** `src/console/bin.ts` turns on `module.enableCompileCache()` before it loads anything else (`src/console/compile-cache.ts`), so every run after the first reuses V8's compiled code instead of compiling the same few megabytes again. The cache lives in the `node_modules` folder the framework is installed in (`node_modules/.cache/strutvane/compile-cache`), never in the shared system temp folder, because Node trusts what it reads there: whoever can write the folder can run code in later commands. For the same reason it is used only when `.cache`, `.cache/strutvane` and `.cache/strutvane/compile-cache` are real folders (no link) and, outside Windows, belong to the user running the command and are not writable by others (our two folders are created `0700`); a `chmod -R 777 node_modules/.cache` turns it off. A copy that is not installed (this repository) runs without it. `STRUTVANE_COMPILE_CACHE=off` or `NODE_DISABLE_COMPILE_CACHE=1` turns it off (for example an immutable production image that must not write into `node_modules`; a read-only one is skipped anyway), and `NODE_COMPILE_CACHE=<dir>` moves it. It never changes behaviour: Node recompiles a file whose contents changed, and a folder it can't write is skipped silently.
 - **A time budget.** `test/console/command-boot.perf.test.ts` (`npm run test:perf`, out of the gate) holds `list` and `route:list` in that app to a generous budget.
 
 To measure, build and run the measurement script alone on a quiet machine (other processes move the numbers more than most changes do):
@@ -34,8 +33,9 @@ To measure, build and run the measurement script alone on a quiet machine (other
 ```bash
 npx tsdown
 node scripts/measure-boot.mjs --runs 5 --trace          # median/min/max per command, modules per package
-node scripts/measure-boot.mjs --runs 5 --no-compile-cache   # every run as the first run after an install
 node scripts/measure-boot.mjs --package ../other-checkout   # the same app against another build (before/after)
 ```
 
 It writes a small app shaped like the one `npm create strutvane` makes (SQLite, no add-ons) in a temporary folder, installs the built package into it, and runs the built CLI in a fresh process per run.
+
+Where the time goes (CPU profile of `list` in that app, Windows, 2026-12-28): opening files and Node's module loader are most of it, not the framework's own code, so the number of modules a command loads matters more than their size. That is why drizzle-orm (136 files) moved off the path, and why Node's compile cache (`module.enableCompileCache()`) was tried and not adopted: it saved nothing measurable for `list` and made small commands slower (probably because every module then also reads a cache file).

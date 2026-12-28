@@ -177,13 +177,14 @@ export default Application.configure({ basePath: dirname(import.meta.dirname) })
   .create()
 ```
 
-Middleware and protections (`csrf`, `auth`, `can`, `throttle`, `signed`, `idempotent`), `FormRequest`, typed route names and config keys, maintenance mode, encryption and a security kit. Facades live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`, `Queue`, `Bus`, `Mail`, `Notification`). `Hash` is not available yet: every member throws `facade_not_available`. `node strut list` shows every command. `node strut` keeps Node's compile cache in `node_modules/.cache/strutvane/compile-cache`, so commands after the first start faster (`STRUTVANE_COMPILE_CACHE=off` turns it off, for example in an immutable production image).
+Middleware and protections (`csrf`, `auth`, `can`, `throttle`, `signed`, `idempotent`), `FormRequest`, typed route names and config keys, maintenance mode, encryption and a security kit. Facades live on `@strutvane/framework/facades` (`Log`, `Cache`, `DB`, `Route`, `Storage`, `Http`, `Event`, `Crypt`, `Url`, `Queue`, `Bus`, `Mail`, `Notification`). `Hash` is not available yet: every member throws `facade_not_available`. `node strut list` shows every command.
 
 → [docs/http.md](docs/http.md) · site: [Routing](https://strutvane-docs.vercel.app/docs/latest/routing/), [Facades](https://strutvane-docs.vercel.app/docs/latest/facades/), [Console](https://strutvane-docs.vercel.app/docs/latest/strut-console/)
 
 ### Security
 
 - **Deny by default:** without a bound `PermissionProvider` (`@strutvane/auth`) the HTTP app refuses to start outside `APP_ENV=local`.
+- **No admin without sign-in:** a UI served without a `PermissionProvider` stops the boot (`admin_requires_auth`) outside `APP_ENV=local`/`testing`, where it answers this machine only.
 - **Tenancy, twice:** a tenant filter in every statement *and* PostgreSQL row-level security; rows outside the tenant or the policy are 404, like missing rows.
 - **Never trusted:** the payload's tenant, system fields, unknown keys, client file names, browser MIME types and `X-Forwarded-*` headers unless `trustProxy` says a proxy you run sets them.
 - **Bounded:** page sizes, offsets, includes, upload size and time, statement timeouts and server socket limits.
