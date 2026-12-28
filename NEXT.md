@@ -24,7 +24,27 @@ the full gate is GitHub CI only (decision #151).
 
 Also: type tests `test/foundation/extension-points-rfc29.test-d.ts`; dist check in `scripts/smoke-dist.mjs`
 (one `TenantRequiredError`, one tenancy state); docs (package-authors, database, orm, logging, storage,
-scheduler); changeset `.changeset/rfc-0029-extension-points.md` (patch, small breaks listed).
+scheduler); changeset `.changeset/rfc-0029-extension-points.md` (patch for now, breaks listed; patch vs 0.6.0 is the lead's call).
+
+## Review follow-up (2026-12-28, after PR #76 opened)
+A review of the PR asked for stricter readings and a few narrower APIs; all done on this branch, each with tests
+for the whole class (details of the review stay in the private findings file):
+- tenancy text reader: string-aware `export default` search, export lists, unreadable member names, values that
+  continue past the literal → `tenancy_unreadable` (`test/devkit/app-tenancy.test.ts`, `withoutStrings` in
+  `test/support/source-text.test.ts`);
+- disk exposure: the disk named `public`, `storage:link` targets and `public/` count as public; `storageLinks()`
+  moved to `runtime/storage-config.ts` (one reading, the command re-exports it) (`test/storage/exposure.test.ts`);
+- model catalog: entries carry `policy` (served policy; registered-only → `app/policies` or deny-all), non-ORM served
+  resources claim their table, entries frozen (`test/foundation/model-catalog.test.ts`, real-DB test);
+- `killProcessTree` sends nothing to a child that already exited (`test/support/process-tree.test.ts`);
+- logs always strict: `createEmitter()` takes sanitize options (internal `emitterWith()` takes a sanitiser),
+  `PipelineOptions.sanitize` has no profile; new always-on `authorizationHeader` rule
+  (`test/logging/redaction-profiles.test.ts`);
+- only `TenantRequiredError` is unwrapped from a `HookError` (`test/http/orm-errors.test.ts`);
+- `db:seed` / `migrate --seed` decide tenancy with `configureTenancyFromFiles()` (same source order as boot; known
+  only after a decision) (`test/foundation/database.test.ts`);
+- CLI catalog entries for `tenancy_unknown`, `model_catalog_frozen`, `invalid_model_class`,
+  `invalid_redaction_profile` (`test/console/framework.test.ts`); docs/database.md `databaseEnv()` wording.
 
 ## Next
 - Open the PR, watch CI (3 OS + repeat), re-run any macOS job cancelled with 0 steps.
