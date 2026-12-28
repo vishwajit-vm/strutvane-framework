@@ -26,39 +26,50 @@ import {
 import type { HttpEnv } from '../http/resource-routes.ts'
 import { modelSchemas } from '../model/schemas.ts'
 import { queryFields } from '../query/fields.ts'
+import { lazy } from '../support/lazy.ts'
 
 /** The generated document type. */
 export type OpenApiDocument = ReturnType<OpenAPIHono['getOpenAPI31Document']>
 
-/** RFC 9457 problem with RFC-0003 issues. */
-export const ProblemSchema: z.ZodType = z
-  .object({
-    type: z.string(),
-    title: z.string(),
-    status: z.int(),
-    code: z.string(),
-    detail: z.string().optional(),
-    instance: z.string().optional(),
-    traceId: z.string().optional(),
-    issues: z
-      .array(
-        z.object({
-          path: z.array(z.union([z.string(), z.int()])),
-          code: z.string(),
-          message: z.string(),
-          params: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
-        }),
-      )
-      .optional(),
-  })
-  .meta({ description: 'An RFC 9457 problem with RFC-0003 validation issues.' })
+/**
+ * RFC 9457 problem with RFC-0003 issues. Built on first use (one instance, shared by every
+ * route), not at module load: the root entry imports this module, and every `node strut` command
+ * in an app would otherwise build the schemas (issue #35).
+ */
+const problemSchema = lazy(
+  (): z.ZodType =>
+    z
+      .object({
+        type: z.string(),
+        title: z.string(),
+        status: z.int(),
+        code: z.string(),
+        detail: z.string().optional(),
+        instance: z.string().optional(),
+        traceId: z.string().optional(),
+        issues: z
+          .array(
+            z.object({
+              path: z.array(z.union([z.string(), z.int()])),
+              code: z.string(),
+              message: z.string(),
+              params: z
+                .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+                .optional(),
+            }),
+          )
+          .optional(),
+      })
+      .meta({ description: 'An RFC 9457 problem with RFC-0003 validation issues.' }),
+)
 
 const problem = (description: string) => ({
   description,
-  content: { [PROBLEM_CONTENT_TYPE]: { schema: ProblemSchema } },
+  content: { [PROBLEM_CONTENT_TYPE]: { schema: problemSchema() } },
 })
 
-const idParam = z.object({ id: z.uuid().meta({ description: 'Record id (UUIDv7)' }) })
+/** The `{id}` path parameter (built on first use, like {@link problemSchema}). */
+const idParam = lazy(() => z.object({ id: z.uuid().meta({ description: 'Record id (UUIDv7)' }) }))
 
 /** Register the documentation of a resource's routes. */
 export function documentResource(
@@ -170,7 +181,7 @@ export function documentResource(
       method: 'get',
       path: `${base}/{id}`,
       ...op('show', `Get one ${model.label.toLowerCase()}`),
-      request: { params: idParam },
+      request: { params: idParam() },
       responses: { 200: json(read, model.label), 404: problem('Not found'), ...common },
     })
   }
@@ -195,7 +206,7 @@ export function documentResource(
       path: `${base}/{id}`,
       ...op('update', `Update a ${model.label.toLowerCase()}`),
       request: {
-        params: idParam,
+        params: idParam(),
         body: { required: true, content: { 'application/json': { schema: update } } },
       },
       responses: {
@@ -213,7 +224,7 @@ export function documentResource(
       method: 'delete',
       path: `${base}/{id}`,
       ...op('delete', `Delete a ${model.label.toLowerCase()}`),
-      request: { params: idParam },
+      request: { params: idParam() },
       responses: {
         204: { description: 'Deleted' },
         404: problem('Not found'),
@@ -227,7 +238,7 @@ export function documentResource(
       method: 'post',
       path: `${base}/{id}/restore`,
       ...op('restore', `Restore a deleted ${model.label.toLowerCase()}`),
-      request: { params: idParam },
+      request: { params: idParam() },
       responses: { 200: json(read, 'Restored'), 404: problem('Not found'), ...common },
     })
   }

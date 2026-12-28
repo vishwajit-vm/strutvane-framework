@@ -20,7 +20,9 @@
  * @module
  */
 import { join } from 'node:path'
-import { looksSecret } from '../../devkit/index.ts'
+// The module itself, not the devkit barrel: the barrel pulls in the transaction journal and zod,
+// and the runner checks --env names (isValidEnvName) on every command line (issue #35).
+import { looksSecret } from '../../devkit/env-editor.ts'
 import { ENV_KEY, type EnvFile, readEnvFile } from './env-file.ts'
 
 /** Kinds of env problem. */

@@ -12,10 +12,11 @@
  * takes. The time budget is `command-boot.perf.test.ts` (`npm run test:perf`), and
  * `scripts/measure-boot.mjs` measures the built CLI for a before/after comparison.
  */
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { cleanupFolders, ROOT } from '../commands/helpers.ts'
-import { skeletonApp, tracedRun } from './boot-helpers.ts'
+import { plainFolder, skeletonApp, tracedRun } from './boot-helpers.ts'
 
 afterEach(cleanupFolders)
 
@@ -91,5 +92,86 @@ describe('node strut loads no database or generator code it does not use (issue 
     expect(heavyPackages([at('pg-cursor/index.js'), at('diff-sequences/build/index.js')])).toEqual(
       [],
     )
+  })
+})
+
+/**
+ * The modules of `src/console/commands/` that building the command registry loads: the manifest,
+ * the stand-ins and the loaders (`sources.ts` holds only `import()` calls), and the
+ * `install:<name>` rules the runner applies to every command line that is not an exact built-in.
+ * Every other module there is a command's implementation.
+ */
+const REGISTRY_MODULES: readonly string[] = [
+  'builtins.ts',
+  'install-commands.ts',
+  'lazy-command.ts',
+  'manifest.ts',
+  'sources.ts',
+]
+
+/**
+ * The command implementation modules in `loaded` (source paths relative to `src/`): anything under
+ * `console/commands/` but the registry's own modules and `allowed`, the generators
+ * (`console/make/`), and the devkit barrel (the installer, the staged file system and its zod
+ * journal). Single devkit modules are fine: `--env` checks use `devkit/env-editor.ts`.
+ *
+ * Not checked for `list` in an app: the app itself may import `@strutvane/framework/console`
+ * (as this test's app does for its `inspire` command), whose barrel exports the generators.
+ */
+function commandCode(loaded: readonly string[], allowed: readonly string[] = []): string[] {
+  const src = `${pathToFileURL(join(ROOT, 'src')).href}/`
+  return loaded
+    .filter((url) => url.startsWith(src))
+    .map((url) => url.slice(src.length))
+    .filter((path) => {
+      if (allowed.includes(path)) return false
+      if (path.startsWith('console/commands/')) {
+        return !REGISTRY_MODULES.includes(path.slice('console/commands/'.length))
+      }
+      return path.startsWith('console/make/') || path === 'devkit/index.ts'
+    })
+    .sort()
+}
+
+/** Whether `loaded` contains zod (95 modules at the time of issue #35). */
+const loadsZod = (loaded: readonly string[]): boolean =>
+  loaded.some((url) => url.replaceAll('\\', '/').includes('/node_modules/zod/'))
+
+describe('commands that load no app load no command code and no zod (issue #35)', () => {
+  it.each([
+    ['--version', ['--version'], []],
+    ['about', ['about'], ['console/commands/about.ts']],
+    ['help', ['help'], []],
+    ['help for a built-in', ['help', 'make:model'], []],
+    ['an unknown command', ['nope'], []],
+  ])('%s, outside any project', (_label, args, allowed) => {
+    const run = tracedRun(plainFolder(), args)
+    expect(run.status).toBe(args[0] === 'nope' ? 2 : 0)
+    expect(commandCode(run.loaded, allowed), 'import it from sources.ts when it runs').toEqual([])
+    expect(loadsZod(run.loaded), 'zod loaded: something on the registry path imports it').toBe(
+      false,
+    )
+  })
+
+  it.each([
+    ['--version', ['--version'], []],
+    ['about', ['about'], ['console/commands/about.ts']],
+    ['help for a built-in', ['make:model', '--help'], []],
+  ])('%s, in an app (exact built-ins never import the app)', (_label, args, allowed) => {
+    const run = tracedRun(skeletonApp(), args)
+    expect(run.stderr).not.toContain('error')
+    expect(run.status).toBe(0)
+    expect(commandCode(run.loaded, allowed)).toEqual([])
+    expect(loadsZod(run.loaded)).toBe(false)
+  })
+
+  it('a command that runs loads its own implementation (the checks above are not vacuous)', () => {
+    const run = tracedRun(skeletonApp(), ['about'])
+    expect(run.status).toBe(0)
+    expect(commandCode(run.loaded)).toEqual(['console/commands/about.ts'])
+    const make = tracedRun(skeletonApp(), ['make:model', 'Post', '--dry-run'])
+    expect(make.status).toBe(0)
+    expect(commandCode(make.loaded)).toContain('console/commands/make.ts')
+    expect(loadsZod(make.loaded)).toBe(true)
   })
 })

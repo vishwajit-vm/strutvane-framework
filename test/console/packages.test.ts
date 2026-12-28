@@ -5,11 +5,8 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, test } from 'vitest'
-import {
-  installSpec,
-  ownedInstallCommands,
-  packageArgument,
-} from '../../src/console/commands/packages.ts'
+import { ownedInstallCommands } from '../../src/console/commands/install-commands.ts'
+import { installSpec, packageArgument } from '../../src/console/commands/packages.ts'
 import { defineCommand } from '../../src/console/framework/command.ts'
 import { REDACTED, recordEjection } from '../../src/devkit/index.ts'
 import {
