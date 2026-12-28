@@ -51,6 +51,17 @@ export interface MysqlPoolOptions {
   readonly database?: string
   readonly socketPath?: string
   readonly ssl?: string | Readonly<Record<string, unknown>>
+  /**
+   * The server's RSA public key (PEM) for a `caching_sha2_password` sign-in without TLS, so the
+   * client never asks the server for it (`DB_SERVER_PUBLIC_KEY`).
+   */
+  readonly serverPublicKey?: string
+  /**
+   * Let mysql2 (3.26+) ask the server for its RSA public key over a connection without TLS
+   * (`DB_ALLOW_PUBLIC_KEY_RETRIEVAL`). Off by default: someone on the network path could answer
+   * with their own key and recover the password. Prefer TLS (`ssl`) or {@link serverPublicKey}.
+   */
+  readonly allowPublicKeyRetrieval?: boolean
   readonly connectionLimit?: number
   readonly [option: string]: unknown
 }
