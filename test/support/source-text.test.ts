@@ -93,3 +93,17 @@ describe('importsGeneratedRoutes: only a real, used import counts', () => {
     expect(importsGeneratedRoutes(source)).toBe(false)
   })
 })
+
+describe('source-text.ts stays a leaf (RFC-0029 §2: devkit reads source text with it)', () => {
+  // devkit may import only contracts (CLAUDE.md "Boundaries"); it may use this helper only because
+  // the helper imports nothing at all. Any import here would break that.
+  test('imports nothing', async () => {
+    const { readFileSync } = await import('node:fs')
+    const source = readFileSync(
+      new URL('../../src/support/source-text.ts', import.meta.url),
+      'utf8',
+    )
+    expect(source).not.toMatch(/^\s*(import|export)\s[^;]*\bfrom\s/m)
+    expect(source).not.toMatch(/\bimport\s*\(/)
+  })
+})

@@ -25,6 +25,8 @@ export type DevkitErrorCode =
   | 'generator_input_invalid'
   | 'transaction_aborted'
   | 'interrupted_transaction'
+  /** `readAppTenancy` can't tell from the files whether the app has teams (RFC-0029 §2.3). */
+  | 'tenancy_unreadable'
 
 /** Base class of all devkit errors. */
 export class DevkitError extends Error {

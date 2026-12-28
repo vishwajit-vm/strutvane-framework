@@ -7,6 +7,11 @@
  * `routes/resources.gen.ts` in a comment, so `migrate` thought it was linked and never linked it).
  * {@link withoutComments} blanks every comment, so a search only sees code.
  *
+ * **A shared leaf:** like `lazy.ts`, this file imports nothing (not even Node built-ins), so every
+ * layer may use it: the framework's generators, the console and devkit (`readAppTenancy`, RFC-0029
+ * §2) read source text with the same rules instead of keeping copies that drift.
+ * `test/support/source-text.test.ts` fails if it ever imports anything.
+ *
  * @module
  */
 
@@ -58,8 +63,14 @@ function blank(text: string): string {
   return text.replace(/[^\r\n]/g, ' ')
 }
 
-/** The index just past the string or template literal that opens at `start`. */
-function literalEnd(source: string, start: number, quote: string): number {
+/**
+ * The index just past the string or template literal that opens at `start` (`source[start]` is
+ * the quote). Escapes are skipped; an unterminated `'…'` or `"…"` ends at the line break.
+ *
+ * @example
+ * literalEnd("a = 'x' + y", 4, "'") // 7
+ */
+export function literalEnd(source: string, start: number, quote: string): number {
   let index = start + 1
   while (index < source.length) {
     const char = source[index]

@@ -50,6 +50,10 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.file_exists': '{detail}',
   'cli.hint.file_exists':
     'Pass --force to overwrite generated files, or --dry-run --diff to compare.',
+  // RFC-0029 §2.3: devkit's readAppTenancy never guesses "off" (the detail says which file and why).
+  'cli.error.tenancy_unreadable': '{detail}',
+  'cli.hint.tenancy_unreadable':
+    'Generators read config/tenancy.ts as text and never run it. Write enabled: true or enabled: false there as a literal (and a quoted column), then run the command again.',
   'cli.error.registry_errors':
     'The registry has {count, plural, one {# error} other {# errors}}; nothing was written.',
   'cli.hint.registry_errors':

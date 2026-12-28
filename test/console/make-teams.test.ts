@@ -8,15 +8,17 @@
  * - B-04: the seeder of a team table seeds only inside a team and otherwise skips with the
  *   command to run, so `node strut migrate` no longer warns on every run.
  *
- * `config/tenancy.ts` is read as text, never run: {@link tenancyFromSource} is covered with the
+ * `config/tenancy.ts` is read as text, never run, by devkit's reader (RFC-0029 §2; its own suite is
+ * test/devkit/app-tenancy.test.ts). This file covers the generators' side of it, with the
  * shapes a developer writes (comments, quotes, computed values).
  */
 import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, test } from 'vitest'
-import { appTenancy, tenancyFromSource } from '../../src/console/make/app-tenancy.ts'
+import { appTenancy } from '../../src/console/make/app-tenancy.ts'
 import { isTeamTable, policyStub } from '../../src/console/make/migration-first.ts'
+import { tenancyFromSources } from '../../src/devkit/app-tenancy.ts'
 import { sourceUrl } from '../commands/helpers.ts'
 import { cleanupTempDirs, cli, makeProject, read } from './helpers.ts'
 
@@ -35,38 +37,29 @@ const teamsApp = (files: Readonly<Record<string, string>> = {}, tenancy: string 
 const MIGRATION = (table: string) =>
   `database/migrations/2026_11_14_093000_create_${table}_table.ts`
 
-describe('tenancyFromSource: config/tenancy.ts read as text', () => {
+describe("appTenancy: devkit's reader over the app folder (RFC-0029 §2)", () => {
   test('enabled: true turns teams on, with the column it names or tenant_id', () => {
-    expect(tenancyFromSource(TEAMS)).toEqual({ column: 'tenant_id' })
-    expect(tenancyFromSource('export default { "enabled": true, "column": "team_id" }')).toEqual({
+    const tenancy = (source: string) => tenancyFromSources({ tenancy: source, index: undefined })
+    expect(tenancy(TEAMS)).toEqual({ column: 'tenant_id' })
+    expect(tenancy('export default { "enabled": true, "column": "team_id" }')).toEqual({
       column: 'team_id',
     })
-    expect(tenancyFromSource('export default {\n  enabled: true,\n}\n')).toEqual({
-      column: 'tenant_id',
-    })
-  })
-
-  test('off when it says false, is missing, is computed, or only appears in a comment', () => {
-    for (const source of [
-      'export default { enabled: false }',
-      'export default {}',
-      "export default { enabled: env('TEAMS') === 'true' }",
-      '// enabled: true\nexport default { enabled: false }',
-      '/* enabled: true */ export default { column: "x" }',
-      '',
-    ])
-      expect(tenancyFromSource(source), source).toBeUndefined()
-  })
-
-  test('a column that is not a plain identifier is ignored (tenant_id is used)', () => {
-    expect(tenancyFromSource('export default { enabled: true, column: "x; DROP" }')).toEqual({
-      column: 'tenant_id',
-    })
+    expect(tenancy('export default {\n  enabled: true,\n}\n')).toEqual({ column: 'tenant_id' })
   })
 
   test('appTenancy reads the app folder; no file means no teams', () => {
     expect(appTenancy(teamsApp())).toEqual({ column: 'tenant_id' })
     expect(appTenancy(teamsApp({}, null))).toBeUndefined()
+  })
+
+  test('a computed enabled stops the generator with the fix (exit 3), never a guessed "off"', async () => {
+    const root = teamsApp({}, "export default { enabled: process.env.TEAMS === 'on' }\n")
+    expect(() => appTenancy(root)).toThrow(expect.objectContaining({ code: 'tenancy_unreadable' }))
+    const r = await cli(['make:migration', 'create_projects_table'], { cwd: root })
+    expect(r.code).toBe(3)
+    expect(r.stdout + r.stderr).toContain('enabled is computed')
+    expect(r.stdout + r.stderr).toContain('Write enabled: true or enabled: false')
+    expect(existsSync(join(root, MIGRATION('projects')))).toBe(false)
   })
 })
 
