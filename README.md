@@ -184,6 +184,7 @@ Middleware and protections (`csrf`, `auth`, `can`, `throttle`, `signed`, `idempo
 ### Security
 
 - **Deny by default:** without a bound `PermissionProvider` (`@strutvane/auth`) the HTTP app refuses to start outside `APP_ENV=local`.
+- **No admin without sign-in:** a UI served without a `PermissionProvider` stops the boot (`admin_requires_auth`) outside `APP_ENV=local`/`testing`, where it answers this machine only.
 - **Tenancy, twice:** a tenant filter in every statement *and* PostgreSQL row-level security; rows outside the tenant or the policy are 404, like missing rows.
 - **Never trusted:** the payload's tenant, system fields, unknown keys, client file names, browser MIME types and `X-Forwarded-*` headers unless `trustProxy` says a proxy you run sets them.
 - **Bounded:** page sizes, offsets, includes, upload size and time, statement timeouts and server socket limits.
@@ -335,6 +336,7 @@ Not implemented yet: queued mailables (`Mail.queue()`), mail views and API mail 
 | Logging | [docs/logging.md](docs/logging.md) | [Logging](https://strutvane-docs.vercel.app/docs/latest/logging/) |
 | Extension points and admin screens | [docs/package-authors.md](docs/package-authors.md) | [Providers](https://strutvane-docs.vercel.app/docs/latest/providers/) |
 | The model DSL (`defineModel`) and its runtime | [docs/model-dsl.md](docs/model-dsl.md) | — |
+| Upgrading between minor versions (0.5 → 0.6) | [docs/upgrading.md](docs/upgrading.md) | — |
 | What's deferred | [docs/deferred.md](docs/deferred.md) | — |
 | Developing the framework | [docs/development.md](docs/development.md) | — |
 | The absorbed packages (core, contracts, devkit, cli) | [docs/absorbed/](docs/absorbed/) | [Framework package](https://strutvane-docs.vercel.app/docs/latest/packages/framework/) |

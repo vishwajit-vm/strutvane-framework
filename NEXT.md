@@ -3,6 +3,16 @@
 Worktree `packages/_work/fw-https-61`, from `origin/main` e4231e8. Changeset
 `.changeset/https-app-url-required.md` (`minor`, marked BREAKING, planned for 0.6; the lead decides the version).
 
+## 0.6.0 (2026-12-28 evening)
+The lead decided: framework **0.6.0** = this PR + #76 (RFC-0029 extension points); 0.5.9 ships first, then the
+coordinator merges both. Merged `origin/main` f6b42e0 (#73 admin guard) into this branch, no conflicts. Changeset says
+it is part of 0.6.0 (`minor`). New `docs/upgrading.md` "0.5 → 0.6" covers both PRs (apps and add-ons) and is linked from
+the README documentation table.
+- At version time (the version PR, not here): `changeset version` gives 0.6.0, and `strutvane.compat` in package.json
+  must move from `^0.5.0` to `^0.6.0` in the same commit (`test/console/compat.test.ts` fails otherwise).
+- Add-ons must widen both `peerDependencies["@strutvane/framework"]` and `strutvane.compat` (e.g. `^0.5.8 || ^0.6.0`),
+  or the 0.6 CLI refuses them (`incompatible_package`).
+
 ## Done
 - `src/security/boot-guards.ts`: `checkServeGuards` refuses by default (`BootError` `app_url_not_https`,
   `params.origin`); `APP_REQUIRE_HTTPS=false|0|no|off` is the only opt-out (one warning per start); unset/typo

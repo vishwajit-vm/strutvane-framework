@@ -26,6 +26,12 @@ export interface RequestState {
    * proxy. `'unknown'` when the server could not tell (rate limits then share one bucket).
    */
   readonly ip: string
+  /**
+   * The TCP peer from the socket, never from headers; `undefined` when unknown. The admin guard
+   * (RFC-0030 §4) decides on it, because a trusted proxy's forwarded address can be forged by
+   * anyone the proxy setting trusts.
+   */
+  readonly peer?: string | undefined
   /** `true` over HTTPS (directly, or `X-Forwarded-Proto: https` from a trusted proxy). */
   readonly secure: boolean
   /** The requested host name, lower case, without the port. */
