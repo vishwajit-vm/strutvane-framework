@@ -24,15 +24,26 @@
  * `transaction()` or `session()` an aborted statement cancels the whole block: every later
  * statement and the COMMIT are refused with `QueryAbortedError`, and the connection is destroyed
  * when the block ends.
+ *
+ * **When the server ends the transaction itself (framework#65).** MySQL and MariaDB roll back the
+ * whole transaction, savepoints included, when it is picked as a deadlock victim (errno 1213) or
+ * hits a lock-wait timeout (1205; see `server-rollback.ts`). The connection then records the
+ * server's error: a savepoint around the failing statement skips its `ROLLBACK TO SAVEPOINT` (the
+ * savepoint is gone, and that statement's `ER_SP_DOES_NOT_EXIST` would hide the deadlock), every
+ * later statement in the transaction is refused with `TransactionRolledBackError` (instead of
+ * running in autocommit mode), and the outermost `transaction()` rolls back and rethrows the
+ * server's original error, so retry logic keyed on deadlocks still sees one. Fail closed: even
+ * when the callback catches the error and returns, nothing is committed.
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { abortErrorFor, QueryAbortedError } from '../orm/abort.ts'
-import { TenantMismatchError } from '../orm/errors.ts'
+import { TenantMismatchError, TransactionRolledBackError } from '../orm/errors.ts'
 import type { SqlFragment } from '../sql/fragment.ts'
 import { type Grammar, grammarFor, type RenderedSql } from '../sql/grammar.ts'
 import { StatementCancelledError, StatementTimeLimitError } from './cancel.ts'
 import type { Driver, DriverSession, QueryResult, StatementOptions } from './driver.ts'
 import { guardStatement } from './guard.ts'
+import { abortsWholeTransaction } from './server-rollback.ts'
 
 /**
  * What a query listener receives. Parameters are included for debugging and tests; in the
@@ -127,6 +138,12 @@ interface TransactionState {
     ended: boolean
     /** Set when a statement in it was aborted: later statements and COMMIT are refused. */
     cancelled: Cancelled | undefined
+    /**
+     * The server's error when the server rolled the whole transaction back by itself (a MySQL /
+     * MariaDB deadlock or lock-wait timeout, framework#65): later statements, savepoint rollbacks
+     * and COMMIT are refused, and the outermost level rethrows this error.
+     */
+    rolledBack: { readonly error: unknown } | undefined
     /**
      * Callbacks for after the outermost COMMIT, in registration order (see
      * Connection.afterCommit). Each remembers its level, so a savepoint rollback drops its own.
@@ -333,7 +350,13 @@ export class Connection {
     const state: TransactionState = {
       session,
       depth: 1,
-      shared: { tenantId: undefined, ended: false, cancelled: undefined, afterCommit: [] },
+      shared: {
+        tenantId: undefined,
+        ended: false,
+        cancelled: undefined,
+        rolledBack: undefined,
+        afterCommit: [],
+      },
       childOpen: false,
       level: { undone: false, parent: undefined },
     }
@@ -351,6 +374,10 @@ export class Connection {
       // Rule 5: work that caught an abort and carried on must not commit what is left.
       const cancelled = state.shared.cancelled
       if (cancelled !== undefined) throw repeatAbort(cancelled)
+      // framework#65: the server already rolled everything back; a COMMIT would "succeed" with
+      // nothing in it, while statements the callback ran after catching the error are refused.
+      const rolledBack = state.shared.rolledBack
+      if (rolledBack !== undefined) throw rolledBack.error
       await this.#execute(session, plain('COMMIT'))
     } catch (error) {
       state.shared.ended = true
@@ -362,7 +389,10 @@ export class Connection {
           ? true
           : (await this.#rollback(session)) || cancelled !== undefined
       failed = true
-      failure = error
+      // framework#65: whatever the callback made of it (caught it, wrapped it, hit a refused
+      // statement), the transaction failed because the server rolled it back: rethrow the server's
+      // own error, which retry logic and the transient-error check recognise.
+      failure = state.shared.rolledBack === undefined ? error : state.shared.rolledBack.error
     } finally {
       if (pinned === undefined) session.release(broken)
     }
@@ -452,7 +482,10 @@ export class Connection {
       } catch (error) {
         // A cancelled transaction runs nothing more (rule 5): the whole transaction is rolled
         // back (or its connection destroyed) when it ends, so the original error goes up as is.
-        if (parent.shared.cancelled !== undefined) {
+        // The same when the server already rolled the whole transaction back (framework#65): the
+        // savepoint no longer exists, so ROLLBACK TO SAVEPOINT would only fail with
+        // ER_SP_DOES_NOT_EXIST and hide the server's error.
+        if (parent.shared.cancelled !== undefined || parent.shared.rolledBack !== undefined) {
           child.level.undone = true
           const all = parent.shared.afterCommit
           const dropped = all.filter((entry) => levelWithin(entry.level, child.level))
@@ -498,12 +531,26 @@ export class Connection {
     }
     const cancelled = state.shared.cancelled
     if (cancelled !== undefined) throw repeatAbort(cancelled)
-    return this.#execute(state.session, rendered, statement, (abort) => {
-      state.shared.cancelled ??= abort
-      // A transaction inside session() runs on the pinned connection: that is cancelled too.
-      const pinned = this.#pinned.getStore()
-      if (pinned !== undefined && pinned.session === state.session) pinned.cancelled ??= abort
-    })
+    // framework#65: the connection is out of the transaction; this statement would autocommit.
+    const rolledBack = state.shared.rolledBack
+    if (rolledBack !== undefined) throw new TransactionRolledBackError(rolledBack.error)
+    try {
+      return await this.#execute(state.session, rendered, statement, (abort) => {
+        state.shared.cancelled ??= abort
+        // A transaction inside session() runs on the pinned connection: that is cancelled too.
+        const pinned = this.#pinned.getStore()
+        if (pinned !== undefined && pinned.session === state.session) pinned.cancelled ??= abort
+      })
+    } catch (error) {
+      // An abort is handled by the cancelled state above (rule 5), even when its cause is a lock
+      // error; anything else that made the server end the transaction is recorded here.
+      if (
+        !(error instanceof QueryAbortedError) &&
+        abortsWholeTransaction(this.grammar.dialect, error)
+      )
+        state.shared.rolledBack ??= { error }
+      throw error
+    }
   }
 
   /** A statement on the connection `session()` pinned (outside any transaction). */
