@@ -334,7 +334,31 @@ for (const engine of ENGINES) {
     test.skipIf(engine.name !== 'sqlite')(
       '--max-time=2 stops a resting and an idle worker in 1.9–3.5 s, not after the rest or the next poll (H-06)',
       async () => {
-        const h = onDatabase(db.connection)
+        // The second job is held back until after the 2 s deadline (#79). Without the hold, the
+        // rest's timer can wake a few milliseconds before the worker's own clock says the limit
+        // is reached (timers and `Date.now()` tick differently, notably on Windows), and the
+        // worker then rightly takes the job that is waiting: a timing race, not a missed limit.
+        // Held, the job is only on offer once the limit has passed, so the worker must stop
+        // without taking it, and `processed: 1` still proves no job starts past the limit.
+        let heldUntil = Number.POSITIVE_INFINITY
+        let pops = 0
+        const h = onDatabase(db.connection, signingKey(), {
+          wrap: (driver) => ({
+            preservesIds: true,
+            push: (queue, payload, options) => driver.push(queue, payload, options),
+            pop: async (queue, options) => {
+              pops++
+              // The first pop takes the first job; later ones see nothing until the hold ends.
+              if (pops > 1 && performance.now() < heldUntil) return undefined
+              return driver.pop(queue, options)
+            },
+            release: (job, delay) => driver.release(job, delay),
+            extend: (job, seconds) => driver.extend(job, seconds),
+            size: (queue) => driver.size(queue),
+            clear: (queue) => driver.clear(queue),
+            ack: (job) => driver.ack(job),
+          }),
+        })
         const Job = defineJob({ name: 'rest-then-stop', async handle(_data: unknown) {} })
         h.jobs.register(Job)
         await runWithDispatcher(h.manager, async () => {
@@ -343,11 +367,15 @@ for (const engine of ENGINES) {
         })
         // Busy, then a 60 s rest: the rest is cut at the 2 s limit.
         let started = performance.now()
+        // 250 ms past the deadline: well after it, well before the 3.5 s bound below.
+        heldUntil = started + 2250
         const resting = await new Worker(h.manager, { maxTime: 2, rest: 60 }).run()
         let elapsed = performance.now() - started
         expect(resting).toEqual({ code: WORKER_EXIT.ok, reason: 'max-time', processed: 1 })
         expect(elapsed).toBeGreaterThanOrEqual(1900)
         expect(elapsed).toBeLessThan(3500)
+        // The held job is still waiting: the stopped worker did not take it.
+        expect(await h.driver.size('default')).toBe(1)
         // Idle on an empty queue with a 3 s poll sleep: stops at 2 s, not at the next poll.
         started = performance.now()
         const idle = await new Worker(h.manager, { maxTime: 2, sleep: 3, queues: ['empty'] }).run()
