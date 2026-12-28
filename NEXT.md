@@ -1,3 +1,47 @@
+# fix/mysql-savepoint-deadlock-65: deadlock inside a savepoint (framework#65, PR #68)
+
+Worktree `packages/_work/fw-sp65`, from `origin/main` d4cbe72. Patch changeset
+`.changeset/mysql-savepoint-deadlock.md`. PR #68, not merged. Stopped by the stop protocol on 2026-12-23 ~03:25 IST.
+
+## Done
+- `src/database/db/server-rollback.ts` (`abortsWholeTransaction`: errno 1213/1205, MySQL family only) and
+  `TransactionRolledBackError` (`src/database/orm/errors.ts`, code `transaction_rolled_back`, not exported).
+- `Connection` records the server rollback at any depth: the savepoint skips `ROLLBACK TO SAVEPOINT`; later
+  statements are refused; the outermost `transaction()` sends ROLLBACK and rethrows the original error.
+- Tests: `test/database/server-rollback.test.ts` (scripted driver, 25 tests) and
+  `test/database/orm/transaction-server-rollback.test.ts` (real servers).
+- Local gate run 1 at bf5abe2 green (Windows, `STRUTVANE_TEST_DOCKER=off`, Docker Desktop not responding):
+  349 files passed / 5 skipped, 6,295 tests passed / 1,183 skipped.
+- CI on bf5abe2: windows node 24/26 green. On ubuntu, MySQL 8.4 and PostgreSQL 18 real-server tests passed
+  (the fix is proven on MySQL). **MariaDB** deadlock test timed out (180 s) waiting in the INNODB_TRX lock-wait
+  probe, and the 1205 test then failed on the leftover lock.
+
+## Half-done (this WIP commit)
+- The test now waits for the lock only on PostgreSQL (`pg_locks`); on MySQL/MariaDB it pauses 500 ms
+  (InnoDB picks the lighter transaction as victim whatever the order); the probe has a 20 s deadline.
+  Lint and typecheck are clean; **not verified on MariaDB yet**: check the CI ubuntu jobs on this commit.
+
+## Not done / next
+1. CI ubuntu (node 24 + 26) green on this commit, especially the mariadb block of
+   `transaction-server-rollback.test.ts`. If MariaDB still hangs: run it alone with Docker
+   (`npx vitest run test/database/orm/transaction-server-rollback.test.ts`), check which connection is the victim.
+2. Local gate 3x green. Run 1 green; run 2 (bf5abe2, 02:57-03:22) FAILED: 6 tests timed out under machine load
+   (5+ other gates running), none in the database layer: logging `process.test.ts` SIGTERM flush, `make.test.ts`
+   x2 (generated files type-check), `package-migrations.test.ts`, `seeding.test.ts`, `server-limits.test.ts`
+   (19700 vs 20000). Re-run the gate 3x on a quiet machine before merging.
+3. `security (audit, secrets)` fails on every branch: new high advisory for `mysql2` <=3.24.6 (fix 3.27.0,
+   outside the range): separate dependency-bump PR. Unrelated to this PR.
+4. Review, then merge (the lead/coordinator). Do not run `changeset version` here.
+6. 2026-12-28: item 1 fixed. Cause of the MariaDB hang: A's first write was row 99, past B's range (ids 2..20).
+   MariaDB's range scan also locks the first row past the range's end (MySQL 8.0.18+ does not), so B waited for A at
+   its first UPDATE, before the deadlock, and the test hung until the lock-wait timeout. A now writes row 0, below the
+   range. Locally (Docker, real MySQL 8.4 / MariaDB 11.4 / PostgreSQL 18): `transaction-server-rollback.test.ts` +
+   `server-rollback.test.ts` 35 passed / 5 skipped (before: 2 failed, both MariaDB).
+5. 2026-12-28: merged `origin/main` 6deb136 (mysql2 >=3.27.0, framework#69) into this branch; only NEXT.md conflicted
+   (this section kept on top, main's notes below). Item 3 is fixed on `main` by #69.
+
+---
+
 # fix/mysql2-3.27: mysql2 floor >=3.27.0 (GHSA-f763-mv98-7rv9) + MySQL sign-in without TLS (#70), 2026-12-27
 
 Worktree `packages/_work/fw-mysql2`, from `origin/main` d4cbe72. PR framework#69, not merged (the coordinator merges;
