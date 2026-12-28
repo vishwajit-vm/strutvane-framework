@@ -20,6 +20,7 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { storageLinks } from '../../../runtime/storage-config.ts'
 import { localDiskSidecar, moveLocalDiskSidecars } from '../../../storage/local-disk.ts'
 import type { AnyCommand } from '../../framework/command.ts'
 import { EXIT } from '../../framework/exit-codes.ts'
@@ -31,11 +32,6 @@ import {
   withBootedApp,
 } from './support.ts'
 
-/** The default link, Laravel's: `public/storage` → `storage/app/public`. */
-export const DEFAULT_STORAGE_LINK: Readonly<Record<string, string>> = Object.freeze({
-  'public/storage': 'storage/app/public',
-})
-
 /** What happened to one link. */
 export interface StorageLinkResult {
   readonly link: string
@@ -43,20 +39,8 @@ export interface StorageLinkResult {
   readonly status: 'created' | 'exists' | 'replaced'
 }
 
-/** The links to make, from the `filesystems` config tree (unchecked). */
-export function storageLinks(filesystems: unknown): Readonly<Record<string, string>> {
-  if (typeof filesystems !== 'object' || filesystems === null) return DEFAULT_STORAGE_LINK
-  const tree = filesystems as { links?: unknown; disks?: unknown }
-  if (typeof tree.links === 'object' && tree.links !== null) {
-    const links: Record<string, string> = {}
-    for (const [link, target] of Object.entries(tree.links))
-      if (typeof target === 'string') links[link] = target
-    return links
-  }
-  const disks = typeof tree.disks === 'object' && tree.disks !== null ? tree.disks : {}
-  const root = (disks as Record<string, { root?: unknown } | undefined>)['public']?.root
-  return typeof root === 'string' && root !== '' ? { 'public/storage': root } : DEFAULT_STORAGE_LINK
-}
+// One reading of `links`, shared with `diskExposure` (a disk a link reaches is reported public).
+export { DEFAULT_STORAGE_LINK, storageLinks } from '../../../runtime/storage-config.ts'
 
 /** `path` resolved against the app, or a usage error when it leaves the app folder. */
 function inside(base: string, path: string, what: string): string {
