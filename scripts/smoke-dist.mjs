@@ -3,9 +3,10 @@
 // dist/schema.mjs, replay a migration, and refuse one that reads process.env. Unit tests run the
 // worker from src/, so only this catches a bundling change that breaks the published sandbox.
 //
-// It also runs the built CLI's `list` with a module-load hook and fails if a package that is
-// meant to load on first use (issue #35) is loaded at startup: the bundler could hoist a lazy
-// load back into a shared chunk, which the source scan in test/support cannot see.
+// It also runs the built CLI's `list`, and imports the entries an app's bootstrap/app.ts and models
+// import (the root entry, /database, /schema), with a module-load hook, and fails if a package
+// that is meant to load on first use (issue #35) is loaded at startup: the bundler could hoist a
+// lazy load back into a shared chunk, which the source scan in test/support cannot see.
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,7 +14,20 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 /** Keep in step with LAZY_PACKAGES in test/support/lazy-boot-deps.test.ts. */
-const LAZY_PACKAGES = ['@clack/prompts', 'busboy', 'diff', 'magicast', 'node-diff3', 'oxc-parser']
+const LAZY_PACKAGES = [
+  '@clack/prompts',
+  '@electric-sql/pglite',
+  '@libsql/client',
+  'busboy',
+  'diff',
+  'drizzle-kit',
+  'drizzle-orm',
+  'magicast',
+  'mysql2',
+  'node-diff3',
+  'oxc-parser',
+  'pg',
+]
 
 /** A module-load hook that records which packages a process loads (written to $TRACE_OUT). */
 const TRACE_HOOK = `import { registerHooks } from 'node:module'
@@ -78,6 +92,30 @@ try {
     throw new Error(`strutvane list loaded ${eager.join(', ')} at startup; load them on first use`)
   }
   process.stdout.write(`dist smoke test: list starts without ${LAZY_PACKAGES.join(', ')}\n`)
+
+  // What an app loads before any command runs: the entries bootstrap/app.ts and models import.
+  const entries = join(dir, 'entries.mjs')
+  writeFileSync(
+    entries,
+    ['index.mjs', 'database.mjs', 'schema.mjs']
+      .map((file) => `import '${new URL(`../dist/${file}`, import.meta.url).href}'\n`)
+      .join(''),
+  )
+  const app = spawnSync(process.execPath, ['--import', pathToFileURL(hook).href, entries], {
+    cwd: dir,
+    env: { ...process.env, TRACE_OUT: out },
+    encoding: 'utf8',
+  })
+  if (app.status !== 0)
+    throw new Error(`importing the entries failed (${app.status}): ${app.stderr}`)
+  const loadedByApp = new Set(JSON.parse(readFileSync(out, 'utf8')))
+  const eagerInApp = LAZY_PACKAGES.filter((pkg) => loadedByApp.has(pkg))
+  if (eagerInApp.length > 0) {
+    throw new Error(
+      `importing the root, database and schema entries loaded ${eagerInApp.join(', ')}`,
+    )
+  }
+  process.stdout.write('dist smoke test: the root, database and schema entries load none of them\n')
 } finally {
   rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 }

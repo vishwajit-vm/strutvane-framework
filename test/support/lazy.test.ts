@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { lazy, lazyRequire } from '../../src/support/lazy.ts'
+import { lazy, lazyImport, lazyRequire } from '../../src/support/lazy.ts'
 
 describe('lazy', () => {
   it('does not run the loader until the first call', () => {
@@ -64,6 +64,32 @@ describe('lazyRequire', () => {
         expect.objectContaining({ code: 'MODULE_NOT_FOUND' }) as unknown as Error,
       )
     }
+  })
+})
+
+describe('lazyImport', () => {
+  it('loads the ES module build of a dual package: the same instance import() gives', async () => {
+    const drizzle = lazyImport<typeof import('drizzle-orm')>('drizzle-orm')
+    const imported = await import('drizzle-orm')
+    expect(drizzle().sql).toBe(imported.sql)
+    expect(drizzle().is).toBe(imported.is)
+    expect(drizzle()).toBe(drizzle())
+  })
+
+  it('is why plain require() is not enough here: it loads the second (CommonJS) copy', async () => {
+    const required = lazyRequire<typeof import('drizzle-orm')>('drizzle-orm')
+    const imported = await import('drizzle-orm')
+    expect(required().sql).not.toBe(imported.sql)
+  })
+
+  it('loads a subpath export', async () => {
+    const pgCore = lazyImport<typeof import('drizzle-orm/pg-core')>('drizzle-orm/pg-core')
+    expect(pgCore().pgTable).toBe((await import('drizzle-orm/pg-core')).pgTable)
+  })
+
+  it('throws for a missing package on every call (failures are not cached)', () => {
+    const missing = lazyImport<unknown>('@strutvane/this-package-does-not-exist')
+    for (let i = 0; i < 2; i++) expect(() => missing()).toThrow(/this-package-does-not-exist/)
   })
 })
 

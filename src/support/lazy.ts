@@ -21,6 +21,7 @@
  * @module
  */
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 
 /**
  * `require` resolving from this package. Every file of `@strutvane/framework` (source or bundled
@@ -66,4 +67,35 @@ export function lazy<T>(load: () => T): () => T {
  */
 export function lazyRequire<T>(specifier: string): () => T {
   return lazy(() => requireFromHere(specifier) as T)
+}
+
+/**
+ * Like {@link lazyRequire}, but loads the package's **ES module build** (the file its `exports`
+ * map gives `import`), for a dual package (both an `import` and a `require` entry) that other code
+ * loads with `import`.
+ *
+ * Why: `require('drizzle-orm')` resolves the `require` entry, a second copy of the package next to
+ * the ES module build that `import` (and drizzle-kit, and an app) loads. Two copies cost twice the
+ * load time and break `instanceof` and identity checks between objects made by one and checked by
+ * the other. Resolving with the `import` conditions and then `require()`-ing that file gives the
+ * very same module instance as `import` (Node 24+ loads an ES module through `require()`
+ * synchronously when its graph has no top-level `await`).
+ *
+ * Failure scenarios: a missing package throws `ERR_MODULE_NOT_FOUND` from the resolver at the
+ * first call (not cached, like {@link lazyRequire}); a package whose ES module graph uses top-level
+ * `await` throws `ERR_REQUIRE_ASYNC_MODULE`, which a test of each such call site would show at once.
+ *
+ * @example
+ * ```ts
+ * import type * as PgCore from 'drizzle-orm/pg-core'
+ * import { lazyImport } from '../support/lazy.ts'
+ *
+ * const pgCore = lazyImport<typeof PgCore>('drizzle-orm/pg-core')
+ * const table = pgCore().pgTable('users', { id: pgCore().uuid('id') }) // loads here, once
+ * ```
+ *
+ * @param specifier - A bare package specifier this package depends on (resolved from here).
+ */
+export function lazyImport<T>(specifier: string): () => T {
+  return lazy(() => requireFromHere(fileURLToPath(import.meta.resolve(specifier))) as T)
 }

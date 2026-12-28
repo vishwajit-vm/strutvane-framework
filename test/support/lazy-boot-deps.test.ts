@@ -12,14 +12,25 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-/** Packages that must never be imported for their values at module load. */
+/**
+ * Packages that must never be imported for their values at module load (their subpaths, such as
+ * `drizzle-orm/pg-core`, count too). drizzle-orm is used only by v1 migration planning, and the
+ * database drivers only once a connection opens; the root entry reaches both, so a static import
+ * would load them for every app and every command.
+ */
 const LAZY_PACKAGES: readonly string[] = [
   '@clack/prompts',
+  '@electric-sql/pglite',
+  '@libsql/client',
   'busboy',
   'diff',
+  'drizzle-kit',
+  'drizzle-orm',
   'magicast',
+  'mysql2',
   'node-diff3',
   'oxc-parser',
+  'pg',
 ]
 
 const SRC = join(import.meta.dirname, '..', '..', 'src')
@@ -39,7 +50,7 @@ function sourceFiles(dir: string): string[] {
  * match never runs from one statement into the next (or into a doc comment's example).
  */
 function staticValueImports(source: string, pkg: string): string[] {
-  const quoted = `['"]${pkg.replace(/[/.]/g, (c) => `\\${c}`)}['"]`
+  const quoted = `['"]${pkg.replace(/[/.]/g, (c) => `\\${c}`)}(?:/[^'"]*)?['"]`
   const declaration = new RegExp(
     `^\\s*(?:import|export)\\s+(?!type\\s)(?:[^;'"()=\`]*?\\sfrom\\s+)?${quoted}`,
     'gm',
@@ -65,6 +76,14 @@ describe('heavy dependencies stay off the boot path (issue #35)', () => {
     expect(staticValueImports("import type busboy from 'busboy'", 'busboy')).toEqual([])
     expect(staticValueImports("export type { X } from 'diff'", 'diff')).toEqual([])
     expect(staticValueImports("import { a } from 'diff-match'", 'diff')).toEqual([])
+    expect(
+      staticValueImports("import * as pg from 'drizzle-orm/pg-core'", 'drizzle-orm'),
+    ).toHaveLength(1)
+    expect(
+      staticValueImports("import type * as Pg from 'drizzle-orm/pg-core'", 'drizzle-orm'),
+    ).toEqual([])
+    expect(staticValueImports("import pg from 'pg'", 'pg')).toHaveLength(1)
+    expect(staticValueImports("import { Pool } from 'pg-pool'", 'pg')).toEqual([])
     expect(staticValueImports("await import('oxc-parser')", 'oxc-parser')).toEqual([])
     // A declaration followed by a doc comment that mentions the package is not an import of it.
     const docAfterCode = "export function f(): void {}\n/**\n * import x from 'oxc-parser'\n */"
