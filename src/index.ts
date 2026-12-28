@@ -172,6 +172,11 @@ export {
 export { APP_ENVIRONMENTS, Env } from './foundation/env.ts'
 export { app, config, now, redirect } from './foundation/helpers.ts'
 export { loadApplication } from './foundation/load.ts'
+export {
+  type ModelCatalog,
+  ModelCatalogToken,
+  type RegistrableModel,
+} from './foundation/model-catalog.ts'
 export { type NavigationItem, NavigationRegistry } from './foundation/navigation.ts'
 export { type AnyProvider, ServiceProvider } from './foundation/provider.ts'
 export type {

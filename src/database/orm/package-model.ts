@@ -146,6 +146,8 @@ export interface PackageQuery {
  * await Comments.query().where('subject_id', 7).count()
  */
 export interface AnyModelClass {
+  /** A new, unsaved row (`class Reaction extends packageModel('reactions') {}` works too). */
+  new (): PackageModelInstance
   readonly table: string
   readonly options: object
   query(): PackageQuery
