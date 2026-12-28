@@ -47,6 +47,7 @@ import type { ModelRegistry } from '../model/registry.ts'
 import { issuesFromZod, modelLabels, modelSchemas } from '../model/schemas.ts'
 import { andAll, type BoundFilter, bindFilter } from '../query/bind.ts'
 import { clientQueryFields, narrowQueryFields, type QueryField } from '../query/fields.ts'
+import { lazy } from '../support/lazy.ts'
 import { normalizeError } from './errors.ts'
 import {
   MAX_INCLUDES,
@@ -179,29 +180,34 @@ export async function readJsonBody(c: Context): Promise<unknown> {
   }
 }
 
-/** Body of `POST /<path>/query`. */
-const QueryBody = z.strictObject({
-  filter: z.unknown().optional(),
-  search: z.string().max(200).optional(),
-  sort: z
-    .array(z.strictObject({ field: z.string().max(64), direction: z.enum(['asc', 'desc']) }))
-    .max(5)
-    .optional(),
-  page: z
-    .union([
-      z.strictObject({
-        size: z.int().min(1).max(100).optional(),
-        cursor: z.string().max(2048).optional(),
-      }),
-      z.strictObject({
-        size: z.int().min(1).max(100).optional(),
-        number: z.int().min(1).max(100_000),
-      }),
-    ])
-    .optional(),
-  include: z.array(z.string().max(64)).max(10).optional(),
-  total: z.boolean().optional(),
-})
+/**
+ * Body of `POST /<path>/query`. Built on first use, not at module load: the root entry imports this
+ * module, and every `node strut` command in an app would otherwise build it (issue #35).
+ */
+const queryBody = lazy(() =>
+  z.strictObject({
+    filter: z.unknown().optional(),
+    search: z.string().max(200).optional(),
+    sort: z
+      .array(z.strictObject({ field: z.string().max(64), direction: z.enum(['asc', 'desc']) }))
+      .max(5)
+      .optional(),
+    page: z
+      .union([
+        z.strictObject({
+          size: z.int().min(1).max(100).optional(),
+          cursor: z.string().max(2048).optional(),
+        }),
+        z.strictObject({
+          size: z.int().min(1).max(100).optional(),
+          number: z.int().min(1).max(100_000),
+        }),
+      ])
+      .optional(),
+    include: z.array(z.string().max(64)).max(10).optional(),
+    total: z.boolean().optional(),
+  }),
+)
 
 /** Register every enabled route of one resource on `app`. */
 export function registerResourceRoutes(
@@ -708,7 +714,7 @@ export function registerResourceRoutes(
     app.post(`${base}/query`, async (c) => {
       state(c)
       const raw = await readJsonBody(c)
-      const body = QueryBody.safeParse(raw)
+      const body = queryBody().safeParse(raw)
       if (!body.success) throw new ValidationError(issuesFromZod(body.error.issues, [], raw))
       const b = body.data
       for (const inc of b.include ?? []) {

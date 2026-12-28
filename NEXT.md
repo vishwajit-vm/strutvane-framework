@@ -1,49 +1,52 @@
-# perf/command-boot-35: faster `node strut` start in an app (framework#35, from `origin/main` 6db8bac)
+# perf/lazy-commands: built-in commands load their code when they run (framework#35, stacked on #88)
 
-Worktree `packages/_work/fw-boot-35`. One patch changeset (`.changeset/command-boot-35.md`), **not versioned**. PR to
-`main`, not merged.
-
-## Measured first (Windows laptop, Node 24.21, 2026-12-28, lane b; another suite ran in lane c)
-- `scripts/measure-boot.mjs` (new): a skeleton-shaped app (SQLite, no add-ons) in a temp folder with the BUILT package
-  installed (dist copied, node_modules linked), each command in a fresh process; `--compare <before checkout>` runs the
-  two builds in turns; `--trace` counts modules per package.
-- CPU profile of `list` before: Node's module loader 1,439 ms (42%), file `open` 823 ms (24%), GC 217 ms, `stat` 104 ms;
-  the framework's and the app's own code about 150 ms. So module COUNT is the cost, as the issue's profile said.
-- Module graph of `list` before: 377 modules: drizzle-orm 136, zod 95, framework dist chunks 78, hono 31. drizzle-orm came
-  in through the root entry: `src/index.ts` re-exports `src/schema/compile.ts` (v1 schema compiler), which imported
-  drizzle-orm at load; only v1 migration planning calls it.
+Worktree `packages/_work/fw-lazy-cmds`, cut from `origin/perf/command-boot-35` (PR #88, not merged yet). PR base is
+`perf/command-boot-35`; retarget it to `main` once #88 merges. One patch changeset (`.changeset/lazy-commands-35.md`),
+**not versioned**. #88's own notes are in its branch's NEXT.md and PR body.
 
 ## Done
-- `src/support/lazy.ts`: `lazyImport()` (requires the package's ESM build via `import.meta.resolve`, same instance as
-  `import`; `require` would load drizzle's CJS copy). `src/schema/compile.ts` loads drizzle-orm, pg-core, sqlite-core on
-  the first compile.
-- Tests: `test/support/lazy.test.ts` (lazyImport), `test/support/lazy-boot-deps.test.ts` (source scan now also
-  drizzle-orm/-kit and the drivers, subpaths count), `test/console/command-boot.test.ts` (real processes from source in
-  a skeleton-shaped app under a load hook: list, route:list, app command, --version, help load no drizzle, driver or
-  generator-only package; fails on origin/main for the three app commands), `test/console/command-boot.perf.test.ts`
-  (test:perf; min < 5 s, median < 10 s from source), `scripts/smoke-dist.mjs` (built root, /database, /schema entries).
-- Docs: `docs/development.md` § "Command start-up time (issue #35)".
-- Tried and dropped: Node's compile cache (`module.enableCompileCache()` in `bin.ts`, cache in `node_modules/.cache`,
-  private-folder checks after a security review). Interleaved A/B: `list` 1,459 ms with it vs 1,403 ms without (no
-  gain), `--version` 1,106 vs 892 ms (slower). Reverted in this branch; the history keeps it.
+- Built-in commands are stand-ins built from a generated manifest (`src/console/commands/manifest.ts`, written by
+  `scripts/command-manifest.mjs`; it reads the commands as Linux and as Windows, make:model's help differs). Each
+  stand-in imports its command from `sources.ts` on `run` (`lazy-command.ts`: one import per source, failed imports not
+  cached, unknown source refused at start-up, stale manifest says how to regenerate).
+- The app commands are ONE source (`app/index.ts`): one source per app module made the bundler cut the app's shared
+  code into more chunks (`list` in an app 272 modules vs 251).
+- `install:<name>` helpers moved from `packages.ts` to `install-commands.ts` (the runner imported packages.ts, so
+  devkit + zod, on every command line). `env-check.ts` imports `devkit/env-editor.ts`, not the devkit barrel.
+- Root-entry Zod schemas built on first use with `lazy()`: POST /query body (`http/resource-routes.ts`), the OpenAPI
+  problem and `{id}` schemas (`openapi/document.ts`). zod itself is still imported by the HTTP layer.
+- Tests: `command-help.golden.test.ts` (+ `__golden__/cli-help.*.snap`, recorded from the EAGER registry before the
+  change: list, help, --help, --json help, usage errors, exit codes); `command-manifest.test.ts` (`--check`, metadata
+  toStrictEqual, lazyCommands unit cases); `command-boot.test.ts` extended (--version/about/help/unknown outside a
+  project and --version/about/`make:model --help` in an app load no command module, no devkit barrel, no zod);
+  `scripts/smoke-dist.mjs` (built `list` outside an app loads no zod).
 
-## Results (interleaved, 5 rounds each, two passes; medians, ms)
-| command | before | after | modules before → after |
+## Results (built CLI, skeleton-shaped app, interleaved before/after, lane b; the machine was heavily loaded)
+Medians in ms, pass 1 / pass 2 (5 rounds each); modules before → after.
+| command | before | after | modules |
 |---|---|---|---|
-| `list` | 3,730 / 3,803 | 2,145 / 1,729 | 377 → 241 |
-| `route:list` | 3,792 / 3,752 | 1,561 / 1,856 | 375 → 239 |
-| `migrate:status` | 4,453 / 4,499 | 2,174 / 2,561 | 385 → 249 |
-| `about` | 857 / 1,393 | 921 / 1,422 | 157 → 157 |
-| `--version` | 847 / 1,981 | 837 / 2,814 | 157 → 157 (noise; nothing changed there) |
+| `--version` | 1,317 / 1,342 | 1,236 / 338 (min 312 / 227) | 157 → 21 |
+| `about` | 790 / 1,575 | 230 / 2,502 (min 223 / 328) | 157 → 23 |
+| `make:model --help` | 1,229 / 836 | 449 / 353 | 157 → 21 |
+| `help` (in app) | 2,756 / 1,772 | 2,091 / 1,619 | 241 → 251 |
+| `list` (in app) | 2,356 / 3,185 | 2,348 / 1,937 | 241 → 251 |
+| `route:list` | 1,678 / 2,547 | 1,935 / 2,530 | 239 → 260 |
+| `migrate:status` | 4,555 / 5,409 | 5,939 / 6,384 | 249 → 259 |
+Pass 3 (app commands only, 9 rounds): route:list 2,596 → 2,680, migrate:status 7,481 → 4,572, list 1,935 → 2,172
+(maxima up to 78 s: the numbers for app commands are noise-dominated). route:list's MINIMUM was higher after in all
+three passes (1,309→1,576, 1,433→2,144, 1,725→1,994).
 
-## Left for later (not in this branch)
-- Remaining cost of an app command: file opens (444 ms) and module loader (390 ms) for 241 modules; zod (95 files) is
-  used at module level across the root entry (model schemas, HTTP validation, OpenAPI).
-- Commands that load no app (`--version`, `about`, `make:*` help) still load every built-in command's implementation
-  (1.8 MB of framework chunks + zod) because `builtins.ts` imports them all; lazy command modules would fix that.
-- The skeleton's `strut.js` starts a second Node process for every framework command (an in-process import would save
-  one Node start).
+App commands load 10–21 more (smaller) framework chunks although ~510 KB less code: every `import()` split point makes
+rolldown cut the app's shared modules into more chunks. Tried and dropped: one source per app module (worse, 272/274),
+three sources (no change, 251), an eager registry for non-help command lines (worse, 276/286), a rolldown
+`codeSplitting` group with entriesAware merging (the built CLI failed to start). Fixing it needs bundler chunk tuning.
+
+## Left / next
+- Decide whether the app-command module increase is acceptable or needs rolldown chunk tuning (separate PR).
+- Skeleton `strut.js` (81 KB launcher, starts a second Node process per framework command): not measured here.
+- zod off the app-command path needs the HTTP layer (create-http-app, resource-routes, openapi/*, model/schemas,
+  validation/from-metadata) to load when the app first serves.
 
 ## How to verify
-`npx tsdown`, then `node scripts/measure-boot.mjs --runs 5 --trace --compare <checkout of origin/main, built>`;
-`npx vitest run test/console/command-boot.test.ts test/support`; `npm run test:perf`.
+`node scripts/command-manifest.mjs --check`; `npx vitest run test/console test/support`; `npx tsdown && node
+scripts/smoke-dist.mjs`; `node scripts/measure-boot.mjs --runs 5 --trace --compare <built checkout of #88>`.

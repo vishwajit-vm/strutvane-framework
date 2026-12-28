@@ -50,6 +50,7 @@ It is one repo of the **Strutvane** ecosystem. On branch `v2/consolidate` it als
 - libSQL throws for integers beyond 2^53 unless the client uses `intMode: 'bigint'` (what `connectDatabase` does).
 - PGlite runs as a superuser, which bypasses RLS: RLS tests must `SET ROLE` to a non-owner role.
 - Secure defaults tests rely on: `/openapi.json` needs an actor outside `env: 'local'`, totals need `allowTotal`, client `X-Request-Id` is ignored without `trustProxy`. `createTestApp({ http: {…} })` passes extra `createHttpApp` options.
+- Built-in CLI commands are registered from the generated `src/console/commands/manifest.ts` and import their code from `sources.ts` when they run (#35). After adding a built-in command or changing one's name, help text, arguments or flags, run `node scripts/command-manifest.mjs`; `test/console/command-manifest.test.ts` fails until you do. Keep `framework/run.ts`'s imports light (`install-commands.ts`, single devkit modules, never the devkit barrel): they load on every command.
 - Undici's lazily generated `FormData` bodies throw when cancelled mid-stream; upload tests encode forms to bytes first.
 
 ## Boundaries (non-negotiable)

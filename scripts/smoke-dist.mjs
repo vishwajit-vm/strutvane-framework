@@ -92,6 +92,12 @@ try {
     throw new Error(`strutvane list loaded ${eager.join(', ')} at startup; load them on first use`)
   }
   process.stdout.write(`dist smoke test: list starts without ${LAZY_PACKAGES.join(', ')}\n`)
+  // Outside an app, `list` reads only the command manifest: no command's code, so no zod either.
+  // The bundler could hoist a command's code into the chunk the registry imports; this catches it.
+  if (loaded.has('zod')) {
+    throw new Error('strutvane list loaded zod outside an app: a command module is loaded eagerly')
+  }
+  process.stdout.write('dist smoke test: list outside an app loads no command code (no zod)\n')
 
   // What an app loads before any command runs: the entries bootstrap/app.ts and models import.
   const entries = join(dir, 'entries.mjs')

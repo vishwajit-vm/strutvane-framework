@@ -1,0 +1,243 @@
+$ node strut list
+exit 0
+--- stdout
+strutvane 0.0.0-golden: the Strutvane command line
+
+Usage: node strut <command> [arguments] [flags]
+
+Commands:
+  about        Show versions of the CLI, Node.js and installed Strutvane packages
+  add          Install a package and run its installer (config, env, routes, migrations…)
+  doctor       Diagnose Node.js, the project, env files, the app (or the registry) and plugins
+  down         Put the application into maintenance mode
+  migrate      Diff models with the database, write a migration, apply it and sync permissions
+  models       List registered models with their fields, relations and options
+  optimize     Cache the config, routes and events in one go
+  permissions  List every permission the app uses (CRUD, resource actions, routes)
+  remove       Reverse a package's installer, then uninstall it (edited files are kept)
+  routes       List every route: method, path, name, permission and source
+  up           Bring the application out of maintenance mode
+  upgrade      Bump Strutvane packages and three-way merge owned files
+
+cache:
+  cache:clear        Flush the application cache
+  cache:forget       Remove one key from the application cache
+  cache:prune-stale  Delete expired cache entries and locks
+  cache:table        Create the migration for the database cache tables
+
+config:
+  config:cache  Cache the configuration (encrypted with APP_KEY)
+  config:clear  Remove the configuration cache
+
+db:
+  db:backup   Dump the local database to a file
+  db:pull     Introspect an existing database into model files
+  db:restore  Restore the local database from a dump
+  db:seed     Run the database seeders
+  db:shell    Open the database shell with the current credentials
+  db:studio   Open a local browser database explorer
+  db:wipe     Drop all tables, views and types
+
+design:
+  design:use  Switch the UI to another design package (crisp, vivid)
+
+env:
+  env:check    Compare .env with .env.example: missing, unknown, empty and invalid keys
+  env:decrypt  Decrypt .env.encrypted (or .env.<name>.encrypted with --env)
+  env:encrypt  Encrypt .env (or .env.<name> with --env) into a file you can commit
+
+event:
+  event:cache  Discover listeners in app/listeners and cache the list
+  event:clear  Remove the event cache
+  event:list   List every event and its listeners
+
+key:
+  key:generate  Generate APP_KEY into .env (and document it in .env.example)
+  key:rotate    Replace APP_KEY and keep the old one first in APP_PREVIOUS_KEYS
+
+log:
+  log:clear  Delete log files (never a file a running process is writing)
+  log:list   List the log files with their sizes and days
+  log:tail   Show the latest log records, then follow new ones (Ctrl+C stops)
+
+mail:
+  mail:test  Send a test mail to check the mail settings
+
+make:
+  make:command     Create a console command in app/console/commands
+  make:controller  Create a controller in app/http/controllers
+  make:factory     Create a factory with fake data matching a model's field types
+  make:migration   Create a migration (and, for create_*_table, its model)
+  make:model       Create a model with its policy, factory, seeder and feature test
+  make:observer    Create a model observer in app/observers
+  make:policy      Create a deny-by-default policy for a model
+  make:resource    Create the resource file (custom actions and hooks) for a model
+  make:rule        Create a validation rule in app/rules
+  make:seeder      Create a database seeder
+  make:test        Create a feature (default), unit or end-to-end test
+
+migrate:
+  migrate:fresh     Drop all tables and migrate from scratch
+  migrate:reset     Roll back every migration
+  migrate:rollback  Roll back the last batch of migrations
+  migrate:squash    Squash applied migrations into a baseline
+  migrate:status    Show applied, pending and drifted migrations
+
+notifications:
+  notifications:prune  Delete old notifications
+  notifications:table  Create the migration for the notifications table
+
+optimize:
+  optimize:clear  Remove every bootstrap cache (config, routes, events)
+
+queue:
+  queue:clear          Delete the waiting jobs of a queue
+  queue:failed         List failed jobs
+  queue:flush          Delete failed jobs
+  queue:forget         Delete one failed job
+  queue:prune-batches  Delete finished and cancelled batches
+  queue:prune-outbox   Delete dispatched outbox rows
+  queue:restart        Ask every worker to stop after its current job
+  queue:retry          Push failed jobs onto their queue again
+  queue:table          Create the migration for the queue tables
+  queue:work           Process queued jobs until stopped
+
+registry:
+  registry:build  Compile app conventions into the typed .strutvane/registry.gen.ts
+  registry:watch  Rebuild the registry whenever app/ or web/ changes (Ctrl+C to stop)
+
+route:
+  route:cache  Cache the checked route table so boot can skip the route checks
+  route:clear  Remove the route cache
+  route:list   List every route of the app (--security: protections, opt-outs, warnings)
+
+schedule:
+  schedule:clear-locks  Delete the scheduler's locks (after a crash, before they expire)
+  schedule:list         List the scheduled tasks and when they run next
+  schedule:run          Run the scheduled tasks that are due now
+  schedule:table        Create the migration for the scheduler lock table
+  schedule:test         Run one scheduled task now
+  schedule:work         Run the scheduler every minute in this process
+
+security:
+  security:check  Check the configuration for common security mistakes
+
+session:
+  session:flush  Delete every session (signs everyone out)
+
+storage:
+  storage:link  Link public/storage to the public disk (storage/app/public)
+
+Global flags:
+  --json         Machine-readable output (one JSON document)
+  --dry-run      Show what would happen; write nothing
+  --diff         Show a unified diff of file changes
+  -y, --yes      Accept all defaults; never prompt
+  --interactive  Prompt for missing input (--no-interactive fails instead)
+  --force        Overwrite generated files that are not owned
+  --cwd <path>   Run as if in another directory
+  --env <name>   Load .env.<name> over .env
+  -v, --verbose  Debug logging and stack traces
+  -q, --quiet    Only print results and errors
+  --color        Colored output (--no-color for plain text)
+  -h, --help     Show help
+
+Run `node strut help <command>` for details. Colon names also work with spaces: `node strut make model`.
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut help db:seed
+exit 0
+--- stdout
+db:seed
+
+Run the database seeders
+
+Provided by @strutvane/framework; available once it is installed (node strut add framework).
+
+Usage: node strut db:seed
+
+Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)
+
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut migrate
+exit 1
+--- stdout
+
+--- stderr
+error `node strut migrate` is provided by @strutvane/framework.
+hint: Install it with: node strut add framework
+
+
+$ node strut migrate:fresh
+exit 2
+--- stdout
+
+--- stderr
+error `node strut migrate:fresh` is destructive and APP_ENV is not set; it runs without confirmation only in local, test, testing or development.
+hint: Set APP_ENV for this project, or pass --force --i-understand if you really mean it.
+
+
+$ node strut migrate:fresh --json
+exit 2
+--- stdout
+{
+  "schemaVersion": 1,
+  "ok": false,
+  "command": "migrate:fresh",
+  "exitCode": 2,
+  "data": null,
+  "error": {
+    "code": "production_guard",
+    "message": "`node strut migrate:fresh` is destructive and APP_ENV is not set; it runs without confirmation only in local, test, testing or development.",
+    "hint": "Set APP_ENV for this project, or pass --force --i-understand if you really mean it."
+  },
+  "warnings": []
+}
+
+--- stderr
+
+
+$ node strut make:model
+exit 2
+--- stdout
+
+--- stderr
+error Missing required argument <name>.
+hint: Usage: node strut make:model <name> [fields...] [flags]
+
+
+$ node strut make:model Invoice number:string --dry-run --json --rogue
+exit 2
+--- stdout
+{
+  "schemaVersion": 1,
+  "ok": false,
+  "command": "make:model",
+  "exitCode": 2,
+  "data": null,
+  "error": {
+    "code": "unknown_flag",
+    "message": "Unknown option '--rogue'.",
+    "hint": "Run `node strut help make:model` to see its flags."
+  },
+  "warnings": []
+}
+
+--- stderr
+
+
+$ node strut install:nothing
+exit 2
+--- stdout
+
+--- stderr
+error @strutvane/nothing is not installed, so `install:nothing` has nothing to run.
+hint: Install it and run its installer in one step: node strut add nothing
+

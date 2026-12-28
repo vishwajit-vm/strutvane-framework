@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { appFolder, ROOT, sourceUrl, testEnv, writeFiles } from '../commands/helpers.ts'
+import { makeTempDir } from '../helpers/temp-dir.ts'
 
 /** A module-load hook writing every loaded module URL to $BOOT_TRACE_OUT at exit. */
 const TRACE_HOOK = `import { registerHooks } from 'node:module'
@@ -81,6 +82,13 @@ export class UserController {
 `,
     'trace-hook.mjs': TRACE_HOOK,
   })
+  return base
+}
+
+/** A folder that is no project at all (nothing but the trace hook), removed after the test file. */
+export function plainFolder(): string {
+  const base = makeTempDir('strut-plain-')
+  writeFiles(base, { 'trace-hook.mjs': TRACE_HOOK })
   return base
 }
 

@@ -1,0 +1,1064 @@
+$ node strut --version
+exit 0
+--- stdout
+strutvane 0.0.0-golden
+
+--- stderr
+
+
+$ node strut list
+exit 0
+--- stdout
+strutvane 0.0.0-golden: the Strutvane command line
+
+Usage: node strut <command> [arguments] [flags]
+
+Commands:
+  about        Show versions of the CLI, Node.js and installed Strutvane packages
+  add          Install a package and run its installer (config, env, routes, migrations…)
+  doctor       Diagnose Node.js, the project, env files, the app (or the registry) and plugins
+  down         Put the application into maintenance mode
+  migrate      Diff models with the database, write a migration, apply it and sync permissions
+  models       List registered models with their fields, relations and options
+  optimize     Cache the config, routes and events in one go
+  permissions  List every permission the app uses (CRUD, resource actions, routes)
+  remove       Reverse a package's installer, then uninstall it (edited files are kept)
+  routes       List every route: method, path, name, permission and source
+  up           Bring the application out of maintenance mode
+  upgrade      Bump Strutvane packages and three-way merge owned files
+
+cache:
+  cache:clear        Flush the application cache
+  cache:forget       Remove one key from the application cache
+  cache:prune-stale  Delete expired cache entries and locks
+  cache:table        Create the migration for the database cache tables
+
+config:
+  config:cache  Cache the configuration (encrypted with APP_KEY)
+  config:clear  Remove the configuration cache
+
+db:
+  db:backup   Dump the local database to a file
+  db:pull     Introspect an existing database into model files
+  db:restore  Restore the local database from a dump
+  db:seed     Run the database seeders
+  db:shell    Open the database shell with the current credentials
+  db:studio   Open a local browser database explorer
+  db:wipe     Drop all tables, views and types
+
+design:
+  design:use  Switch the UI to another design package (crisp, vivid)
+
+env:
+  env:check    Compare .env with .env.example: missing, unknown, empty and invalid keys
+  env:decrypt  Decrypt .env.encrypted (or .env.<name>.encrypted with --env)
+  env:encrypt  Encrypt .env (or .env.<name> with --env) into a file you can commit
+
+event:
+  event:cache  Discover listeners in app/listeners and cache the list
+  event:clear  Remove the event cache
+  event:list   List every event and its listeners
+
+key:
+  key:generate  Generate APP_KEY into .env (and document it in .env.example)
+  key:rotate    Replace APP_KEY and keep the old one first in APP_PREVIOUS_KEYS
+
+log:
+  log:clear  Delete log files (never a file a running process is writing)
+  log:list   List the log files with their sizes and days
+  log:tail   Show the latest log records, then follow new ones (Ctrl+C stops)
+
+mail:
+  mail:test  Send a test mail to check the mail settings
+
+make:
+  make:command     Create a console command in app/console/commands
+  make:controller  Create a controller in app/http/controllers
+  make:factory     Create a factory with fake data matching a model's field types
+  make:migration   Create a migration (and, for create_*_table, its model)
+  make:model       Create a model with its policy, factory, seeder and feature test
+  make:observer    Create a model observer in app/observers
+  make:policy      Create a deny-by-default policy for a model
+  make:resource    Create the resource file (custom actions and hooks) for a model
+  make:rule        Create a validation rule in app/rules
+  make:seeder      Create a database seeder
+  make:test        Create a feature (default), unit or end-to-end test
+
+migrate:
+  migrate:fresh     Drop all tables and migrate from scratch
+  migrate:reset     Roll back every migration
+  migrate:rollback  Roll back the last batch of migrations
+  migrate:squash    Squash applied migrations into a baseline
+  migrate:status    Show applied, pending and drifted migrations
+
+notifications:
+  notifications:prune  Delete old notifications
+  notifications:table  Create the migration for the notifications table
+
+optimize:
+  optimize:clear  Remove every bootstrap cache (config, routes, events)
+
+queue:
+  queue:clear          Delete the waiting jobs of a queue
+  queue:failed         List failed jobs
+  queue:flush          Delete failed jobs
+  queue:forget         Delete one failed job
+  queue:prune-batches  Delete finished and cancelled batches
+  queue:prune-outbox   Delete dispatched outbox rows
+  queue:restart        Ask every worker to stop after its current job
+  queue:retry          Push failed jobs onto their queue again
+  queue:table          Create the migration for the queue tables
+  queue:work           Process queued jobs until stopped
+
+registry:
+  registry:build  Compile app conventions into the typed .strutvane/registry.gen.ts
+  registry:watch  Rebuild the registry whenever app/ or web/ changes (Ctrl+C to stop)
+
+route:
+  route:cache  Cache the checked route table so boot can skip the route checks
+  route:clear  Remove the route cache
+  route:list   List every route of the app (--security: protections, opt-outs, warnings)
+
+schedule:
+  schedule:clear-locks  Delete the scheduler's locks (after a crash, before they expire)
+  schedule:list         List the scheduled tasks and when they run next
+  schedule:run          Run the scheduled tasks that are due now
+  schedule:table        Create the migration for the scheduler lock table
+  schedule:test         Run one scheduled task now
+  schedule:work         Run the scheduler every minute in this process
+
+security:
+  security:check  Check the configuration for common security mistakes
+
+session:
+  session:flush  Delete every session (signs everyone out)
+
+storage:
+  storage:link  Link public/storage to the public disk (storage/app/public)
+
+Global flags:
+  --json         Machine-readable output (one JSON document)
+  --dry-run      Show what would happen; write nothing
+  --diff         Show a unified diff of file changes
+  -y, --yes      Accept all defaults; never prompt
+  --interactive  Prompt for missing input (--no-interactive fails instead)
+  --force        Overwrite generated files that are not owned
+  --cwd <path>   Run as if in another directory
+  --env <name>   Load .env.<name> over .env
+  -v, --verbose  Debug logging and stack traces
+  -q, --quiet    Only print results and errors
+  --color        Colored output (--no-color for plain text)
+  -h, --help     Show help
+
+Run `node strut help <command>` for details. Colon names also work with spaces: `node strut make model`.
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut help --json
+exit 0
+--- stdout
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": null,
+  "exitCode": 0,
+  "data": {
+    "version": "0.0.0-golden",
+    "commands": [
+      {
+        "name": "about",
+        "description": "Show versions of the CLI, Node.js and installed Strutvane packages",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "add",
+        "description": "Install a package and run its installer (config, env, routes, migrations…)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "cache:clear",
+        "description": "Flush the application cache",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "cache:forget",
+        "description": "Remove one key from the application cache",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "cache:prune-stale",
+        "description": "Delete expired cache entries and locks",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "cache:table",
+        "description": "Create the migration for the database cache tables",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "config:cache",
+        "description": "Cache the configuration (encrypted with APP_KEY)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "config:clear",
+        "description": "Remove the configuration cache",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "db:backup",
+        "description": "Dump the local database to a file",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "db:pull",
+        "description": "Introspect an existing database into model files",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "db:restore",
+        "description": "Restore the local database from a dump",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "db:seed",
+        "description": "Run the database seeders",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "db:shell",
+        "description": "Open the database shell with the current credentials",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "db:studio",
+        "description": "Open a local browser database explorer",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "db:wipe",
+        "description": "Drop all tables, views and types",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "design:use",
+        "description": "Switch the UI to another design package (crisp, vivid)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "doctor",
+        "description": "Diagnose Node.js, the project, env files, the app (or the registry) and plugins",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "down",
+        "description": "Put the application into maintenance mode",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "env:check",
+        "description": "Compare .env with .env.example: missing, unknown, empty and invalid keys",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "env:decrypt",
+        "description": "Decrypt .env.encrypted (or .env.<name>.encrypted with --env)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "env:encrypt",
+        "description": "Encrypt .env (or .env.<name> with --env) into a file you can commit",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "event:cache",
+        "description": "Discover listeners in app/listeners and cache the list",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "event:clear",
+        "description": "Remove the event cache",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "event:list",
+        "description": "List every event and its listeners",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "key:generate",
+        "description": "Generate APP_KEY into .env (and document it in .env.example)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "key:rotate",
+        "description": "Replace APP_KEY and keep the old one first in APP_PREVIOUS_KEYS",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "log:clear",
+        "description": "Delete log files (never a file a running process is writing)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "log:list",
+        "description": "List the log files with their sizes and days",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "log:tail",
+        "description": "Show the latest log records, then follow new ones (Ctrl+C stops)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "mail:test",
+        "description": "Send a test mail to check the mail settings",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:command",
+        "description": "Create a console command in app/console/commands",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:controller",
+        "description": "Create a controller in app/http/controllers",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:factory",
+        "description": "Create a factory with fake data matching a model's field types",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:migration",
+        "description": "Create a migration (and, for create_*_table, its model)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:model",
+        "description": "Create a model with its policy, factory, seeder and feature test",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:observer",
+        "description": "Create a model observer in app/observers",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:policy",
+        "description": "Create a deny-by-default policy for a model",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:resource",
+        "description": "Create the resource file (custom actions and hooks) for a model",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:rule",
+        "description": "Create a validation rule in app/rules",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:seeder",
+        "description": "Create a database seeder",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "make:test",
+        "description": "Create a feature (default), unit or end-to-end test",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "migrate",
+        "description": "Diff models with the database, write a migration, apply it and sync permissions",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "migrate:fresh",
+        "description": "Drop all tables and migrate from scratch",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "migrate:reset",
+        "description": "Roll back every migration",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "migrate:rollback",
+        "description": "Roll back the last batch of migrations",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "migrate:squash",
+        "description": "Squash applied migrations into a baseline",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "migrate:status",
+        "description": "Show applied, pending and drifted migrations",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "models",
+        "description": "List registered models with their fields, relations and options",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "notifications:prune",
+        "description": "Delete old notifications",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "notifications:table",
+        "description": "Create the migration for the notifications table",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "optimize",
+        "description": "Cache the config, routes and events in one go",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "optimize:clear",
+        "description": "Remove every bootstrap cache (config, routes, events)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "permissions",
+        "description": "List every permission the app uses (CRUD, resource actions, routes)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "queue:clear",
+        "description": "Delete the waiting jobs of a queue",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "queue:failed",
+        "description": "List failed jobs",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "queue:flush",
+        "description": "Delete failed jobs",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "queue:forget",
+        "description": "Delete one failed job",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "queue:prune-batches",
+        "description": "Delete finished and cancelled batches",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "queue:prune-outbox",
+        "description": "Delete dispatched outbox rows",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "queue:restart",
+        "description": "Ask every worker to stop after its current job",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "queue:retry",
+        "description": "Push failed jobs onto their queue again",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "queue:table",
+        "description": "Create the migration for the queue tables",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "queue:work",
+        "description": "Process queued jobs until stopped",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "registry:build",
+        "description": "Compile app conventions into the typed .strutvane/registry.gen.ts",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "registry:watch",
+        "description": "Rebuild the registry whenever app/ or web/ changes (Ctrl+C to stop)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "remove",
+        "description": "Reverse a package's installer, then uninstall it (edited files are kept)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "route:cache",
+        "description": "Cache the checked route table so boot can skip the route checks",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "route:clear",
+        "description": "Remove the route cache",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "route:list",
+        "description": "List every route of the app (--security: protections, opt-outs, warnings)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "routes",
+        "description": "List every route: method, path, name, permission and source",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "schedule:clear-locks",
+        "description": "Delete the scheduler's locks (after a crash, before they expire)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "schedule:list",
+        "description": "List the scheduled tasks and when they run next",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "schedule:run",
+        "description": "Run the scheduled tasks that are due now",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "schedule:table",
+        "description": "Create the migration for the scheduler lock table",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "schedule:test",
+        "description": "Run one scheduled task now",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "schedule:work",
+        "description": "Run the scheduler every minute in this process",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "security:check",
+        "description": "Check the configuration for common security mistakes",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "session:flush",
+        "description": "Delete every session (signs everyone out)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "storage:link",
+        "description": "Link public/storage to the public disk (storage/app/public)",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "up",
+        "description": "Bring the application out of maintenance mode",
+        "source": "@strutvane/framework"
+      },
+      {
+        "name": "upgrade",
+        "description": "Bump Strutvane packages and three-way merge owned files",
+        "source": "@strutvane/framework"
+      }
+    ]
+  },
+  "warnings": []
+}
+
+--- stderr
+
+
+$ node strut help make:model
+exit 0
+--- stdout
+make:model
+
+Create a model with its policy, factory, seeder and feature test
+
+In an app (bootstrap/app.ts; migration-first): node strut make:model Post writes app/models/post.ts,
+the create_posts_table migration (none when a migration already creates the table), the factory
+and seeder (registered in database/seeders/database.seeder.ts), a deny-by-default policy and a
+feature test (tests/feature/post.test.ts). Existing files are kept. The columns go in the
+migration (t.string('title'), …), not on the command line: node strut migrate then fills the
+model and the factory from them. --no-migration, --no-factory, --no-seeder, --no-policy and
+--no-test leave a file out.
+
+v1 projects (strutvane.config.ts) take the fields on the command line instead.
+Fields use the syntax name:type[:modifier]…; a type or modifier takes its arguments in
+[square brackets] or (parentheses), which mean the same.
+On Windows use square brackets: parentheses break inside the .cmd shims that npm and
+npx run through ("… was unexpected at this time"), even when quoted:
+  title:string[200]:required:searchable
+  amount:decimal[12,2]:min[0]:sortable
+  status:enum[draft,sent,paid]:default[draft]
+  customer:belongsTo[Customer]
+  "due:date:label['Due date, local']"   (quote text with spaces; single quotes inside)
+Parentheses (fine from cmd.exe or Git Bash when quoted):
+  title:string(200):required:searchable
+  'amount:decimal(12,2):min(0):sortable'   (quote parentheses in shells)
+  'status:enum(draft,sent,paid):default(draft)'
+  'customer:belongsTo(Customer)'
+Without fields (in a terminal) an interactive field builder opens.
+
+Usage: node strut make:model <name> [fields...] [flags]
+
+Arguments:
+  name    Model name, e.g. Invoice or invoice-line
+  fields  Field specs (v1 projects only) (optional)
+
+Flags:
+  --all           Also create the resource (API/UI behaviour) file
+  --policy        Create the policy (--no-policy to skip) (default: true)
+  --factory       Create the factory (default: true)
+  --seeder        Create the seeder (default: true)
+  --test          Create the feature test (default: true)
+  --api           Expose the CRUD API (--no-api to disable) (default: true)
+  --ui            Generate UI screens (--no-ui to disable) (default: true)
+  --tenant        Scope rows to the tenant (default in apps with config/tenancy.ts; --no-tenant for global data)
+  --audit         Record changes in the audit log (default: false)
+  --soft-deletes  Delete by setting deletedAt (default: false)
+  --timestamps    Add createdAt/updatedAt (default: true)
+  --migration     Migration-first apps: also create create_<table>_table (--no-migration to skip) (default: true)
+  --seed <n>      Rows the seeder creates (default: 10)
+
+Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)
+
+Examples:
+  node strut make:model Post
+  node strut make:model Tag --no-seeder --no-test --dry-run --diff
+  node strut make:model Invoice number:string:unique amount:decimal[12,2]:min[0] customer:belongsTo[Customer]
+  node strut make:model Invoice number:string:unique 'amount:decimal(12,2):min(0)' 'customer:belongsTo(Customer)'
+
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut make:model --help
+exit 0
+--- stdout
+make:model
+
+Create a model with its policy, factory, seeder and feature test
+
+In an app (bootstrap/app.ts; migration-first): node strut make:model Post writes app/models/post.ts,
+the create_posts_table migration (none when a migration already creates the table), the factory
+and seeder (registered in database/seeders/database.seeder.ts), a deny-by-default policy and a
+feature test (tests/feature/post.test.ts). Existing files are kept. The columns go in the
+migration (t.string('title'), …), not on the command line: node strut migrate then fills the
+model and the factory from them. --no-migration, --no-factory, --no-seeder, --no-policy and
+--no-test leave a file out.
+
+v1 projects (strutvane.config.ts) take the fields on the command line instead.
+Fields use the syntax name:type[:modifier]…; a type or modifier takes its arguments in
+[square brackets] or (parentheses), which mean the same.
+On Windows use square brackets: parentheses break inside the .cmd shims that npm and
+npx run through ("… was unexpected at this time"), even when quoted:
+  title:string[200]:required:searchable
+  amount:decimal[12,2]:min[0]:sortable
+  status:enum[draft,sent,paid]:default[draft]
+  customer:belongsTo[Customer]
+  "due:date:label['Due date, local']"   (quote text with spaces; single quotes inside)
+Parentheses (fine from cmd.exe or Git Bash when quoted):
+  title:string(200):required:searchable
+  'amount:decimal(12,2):min(0):sortable'   (quote parentheses in shells)
+  'status:enum(draft,sent,paid):default(draft)'
+  'customer:belongsTo(Customer)'
+Without fields (in a terminal) an interactive field builder opens.
+
+Usage: node strut make:model <name> [fields...] [flags]
+
+Arguments:
+  name    Model name, e.g. Invoice or invoice-line
+  fields  Field specs (v1 projects only) (optional)
+
+Flags:
+  --all           Also create the resource (API/UI behaviour) file
+  --policy        Create the policy (--no-policy to skip) (default: true)
+  --factory       Create the factory (default: true)
+  --seeder        Create the seeder (default: true)
+  --test          Create the feature test (default: true)
+  --api           Expose the CRUD API (--no-api to disable) (default: true)
+  --ui            Generate UI screens (--no-ui to disable) (default: true)
+  --tenant        Scope rows to the tenant (default in apps with config/tenancy.ts; --no-tenant for global data)
+  --audit         Record changes in the audit log (default: false)
+  --soft-deletes  Delete by setting deletedAt (default: false)
+  --timestamps    Add createdAt/updatedAt (default: true)
+  --migration     Migration-first apps: also create create_<table>_table (--no-migration to skip) (default: true)
+  --seed <n>      Rows the seeder creates (default: 10)
+
+Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)
+
+Examples:
+  node strut make:model Post
+  node strut make:model Tag --no-seeder --no-test --dry-run --diff
+  node strut make:model Invoice number:string:unique amount:decimal[12,2]:min[0] customer:belongsTo[Customer]
+  node strut make:model Invoice number:string:unique 'amount:decimal(12,2):min(0)' 'customer:belongsTo(Customer)'
+
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut make model --help
+exit 0
+--- stdout
+make:model
+
+Create a model with its policy, factory, seeder and feature test
+
+In an app (bootstrap/app.ts; migration-first): node strut make:model Post writes app/models/post.ts,
+the create_posts_table migration (none when a migration already creates the table), the factory
+and seeder (registered in database/seeders/database.seeder.ts), a deny-by-default policy and a
+feature test (tests/feature/post.test.ts). Existing files are kept. The columns go in the
+migration (t.string('title'), …), not on the command line: node strut migrate then fills the
+model and the factory from them. --no-migration, --no-factory, --no-seeder, --no-policy and
+--no-test leave a file out.
+
+v1 projects (strutvane.config.ts) take the fields on the command line instead.
+Fields use the syntax name:type[:modifier]…; a type or modifier takes its arguments in
+[square brackets] or (parentheses), which mean the same.
+On Windows use square brackets: parentheses break inside the .cmd shims that npm and
+npx run through ("… was unexpected at this time"), even when quoted:
+  title:string[200]:required:searchable
+  amount:decimal[12,2]:min[0]:sortable
+  status:enum[draft,sent,paid]:default[draft]
+  customer:belongsTo[Customer]
+  "due:date:label['Due date, local']"   (quote text with spaces; single quotes inside)
+Parentheses (fine from cmd.exe or Git Bash when quoted):
+  title:string(200):required:searchable
+  'amount:decimal(12,2):min(0):sortable'   (quote parentheses in shells)
+  'status:enum(draft,sent,paid):default(draft)'
+  'customer:belongsTo(Customer)'
+Without fields (in a terminal) an interactive field builder opens.
+
+Usage: node strut make:model <name> [fields...] [flags]
+
+Arguments:
+  name    Model name, e.g. Invoice or invoice-line
+  fields  Field specs (v1 projects only) (optional)
+
+Flags:
+  --all           Also create the resource (API/UI behaviour) file
+  --policy        Create the policy (--no-policy to skip) (default: true)
+  --factory       Create the factory (default: true)
+  --seeder        Create the seeder (default: true)
+  --test          Create the feature test (default: true)
+  --api           Expose the CRUD API (--no-api to disable) (default: true)
+  --ui            Generate UI screens (--no-ui to disable) (default: true)
+  --tenant        Scope rows to the tenant (default in apps with config/tenancy.ts; --no-tenant for global data)
+  --audit         Record changes in the audit log (default: false)
+  --soft-deletes  Delete by setting deletedAt (default: false)
+  --timestamps    Add createdAt/updatedAt (default: true)
+  --migration     Migration-first apps: also create create_<table>_table (--no-migration to skip) (default: true)
+  --seed <n>      Rows the seeder creates (default: 10)
+
+Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)
+
+Examples:
+  node strut make:model Post
+  node strut make:model Tag --no-seeder --no-test --dry-run --diff
+  node strut make:model Invoice number:string:unique amount:decimal[12,2]:min[0] customer:belongsTo[Customer]
+  node strut make:model Invoice number:string:unique 'amount:decimal(12,2):min(0)' 'customer:belongsTo(Customer)'
+
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut make
+exit 0
+--- stdout
+make: available commands
+
+  make:command     Create a console command in app/console/commands
+  make:controller  Create a controller in app/http/controllers
+  make:factory     Create a factory with fake data matching a model's field types
+  make:migration   Create a migration (and, for create_*_table, its model)
+  make:model       Create a model with its policy, factory, seeder and feature test
+  make:observer    Create a model observer in app/observers
+  make:policy      Create a deny-by-default policy for a model
+  make:resource    Create the resource file (custom actions and hooks) for a model
+  make:rule        Create a validation rule in app/rules
+  make:seeder      Create a database seeder
+  make:test        Create a feature (default), unit or end-to-end test
+
+Run `node strut help make:<command>` for details.
+
+--- stderr
+
+
+$ node strut about --help
+exit 0
+--- stdout
+about
+
+Show versions of the CLI, Node.js and installed Strutvane packages
+
+Usage: node strut about
+
+Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)
+
+Examples:
+  node strut about
+  node strut about --json
+
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut help queue:work --json
+exit 0
+--- stdout
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": null,
+  "exitCode": 0,
+  "data": {
+    "name": "queue:work",
+    "description": "Process queued jobs until stopped",
+    "aliases": [],
+    "args": {
+      "connection": {
+        "description": "The connection (default: QUEUE_CONNECTION)"
+      }
+    },
+    "flags": {
+      "force-debug": {
+        "type": "boolean",
+        "description": "Boot even with APP_DEBUG=true in production (otherwise refused)"
+      },
+      "queue": {
+        "type": "string",
+        "valueName": "<a,b>",
+        "description": "Queues in priority order"
+      },
+      "sleep": {
+        "type": "string",
+        "valueName": "<s>",
+        "description": "Seconds to sleep when idle (default 3)"
+      },
+      "timeout": {
+        "type": "string",
+        "valueName": "<s>",
+        "description": "Override every job timeout"
+      },
+      "memory": {
+        "type": "string",
+        "valueName": "<mb>",
+        "description": "Stop above this memory (default 512)"
+      },
+      "max-jobs": {
+        "type": "string",
+        "valueName": "<n>",
+        "description": "Stop after n jobs"
+      },
+      "max-time": {
+        "type": "string",
+        "valueName": "<s>",
+        "description": "Stop after s seconds of work, counted once the app has booted"
+      },
+      "rest": {
+        "type": "string",
+        "valueName": "<s>",
+        "description": "Seconds to rest between jobs"
+      },
+      "stop-when-empty": {
+        "type": "boolean",
+        "description": "Stop once every queue is empty"
+      },
+      "once": {
+        "type": "boolean",
+        "description": "Process the next job, if there is one, then stop (--max-jobs=1 --stop-when-empty)"
+      }
+    },
+    "examples": [
+      "node strut queue:work",
+      "node strut queue:work database --queue=high,default --max-time=3600",
+      "node strut queue:work --once"
+    ],
+    "source": "@strutvane/framework"
+  },
+  "warnings": []
+}
+
+--- stderr
+
+
+$ node strut route:list --help
+exit 0
+--- stdout
+route:list
+
+List every route of the app (--security: protections, opt-outs, warnings)
+
+In an app, node strut routes prints the same list. Paths a package answers from a request hook (such as /api/auth/*) are not routes: the hooks are named under the table.
+
+Usage: node strut route:list [flags]
+
+Flags:
+  --force-debug      Boot even with APP_DEBUG=true in production (otherwise refused)
+  --path <text>      Only URIs containing this
+  --name <text>      Only names containing this
+  --method <METHOD>  Only this HTTP method
+  --security         Show the protections, opt-outs and warnings of each route
+
+Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)
+
+Examples:
+  node strut route:list --path=posts
+  node strut route:list --security
+  node strut route:list --security --json
+
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut key:generate --help
+exit 0
+--- stdout
+key:generate
+
+Generate APP_KEY into .env (and document it in .env.example)
+
+The key encrypts cookies, sessions and encrypted fields. It is written only to .env, which is
+never committed; .env.example gets an empty APP_KEY= entry. The key is never printed unless
+--show is passed (and then nothing is written).
+Replacing a non-empty key needs --force; unless APP_ENV is local, test, testing or
+development it also needs --i-understand. Every APP_KEY line in .env is replaced.
+To change a key without breaking encrypted values and signed links, use node strut key:rotate.
+
+Usage: node strut key:generate [flags]
+
+Flags:
+  --show  Print a new key instead of writing it
+
+Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)
+
+Examples:
+  node strut key:generate
+  node strut key:generate --force
+  node strut key:generate --show
+
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut migrate:fresh --help
+exit 0
+--- stdout
+migrate:fresh
+
+Drop all tables and migrate from scratch
+
+Provided by @strutvane/framework; available once it is installed (node strut add framework).
+Destructive: type the full name; unless APP_ENV is local, test, testing or development it needs --force --i-understand.
+
+Usage: node strut migrate:fresh
+
+Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)
+
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut add --help
+exit 0
+--- stdout
+add
+
+Install a package and run its installer (config, env, routes, migrations…)
+
+Flags the CLI does not know are passed to the installer, e.g. `node strut add auth --methods email`.
+
+Usage: node strut add [package]
+
+Arguments:
+  package  auth, ui, @strutvane/files, strutvane-plugin-x…; leave it out to list the catalogue (optional)
+
+Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)
+
+Examples:
+  node strut add
+  node strut add auth
+  node strut add auth --methods email,google --dry-run --diff
+
+Reference: https://github.com/vishwajit-vm/strutvane/blob/main/docs/09-cli-reference.md
+
+--- stderr
+
+
+$ node strut nope
+exit 2
+--- stdout
+
+--- stderr
+error Unknown command "nope".
+hint: Run `node strut help` to see every command.
+
+
+$ node strut make:modle
+exit 2
+--- stdout
+
+--- stderr
+error Unknown command "make:modle".
+  - Did you mean `node strut make:model`?
+  - Did you mean `node strut make:rule`?
+hint: Run `node strut help` to see every command.
+
+
+$ node strut m
+exit 2
+--- stdout
+
+--- stderr
+error "m" matches several commands: migrate, models.
+hint: Type more of the command name.
+
+
+$ node strut make:model --bogus
+exit 2
+--- stdout
+
+--- stderr
+error Unknown option '--bogus'.
+hint: Run `node strut help make:model` to see its flags.
+
+
+$ node strut make:model --json --bogus
+exit 2
+--- stdout
+{
+  "schemaVersion": 1,
+  "ok": false,
+  "command": "make:model",
+  "exitCode": 2,
+  "data": null,
+  "error": {
+    "code": "unknown_flag",
+    "message": "Unknown option '--bogus'.",
+    "hint": "Run `node strut help make:model` to see its flags."
+  },
+  "warnings": []
+}
+
+--- stderr
+

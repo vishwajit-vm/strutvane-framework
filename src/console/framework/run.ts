@@ -19,7 +19,11 @@ import { existsSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Logger } from '../../contracts/index.ts'
 import { createLogger, type ErrorParams } from '../../core/index.ts'
-import { installerCommands, noInstallerError, ownedInstallCommands } from '../commands/packages.ts'
+import {
+  installerCommands,
+  noInstallerError,
+  ownedInstallCommands,
+} from '../commands/install-commands.ts'
 import {
   envFileOverlay,
   isSafeAppEnv,
