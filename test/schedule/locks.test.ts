@@ -345,12 +345,24 @@ for (const engine of ENGINES) {
           const held = new Promise<void>((resolve) => {
             release = resolve
           })
+          // The first task has started (so its lock is held) before the second scheduler looks:
+          // a fixed sleep raced under load, and the second then ran the task and waited forever.
+          let started = (): void => undefined
+          const running1 = new Promise<void>((resolve) => {
+            started = resolve
+          })
           const make = (connection: Connection): Scheduler => {
             const app = fakeApp()
             return new Scheduler({
               app,
               schedule: buildSchedule(app, [
-                (s) => void s.call('import', () => held).withoutOverlapping(),
+                (s) =>
+                  void s
+                    .call('import', () => {
+                      started()
+                      return held
+                    })
+                    .withoutOverlapping(),
               ]),
               logger: new MemoryLogger(),
               clock,
@@ -361,7 +373,7 @@ for (const engine of ENGINES) {
           const [first, second] = connections.slice(0, 2).map(make)
           if (first === undefined || second === undefined) return fail()
           const running = first.runDue(T0)
-          await new Promise((resolve) => setTimeout(resolve, 100))
+          await running1
           expect((await second.runDue(T0 + 60_000)).results[0]?.reason).toBe('overlapping')
           release()
           expect((await running).results[0]?.status).toBe('success')

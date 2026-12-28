@@ -267,7 +267,11 @@ function isBootErrorLike(
 
 /** The fields of the framework's `DatabaseConnectionError` the CLI renders. */
 interface ConnectionErrorLike extends Error {
-  readonly code: 'database_unreachable' | 'database_login_failed' | 'database_missing'
+  readonly code:
+    | 'database_unreachable'
+    | 'database_login_failed'
+    | 'database_missing'
+    | 'database_public_key_required'
   readonly engine: string
   readonly engineName: string
   readonly where: string
@@ -280,13 +284,40 @@ const CONNECTION_CODES: ReadonlySet<string> = new Set([
   'database_unreachable',
   'database_login_failed',
   'database_missing',
+  'database_public_key_required',
+])
+
+/** Hint variants a `DatabaseConnectionError` may ask for (anything else is ignored). */
+const CONNECTION_VARIANTS: ReadonlySet<string> = new Set(['pinned_key'])
+
+/** The error's catalog variant: `sqlite` for SQLite, else a known variant it carries, if any. */
+function connectionVariant(error: ConnectionErrorLike): string | undefined {
+  if (error.engine === 'sqlite') return 'sqlite'
+  const variant: unknown = Reflect.get(error, 'variant')
+  return typeof variant === 'string' && CONNECTION_VARIANTS.has(variant) ? variant : undefined
+}
+
+/** Codes whose `--json` `data` names the user the command signed in as. */
+const SIGN_IN_CODES: ReadonlySet<string> = new Set([
+  'database_login_failed',
+  'database_public_key_required',
 ])
 
 /**
- * `true` for the framework's `DatabaseConnectionError` (framework#60, framework#64): the database
- * could not be reached, refused the login, or does not exist. Matched by name, code and its
- * documented string fields, never with `instanceof` (the framework is loaded from the project).
- * Every field is already free of secrets (the framework redacts the driver's words).
+ * The connection's key prefix (`DB_`, `DB_REPORTS_`) from the error, for hints that name exact
+ * keys; `DB_` when the framework that threw it is older than the field, or it isn't a key prefix.
+ */
+function prefixOf(error: ConnectionErrorLike): string {
+  const prefix: unknown = Reflect.get(error, 'prefix')
+  return typeof prefix === 'string' && /^DB_(?:[A-Z0-9_]+_)?$/.test(prefix) ? prefix : 'DB_'
+}
+
+/**
+ * `true` for the framework's `DatabaseConnectionError` (framework#60): the database could not be
+ * reached, refused the login, does not exist (framework#64), or needs its public key for a
+ * sign-in without TLS (framework#70). Matched by name, code and its documented string fields,
+ * never with `instanceof` (the framework is loaded from the project). Every field is already free
+ * of secrets (the framework redacts the driver's words).
  */
 function isConnectionError(error: unknown): error is ConnectionErrorLike {
   if (!(error instanceof Error) || error.name !== 'DatabaseConnectionError') return false
@@ -421,6 +452,11 @@ export function toFailure(error: unknown): CliFailure {
   // URL: only where, who, which database and which .env keys to check.
   if (isConnectionError(error)) {
     const missing = error.code === 'database_missing' ? missingOf(error) : undefined
+    // A missing database whose name no statement can be written for: the hint says it in words.
+    const variant =
+      error.engine !== 'sqlite' && missing !== undefined && missing.statements.length === 0
+        ? 'manual'
+        : connectionVariant(error)
     return {
       code: error.code,
       exitCode: EXIT.DATABASE,
@@ -430,6 +466,7 @@ export function toFailure(error: unknown): CliFailure {
         user: error.username,
         keys: error.keys,
         detail: error.detail,
+        prefix: prefixOf(error),
         ...(missing === undefined
           ? {}
           : {
@@ -441,17 +478,12 @@ export function toFailure(error: unknown): CliFailure {
       issues: [],
       error,
       unexpected: false,
-      // A missing database whose name no statement can be written for: the hint says it in words.
-      ...(error.engine === 'sqlite'
-        ? { variant: 'sqlite' }
-        : missing !== undefined && missing.statements.length === 0
-          ? { variant: 'manual' }
-          : {}),
+      ...(variant === undefined ? {} : { variant }),
       data: {
         code: error.code,
         engine: error.engine,
         where: error.where,
-        ...(error.code === 'database_login_failed' ? { user: error.username } : {}),
+        ...(SIGN_IN_CODES.has(error.code) ? { user: error.username } : {}),
         ...(missing === undefined ? {} : { database: missing.database }),
         keys: error.keys,
         // The CREATE DATABASE statement, one complete statement each like `grants`: tools show

@@ -13,6 +13,7 @@
  * | `database_unreachable` | SQLite | `node:sqlite` result codes `SQLITE_CANTOPEN` (14: the folder is missing, the path is a folder, no permission), `SQLITE_NOTADB` (26: not a SQLite file) and `SQLITE_READONLY` (8: the file or folder may not be written), extended codes included |
  * | `database_login_failed` | PostgreSQL | SQLSTATE `28P01` (wrong password) and `28000` (no such role, or no `pg_hba.conf` entry) |
  * | `database_login_failed` | MySQL, MariaDB | errno 1045 (`ER_ACCESS_DENIED_ERROR`) and 1698 (`ER_ACCESS_DENIED_NO_PASSWORD_ERROR`) |
+ * | `database_public_key_required` | MySQL, MariaDB | mysql2's `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED` (3.26+): the sign-in needs the server's RSA public key, the connection has no TLS, and neither `DB_SERVER_PUBLIC_KEY` nor `DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true` is set (RFC-0007 amendment 1) |
  * | `database_missing` | PostgreSQL | SQLSTATE `3D000` (`invalid_catalog_name`: "database … does not exist") |
  * | `database_missing` | MySQL, MariaDB | errno 1049 (`ER_BAD_DB_ERROR`: "Unknown database …") |
  *
@@ -33,8 +34,9 @@
  * `DB_URL` or a connection string, and never the driver's error object (no `cause`: the CLI
  * doesn't print one, and a driver error's other fields, inner errors or causes may hold the
  * connection string). What it shows of the driver:
- * - a refused login: only the driver's error code (`28P01`, `ER_ACCESS_DENIED_ERROR (errno 1045)`),
- *   never its text, which can quote what was sent;
+ * - a refused login, or a sign-in that needs the server's public key: only the driver's error
+ *   code (`28P01`, `ER_ACCESS_DENIED_ERROR (errno 1045)`), never its text, which can quote what
+ *   was sent;
  * - anything else: the driver's words after {@link redactDetail} (credentials in any
  *   `scheme://…@` and `password=…` removed), or only its error code when a configured secret
  *   (password or URL, in any of the forms {@link secretForms} lists) appears in them. The text
@@ -59,6 +61,7 @@ export type ConnectionFailureCode =
   | 'database_unreachable'
   | 'database_login_failed'
   | 'database_missing'
+  | 'database_public_key_required'
 
 /** The engines a connection can use. */
 export type ConnectionEngine = 'pgsql' | 'mysql' | 'mariadb' | 'sqlite'
@@ -89,6 +92,11 @@ const MYSQL_LOGIN: ReadonlySet<number> = new Set([1045, 1698])
 const PG_MISSING = '3D000'
 /** MySQL / MariaDB errno for a database that does not exist (`ER_BAD_DB_ERROR`). */
 const MYSQL_MISSING = 1049
+/**
+ * mysql2's code (3.26+) for a `caching_sha2_password` / `sha256_password` sign-in that needs the
+ * server's RSA public key over a connection without TLS, when the client may not ask for it.
+ */
+const MYSQL_PUBLIC_KEY_REFUSED = 'PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED'
 /** SQLite primary result codes for a file that can't be used: CANTOPEN, NOTADB, READONLY. */
 const SQLITE_UNUSABLE: ReadonlySet<number> = new Set([14, 26, 8])
 
@@ -130,6 +138,7 @@ function codeOf(error: Error, engine: ConnectionEngine): ConnectionFailureCode |
       ? 'database_unreachable'
       : undefined
   }
+  if (engine !== 'pgsql' && code === MYSQL_PUBLIC_KEY_REFUSED) return 'database_public_key_required'
   if (engine === 'pgsql' && typeof code === 'string' && PG_LOGIN.has(code))
     return 'database_login_failed'
   if (engine !== 'pgsql' && typeof errno === 'number' && MYSQL_LOGIN.has(errno))
@@ -156,9 +165,14 @@ export function connectionFailure(
   engine: ConnectionEngine,
 ): { readonly code: ConnectionFailureCode; readonly driverError: Error } | undefined {
   const list = candidates(error)
-  // A refused login wins over a missing database (a server checks the login first), and both win
-  // over a socket error further down the same chain.
-  const order = ['database_login_failed', 'database_missing', 'database_unreachable'] as const
+  // The most specific wins: a sign-in that needs the key, then a refused login, then a missing
+  // database (a server checks the login first), then a socket error further down the same chain.
+  const order = [
+    'database_public_key_required',
+    'database_login_failed',
+    'database_missing',
+    'database_unreachable',
+  ] as const
   for (const wanted of order) {
     for (const candidate of list)
       if (codeOf(candidate, engine) === wanted) return { code: wanted, driverError: candidate }
@@ -199,7 +213,20 @@ export interface ConnectionTarget {
   readonly owner?: string
   /** Values that must never be shown: passwords and URLs of this connection. */
   readonly secrets: readonly string[]
+  /** The connection's key prefix (`DB_`, `DB_REPORTS_`), for the keys a hint names. Default `DB_`. */
+  readonly prefix?: string
+  /**
+   * A MySQL server public key is pinned (`DB_SERVER_PUBLIC_KEY`): a refused login may also mean the
+   * key no longer matches the server, so its hint says to check that too.
+   */
+  readonly pinnedPublicKey?: boolean
 }
+
+/**
+ * The catalog variants a {@link DatabaseConnectionError} may ask for (`cli.hint.<code>.<variant>`):
+ * `pinned_key` for a refused login while a server public key is pinned.
+ */
+export type ConnectionFailureVariant = 'pinned_key'
 
 /**
  * The longest driver text that is checked and shown. A longer one is not shown at all (only the
@@ -536,9 +563,10 @@ const ENGINE_NAMES: Readonly<Record<ConnectionEngine, string>> = {
 
 /**
  * The database could not be reached (`database_unreachable`), refused the login
- * (`database_login_failed`) or does not exist (`database_missing`). The CLI renders it from its
- * catalog (`cli.error.<code>`, `cli.hint.<code>`, RFC-0003) and exits with its database code
- * (5), never "report the bug".
+ * (`database_login_failed`), does not exist (`database_missing`), or needs its RSA public key for
+ * a sign-in without TLS that the settings don't allow (`database_public_key_required`, MySQL 8
+ * with mysql2 3.26+). The CLI renders it from its catalog (`cli.error.<code>`, `cli.hint.<code>`,
+ * RFC-0003) and exits with its database code (5), never "report the bug".
  *
  * Every field is safe to print: see the module notes for how secrets are kept out.
  *
@@ -557,8 +585,15 @@ export class DatabaseConnectionError extends Error {
   readonly where: string
   /** The user it signed in as (`''` when none was set, and for SQLite). */
   readonly username: string
-  /** The `.env` keys to check: where the server is, the login, or the database's name. */
+  /**
+   * The `.env` keys to check: where the server is, the login, the database's name, or
+   * (`database_public_key_required`) the TLS mode and the two public key keys.
+   */
   readonly keys: string
+  /** The connection's key prefix (`DB_`, `DB_REPORTS_`): hints build exact key names from it. */
+  readonly prefix: string
+  /** The catalog variant of the hint, when the failure needs a more specific one. */
+  readonly variant?: ConnectionFailureVariant
   /**
    * The database that does not exist (`database_missing`): the name the server reported, else
    * the configured one, with control and format characters written as `\u{…}`; `''` when it
@@ -579,25 +614,27 @@ export class DatabaseConnectionError extends Error {
 
   constructor(code: ConnectionFailureCode, target: ConnectionTarget, driverError: Error) {
     // A refused login: only the code. Its text can quote what was sent (a user name that is the
-    // password, a mistyped password pasted into the user field).
-    const redacted =
-      code === 'database_login_failed'
-        ? undefined
-        : redactDetail(driverText(driverError), target.secrets)
+    // password, a mistyped password pasted into the user field). A sign-in that needs the key:
+    // only the code too; the hint says everything the driver's text would.
+    const signIn = code === 'database_login_failed' || code === 'database_public_key_required'
+    const redacted = signIn ? undefined : redactDetail(driverText(driverError), target.secrets)
     // Control and format characters written out (`\u{1b}`): a driver's words can quote a
     // configured name, and an escape sequence or a bidirectional override in it must not reach
     // the terminal as it is.
     const detail = displayName(redacted ?? `${driverCode(driverError)} ${NOT_SHOWN}`)
     const engineName = ENGINE_NAMES[target.engine]
+    const prefix = target.prefix ?? 'DB_'
     const missing = code === 'database_missing' ? missingDatabase(target, driverError) : undefined
     super(
-      code === 'database_login_failed'
-        ? `The ${engineName} server at ${target.where} refused the login for user "${target.username}": ${detail}`
-        : code === 'database_missing'
-          ? `The ${engineName} server at ${target.where} has no database ${quotedName(missing?.database ?? '')}: ${detail}`
-          : target.engine === 'sqlite'
-            ? `Could not open the SQLite database ${target.where}: ${detail}`
-            : `Could not reach the ${engineName} server at ${target.where}: ${detail}`,
+      code === 'database_public_key_required'
+        ? `The ${engineName} server at ${target.where} needs its RSA public key to sign in user "${target.username}", and the connection has no TLS: ${detail}`
+        : code === 'database_login_failed'
+          ? `The ${engineName} server at ${target.where} refused the login for user "${target.username}": ${detail}`
+          : code === 'database_missing'
+            ? `The ${engineName} server at ${target.where} has no database ${quotedName(missing?.database ?? '')}: ${detail}`
+            : target.engine === 'sqlite'
+              ? `Could not open the SQLite database ${target.where}: ${detail}`
+              : `Could not reach the ${engineName} server at ${target.where}: ${detail}`,
       // No `cause`: the driver's error object may hold the connection string in fields, inner
       // errors or causes that redactDetail never sees, and nothing would print it anyway.
     )
@@ -607,11 +644,16 @@ export class DatabaseConnectionError extends Error {
     this.where = target.where
     this.username = target.username
     this.keys =
-      code === 'database_login_failed'
-        ? target.loginKeys
-        : code === 'database_missing'
-          ? target.databaseKeys
-          : target.keys
+      code === 'database_public_key_required'
+        ? `${prefix}SSLMODE / ${prefix}SERVER_PUBLIC_KEY / ${prefix}ALLOW_PUBLIC_KEY_RETRIEVAL`
+        : code === 'database_login_failed'
+          ? target.loginKeys
+          : code === 'database_missing'
+            ? target.databaseKeys
+            : target.keys
+    this.prefix = prefix
+    if (code === 'database_login_failed' && target.pinnedPublicKey === true)
+      this.variant = 'pinned_key'
     this.detail = detail
     this.database = missing?.database ?? ''
     this.statements = Object.freeze(missing?.statements ?? [])
@@ -620,7 +662,8 @@ export class DatabaseConnectionError extends Error {
 
 /**
  * `error` as a {@link DatabaseConnectionError} when it is (or wraps) an unreachable database, a
- * refused login or a missing database, else `undefined`.
+ * refused login, a missing database or a sign-in that needs the server's public key, else
+ * `undefined`.
  *
  * @example
  * throw connectionError(error, target) ?? error
