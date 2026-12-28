@@ -53,11 +53,7 @@ export interface CommandLauncher {
 
 /** Why a due task didn't run. */
 export type SkipReason =
-  | 'environment'
-  | 'maintenance'
-  | 'condition'
-  | 'overlapping'
-  | 'other_server'
+  'environment' | 'maintenance' | 'condition' | 'overlapping' | 'other_server'
 
 /**
  * What happened to one due task.

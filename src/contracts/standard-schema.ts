@@ -31,8 +31,7 @@ export interface StandardSchemaV1Props<Input = unknown, Output = Input> {
 
 /** The result of a validation: either a value or a list of issues. */
 export type StandardSchemaV1Result<Output> =
-  | StandardSchemaV1SuccessResult<Output>
-  | StandardSchemaV1FailureResult
+  StandardSchemaV1SuccessResult<Output> | StandardSchemaV1FailureResult
 
 /** A successful validation. */
 export interface StandardSchemaV1SuccessResult<Output> {

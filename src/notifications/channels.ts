@@ -51,8 +51,7 @@ export interface ChannelDelivery {
  * return { status: 'skipped', reason: 'no_route' }
  */
 export type ChannelResult =
-  | { readonly status: 'sent' }
-  | { readonly status: 'skipped'; readonly reason: string }
+  { readonly status: 'sent' } | { readonly status: 'skipped'; readonly reason: string }
 
 /**
  * A notification channel.

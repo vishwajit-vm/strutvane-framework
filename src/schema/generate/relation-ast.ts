@@ -34,9 +34,7 @@ export function isAstNode(value: unknown): value is AstNode {
 
 /** One argument of a relation call, as the source wrote it. */
 export type RelationArgument =
-  | { readonly identifier: string }
-  | { readonly literal: string }
-  | { readonly unreadable: true }
+  { readonly identifier: string } | { readonly literal: string } | { readonly unreadable: true }
 
 /** A method in the relation shape, with its arguments as written. */
 export interface RelationMethod {

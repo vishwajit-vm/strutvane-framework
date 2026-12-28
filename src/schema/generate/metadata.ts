@@ -50,14 +50,7 @@ import { isFillable, isRequiredOnCreate, isReturnedByApi, isWritable } from './s
  * const cast: FieldCast = 'decimal'
  */
 export type FieldCast =
-  | 'integer'
-  | 'number'
-  | 'decimal'
-  | 'string'
-  | 'boolean'
-  | 'date'
-  | 'datetime'
-  | 'json'
+  'integer' | 'number' | 'decimal' | 'string' | 'boolean' | 'date' | 'datetime' | 'json'
 
 /**
  * How free-text `?search=` treats a field: `text` means "contains, case-insensitive", `exact`
@@ -75,16 +68,7 @@ export type SearchMode = 'text' | 'exact'
  * const op: FilterOperator = 'gte'
  */
 export type FilterOperator =
-  | 'eq'
-  | 'ne'
-  | 'in'
-  | 'gt'
-  | 'gte'
-  | 'lt'
-  | 'lte'
-  | 'contains'
-  | 'startsWith'
-  | 'null'
+  'eq' | 'ne' | 'in' | 'gt' | 'gte' | 'lt' | 'lte' | 'contains' | 'startsWith' | 'null'
 
 /**
  * The UI widget for a field.

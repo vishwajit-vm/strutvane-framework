@@ -203,14 +203,7 @@ type ColumnsOfRowType<TTable extends TableName, TType> = {
 export type SummableKind = 'integer' | 'bigInteger' | 'decimal' | 'double'
 /** Column kinds `min()`/`max()` take. */
 export type OrderableKind =
-  | 'id'
-  | 'foreignId'
-  | 'integer'
-  | 'bigInteger'
-  | 'decimal'
-  | 'double'
-  | 'date'
-  | 'timestamp'
+  'id' | 'foreignId' | 'integer' | 'bigInteger' | 'decimal' | 'double' | 'date' | 'timestamp'
 /** Column kinds a plain group key may have (timestamps go through `bucket()`). */
 export type GroupableKind =
   | 'enum'

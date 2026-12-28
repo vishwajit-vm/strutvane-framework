@@ -55,13 +55,7 @@ export const WORKER_EXIT: Readonly<{
  * const reason: WorkerStopReason = 'empty'
  */
 export type WorkerStopReason =
-  | 'stopped'
-  | 'restart'
-  | 'memory'
-  | 'max-jobs'
-  | 'max-time'
-  | 'empty'
-  | 'timed-out'
+  'stopped' | 'restart' | 'memory' | 'max-jobs' | 'max-time' | 'empty' | 'timed-out'
 
 /**
  * Worker options (the `queue:work` flags).

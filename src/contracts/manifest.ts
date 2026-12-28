@@ -312,14 +312,7 @@ export interface ScreenBase<TText = string> {
  * const format: ScreenValueFormat = 'duration-ms'
  */
 export type ScreenValueFormat =
-  | 'text'
-  | 'code'
-  | 'number'
-  | 'duration-ms'
-  | 'datetime'
-  | 'badge'
-  | 'id'
-  | 'json'
+  'text' | 'code' | 'number' | 'duration-ms' | 'datetime' | 'badge' | 'id' | 'json'
 
 /**
  * A dotted path into a row: `summary`, `content.sql`. At most 4 segments of

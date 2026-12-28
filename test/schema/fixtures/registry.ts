@@ -6,12 +6,7 @@
 
 /** Any JSON value. */
 export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue }
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
 
 /** Filled by the generated `models.d.ts`. */
 // biome-ignore lint/suspicious/noEmptyInterface: augmented by generated code

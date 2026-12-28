@@ -263,9 +263,4 @@ function uniqueScopeOf(state: TableState, slugColumn: string): readonly string[]
  * const meta: JsonValue = { tags: ['a', 'b'], pinned: true }
  */
 export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue }
+  string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }

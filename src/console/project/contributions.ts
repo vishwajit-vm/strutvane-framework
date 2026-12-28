@@ -87,8 +87,7 @@ export async function importFile(path: string): Promise<Record<string, unknown>>
  * no range at all.
  */
 export type CompatResult =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly range: string; readonly missing?: true }
+  { readonly ok: true } | { readonly ok: false; readonly range: string; readonly missing?: true }
 
 /** First-party packages are released with the CLI, so they may omit `strutvane.compat`. */
 function isFirstParty(name: string): boolean {

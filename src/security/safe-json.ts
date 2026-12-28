@@ -40,10 +40,7 @@ export const DEFAULT_BODY_LIMITS: BodyLimits = Object.freeze({
  * const code: JsonLimitCode = 'json_too_deep'
  */
 export type JsonLimitCode =
-  | 'invalid_json'
-  | 'json_too_deep'
-  | 'json_too_many_keys'
-  | 'forbidden_json_key'
+  'invalid_json' | 'json_too_deep' | 'json_too_many_keys' | 'forbidden_json_key'
 
 /**
  * Thrown by {@link parseJsonSafely}. `toHttpError()` gives the problem to answer with.

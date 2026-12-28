@@ -4,14 +4,7 @@
  */
 
 export type EntryKind =
-  | 'model'
-  | 'resource'
-  | 'policy'
-  | 'route'
-  | 'job'
-  | 'listener'
-  | 'command'
-  | 'page'
+  'model' | 'resource' | 'policy' | 'route' | 'job' | 'listener' | 'command' | 'page'
 
 export interface Convention {
   readonly kind: EntryKind

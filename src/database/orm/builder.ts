@@ -140,16 +140,7 @@ const MAX_SORT_TERMS = 8
  * const operator: FilterOperator = 'startsWith'
  */
 export type FilterOperator =
-  | 'eq'
-  | 'ne'
-  | 'gt'
-  | 'gte'
-  | 'lt'
-  | 'lte'
-  | 'in'
-  | 'contains'
-  | 'startsWith'
-  | 'null'
+  'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte' | 'in' | 'contains' | 'startsWith' | 'null'
 
 const FILTER_SYMBOL = { eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=' } as const
 

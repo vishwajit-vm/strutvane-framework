@@ -82,11 +82,7 @@ export interface Container extends Resolver {
 
 /** Error codes for container failures (programmer errors, so they fail fast and loudly). */
 export type ContainerErrorCode =
-  | 'unknown_token'
-  | 'circular_dependency'
-  | 'scope_required'
-  | 'already_resolved'
-  | 'disposed'
+  'unknown_token' | 'circular_dependency' | 'scope_required' | 'already_resolved' | 'disposed'
 
 /** Thrown for container misuse. The message always names the token(s) involved. */
 export class ContainerError extends Error {

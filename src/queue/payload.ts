@@ -21,12 +21,7 @@ import { QueueError } from './errors.ts'
  * const data: JsonData = { userId: 'u1', tags: ['a'] }
  */
 export type JsonData =
-  | string
-  | number
-  | boolean
-  | null
-  | readonly JsonData[]
-  | { readonly [key: string]: JsonData }
+  string | number | boolean | null | readonly JsonData[] | { readonly [key: string]: JsonData }
 
 /** The deepest nesting a payload may have. */
 export const MAX_PAYLOAD_DEPTH = 32

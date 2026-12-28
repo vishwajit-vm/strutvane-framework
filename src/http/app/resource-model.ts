@@ -52,14 +52,7 @@ export type Constraint =
  * const cast: FieldCast = 'datetime'
  */
 export type FieldCast =
-  | 'integer'
-  | 'number'
-  | 'decimal'
-  | 'string'
-  | 'boolean'
-  | 'date'
-  | 'datetime'
-  | 'json'
+  'integer' | 'number' | 'decimal' | 'string' | 'boolean' | 'date' | 'datetime' | 'json'
 
 /**
  * One field of a resource, as the default validation and the unique checks read it.

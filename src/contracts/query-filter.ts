@@ -82,11 +82,7 @@ export type NullOperator = 'isNull' | 'isNotNull'
 export type TextOperator = 'contains' | 'startsWith' | 'endsWith'
 /** Every operator a field can be filtered with (`between` included). */
 export type FilterOperator =
-  | ComparisonOperator
-  | SetOperator
-  | NullOperator
-  | TextOperator
-  | 'between'
+  ComparisonOperator | SetOperator | NullOperator | TextOperator | 'between'
 
 /** All filters are true. An empty `filters` list is TRUE. */
 export interface AndFilter {

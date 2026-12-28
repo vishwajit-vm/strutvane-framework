@@ -39,8 +39,7 @@ export async function exec(connection: Connection, statement: string): Promise<v
  * const outcome: LockOutcome<string[]> = { locked: false, value: [] }
  */
 export type LockOutcome<T> =
-  | { readonly locked: false; readonly value: T }
-  | { readonly locked: true }
+  { readonly locked: false; readonly value: T } | { readonly locked: true }
 
 /** The lock's name, per database, so two apps on one server don't block each other. */
 const LOCK_PREFIX = 'strutvane:migrate:'

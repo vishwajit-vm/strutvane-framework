@@ -92,9 +92,7 @@ export const INTENDED_PARAMETER = 'intended'
  * redirector.intended({ query: new URL(request.url).searchParams }, '/dashboard')
  */
 export type IntendedSource =
-  | { readonly query: { get(name: string): string | null } }
-  | Request
-  | URL
+  { readonly query: { get(name: string): string | null } } | Request | URL
 
 /**
  * Builds redirect responses for one app URL.

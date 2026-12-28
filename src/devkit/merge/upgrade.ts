@@ -51,12 +51,7 @@ export interface TemplateOutput {
 
 /** What the planner decided for one file. */
 export type PlanAction =
-  | 'unchanged'
-  | 'update'
-  | 'conflict'
-  | 'create'
-  | 'skip-user-deleted'
-  | 'blocked'
+  'unchanged' | 'update' | 'conflict' | 'create' | 'skip-user-deleted' | 'blocked'
 
 /** One planned file. */
 export interface PlanItem {
