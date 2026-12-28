@@ -54,6 +54,20 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.tenancy_unreadable': '{detail}',
   'cli.hint.tenancy_unreadable':
     'Generators read config/tenancy.ts as text and never run it. Write enabled: true or enabled: false there as a literal (and a quoted column), then run the command again.',
+  // RFC-0029 §12: the other new developer-error codes. The message is the error's own (it names
+  // what went wrong); the hint is the fix, kept here so every code has one catalog entry.
+  'cli.error.tenancy_unknown': '{detail}',
+  'cli.hint.tenancy_unknown':
+    "Read tenantColumn() and tenantMode() once the app has booted (a provider's boot(), a request, a job or a command), or call configureOrm() with the tenancy setting first in a standalone script.",
+  'cli.error.model_catalog_frozen': '{detail}',
+  'cli.hint.model_catalog_frozen':
+    "Register models in a provider's register(): app.make(ModelCatalogToken).register(Model). Every lookup then sees the same classes.",
+  'cli.error.invalid_model_class': '{detail}',
+  'cli.hint.invalid_model_class':
+    "Register a class built with Model('table') or packageModel('table'): the class itself, not an instance.",
+  'cli.error.invalid_redaction_profile': '{detail}',
+  'cli.hint.invalid_redaction_profile':
+    "Use the profile 'strict' (the default, for logs and anything leaving the machine) or 'records' (business data stored as records).",
   'cli.error.registry_errors':
     'The registry has {count, plural, one {# error} other {# errors}}; nothing was written.',
   'cli.hint.registry_errors':
