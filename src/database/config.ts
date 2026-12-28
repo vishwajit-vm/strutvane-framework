@@ -8,7 +8,9 @@
  * | `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD` | discrete settings with local-friendly defaults |
  * | `DB_SOCKET` | a Unix socket (MySQL/MariaDB socket file, or the PostgreSQL socket directory) |
  * | `DB_SSLMODE` | `disable`, `prefer`, `require`, `verify-ca` or `verify-full` (libpq's names) |
- * | `DB_SSL_CA` | path to the CA certificate that signs the server's certificate |
+ * | `DB_SSL_CA` | path to the CA certificate (or bundle, at most 1 MiB) that signs the server's certificate |
+ * | `DB_SERVER_PUBLIC_KEY` | MySQL/MariaDB: path to the server's RSA public key (PEM), for a sign-in without TLS (`mysql-public-key.ts`) |
+ * | `DB_ALLOW_PUBLIC_KEY_RETRIEVAL` | MySQL/MariaDB: `true` lets the client ask the server for that key without TLS (default `false`; `mysql-public-key.ts`) |
  * | `DB_QUERY_CANCEL` | `true` cancels an aborted statement on the server too (default `false`; keep it off behind PgBouncer transaction pooling or a MySQL proxy until proven there) |
  * | `DB_MAX_CANCELS` | concurrent server-cancel connections per pool, 0–64 (default 2); further cancels queue |
  * | `DB_STATEMENT_TIMEOUT_MS` | server-side limit of a statement without its own `timeout(ms)`, 0–86400000 ms (default 5000; 0 = none): PostgreSQL's pool `statement_timeout`, MySQL/MariaDB's limit for a statement with a signal |
@@ -28,7 +30,6 @@
  *
  * @module
  */
-import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import { type EnvProblem, type EnvSource, EnvValidationError } from '../core/index.ts'
 import { pgPoolOptions } from './connect.ts'
@@ -40,7 +41,15 @@ import { connectMysqlFamily, type MysqlPoolOptions } from './db/mysql-driver.ts'
 import { pgDriver } from './db/pg-driver.ts'
 import { reportDriverProblem } from './db/report.ts'
 import { sqliteDriver } from './db/sqlite-driver.ts'
+import { fileOf, flag, value, wholeNumberOf } from './env-values.ts'
 import { isLoopbackHost } from './loopback.ts'
+import {
+  type MysqlPublicKeySettings,
+  mysqlPublicKeyOptions,
+  publicKeyRetrievalNote,
+  readMysqlPublicKey,
+} from './mysql-public-key.ts'
+import { refuseMysqlUrlParams } from './mysql-url.ts'
 
 /** The `DB_CONNECTION` values (Laravel's names). */
 export type DatabaseConnectionName = 'mysql' | 'mariadb' | 'pgsql' | 'sqlite'
@@ -55,7 +64,7 @@ export type DatabaseSslMode = 'disable' | 'prefer' | 'require' | 'verify-ca' | '
  * @example
  * const settings = databaseSettings(process.env, projectRoot)
  */
-export interface DatabaseSettings {
+export interface DatabaseSettings extends MysqlPublicKeySettings {
   readonly connection: DatabaseConnectionName
   readonly url?: string
   readonly host: string
@@ -185,11 +194,6 @@ export function databaseEngineOf(name: string): DatabaseConnectionName | undefin
     : undefined
 }
 
-const value = (env: EnvSource, key: string): string | undefined => {
-  const raw = env[key]?.trim()
-  return raw === undefined || raw === '' ? undefined : raw
-}
-
 /** The engine a URL names (`postgres://…` → pgsql), or undefined. */
 function schemeOf(url: string | undefined): string | undefined {
   if (url === undefined) return undefined
@@ -314,33 +318,11 @@ function isLocalEndpoint(endpoint: string): boolean {
   )
 }
 
-/** `true`/`1` → true, empty → false, anything else is a problem (a typo must not count as yes). */
-function flag(env: EnvSource, key: string, problems: EnvProblem[]): boolean {
-  const raw = value(env, key)?.toLowerCase()
-  if (raw === undefined || raw === 'false' || raw === '0') return false
-  if (raw === 'true' || raw === '1') return true
-  problems.push({ key, message: 'must be true or false' })
-  return false
-}
-
 /**
- * A whole-number key (`DB_MAX_CANCELS`, `DB_STATEMENT_TIMEOUT_MS`): empty → `undefined` (the
- * default), digits from 0 to `max` → that number, anything else is a problem (never silently the
- * default).
+ * `DB_SSL_CA`: at most 1 MiB. A CA bundle (a cloud provider's regional bundle, the Mozilla roots)
+ * is a few hundred KiB at most; anything bigger is not a certificate file.
  */
-function wholeNumberOf(
-  env: EnvSource,
-  key: string,
-  max: number,
-  problems: EnvProblem[],
-): number | undefined {
-  const raw = value(env, key)
-  if (raw === undefined) return undefined
-  const parsed = /^\d{1,9}$/.test(raw) ? Number(raw) : Number.NaN
-  if (Number.isSafeInteger(parsed) && parsed <= max) return parsed
-  problems.push({ key, message: `must be a whole number from 0 to ${String(max)}` })
-  return undefined
-}
+const CA_FILE_LIMITS = { what: 'CA certificate', maxBytes: 1_048_576 } as const
 
 /** The longest `DB_STATEMENT_TIMEOUT_MS`: one day, like `timeout(ms)`. */
 const MAX_STATEMENT_TIMEOUT_MS = 86_400_000
@@ -363,6 +345,15 @@ const MAX_STATEMENT_TIMEOUT_MS = 86_400_000
  * machine in production) and `DB_UNSAFE_PRIVILEGED_ROLE=true` (a PostgreSQL runtime role that is
  * a superuser, has `BYPASSRLS` or owns tenant tables, in production). Anything but `true`/`1`,
  * `false`/`0` or empty is a problem: a typo must never read as yes.
+ *
+ * **MySQL sign-in without TLS** (RFC-0007 amendment 1): for MySQL and MariaDB only,
+ * `DB_SERVER_PUBLIC_KEY` (a pinned RSA public key) and `DB_ALLOW_PUBLIC_KEY_RETRIEVAL` (off by
+ * default) are read by `mysql-public-key.ts`. TLS with `DB_SSLMODE=verify-full` stays the
+ * recommended fix.
+ *
+ * **MySQL URL parameters** (`mysql-url.ts`): a MySQL/MariaDB URL may carry only `connectTimeout`,
+ * `socketPath` and the TLS mode; any other parameter is a problem naming it, because mysql2 would
+ * apply it as a connection option over the framework's settings.
  *
  * **Query cancel** (RFC-0014 §4): `DB_QUERY_CANCEL=true` turns on server-side cancel of a
  * statement whose `withSignal()`/`timeout()` fires mid-statement; it is off by default. Off, the
@@ -410,6 +401,7 @@ export function databaseSettings(
     })
     connection = 'mysql'
   }
+  const mysqlFamily = connection === 'mysql' || connection === 'mariadb'
   const checkUrl = (urlKey: string, url: string | undefined): void => {
     if (url === undefined || connection === 'sqlite') return
     let scheme: string | undefined
@@ -432,6 +424,7 @@ export function databaseSettings(
         key: urlKey,
         message: `is a ${family === 'pgsql' ? 'PostgreSQL' : 'MySQL/MariaDB'} URL but ${driverKey} is ${name}`,
       })
+    if (mysqlFamily) refuseMysqlUrlParams(url, urlKey, key, problems)
   }
   checkUrl(key('URL'), rawUrl)
   const split =
@@ -453,18 +446,8 @@ export function databaseSettings(
       key: key('SSLMODE'),
       message: 'must be disable, prefer, require, verify-ca or verify-full',
     })
-  const caPath = value(env, key('SSL_CA'))
-  let sslCa: string | undefined
-  if (caPath !== undefined) {
-    try {
-      sslCa = readFileSync(isAbsolute(caPath) ? caPath : resolve(root, caPath), 'utf8')
-    } catch {
-      problems.push({
-        key: key('SSL_CA'),
-        message: `cannot read the CA certificate file ${caPath}`,
-      })
-    }
-  }
+  const sslCa = fileOf(env, key('SSL_CA'), root, CA_FILE_LIMITS, problems)?.text
+  const mysqlPublicKey = mysqlFamily ? readMysqlPublicKey(env, key, root, problems) : {}
   const unsafeNoTls = flag(env, key('UNSAFE_NO_TLS'), problems)
   const unsafePrivilegedRole = flag(env, key('UNSAFE_PRIVILEGED_ROLE'), problems)
   const queryCancel = flag(env, key('QUERY_CANCEL'), problems)
@@ -536,6 +519,7 @@ export function databaseSettings(
     ...(socket !== undefined ? { socket } : {}),
     ...(sslMode !== undefined ? { sslMode } : {}),
     ...(sslCa !== undefined ? { sslCa } : {}),
+    ...mysqlPublicKey,
     ...(unsafeNoTls ? { unsafeNoTls } : {}),
     ...(unsafePrivilegedRole ? { unsafePrivilegedRole } : {}),
     ...(migration !== undefined ? { migration } : {}),
@@ -743,6 +727,7 @@ export interface LazyDatabaseOptions {
  * | `require` to another machine (encrypted, certificate not checked) | warn |
  * | plaintext to another machine, outside production or accepted with `DB_UNSAFE_NO_TLS` | warn |
  * | plaintext to another machine in production, not accepted | fail (the app refuses it too) |
+ * | plaintext to another machine with MySQL public key retrieval on (`DB_ALLOW_PUBLIC_KEY_RETRIEVAL`), in any environment, accepted or not | fail |
  *
  * @example
  * tlsReport(settings) // { status: 'pass', detail: 'verify-full to db.example.com' }
@@ -775,10 +760,14 @@ export function tlsReport(settings: DatabaseSettings): {
     }
   const unsafeKey = `${settings.prefix ?? 'DB_'}UNSAFE_NO_TLS`
   const accepted = settings.unsafeNoTls === true
+  const note = publicKeyRetrievalNote(settings, settings.prefix ?? 'DB_')
+  // Public key retrieval over plaintext to another machine always fails, whatever the
+  // environment and DB_UNSAFE_NO_TLS say (it exposes the password, not just the data).
+  const fails = (settings.production === true && !accepted) || note !== ''
   return {
-    status: settings.production === true && !accepted ? 'fail' : 'warn',
+    status: fails ? 'fail' : 'warn',
     mode,
-    detail: `${mode} to ${where}, another machine: the connection is not encrypted${accepted ? ` (accepted with ${unsafeKey})` : ''}. Use verify-full.`,
+    detail: `${mode} to ${where}, another machine: the connection is not encrypted${accepted ? ` (accepted with ${unsafeKey})` : ''}.${note} Use verify-full.`,
   }
 }
 
@@ -953,8 +942,18 @@ function pgOptions(
   })
 }
 
-/** The mysql2 pool options for the settings. */
-function mysqlOptions(settings: DatabaseSettings, options: OpenDatabaseOptions): MysqlPoolOptions {
+/**
+ * The mysql2 pool options for the settings (also used for the version probe and the cancel
+ * connection). Exported for tests only.
+ *
+ * @internal
+ * @example
+ * mysqlOptions({ ...settings, allowPublicKeyRetrieval: true }).allowPublicKeyRetrieval // true
+ */
+export function mysqlOptions(
+  settings: DatabaseSettings,
+  options: OpenDatabaseOptions = {},
+): MysqlPoolOptions {
   const tls = tlsOptions(settings)
   return {
     ...(settings.url !== undefined
@@ -968,6 +967,7 @@ function mysqlOptions(settings: DatabaseSettings, options: OpenDatabaseOptions):
           ...(settings.password !== undefined ? { password: settings.password } : {}),
         }),
     ...(tls !== undefined ? { ssl: tls } : {}),
+    ...mysqlPublicKeyOptions(settings),
     ...(options.forMigrations !== undefined ? { connectionLimit: 1 } : {}),
   }
 }
