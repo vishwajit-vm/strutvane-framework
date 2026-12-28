@@ -259,8 +259,8 @@ export interface PipelineOptions {
   /** `APP_ENV` shown in `line` headers. Default: `production`. */
   readonly env?: string
   /**
-   * Redaction and safety settings. `{ redact: false }` keeps only the safety transformations; the
-   * channel configuration (`config/logging`) offers no such switch (ADR-0022).
+   * Redaction profile, extra keys and patterns, and safety limits. Redaction is always on: there is
+   * no off switch here or in the channel configuration (ADR-0022, RFC-0029 §4).
    */
   readonly sanitize?: Partial<SanitizeOptions>
   /** Maximum size of one record. Larger records become a truncation marker. Default: 32 KB. */

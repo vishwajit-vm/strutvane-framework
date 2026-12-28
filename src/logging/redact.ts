@@ -18,7 +18,7 @@
  *    - *By pattern,* inside every string including messages (`core/logger/redact-patterns.ts`,
  *      shared with core's fallback logger and the error page):
  *      - JWTs
- *      - Bearer/Basic credentials
+ *      - Bearer credentials, and `Basic …` / `Token …` (strict profile only)
  *      - credentials in URLs (`redis://:secret@host` too, and passwords containing `:` or `@`)
  *      - webhook URLs whose path is the secret (Slack, Discord, Microsoft Teams)
  *      - secret query parameters (`?token=…`, `&sig=…`, `#access_token=…`)
@@ -42,6 +42,11 @@ import {
   looksLikeCardNumber,
   luhnValid,
   type PatternRule,
+  profileSkips,
+  REDACTION_PROFILES,
+  type RedactionProfile,
+  RedactionProfileError,
+  type RedactOptions,
   redactString,
 } from '../core/logger/redact-patterns.ts'
 import {
@@ -59,20 +64,25 @@ export {
   luhnValid,
   type PatternRule,
   REDACTED,
+  REDACTION_PROFILES,
+  type RedactionProfile,
+  RedactionProfileError,
+  type RedactOptions,
   redactString,
   registerSensitiveKeys,
 }
 
-/** Sanitiser settings. */
+/**
+ * Sanitiser settings. Redaction is always on (ECOSYSTEM §4 rule 4): the only way to change what it
+ * hides is a named {@link RedactionProfile}, never a rule list or an off switch (RFC-0029 §4.2).
+ */
 export interface SanitizeOptions {
-  /** Redact by key and by pattern. `false` keeps only the safety transformations. */
-  readonly redact: boolean
+  /** Which built-in pattern rules apply. Default `'strict'` (every rule). */
+  readonly profile: RedactionProfile
   /** Extra sensitive key fragments, e.g. `['iban']` (matched like the built-ins). */
   readonly extraKeys: readonly string[]
   /** Extra patterns; every match is replaced by `[REDACTED]`. */
   readonly extraPatterns: readonly RegExp[]
-  /** Disable built-in rules (only meant for tests that prove each rule matters). */
-  readonly disable: ReadonlySet<PatternRule>
   readonly maxDepth: number
   readonly maxStringLength: number
   readonly maxArrayLength: number
@@ -80,12 +90,22 @@ export interface SanitizeOptions {
   readonly maxCauseDepth: number
 }
 
+/**
+ * The internal settings: the public ones plus the two switches that weaken redaction, kept for
+ * the framework's own tripwire and safety-limit tests. Not exported from any entry point.
+ */
+export interface InternalSanitizeOptions extends SanitizeOptions {
+  /** Redact by key and by pattern. `false` keeps only the safety transformations. */
+  readonly redact: boolean
+  /** Rules to skip; set from the profile, or one rule in a tripwire test. */
+  readonly disable: ReadonlySet<PatternRule>
+}
+
 /** Safe defaults. */
 export const DEFAULT_SANITIZE: SanitizeOptions = Object.freeze({
-  redact: true,
+  profile: 'strict',
   extraKeys: [],
   extraPatterns: [],
-  disable: new Set<PatternRule>(),
   maxDepth: 8,
   maxStringLength: 8_192,
   maxArrayLength: 200,
@@ -115,9 +135,39 @@ interface SerialisedError {
 /** A function that turns any value into a safe, redacted, JSON-serialisable copy. */
 export type Sanitizer = (value: unknown) => unknown
 
-/** Create a sanitiser bound to `options` (merged over {@link DEFAULT_SANITIZE}). */
+/**
+ * Create a sanitiser bound to `options` (merged over {@link DEFAULT_SANITIZE}). Throws
+ * {@link RedactionProfileError} for an unknown profile, at creation, never on a value.
+ *
+ * Only the public settings are read: a `redact` or `disable` key slipped in from untyped code is
+ * ignored, so redaction can't be weakened except through a named profile.
+ *
+ * @example
+ * const sanitize = createSanitizer({ profile: 'records', extraKeys: ['iban'] })
+ * sanitize({ plan: 'Basic subscription', iban: 'DE89…' }) // { plan: 'Basic subscription', iban: '[REDACTED]' }
+ */
 export function createSanitizer(options: Partial<SanitizeOptions> = {}): Sanitizer {
-  const o: SanitizeOptions = { ...DEFAULT_SANITIZE, ...options }
+  const pick = <K extends keyof SanitizeOptions>(key: K): SanitizeOptions[K] =>
+    options[key] ?? DEFAULT_SANITIZE[key]
+  return createInternalSanitizer({
+    profile: pick('profile'),
+    extraKeys: pick('extraKeys'),
+    extraPatterns: pick('extraPatterns'),
+    maxDepth: pick('maxDepth'),
+    maxStringLength: pick('maxStringLength'),
+    maxArrayLength: pick('maxArrayLength'),
+    maxObjectKeys: pick('maxObjectKeys'),
+    maxCauseDepth: pick('maxCauseDepth'),
+  })
+}
+
+/**
+ * The sanitiser with the internal switches (`redact`, `disable`): framework internals and tests
+ * only. `disable` defaults to the profile's skipped rules.
+ */
+export function createInternalSanitizer(options: Partial<InternalSanitizeOptions> = {}): Sanitizer {
+  const disable = options.disable ?? profileSkips(options.profile)
+  const o: InternalSanitizeOptions = { ...DEFAULT_SANITIZE, redact: true, ...options, disable }
   // Core's matcher: the shared key lists, whole-word rules, runtime-registered keys and a bounded
   // per-key cache (reset whenever keys are registered).
   const isSensitiveKey = sensitiveKeyMatcher([...DEFAULT_SENSITIVE_KEYS, ...o.extraKeys], {

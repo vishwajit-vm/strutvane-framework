@@ -18,6 +18,8 @@ export const FAKE_STRIPE_KEY: string = fakeKey('sk_live_', '51HxAbCdEfGh12345678
 export const SECRETS: Readonly<Record<PatternRule, string>> = {
   jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJlLXZhbHVl',
   bearer: 'Bearer abcdefghijklmnop1234',
+  basicAuth: 'Basic YXBwOmJhc2ljU2VjcmV0OQ==', // trufflehog:ignore
+  tokenAuth: 'Token tkSecretValue9Zq81',
   urlCredentials: 'postgres://app:hunter2secret@db:5432/main', // trufflehog:ignore
   privateKey: '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
   pan: '4111 1111 1111 1111',
@@ -31,6 +33,8 @@ export const SECRETS: Readonly<Record<PatternRule, string>> = {
 export const LEAK: Readonly<Record<PatternRule, string>> = {
   jwt: 'c2lnbmF0dXJlLXZhbHVl',
   bearer: 'abcdefghijklmnop1234',
+  basicAuth: 'YXBwOmJhc2ljU2VjcmV0OQ==',
+  tokenAuth: 'tkSecretValue9Zq81',
   urlCredentials: 'hunter2secret',
   queryString: 'q7Zr4Ns9Kp2',
   apiKey: FAKE_STRIPE_KEY,

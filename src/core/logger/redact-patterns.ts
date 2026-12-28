@@ -5,7 +5,7 @@
  *
  * Pattern rules, each proven necessary by a tripwire test:
  * - JWTs
- * - Bearer/Basic/Token credentials
+ * - Bearer credentials, and the bare scheme words `Basic …` / `Token …` (strict profile only)
  * - credentials in URLs (`redis://:secret@host` too, and passwords containing `:` or `@`)
  * - webhook URLs whose path is the secret (Slack, Discord, Microsoft Teams)
  * - secret query parameters (`?token=…`, `&sig=…`, `#access_token=…`)
@@ -19,6 +19,12 @@
  * core's fallback logger and the logs pipeline"). Keys are matched by `serialize.ts`; this module
  * matches values.
  *
+ * Profiles (RFC-0029 §4): callers choose a named {@link RedactionProfile}, never a rule list, so
+ * nobody can switch off URL credentials or JWTs by accident. `strict` (the default) applies every
+ * rule; `records` skips only `basicAuth` and `tokenAuth`, because business data stored as records
+ * says "Basic subscription". The internal {@link redactPatterns} still takes a rule set, for the
+ * tripwire tests that prove each rule is needed.
+ *
  * @module
  */
 /** The replacement for a redacted value. */
@@ -28,6 +34,8 @@ export const REDACTED = '[REDACTED]'
 export type PatternRule =
   | 'jwt'
   | 'bearer'
+  | 'basicAuth'
+  | 'tokenAuth'
   | 'urlCredentials'
   | 'webhook'
   | 'queryString'
@@ -36,9 +44,63 @@ export type PatternRule =
   | 'privateKey'
   | 'pan'
 
-/** Which built-in rules to skip, and which extra patterns to apply. */
+/**
+ * Which built-in rules apply.
+ * - `'strict'` (default): every rule. For logs, errors and anything leaving the machine.
+ * - `'records'`: every rule except the bare scheme words `Basic …` and `Token …`. For business
+ *   data stored as records, where those words are ordinary text ("Basic subscription").
+ *   `Bearer …`, URL credentials, JWTs, keys and every other rule stay on.
+ *
+ * The set is closed on purpose: adding a profile needs an RFC change (RFC-0029 §4.2).
+ */
+export type RedactionProfile = 'strict' | 'records'
+
+/** The profiles, in a fixed order (error messages and tests list them). */
+export const REDACTION_PROFILES: readonly RedactionProfile[] = Object.freeze(['strict', 'records'])
+
+/** The rules each profile skips. */
+const PROFILE_SKIPS: Readonly<Record<RedactionProfile, ReadonlySet<PatternRule>>> = Object.freeze({
+  strict: new Set<PatternRule>(),
+  records: new Set<PatternRule>(['basicAuth', 'tokenAuth']),
+})
+
+/**
+ * Thrown for a profile that does not exist. Redaction never falls back to a weaker set: an
+ * unknown name is a programming error, reported where the profile is chosen.
+ */
+export class RedactionProfileError extends RangeError {
+  readonly code = 'invalid_redaction_profile'
+  constructor(profile: unknown) {
+    super(
+      `Unknown redaction profile ${JSON.stringify(String(profile))}: use ${REDACTION_PROFILES.map((name) => `'${name}'`).join(' or ')}. ` +
+        "'strict' (the default) hides everything; 'records' also keeps the words Basic and Token in stored business data.",
+    )
+    this.name = 'RedactionProfileError'
+  }
+}
+
+/**
+ * The rules a profile skips. Throws {@link RedactionProfileError} for an unknown name (fail
+ * closed: a typo never means less redaction). `undefined` is the default, `'strict'`.
+ */
+export function profileSkips(profile: unknown): ReadonlySet<PatternRule> {
+  const name = profile ?? 'strict'
+  if (typeof name !== 'string' || !Object.hasOwn(PROFILE_SKIPS, name))
+    throw new RedactionProfileError(profile)
+  return PROFILE_SKIPS[name as RedactionProfile]
+}
+
+/** Options of the public {@link redactString}: a named profile and extra patterns, nothing weaker. */
+export interface RedactOptions {
+  /** Which built-in rules apply. Default `'strict'`. */
+  readonly profile?: RedactionProfile
+  /** Extra patterns; every match becomes `[REDACTED]`. */
+  readonly extraPatterns?: readonly RegExp[]
+}
+
+/** Which built-in rules to skip, and which extra patterns to apply (internal; see the profiles). */
 export interface PatternOptions {
-  /** Disable built-in rules (only meant for tests that prove each rule matters). */
+  /** Rules to skip: a profile's set, or one rule in a tripwire test. */
   readonly disable: ReadonlySet<PatternRule>
   /** Extra patterns; every match is replaced by `[REDACTED]`. */
   readonly extraPatterns: readonly RegExp[]
@@ -74,11 +136,22 @@ const PATTERNS: readonly PatternDef[] = [
     re: /(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?eyJ[A-Za-z0-9_-]{2})(?=([A-Za-z0-9_-]+))\1\.(?=([A-Za-z0-9_-]{2,}))\2\.[A-Za-z0-9_-]*/g,
     replace: '[REDACTED:jwt]',
   },
-  // HTTP credentials in free text: "Bearer abc…", "Basic dXNlcjpwYXNz", "Token …".
+  // HTTP credentials in free text: "Bearer abc…", "Basic dXNlcjpwYXNz", "Token …". Three rules
+  // with one shape, so the `records` profile can keep the ordinary words Basic and Token.
   {
     rule: 'bearer',
-    re: /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
-    replace: (m) => `${m.split(/\s+/)[0]} ${REDACTED}`,
+    re: /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+    replace: schemeCredential,
+  },
+  {
+    rule: 'basicAuth',
+    re: /\b(Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+    replace: schemeCredential,
+  },
+  {
+    rule: 'tokenAuth',
+    re: /\b(Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+    replace: schemeCredential,
   },
   // Webhook URLs whose path IS the secret (Slack, Discord, Microsoft Teams): anyone holding one
   // can post to the channel. The host and the kind of hook stay readable.
@@ -134,6 +207,11 @@ const PATTERNS: readonly PatternDef[] = [
   },
 ]
 
+/** `Bearer abc…` → `Bearer [REDACTED]`: the scheme word stays readable. */
+function schemeCredential(match: string): string {
+  return `${match.split(/\s+/)[0]} ${REDACTED}`
+}
+
 /**
  * Hide the password in a `scheme://authority` match: the userinfo runs to the authority's last
  * `@`, and the password is everything after the userinfo's first `:`. No `:` (a user only, or a
@@ -186,12 +264,38 @@ export function asGlobal(re: RegExp): RegExp {
 }
 
 /**
- * Redact secret patterns inside a string (built-ins + `extraPatterns`).
+ * Redact secret patterns inside a string: every built-in rule of the profile, then
+ * `extraPatterns`. Never throws for any string; throws {@link RedactionProfileError} for an
+ * unknown profile.
+ *
+ * Why a profile and not a rule list: a profile is one named, tested decision. A rule list would let
+ * a caller switch off URL credentials or JWTs (RFC-0029 §4.2).
  *
  * @example
  * redactString('db=postgres://app:hunter2@db:5432/x') // 'db=postgres://app:[REDACTED]@db:5432/x' // trufflehog:ignore
+ * redactString('Plan: Basic subscription', { profile: 'records' }) // unchanged
  */
-export function redactString(
+export function redactString(value: string, options: RedactOptions = {}): string {
+  return redactPatterns(value, patternOptions(options))
+}
+
+/**
+ * Validate public {@link RedactOptions} into the internal {@link PatternOptions}. Only `profile`
+ * and `extraPatterns` are read, so a caller cannot slip `disable` in at runtime.
+ */
+export function patternOptions(options: RedactOptions = {}): PatternOptions {
+  const disable = profileSkips(options.profile)
+  const extraPatterns = options.extraPatterns ?? []
+  return disable.size === 0 && extraPatterns.length === 0
+    ? DEFAULT_PATTERN_OPTIONS
+    : { disable, extraPatterns }
+}
+
+/**
+ * Redact with an explicit rule set: the internal form behind {@link redactString}. Framework
+ * internals and the tripwire tests use it; it is not exported from any entry point.
+ */
+export function redactPatterns(
   value: string,
   options: PatternOptions = DEFAULT_PATTERN_OPTIONS,
 ): string {
