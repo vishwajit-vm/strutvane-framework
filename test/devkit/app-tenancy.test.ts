@@ -128,12 +128,90 @@ describe('readAppTenancy: answers only what the files say for certain', () => {
       await expect(read({ 'config/tenancy.ts': source }), source).rejects.toThrow(unreadable)
   })
 
+  test('every other way to produce the default export or a key throws, never "off"', async () => {
+    for (const source of [
+      // The default comes from an export list, not `export default`.
+      'const s = { enabled: true }\nexport { s as default }',
+      "export { default } from './teams.ts'",
+      // Keys the text can't read: computed, getter, method, escaped.
+      "export default { ['enabled']: true }",
+      'export default { get enabled() { return true } }',
+      'export default { enabled() { return true } }',
+      "export default { 'enab\\u006ced': true }",
+      'export default { enab\\u006ced: true }',
+      // The literal is not the whole exported value.
+      'export default { enabled: false } || { enabled: true }',
+      'export default { enabled: false }\n  || { enabled: true }',
+      'export default { enabled: false }.constructor({ enabled: true })',
+      'export default { enabled: false } as Teams || { enabled: true }',
+      'export default { enabled: false } satisfies Teams ? a : b',
+      // More than one default export.
+      'export default { enabled: false }\nexport default { enabled: true }',
+      // Imports could bring code that changes the object after it is read.
+      "import self from './tenancy.ts'\nself.enabled = true\nexport default { enabled: false }",
+      "import './patch.ts'\nexport default { enabled: false }",
+      "const x = await import('./patch.ts')\nexport default { enabled: false }",
+    ])
+      await expect(read({ 'config/tenancy.ts': source }), source).rejects.toThrow(unreadable)
+  })
+
+  test('an `export default` inside a string is not the export', async () => {
+    // A decoy string before the real export: the real one decides.
+    expect(
+      await read({
+        'config/tenancy.ts':
+          "const note = 'export default { enabled: false }'\nexport default { enabled: true }",
+      }),
+    ).toEqual({ column: 'tenant_id' })
+    expect(
+      await read({
+        'config/tenancy.ts':
+          'const note = `export default { enabled: true }`\nexport default { enabled: false }',
+      }),
+    ).toBeUndefined()
+    // Only string text says `export default`: a regex literal could hide real code, so it throws.
+    for (const source of [
+      "const note = 'export default { enabled: false }'",
+      "const re = /'/; const x = 'export default { enabled: false }'",
+    ])
+      await expect(read({ 'config/tenancy.ts': source }), source).rejects.toThrow(unreadable)
+  })
+
+  test('type-only tails after the literal still read: as const, satisfies, generics, unions', async () => {
+    for (const source of [
+      "import type { TenancyConfig } from '@strutvane/framework'\nexport default { enabled: true } satisfies TenancyConfig",
+      'export default { enabled: true } as const;',
+      'export default { enabled: true } satisfies Record<string, boolean | string>\nconst x = 1',
+      'export default { enabled: true } satisfies { enabled: boolean } as Teams | Other',
+      'export default { enabled: true }\n\nexport const other = 1',
+    ])
+      expect(await read({ 'config/tenancy.ts': source }), source).toEqual({ column: 'tenant_id' })
+  })
+
+  test('config/index.ts: export lists and unreadable names throw', async () => {
+    const off = 'export default { enabled: false }'
+    for (const index of [
+      "import tenancySettings from './tenancy.ts'\nconst tree = { tenancy: { enabled: true } }\nexport { tree as default }",
+      "export default { ['tenancy']: { enabled: true } }",
+      'export default { get tenancy() { return { enabled: true } } }',
+      "export default { 'tena\\u006ecy': { enabled: true } }",
+      // The imported settings changed elsewhere in the index.
+      "import tenancySettings from './tenancy.ts'\ntenancySettings.enabled = true\nexport default { tenancy: defineConfig(() => tenancySettings) }",
+      "import t from './tenancy.ts'\nObject.assign(t, { enabled: true })\nexport default { tenancy: t }",
+    ])
+      await expect(
+        read({ 'config/tenancy.ts': off, 'config/index.ts': index }),
+        index,
+      ).rejects.toThrow(unreadable)
+  })
+
   test("config/index.ts: only the skeleton's import of ./tenancy.ts is accepted for the key", async () => {
     const on = "export default { enabled: true, column: 'team_id' }"
     for (const index of [
       SKELETON_INDEX,
       "import tenancy from './tenancy.ts'\nexport default { tenancy }",
       "import t from './tenancy.js'\nexport default { tenancy: t }",
+      "import tenancy from './tenancy.ts'\nexport default { tenancy: tenancy }",
       "import app from './app.ts'\nexport default { app }",
       'export default {}',
     ])

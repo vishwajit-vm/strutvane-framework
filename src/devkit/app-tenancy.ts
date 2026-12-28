@@ -19,13 +19,19 @@
  *   file, an inline object, a spread that could carry the key) throws.
  * - `config/tenancy.ts` must `export default { … }` an object literal whose `enabled` is the
  *   literal `true` or `false`, and whose `column` (when teams are on) is a literal identifier.
- *   A computed value (`enabled: env('TEAMS')`) throws.
- * - A missing `config/tenancy.ts` (with no `tenancy` key in `config/index.ts`), a file without a
- *   default export, or `enabled` left out all mean off, exactly as at runtime.
+ *   A computed value (`enabled: env('TEAMS')`) throws, and so does every other way of producing
+ *   the default export or a key: `export { x as default }`, a default export that is not the
+ *   object literal itself, a computed key (`['enabled']`), a getter or a method, a key spelled
+ *   with escapes, more than one default export, or an import in the file (`import type` is fine).
+ *   `config/index.ts` may use the imported settings only as the key's value.
+ * - Only code counts: an `export default` inside a string or a comment is not the export. When
+ *   the only `export default` text is inside a string, the reader can't be sure and throws.
+ * - A missing `config/tenancy.ts` (with no `tenancy` key in `config/index.ts`), a file with no
+ *   default export at all, or `enabled` left out all mean off, exactly as at runtime.
  *
  * @module
  */
-import { literalEnd, withoutComments } from '../support/source-text.ts'
+import { literalEnd, withoutComments, withoutStrings } from '../support/source-text.ts'
 import { DevkitError } from './errors.ts'
 
 /** The tenant column `t.tenant()` uses when `config/tenancy.ts` names none. */
@@ -113,17 +119,21 @@ export function tenancyFromSources(sources: TenancySources): AppTenancy | undefi
 
 /** The `tenancy` key of `config/index.ts` must be the skeleton's import of `./tenancy.ts`. */
 function checkConfigIndex(code: string): void {
-  const body = defaultObjectBody(code)
-  // No `export default { … }`: the runtime gets its config tree some other way we can't follow.
-  if (body === undefined) {
+  const found = defaultExport(code)
+  if (found.kind === 'none') return
+  // Not `export default { … }`: the runtime gets its config tree some way we can't follow.
+  if (found.kind === 'other') {
     if (/\btenancy\b/.test(code))
-      throw unreadable(
-        CONFIG_INDEX,
-        'its default export is not an object literal, so its tenancy key cannot be read',
-      )
+      throw unreadable(CONFIG_INDEX, `${found.why}, so its tenancy key cannot be read`)
     return
   }
-  const entries = topLevelEntries(body)
+  const entries = topLevelEntries(found.body)
+  const opaque = entries.find((entry) => entry.key === undefined && !entry.spread)
+  if (opaque !== undefined)
+    throw unreadable(
+      CONFIG_INDEX,
+      `its default export has a member whose name can't be read as text (\`${shorten(opaque.value)}\`); it could be the tenancy key`,
+    )
   const tenancy = entries.filter((entry) => entry.key === 'tenancy')
   if (tenancy.length === 0) {
     if (entries.some((entry) => entry.spread))
@@ -144,11 +154,27 @@ function checkConfigIndex(code: string): void {
       CONFIG_INDEX,
       "its tenancy key is not the skeleton's `tenancy: defineConfig(() => settings)` over `import settings from './tenancy.ts'`",
     )
+  // The imported settings may appear only in the import and the key's value (an object key of
+  // the same name doesn't count): any other use (an assignment such as `settings.enabled = true`)
+  // could change what the runtime reads.
+  const uses = withoutStrings(code).match(
+    new RegExp(`(?<![\\w$.])${escapeIdentifier(local)}(?![\\w$]|\\s*:(?!:))`, 'g'),
+  )
+  if ((uses?.length ?? 0) > 2)
+    throw unreadable(
+      CONFIG_INDEX,
+      `it uses the imported tenancy settings (\`${local}\`) outside the tenancy key, which could change them`,
+    )
+}
+
+/** `name` with the one regular-expression character an identifier can hold (`$`) escaped. */
+function escapeIdentifier(name: string): string {
+  return name.replace(/\$/g, '\\$')
 }
 
 /** Whether `local` is the default import of `./tenancy.ts` (or `.js`, or no extension). */
 function importsTenancyFile(code: string, local: string): boolean {
-  const escaped = local.replace(/\$/g, '\\$')
+  const escaped = escapeIdentifier(local)
   return new RegExp(`\\bimport\\s+${escaped}\\s+from\\s+(['"])\\./tenancy(\\.ts|\\.js)?\\1`).test(
     code,
   )
@@ -158,17 +184,31 @@ const IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/
 
 /** Decide from `config/tenancy.ts` (comments already blanked). */
 function tenancyFromFile(code: string): AppTenancy | undefined {
+  // Plain data only: an import (other than `import type`) could bring code that changes the
+  // exported object after the file is read (a module may even import itself).
+  if (
+    /(?<![\w$.])import\s*(?:\(|[\w$*{'"`])/.test(
+      withoutStrings(code).replace(/\bimport\s+type\b/g, ''),
+    )
+  )
+    throw unreadable(TENANCY_FILE, 'it imports code; keep it plain data (`import type` is fine)')
+  const found = defaultExport(code)
   // No default export at all: the runtime reads `undefined`, which is "no setting" (off).
-  if (!/\bexport\s+default\b/.test(code)) return undefined
-  const body = defaultObjectBody(code)
-  if (body === undefined)
+  if (found.kind === 'none') return undefined
+  if (found.kind === 'other')
     throw unreadable(
       TENANCY_FILE,
-      'its default export is not an object literal (`export default { enabled: …, column: … }`)',
+      `${found.why} (write \`export default { enabled: …, column: … }\`)`,
     )
-  const entries = topLevelEntries(body)
+  const entries = topLevelEntries(found.body)
   if (entries.some((entry) => entry.spread))
     throw unreadable(TENANCY_FILE, 'a spread (`...`) in it could set enabled or column')
+  const opaque = entries.find((entry) => entry.key === undefined)
+  if (opaque !== undefined)
+    throw unreadable(
+      TENANCY_FILE,
+      `a member whose name can't be read as text (\`${shorten(opaque.value)}\`: a computed key, getter, method or escaped name) could set enabled or column`,
+    )
   const enabled = single(entries, 'enabled')
   if (enabled === undefined) return undefined
   if (enabled !== 'true' && enabled !== 'false')
@@ -199,24 +239,105 @@ function single(entries: readonly Entry[], key: string): string | undefined {
 
 /** One top-level member of an object literal. */
 interface Entry {
-  /** The property name (quotes removed); `undefined` for a spread or a computed key. */
+  /**
+   * The property name (quotes removed); `undefined` for a spread and for any member whose name
+   * can't be read as plain text (a computed key, a getter, a method, a name with escapes).
+   */
   readonly key: string | undefined
   /** The value's source text, trimmed (a shorthand `tenancy` has the value `tenancy`). */
   readonly value: string
   readonly spread: boolean
 }
 
+/** What a file's default export is, as far as text can tell. */
+type DefaultExport =
+  /** No default export anywhere, not even as text inside a string. */
+  | { readonly kind: 'none' }
+  /** Exactly one `export default { … }` whose object literal is the whole exported value. */
+  | { readonly kind: 'object'; readonly body: string }
+  /** Anything else, with the reason in words. */
+  | { readonly kind: 'other'; readonly why: string }
+
+/** Tokens that continue an expression onto the next line, so ASI does not end the export there. */
+const CONTINUES = /^(?:[.[(?:|&+\-*/%,=<>^`]|in\b|instanceof\b)/
+
+/** Operators that, at bracket depth 0 after a type, would make a new expression of the export. */
+const VALUE_OPERATOR = /^(?:\|\||&&|[?,=+\-*/%!^~])/
+
+/** Whether a value operator (or the word `in` / `instanceof`) starts at `index` of `text`. */
+function atValueOperator(text: string, index: number): boolean {
+  const rest = text.slice(index)
+  if (VALUE_OPERATOR.test(rest)) return true
+  return /^(?:in|instanceof)\b/.test(rest) && !/[\w$]/.test(text[index - 1] ?? '')
+}
+
 /**
- * The text between the braces of `export default { … }` (optionally followed by `satisfies X` or
- * `as const`), or `undefined` when the default export is anything else.
+ * Find the default export of `code` (comments already blanked) by scanning **code only**:
+ * strings are blanked first, so a decoy `'export default { enabled: false }'` before the real
+ * export is invisible. Fails closed on every shape the text can't prove (RFC-0029 §2.3).
  */
-function defaultObjectBody(code: string): string | undefined {
-  const match = /\bexport\s+default\s*\{/.exec(code)
-  if (match === null) return undefined
-  const open = match.index + match[0].length - 1
+function defaultExport(code: string): DefaultExport {
+  const scan = withoutStrings(code)
+  if (/\bas\s+default\b/.test(scan) || /\bexport\s*\{[^}]*\bdefault\b/.test(scan))
+    return {
+      kind: 'other',
+      why: 'it exports its default through an export list (`export { … as default }`)',
+    }
+  const starts = [...scan.matchAll(/\bexport\s+default\b/g)]
+  if (starts.length === 0) {
+    // Nothing in code. If the words appear inside a string, a regular-expression literal may have
+    // hidden real code from the scan: don't answer "none" then.
+    if (/\bexport\s+default\b|\bas\s+default\b/.test(code))
+      return { kind: 'other', why: 'its only `export default` text is inside a string' }
+    return { kind: 'none' }
+  }
+  if (starts.length > 1) return { kind: 'other', why: 'it has more than one `export default`' }
+  const [start] = starts
+  const after = (start?.index ?? 0) + (start?.[0].length ?? 0)
+  const open = after + (scan.slice(after).length - scan.slice(after).trimStart().length)
+  if (scan[open] !== '{')
+    return { kind: 'other', why: 'its default export is not an object literal' }
   const close = matchingBrace(code, open)
-  if (close === undefined) return undefined
-  return code.slice(open + 1, close)
+  if (close === undefined)
+    return { kind: 'other', why: 'its default export object literal does not close' }
+  if (!endsTheExport(scan.slice(close + 1)))
+    return {
+      kind: 'other',
+      why: 'its default export continues past the object literal, so the literal is not the whole value',
+    }
+  return { kind: 'object', body: code.slice(open + 1, close) }
+}
+
+/**
+ * Whether `tail` (the code right after the object literal's `}`) ends the export statement with
+ * the literal as its whole value: nothing but optional `satisfies T` / `as T` (erased types),
+ * then `;`, a line break that ASI ends the statement at, or the end of the file. Anything it
+ * can't prove is "no" (the caller then throws `tenancy_unreadable`).
+ */
+function endsTheExport(tail: string): boolean {
+  let index = tail.length - tail.replace(/^[ \t]+/, '').length
+  if (!/^(?:satisfies|as)\b/.test(tail.slice(index))) return statementEnds(tail.slice(index))
+  // Inside a type: brackets (including `<…>`) nest; at depth 0 only names, `.`, `|`, `&` and
+  // quotes (literal types) may appear before the statement ends.
+  let depth = 0
+  for (; index < tail.length; index++) {
+    const char = tail[index] ?? ''
+    if (depth === 0) {
+      if (char === ';' || char === '\n') return statementEnds(tail.slice(index))
+      if (atValueOperator(tail, index)) return false
+    }
+    if ('{[(<'.includes(char)) depth++
+    else if ('}])>'.includes(char) && --depth < 0) return false
+  }
+  return depth === 0
+}
+
+/** Whether `rest` (starting at `;`, a line break, spaces or the end) ends the statement there. */
+function statementEnds(rest: string): boolean {
+  const trimmed = rest.replace(/^[ \t]+/, '')
+  if (trimmed === '' || trimmed.startsWith(';')) return true
+  if (!/^\r?\n/.test(trimmed)) return false
+  return !CONTINUES.test(trimmed.trimStart())
 }
 
 /** The index of the `}` that closes the `{` at `open`, skipping strings and nested brackets. */
@@ -264,7 +385,8 @@ function topLevelEntries(body: string): Entry[] {
 
 function entryOf(part: string): Entry {
   if (part.startsWith('...')) return { key: undefined, value: part.slice(3).trim(), spread: true }
-  const named = /^(?:(['"`])([^'"`]*)\1|([A-Za-z_$][\w$]*))\s*:\s*([\s\S]*)$/.exec(part)
+  // A quoted name with a backslash (`'enab\u006ced'`) is left unread: escapes could spell any key.
+  const named = /^(?:(['"`])([^'"`\\]*)\1|([A-Za-z_$][\w$]*))\s*:\s*([\s\S]*)$/.exec(part)
   if (named !== null)
     return { key: named[2] ?? named[3], value: (named[4] ?? '').trim(), spread: false }
   // A shorthand property (`tenancy`) or a method/computed key we don't interpret.
