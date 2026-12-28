@@ -32,6 +32,11 @@ Worktree `packages/_work/fw-sp65`, from `origin/main` d4cbe72. Patch changeset
 3. `security (audit, secrets)` fails on every branch: new high advisory for `mysql2` <=3.24.6 (fix 3.27.0,
    outside the range): separate dependency-bump PR. Unrelated to this PR.
 4. Review, then merge (the lead/coordinator). Do not run `changeset version` here.
+6. 2026-12-28: item 1 fixed. Cause of the MariaDB hang: A's first write was row 99, past B's range (ids 2..20).
+   MariaDB's range scan also locks the first row past the range's end (MySQL 8.0.18+ does not), so B waited for A at
+   its first UPDATE, before the deadlock, and the test hung until the lock-wait timeout. A now writes row 0, below the
+   range. Locally (Docker, real MySQL 8.4 / MariaDB 11.4 / PostgreSQL 18): `transaction-server-rollback.test.ts` +
+   `server-rollback.test.ts` 35 passed / 5 skipped (before: 2 failed, both MariaDB).
 5. 2026-12-28: merged `origin/main` 6deb136 (mysql2 >=3.27.0, framework#69) into this branch; only NEXT.md conflicted
    (this section kept on top, main's notes below). Item 3 is fixed on `main` by #69.
 

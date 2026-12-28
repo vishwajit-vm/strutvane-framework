@@ -119,7 +119,10 @@ function suite(engine: Engine): void {
       let after: unknown
       const first = a.transaction(async () => {
         aId = await serverId(a, engine)
-        await a.run(sql`INSERT INTO sp65 (id, v) VALUES (${99}, ${1})`)
+        // Row 0, below B's range (ids 2..20): MariaDB's range scan also locks the first row past
+        // its end (MySQL 8.0.18+ does not), so a row 99 written here made B wait for A at its
+        // first UPDATE, before the deadlock, and the test hung until the lock-wait timeout.
+        await a.run(sql`INSERT INTO sp65 (id, v) VALUES (${0}, ${1})`)
         await a.run(sql`UPDATE sp65 SET v = ${1} WHERE id = ${1}`)
         aHasRow1.resolve()
         await bHasRest.done
@@ -166,7 +169,7 @@ function suite(engine: Engine): void {
         expect(outcome).toEqual({ status: 'rejected', reason: inner })
         // Nothing of A's transaction committed: not the write before the deadlock, not after.
         const left = await ids(a)
-        expect(left).not.toContain(99)
+        expect(left).not.toContain(0)
         expect(left).not.toContain(100)
       } else {
         // PostgreSQL: only the savepoint was aborted; the outer transaction carried on.
@@ -174,7 +177,7 @@ function suite(engine: Engine): void {
         expect(after).toBe('ran')
         expect(outcome).toEqual({ status: 'fulfilled', value: 'carried on' })
         const left = await ids(a)
-        expect(left).toContain(99)
+        expect(left).toContain(0)
         expect(left).toContain(100)
       }
     },
