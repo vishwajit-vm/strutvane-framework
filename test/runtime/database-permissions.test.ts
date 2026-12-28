@@ -210,7 +210,13 @@ for (const engine of ['mysql', 'mariadb'] as const) {
         try {
           url.username = user
           url.password = password
-          const env = { DB_CONNECTION: engine, DB_URL: url.toString() }
+          // A new MySQL account's first sign-in without TLS needs the server's public key
+          // (framework#70): allowed here because the server is a local throw-away container.
+          const env = {
+            DB_CONNECTION: engine,
+            DB_URL: url.toString(),
+            DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'true',
+          }
           const root = project()
 
           const denied = await refusal(root, 'migrate', env)

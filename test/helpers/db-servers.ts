@@ -425,7 +425,14 @@ async function ping(key: ServerSpec['key'], url: string): Promise<void> {
     return
   }
   const mysql = await import('mysql2/promise')
-  const connection = await mysql.createConnection(url)
+  // MySQL 8.4 signs `root` in with caching_sha2_password, whose first (full) sign-in over a
+  // connection without TLS needs the server's RSA public key; mysql2 3.26+ asks the server for it
+  // only when allowed (framework#70). Safe here: the server is a throw-away container on 127.0.0.1
+  // with a random password that lives only in this run's memory, so a swapped key could recover
+  // nothing of value. That sign-in also fills the server's cache for `root`, so the suites' later
+  // `root` connections use the fast path and need no key; a test that signs in as an account it
+  // created must allow retrieval itself (or pin the key, or use TLS). MariaDB ignores the option.
+  const connection = await mysql.createConnection({ uri: url, allowPublicKeyRetrieval: true })
   try {
     await connection.query('SELECT 1')
   } finally {
