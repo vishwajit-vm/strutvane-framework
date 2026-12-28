@@ -167,6 +167,7 @@ export {
   type LevelMethods,
   type LoggerStats,
   type LogMethod,
+  type LogSanitizeOptions,
   type PipelineOptions,
   type StrutvaneLogger,
 } from './logger.ts'

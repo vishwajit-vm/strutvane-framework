@@ -17,6 +17,8 @@ export const FAKE_STRIPE_KEY: string = fakeKey('sk_live_', '51HxAbCdEfGh12345678
 /** A sample secret that each rule must hide, written as it appears in free text. */
 export const SECRETS: Readonly<Record<PatternRule, string>> = {
   jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJlLXZhbHVl',
+  // Shorter than the bare-word rules' 8 characters: only the header rule can hide it.
+  authorizationHeader: 'Proxy-Authorization: Token hdrS3c7',
   bearer: 'Bearer abcdefghijklmnop1234',
   basicAuth: 'Basic YXBwOmJhc2ljU2VjcmV0OQ==', // trufflehog:ignore
   tokenAuth: 'Token tkSecretValue9Zq81',
@@ -32,6 +34,7 @@ export const SECRETS: Readonly<Record<PatternRule, string>> = {
 /** The secret part of each sample: what a working rule removes. */
 export const LEAK: Readonly<Record<PatternRule, string>> = {
   jwt: 'c2lnbmF0dXJlLXZhbHVl',
+  authorizationHeader: 'hdrS3c7',
   bearer: 'abcdefghijklmnop1234',
   basicAuth: 'YXBwOmJhc2ljU2VjcmV0OQ==',
   tokenAuth: 'tkSecretValue9Zq81',

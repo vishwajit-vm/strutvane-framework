@@ -10,6 +10,9 @@
  *   inspector, queue-dashboard, observability) is hidden by the framework, under both profiles.
  * - A property test: random secrets of every rule inside random text; `records` hides all of them
  *   except a bare `Basic …` / `Token …`.
+ * - An `Authorization:` / `Proxy-Authorization:` header value is hidden under every profile.
+ * - Logs are always `strict`: `createPipelineLogger` and `createEmitter` take no profile, and one
+ *   slipped in from untyped code is overridden.
  */
 import fc from 'fast-check'
 import { describe, expect, test } from 'vitest'
@@ -22,7 +25,10 @@ import {
   RedactionProfileError,
   redactString,
 } from '../../src/logging/index.ts'
+import { createEmitter, createPipelineLogger } from '../../src/logging/logger.ts'
+import { createSink } from '../../src/logging/sink.ts'
 import { LEAK, RULES, SECRETS } from './fixtures/pattern-secrets.ts'
+import { memoryTransport } from './helpers.ts'
 
 /** The rules each profile must leave visible; every other rule hides its secret. */
 const VISIBLE: Readonly<Record<RedactionProfile, readonly PatternRule[]>> = {
@@ -70,6 +76,67 @@ describe('profile tripwires: each rule, each profile', () => {
     expect(sanitize({ password: 'x', plan: 'Basic subscription', card: 4111111111111111 })).toEqual(
       { password: REDACTED, plan: 'Basic subscription', card: '[REDACTED:pan]' },
     )
+  })
+})
+
+describe('an Authorization header value is hidden under every profile', () => {
+  const HEADERS: readonly (readonly [string, string])[] = [
+    ['Authorization: Basic YXBwOnNob3J0', 'YXBwOnNob3J0'], // trufflehog:ignore
+    ['authorization=Token abc12', 'abc12'],
+    ['"Authorization": "Bearer zz9"', 'zz9'],
+    ["proxy-authorization: 'Basic cXdl'", 'cXdl'],
+    ['Proxy-Authorization:Token t0k', 't0k'],
+  ]
+  for (const profile of REDACTION_PROFILES)
+    test(`${profile}: scheme words after an Authorization header are credentials`, () => {
+      for (const [text, secret] of HEADERS) {
+        expect(redactString(`req ${text} end`, { profile }), text).not.toContain(secret)
+        expect(createSanitizer({ profile })(`req ${text} end`), text).not.toContain(secret)
+      }
+      // The business words stay readable under records.
+      if (profile === 'records')
+        expect(redactString('Basic subscription, Token holders', { profile })).toBe(
+          'Basic subscription, Token holders',
+        )
+    })
+})
+
+describe('logs are always strict', () => {
+  const untypedRecords = { profile: 'records' } as unknown as Record<string, never>
+
+  test('createPipelineLogger ignores a profile slipped in from untyped code', async () => {
+    const transport = memoryTransport()
+    const log = createPipelineLogger({ transport, sanitize: untypedRecords })
+    log.info('plan Basic abcdefgh12345678 chosen')
+    await log.flush()
+    expect(transport.text()).not.toContain('abcdefgh12345678')
+    expect(transport.text()).toContain(`Basic ${REDACTED}`)
+    await log.close()
+  })
+
+  test('createEmitter builds the strict sanitiser itself; options only add to it', async () => {
+    const transport = memoryTransport()
+    const sink = createSink({ transport })
+    const log = createEmitter({
+      sinks: [sink],
+      sanitize: { ...untypedRecords, extraKeys: ['iban'] },
+    })
+    log.info('token Token abcdefgh12345678 used', { iban: 'DE89370400440532013000' })
+    await log.flush()
+    expect(transport.text()).not.toContain('abcdefgh12345678')
+    expect(transport.text()).not.toContain('DE89370400440532013000')
+    await log.close()
+  })
+
+  test('createEmitter refuses a sanitiser function: there is nothing to hand it that hides less', async () => {
+    const transport = memoryTransport()
+    const sink = createSink({ transport })
+    const identity = ((value: unknown) => value) as unknown as Record<string, never>
+    const log = createEmitter({ sinks: [sink], sanitize: identity })
+    log.info('connect postgres://app:emSecret77@db/main') // trufflehog:ignore
+    await log.flush()
+    expect(transport.text()).not.toContain('emSecret77')
+    await log.close()
   })
 })
 

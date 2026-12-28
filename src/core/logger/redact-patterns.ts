@@ -5,6 +5,7 @@
  *
  * Pattern rules, each proven necessary by a tripwire test:
  * - JWTs
+ * - `Authorization:` / `Proxy-Authorization:` header values (`Basic`, `Token`, `Bearer`), always
  * - Bearer credentials, and the bare scheme words `Basic …` / `Token …` (strict profile only)
  * - credentials in URLs (`redis://:secret@host` too, and passwords containing `:` or `@`)
  * - webhook URLs whose path is the secret (Slack, Discord, Microsoft Teams)
@@ -33,6 +34,7 @@ export const REDACTED = '[REDACTED]'
 /** The built-in pattern rules. Each one is proven necessary by a tripwire test. */
 export type PatternRule =
   | 'jwt'
+  | 'authorizationHeader'
   | 'bearer'
   | 'basicAuth'
   | 'tokenAuth'
@@ -135,6 +137,15 @@ const PATTERNS: readonly PatternDef[] = [
     rule: 'jwt',
     re: /(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?eyJ[A-Za-z0-9_-]{2})(?=([A-Za-z0-9_-]+))\1\.(?=([A-Za-z0-9_-]{2,}))\2\.[A-Za-z0-9_-]*/g,
     replace: '[REDACTED:jwt]',
+  },
+  // An HTTP `Authorization` (or `Proxy-Authorization`) header written out in text: the header
+  // name makes the scheme's value a credential for certain, so this rule holds under every
+  // profile (`records` too) and for values of any length (the bare-word rules below need 8
+  // characters). A value another rule already hid is left alone.
+  {
+    rule: 'authorizationHeader',
+    re: /\b((?:proxy-)?authorization["']?\s{0,3}[=:]\s{0,3}["']?(?:Basic|Token|Bearer)\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]+/gi,
+    replace: (_m, head: string) => `${head}${REDACTED}`,
   },
   // HTTP credentials in free text: "Bearer abc…", "Basic dXNlcjpwYXNz", "Token …". Three rules
   // with one shape, so the `records` profile can keep the ordinary words Basic and Token.

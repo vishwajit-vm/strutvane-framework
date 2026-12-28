@@ -44,12 +44,7 @@ import { addToLogContext, type ContextGetter, removeFromLogContext } from './con
 import { isWorkerId } from './files.ts'
 import { createFormatter, type Formatter, type LogFormat } from './format/formatter.ts'
 import type { Level } from './levels.ts'
-import {
-  createEmitter,
-  type FlushResult,
-  type LoggerStats,
-  type StrutvaneLogger,
-} from './logger.ts'
+import { emitterWith, type FlushResult, type LoggerStats, type StrutvaneLogger } from './logger.ts'
 import type { QueueLimits } from './queue.ts'
 import { createSanitizer, type SanitizeOptions, type Sanitizer } from './redact.ts'
 import { registerShutdownFlush } from './shutdown.ts'
@@ -373,7 +368,7 @@ export function createLogManager<const T extends LoggingConfig = LoggingConfig>(
     if (!logger) {
       const unique = [...new Set(leafNames)]
       const list = unique.map(sinkFor).filter((s): s is Sink => s !== null)
-      logger = createEmitter(
+      logger = emitterWith(
         {
           sinks: list,
           sanitize,
@@ -429,7 +424,7 @@ export function createLogManager<const T extends LoggingConfig = LoggingConfig>(
     if (cached) return cached
     const sink = makeSink(undefined, resolved)
     if (sink) allSinks.push(sink)
-    const logger = createEmitter(
+    const logger = emitterWith(
       {
         sinks: sink ? [sink] : [],
         sanitize,
@@ -545,7 +540,7 @@ function cacheKey(channel: ResolvedChannel): string | undefined {
 }
 
 function sumStats(sinks: readonly Sink[]): LoggerStats {
-  return createEmitter({ sinks, sanitize: (v) => v }).stats()
+  return emitterWith({ sinks, sanitize: (v) => v }).stats()
 }
 
 /** Built-in channel names, re-exported for typed helpers. */

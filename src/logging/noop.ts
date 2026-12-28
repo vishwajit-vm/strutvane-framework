@@ -4,7 +4,7 @@
  *
  * @module
  */
-import { createEmitter, type StrutvaneLogger } from './logger.ts'
+import { emitterWith, type StrutvaneLogger } from './logger.ts'
 
 /**
  * Create a logger that writes nowhere.
@@ -14,5 +14,6 @@ import { createEmitter, type StrutvaneLogger } from './logger.ts'
  * quiet.error('never written')
  */
 export function createNoopLogger(): StrutvaneLogger {
-  return createEmitter({ sinks: [], sanitize: (value) => value })
+  // Writes nowhere, so nothing to redact.
+  return emitterWith({ sinks: [], sanitize: (value) => value })
 }

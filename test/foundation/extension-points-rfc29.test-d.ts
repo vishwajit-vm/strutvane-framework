@@ -24,12 +24,17 @@ import {
   type Application,
   killProcessTree,
   type ModelCatalog,
+  type ModelCatalogEntry,
   ModelCatalogToken,
+  type Policy,
   type StorageManager,
   TenantRequiredError,
 } from '../../src/index.ts'
 import {
+  createEmitter,
+  createPipelineLogger,
   createSanitizer,
+  type LogSanitizeOptions,
   type RedactionProfile,
   type RedactOptions,
   redactString,
@@ -78,11 +83,26 @@ describe('RFC-0029 public types', () => {
     }>()
   })
 
+  test('logs take no profile and no sanitiser function: always strict', () => {
+    expectTypeOf<LogSanitizeOptions>().not.toHaveProperty('profile')
+    const transport = {} as Parameters<typeof createPipelineLogger>[0]['transport']
+    // @ts-expect-error: logs are always 'strict' (RFC-0029 §4.5)
+    createPipelineLogger({ transport, sanitize: { profile: 'records' } })
+    // @ts-expect-error: no profile for the emitter either
+    createEmitter({ sinks: [], sanitize: { profile: 'records' } })
+    // @ts-expect-error: a sanitiser function can't replace the built-in redaction
+    createEmitter({ sinks: [], sanitize: (value: unknown) => value })
+  })
+
   test('the model catalog hands out untyped model classes', () => {
     expectTypeOf(ModelCatalogToken).toEqualTypeOf<Token<ModelCatalog>>()
     expectTypeOf<ModelCatalog['forTable']>().returns.resolves.toEqualTypeOf<
-      { readonly model: AnyModelClass } | undefined
+      ModelCatalogEntry | undefined
     >()
+    expectTypeOf<ModelCatalogEntry>().toEqualTypeOf<{
+      readonly model: AnyModelClass
+      readonly policy: Policy<unknown>
+    }>()
     const catalog = {} as ModelCatalog
     // @ts-expect-error: register() takes a model class, not a table name
     catalog.register('posts')
