@@ -10,8 +10,10 @@
  * The CLI runs from source here (Node strips the types of every file it loads), which costs more
  * than the built CLI an app runs; `scripts/measure-boot.mjs` measures the built one.
  *
- * The budget is generous on purpose: on a quiet Windows laptop `list` takes about <measured> ms from
- * source after the fix. It exists to catch a regression of several times, not a few percent.
+ * The budget is generous on purpose: on a busy Windows laptop (2026-12-28, another test suite
+ * running) the fastest of five runs from source was about 2.4 s for `list` and 3.5 s for
+ * `route:list`. It exists to catch a return to eager loading of several times, not a few percent;
+ * the deterministic guard against that is command-boot.test.ts.
  */
 import { afterAll, describe, expect, test } from 'vitest'
 import { cleanupFolders } from '../commands/helpers.ts'
@@ -42,8 +44,9 @@ describe('node strut in a skeleton-shaped app', () => {
         expect(result.status).toBe(0)
         samples.push(result.ms)
       }
-      expect(Math.min(...samples)).toBeLessThan(BUDGET_MS)
-      expect(median(samples)).toBeLessThan(2 * BUDGET_MS)
+      const seen = `runs (ms): ${samples.map(Math.round).join(', ')}`
+      expect(Math.min(...samples), seen).toBeLessThan(BUDGET_MS)
+      expect(median(samples), seen).toBeLessThan(2 * BUDGET_MS)
     },
     120_000,
   )

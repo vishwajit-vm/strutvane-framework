@@ -77,9 +77,19 @@ describe('node strut loads no database or generator code it does not use (issue 
     expect(list.loaded.some((url) => url.endsWith('/app/models/user.ts'))).toBe(true)
     const routes = tracedRun(base, ['route:list'])
     expect(routes.stdout).toContain('users.index')
-    // And a command that does compile models still gets drizzle-orm, loaded on its first use.
-    expect(
-      heavyPackages([`${pathToFileURL(ROOT).href}/node_modules/drizzle-orm/index.js`]),
-    ).toEqual(['drizzle-orm'])
+  })
+
+  it('the matcher finds a package and its subpaths, never a look-alike name', () => {
+    const at = (path: string): string => `${pathToFileURL(ROOT).href}/node_modules/${path}`
+    expect(heavyPackages([at('drizzle-orm/index.js'), at('drizzle-orm/pg-core/index.js')])).toEqual(
+      ['drizzle-orm'],
+    )
+    expect(heavyPackages([at('pg/lib/index.js'), at('@libsql/client/lib-esm/node.js')])).toEqual([
+      '@libsql/client',
+      'pg',
+    ])
+    expect(heavyPackages([at('pg-cursor/index.js'), at('diff-sequences/build/index.js')])).toEqual(
+      [],
+    )
   })
 })

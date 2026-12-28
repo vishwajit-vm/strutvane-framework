@@ -1,24 +1,28 @@
 #!/usr/bin/env node
-// Measure how long `node strut <command>` takes before and while a command runs (issue #35).
+// Measure how long `node strut <command>` takes, start to finish, in a fresh process (issue #35).
 //
 // Why a script and not a test: wall-clock numbers depend on the machine and on what else runs, so
-// they are evidence for a person to read, not a pass/fail gate. (The pass/fail parts, "this command
-// never loads the database drivers" and a generous time bound, are tests:
-// test/console/command-boot.test.ts.)
+// they are evidence for a person to read, not a pass/fail gate. The pass/fail parts ("this command
+// never loads drizzle or a database driver", a generous time budget) are tests:
+// test/console/command-boot.test.ts and command-boot.perf.test.ts.
 //
 // What it does:
 // 1. writes a small app shaped like the one `npm create strutvane` makes (the skeleton's
-//    bootstrap/app.ts, providers, config files, routes, a model, a migration and a seeder, SQLite),
-//    in a temporary folder, with node_modules/@strutvane/framework linked to this repository;
-// 2. runs the BUILT CLI (dist/console/bin.mjs, what an app runs) for each command, `--runs` times,
+//    bootstrap/app.ts, providers, config files, routes, a model, a migration and a seeder, SQLite)
+//    in a temporary folder, and installs the BUILT package into it (package.json and dist/ copied,
+//    its node_modules linked to the checkout's);
+// 2. runs the built CLI (dist/console/bin.mjs, what an app runs) for each command, `--runs` times,
 //    each in a fresh process, and prints the median, min and max wall time;
-// 3. with `--trace`, runs each command once more under a module-load hook and prints how many
-//    modules each package loaded, and which phase of the run they loaded in.
+// 3. with `--compare <before checkout>`, does the same for that build in a second app, in turns
+//    (before, after, before, after, ...), so a change in the machine's load hits both alike;
+// 4. with `--trace`, runs each command once more under a module-load hook and prints how many
+//    modules each package loaded.
 //
-// Usage (build first: `npx tsdown`):
-//   node scripts/measure-boot.mjs [--runs 5] [--trace] [--keep] [--json] [--package <dir>]
-//                                 [--no-compile-cache] [command ...]
-// Default commands: `list`, `route:list`, `migrate:status`, `about`, `--version`.
+// Usage (build first with `npx tsdown`, in each checkout):
+//   node scripts/measure-boot.mjs [--runs 5] [--trace] [--keep] [--json]
+//                                 [--package <checkout>] [--compare <before checkout>] [command ...]
+// Default commands: `list`, `route:list`, `migrate:status`, `about`, `--version`. A command with
+// flags is one quoted argument: "make:model --help".
 //
 // Run it alone: other processes on the machine change the numbers more than most fixes do.
 import { spawnSync } from 'node:child_process'
@@ -45,17 +49,19 @@ const { values, positionals } = parseArgs({
     keep: { type: 'boolean', default: false },
     json: { type: 'boolean', default: false },
     package: { type: 'string' },
-    'no-compile-cache': { type: 'boolean', default: false },
+    compare: { type: 'string' },
   },
 })
-// The framework checkout to measure (its package.json and built dist/). Default: this repository.
-// `--package <other checkout>` measures another build, for a before/after comparison.
+/** The build measured as "after": its package.json and dist/. Default: this repository. */
 const ROOT = resolve(values.package ?? join(import.meta.dirname, '..'))
-const BUILT_BIN = join(ROOT, 'dist', 'console', 'bin.mjs')
+/** The build measured as "before" (`--compare`), if any. */
+const BEFORE = values.compare === undefined ? undefined : resolve(values.compare)
 const runs = Number.parseInt(values.runs, 10)
 if (!Number.isInteger(runs) || runs < 1) throw new Error('--runs must be a positive integer')
-if (!existsSync(BUILT_BIN))
-  throw new Error(`${BUILT_BIN} is missing: build first with \`npx tsdown\``)
+for (const root of BEFORE === undefined ? [ROOT] : [ROOT, BEFORE]) {
+  const bin = join(root, 'dist', 'console', 'bin.mjs')
+  if (!existsSync(bin)) throw new Error(`${bin} is missing: build first with \`npx tsdown\``)
+}
 const commands =
   positionals.length > 0
     ? positionals.map((c) => c.split(' '))
@@ -252,23 +258,28 @@ registerHooks({
 process.on('exit', () => writeFileSync(process.env.BOOT_TRACE_OUT, JSON.stringify(seen)))
 `
 
-function writeApp(root) {
+/** Write the app into `root`, with the build in `from` installed as @strutvane/framework. */
+function writeApp(root, from) {
   for (const [path, content] of Object.entries(APP_FILES)) {
     const target = join(root, ...path.split('/'))
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, content)
   }
-  // The installed package, laid out as npm installs it: package.json and dist/ copied (the CLI
-  // refuses contributions that resolve outside the package folder, so a link to this repository
-  // would not do), and its own node_modules linked to this repository's, so its dependencies
-  // resolve exactly as in an install. A junction needs no privileges on Windows.
+  // Laid out as npm installs it: package.json and dist/ copied (the CLI refuses contributions that
+  // resolve outside the package folder, so a link to the checkout would not do), and its own
+  // node_modules linked to the checkout's, so its dependencies resolve as in an install. A
+  // junction needs no privileges on Windows (elsewhere it is a directory symlink).
   const pkg = join(root, 'node_modules', '@strutvane', 'framework')
   mkdirSync(pkg, { recursive: true })
-  cpSync(join(ROOT, 'package.json'), join(pkg, 'package.json'))
-  cpSync(join(ROOT, 'dist'), join(pkg, 'dist'), { recursive: true })
-  symlinkSync(join(ROOT, 'node_modules'), join(pkg, 'node_modules'), 'junction')
+  cpSync(join(from, 'package.json'), join(pkg, 'package.json'))
+  cpSync(join(from, 'dist'), join(pkg, 'dist'), { recursive: true })
+  const deps = existsSync(join(from, 'node_modules'))
+    ? join(from, 'node_modules')
+    : join(ROOT, 'node_modules')
+  symlinkSync(deps, join(pkg, 'node_modules'), 'junction')
 }
 
+/** Run the installed CLI in `root` once; wall time in ms, from spawn to exit. */
 function run(root, args, extraNodeArgs = [], env = {}) {
   const started = process.hrtime.bigint()
   const result = spawnSync(
@@ -278,11 +289,7 @@ function run(root, args, extraNodeArgs = [], env = {}) {
       join(root, 'node_modules', '@strutvane', 'framework', 'dist', 'console', 'bin.mjs'),
       ...args,
     ],
-    {
-      cwd: root,
-      encoding: 'utf8',
-      env: { ...process.env, NO_COLOR: '1', ...env },
-    },
+    { cwd: root, encoding: 'utf8', env: { ...process.env, NO_COLOR: '1', ...env } },
   )
   const ms = Number(process.hrtime.bigint() - started) / 1e6
   return { ms, status: result.status, stdout: result.stdout, stderr: result.stderr }
@@ -303,83 +310,100 @@ function packageOf(url) {
     const rest = path.slice(nm + '/node_modules/'.length).split('/')
     return rest[0].startsWith('@') ? `${rest[0]}/${rest[1]}` : rest[0]
   }
-  if (path.includes('/dist/')) return '@strutvane/framework (dist)'
   return '(app files)'
 }
 
-const dir = mkdtempSync(join(tmpdir(), 'strut-boot-'))
+/** Modules per package for one run of `args` in `dir`, under the load hook. */
+function trace(dir, args) {
+  const hook = join(dir, 'trace-hook.mjs')
+  const out = join(dir, 'trace.json')
+  writeFileSync(hook, TRACE_HOOK)
+  run(dir, args, ['--import', pathToFileURL(hook).href], { BOOT_TRACE_OUT: out })
+  const seen = JSON.parse(readFileSync(out, 'utf8'))
+  const byPackage = new Map()
+  for (const [url, , loadMs] of seen) {
+    const name = packageOf(url)
+    const current = byPackage.get(name) ?? { modules: 0, loadMs: 0 }
+    current.modules += 1
+    current.loadMs += loadMs
+    byPackage.set(name, current)
+  }
+  return {
+    modules: seen.length,
+    packages: [...byPackage]
+      .sort((a, b) => b[1].modules - a[1].modules)
+      .map(([name, v]) => ({ name, modules: v.modules, loadMs: Math.round(v.loadMs) })),
+  }
+}
+
+/** One app per build, measured in turns. */
+const apps = [{ name: 'after', from: ROOT }]
+if (BEFORE !== undefined) apps.unshift({ name: 'before', from: BEFORE })
 const results = []
 try {
-  writeApp(dir)
-  // Warm the file cache once, so the first measured run is not the only cold one.
-  run(dir, ['list'])
+  for (const app of apps) {
+    app.dir = mkdtempSync(join(tmpdir(), 'strut-boot-'))
+    writeApp(app.dir, app.from)
+    // Warm the file cache once, so the first measured run is not the only cold one.
+    run(app.dir, ['list'])
+  }
   for (const args of commands) {
-    const times = []
-    let last
+    for (const app of apps) app.times = []
     for (let i = 0; i < runs; i++) {
-      // --no-compile-cache: every run starts without the compile cache (node_modules/.cache), as
-      // the first run after an install does.
-      if (values['no-compile-cache'])
-        rmSync(join(dir, 'node_modules', '.cache'), { recursive: true, force: true })
-      last = run(dir, args)
-      times.push(last.ms)
-    }
-    const entry = {
-      command: args.join(' '),
-      status: last.status,
-      medianMs: Math.round(median(times)),
-      minMs: Math.round(Math.min(...times)),
-      maxMs: Math.round(Math.max(...times)),
-      runsMs: times.map((t) => Math.round(t)),
-    }
-    if (last.status !== 0) entry.stderr = last.stderr.slice(0, 2000)
-    if (values.trace) {
-      const hook = join(dir, 'trace-hook.mjs')
-      const out = join(dir, 'trace.json')
-      writeFileSync(hook, TRACE_HOOK)
-      run(dir, args, ['--import', pathToFileURL(hook).href], { BOOT_TRACE_OUT: out })
-      const seen = JSON.parse(readFileSync(out, 'utf8'))
-      const byPackage = new Map()
-      for (const [url, , loadMs] of seen) {
-        const name = packageOf(url)
-        const current = byPackage.get(name) ?? { modules: 0, loadMs: 0 }
-        current.modules += 1
-        current.loadMs += loadMs
-        byPackage.set(name, current)
+      for (const app of apps) {
+        app.last = run(app.dir, args)
+        app.times.push(app.last.ms)
       }
-      entry.modules = seen.length
-      entry.lastModuleAtMs = seen.length === 0 ? 0 : seen[seen.length - 1][1]
-      entry.packages = [...byPackage]
-        .sort((a, b) => b[1].modules - a[1].modules)
-        .map(([name, v]) => ({ name, modules: v.modules, loadMs: Math.round(v.loadMs) }))
     }
-    results.push(entry)
+    for (const app of apps) {
+      const entry = {
+        command: args.join(' '),
+        build: app.name,
+        status: app.last.status,
+        medianMs: Math.round(median(app.times)),
+        minMs: Math.round(Math.min(...app.times)),
+        maxMs: Math.round(Math.max(...app.times)),
+        runsMs: app.times.map((t) => Math.round(t)),
+      }
+      if (app.last.status !== 0) entry.stderr = app.last.stderr.slice(0, 2000)
+      if (values.trace) Object.assign(entry, trace(app.dir, args))
+      results.push(entry)
+    }
   }
 } finally {
-  if (values.keep) process.stdout.write(`app kept at ${dir}\n`)
-  else rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  for (const app of apps) {
+    if (app.dir === undefined) continue
+    if (values.keep) process.stdout.write(`${app.name} app kept at ${app.dir}\n`)
+    else rmSync(app.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
 }
 
 if (values.json) {
-  process.stdout.write(
-    `${JSON.stringify({ node: process.version, platform: process.platform, runs, results }, null, 2)}\n`,
-  )
+  const report = { node: process.version, platform: process.platform, runs, results }
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
 } else {
   process.stdout.write(
     `node ${process.version} on ${process.platform}, ${runs} runs per command\n\n`,
   )
-  process.stdout.write(
-    '| command | median ms | min | max | modules | exit |\n|---|---|---|---|---|---|\n',
-  )
+  process.stdout.write('| command | build | median ms | min | max | modules | exit |\n')
+  process.stdout.write('|---|---|---|---|---|---|---|\n')
   for (const r of results) {
-    process.stdout.write(
-      `| \`${r.command}\` | ${r.medianMs} | ${r.minMs} | ${r.maxMs} | ${r.modules ?? ''} | ${r.status} |\n`,
-    )
+    const cells = [
+      `\`${r.command}\``,
+      r.build,
+      r.medianMs,
+      r.minMs,
+      r.maxMs,
+      r.modules ?? '',
+      r.status,
+    ]
+    process.stdout.write(`| ${cells.join(' | ')} |\n`)
   }
   for (const r of results) {
-    if (r.stderr !== undefined) process.stdout.write(`\n${r.command} failed:\n${r.stderr}\n`)
+    if (r.stderr !== undefined)
+      process.stdout.write(`\n${r.command} (${r.build}) failed:\n${r.stderr}\n`)
     if (r.packages === undefined) continue
-    process.stdout.write(`\n${r.command}: modules by package\n`)
+    process.stdout.write(`\n${r.command} (${r.build}): modules by package\n`)
     for (const p of r.packages.slice(0, 15)) {
       process.stdout.write(`  ${String(p.modules).padStart(5)}  ${p.name} (load ${p.loadMs} ms)\n`)
     }
