@@ -4,6 +4,7 @@
  * `OrmError` was a 500 that flooded the error log and could name real columns).
  */
 import { afterEach, describe, expect, test } from 'vitest'
+import { HookError } from '../../src/core/hooks.ts'
 import {
   ReferenceViolationError,
   registerSchema,
@@ -92,6 +93,28 @@ const CASES: readonly {
     error: () => new TenantRequiredError('tasks'),
     status: 403,
     code: 'tenant_required',
+  },
+  // RFC-0029 §3: a hook handler whose query meets the ORM's error gives the client that problem,
+  // not a 500 (unwrapHookError used to unwrap Strutvane errors only).
+  {
+    name: 'tenant-required-in-hook',
+    error: () =>
+      new HookError('resource.onWrite', 'audit', 'Hook failed', {
+        cause: new TenantRequiredError('tasks'),
+      }),
+    status: 403,
+    code: 'tenant_required',
+  },
+  {
+    name: 'not-found-in-nested-hook',
+    error: () =>
+      new HookError('http.onRequest', 'outer', 'Hook failed', {
+        cause: new HookError('resource.onWrite', 'inner', 'Hook failed', {
+          cause: new ModelNotFoundError('customers', 7),
+        }),
+      }),
+    status: 404,
+    code: 'not_found',
   },
   {
     name: 'mass-assignment',

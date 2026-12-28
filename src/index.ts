@@ -108,7 +108,6 @@ export {
   type Repository,
   type RepositoryOptions,
   type Scope,
-  TenantRequiredError,
   type WriteOptions,
 } from './data/repository.ts'
 export {
@@ -130,6 +129,11 @@ export {
   pgDatabase,
   pgliteDatabase,
 } from './database/drivers.ts'
+/**
+ * The ORM's one `TenantRequiredError` (RFC-0029 §3): the same constructor `/database` exports,
+ * thrown by the v1 repository and the ORM alike, so `instanceof` works across entries.
+ */
+export { TenantRequiredError } from './database/orm/errors.ts'
 // Database
 export type { Database, Dialect, Row, TransactionOptions } from './database/types.ts'
 export {

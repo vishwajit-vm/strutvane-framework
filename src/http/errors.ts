@@ -44,7 +44,9 @@ import { CursorError, SortError } from '../query/sort.ts'
 /**
  * Core wraps an error thrown by a hook handler in a `HookError` (`cause` = the original). When
  * the original is a Strutvane error (a handler refusing the request on purpose, e.g. auth's
- * field-level write rule), the client must get THAT problem, not a 500.
+ * field-level write rule), or an ORM error this module maps to a problem (a handler's query
+ * meeting `TenantRequiredError`, RFC-0029 §3), the client must get THAT problem, not a 500.
+ * Any other cause stays wrapped: it is a bug, and a 500 with the hook named is the right answer.
  */
 function unwrapHookError(error: unknown): unknown {
   let current: unknown = error
@@ -54,7 +56,8 @@ function unwrapHookError(error: unknown): unknown {
     depth++
   )
     current = current.cause
-  return current instanceof StrutvaneError ? current : error
+  if (current === error) return error
+  return current instanceof StrutvaneError || ormProblem(current) !== undefined ? current : error
 }
 
 /**
