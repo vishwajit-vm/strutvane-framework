@@ -28,9 +28,10 @@ export const EXIT: Readonly<{
    * The database refused or could not be reached, so the command could not do its work:
    * `database_permission_denied` (a missing GRANT), `database_unreachable` (the server is down,
    * the host or port is wrong, the SQLite file can't be opened), `database_login_failed` (a
-   * wrong user name or password) and `database_public_key_required` (a MySQL 8 sign-in without
-   * TLS that needs the server's public key). A migration or seeder that failed against the
-   * database is 1, not 5. Used by framework-contributed commands (`migrate`, `migrate:*`, `db:seed`).
+   * wrong user name or password), `database_missing` (the database itself does not exist) and
+   * `database_public_key_required` (a MySQL 8 sign-in without TLS that needs the server's public
+   * key). A migration or seeder that failed against the database is 1, not 5. Used by
+   * framework-contributed commands (`migrate`, `migrate:*`, `db:seed`).
    */
   DATABASE: 5
   /** A pending action is required (stale registry with `--check`, unapplied migrations). */
