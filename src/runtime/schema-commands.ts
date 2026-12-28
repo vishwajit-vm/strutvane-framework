@@ -54,7 +54,7 @@ import {
   isConnectionName,
   useConnection,
 } from '../database/db/manager.ts'
-import { configureOrm } from '../database/orm/config.ts'
+import { configureOrm, markTenancyKnown } from '../database/orm/config.ts'
 import { SKIPPED_REASONS } from '../database/orm/relation-methods.ts'
 import { runWithoutTenant } from '../database/orm/tenant-scope.ts'
 import { registerSchema } from '../database/schema/registry.ts'
@@ -336,6 +336,8 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 /** Point the ORM at a replayed schema and the app's tenancy switch (`config/tenancy.ts`, #90). */
 async function prepareOrm(root: string, replay: Replay): Promise<void> {
   registerSchema(schemaSnapshot(replay.state))
+  // Whatever the file says (or its absence), tenancy is decided from here on (RFC-0029 §2.3).
+  markTenancyKnown()
   const file = join(root, 'config', 'tenancy.ts')
   if (!existsSync(file)) return
   const config = (await importDefault(file)) as { enabled?: unknown; column?: unknown } | undefined

@@ -28,7 +28,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { type Container, type Token, token } from '../core/container.ts'
 import type { Connection } from '../database/db/connection.ts'
-import { configureOrm, ormConfig } from '../database/orm/config.ts'
+import { configureOrm, markTenancyKnown, ormConfig } from '../database/orm/config.ts'
 import { registerRelationAllowList } from '../database/orm/relation-allow-list.ts'
 import { SKIPPED_REASONS, type SkippedReason } from '../database/orm/relation-methods.ts'
 import { registerSchema } from '../database/schema/registry.ts'
@@ -270,6 +270,9 @@ export async function configureTenancy(
 ): Promise<string | undefined> {
   const setting = config.has('tenancy') ? config.get('tenancy') : await tenancyFile(basePath)
   if (setting === undefined) {
+    // No tenancy setting at all: the ORM's current value (off, unless a script configured it) is
+    // the real answer now, so the public readers may answer (RFC-0029 §2.3).
+    markTenancyKnown()
     const current = ormConfig().tenancy
     return current === false ? undefined : current.column
   }
