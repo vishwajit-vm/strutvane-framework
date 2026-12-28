@@ -724,6 +724,11 @@ export {
   type StoreOptions,
   UploadedFile,
 } from './storage/uploaded-file.ts'
+/**
+ * Stop a child process and everything it started (SIGTERM, then SIGKILL after a grace; `taskkill
+ * /T /F` on Windows). The one implementation behind the scheduler and packages that run programs.
+ */
+export { type KillProcessTreeOptions, killProcessTree } from './support/process-tree.ts'
 export {
   DatabaseToken,
   ModelRegistryToken,

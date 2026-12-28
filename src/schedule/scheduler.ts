@@ -376,7 +376,7 @@ export class Scheduler {
         }
       const result = await runProcess(spec, {
         ...(timeoutMs === undefined ? {} : { timeoutMs }),
-        killGraceMs: this.#killGraceMs,
+        graceMs: this.#killGraceMs,
         ...(task.output === undefined ? {} : { output: task.output }),
         captureBytes: LOGGED_OUTPUT_BYTES,
       })

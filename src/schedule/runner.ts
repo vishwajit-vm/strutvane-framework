@@ -9,10 +9,10 @@
  *
  * @module
  */
-import { type ChildProcess, execFile, spawn } from 'node:child_process'
+import { type ChildProcess, spawn } from 'node:child_process'
 import { createWriteStream, mkdirSync, type WriteStream } from 'node:fs'
 import { dirname } from 'node:path'
-import { windowsSystemTool } from './system-tool.ts'
+import { killProcessTree } from '../support/process-tree.ts'
 import type { OutputTarget } from './task.ts'
 
 /**
@@ -30,10 +30,10 @@ export interface ProcessSpec {
 
 /** Options for {@link runProcess}. */
 export interface ProcessRunOptions {
-  /** After this long, SIGTERM; after {@link killGraceMs} more, SIGKILL. */
+  /** After this long, SIGTERM; after {@link graceMs} more, SIGKILL. */
   readonly timeoutMs?: number
-  /** Between SIGTERM and SIGKILL (default 10 s). */
-  readonly killGraceMs?: number
+  /** Between SIGTERM and SIGKILL (default 10 s), passed to `killProcessTree()`. */
+  readonly graceMs?: number
   /** Also stream the output to this file. */
   readonly output?: OutputTarget
   /** How much of the output to keep in memory for logs and hooks (default 4 KB, the tail). */
@@ -204,41 +204,13 @@ export function runProcess(
         // Already exited (only its pipes are still open): not a timeout.
         if (exit !== undefined) return
         timedOut = true
-        killTree(child, 'SIGTERM')
-        const kill = setTimeout(() => {
-          if (exit === undefined) killTree(child, 'SIGKILL')
-        }, options.killGraceMs ?? DEFAULT_KILL_GRACE_MS)
-        timers.push(kill)
+        // One implementation, one timer: SIGTERM to the tree, SIGKILL to what is left after the
+        // grace (support/process-tree.ts, shared with packages that run programs).
+        void killProcessTree(child, { graceMs: options.graceMs ?? DEFAULT_KILL_GRACE_MS })
       }, options.timeoutMs)
       timers.push(term)
     }
   })
-}
-
-/**
- * Stop a child and everything it started. POSIX: signal its process group (it was spawned
- * `detached`, so it leads one). Windows has no signals: `taskkill /T /F` ends the whole tree at
- * once, run without a shell and by its absolute path (a bare name would be looked up in the task's
- * working directory first: see `system-tool.ts`). Errors are ignored: the process may already be
- * gone.
- */
-function killTree(child: ChildProcess, signal: NodeJS.Signals): void {
-  const pid = child.pid
-  if (pid === undefined) return
-  if (process.platform === 'win32') {
-    const taskkill = windowsSystemTool('taskkill.exe')
-    execFile(taskkill, ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {
-      // Fall back to the direct child if taskkill is unavailable. Never retry by bare name: that
-      // would bring back the working-directory lookup the absolute path avoids.
-      if (child.exitCode === null && child.signalCode === null) child.kill(signal)
-    })
-    return
-  }
-  try {
-    process.kill(-pid, signal)
-  } catch {
-    child.kill(signal)
-  }
 }
 
 /**

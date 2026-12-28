@@ -93,7 +93,7 @@ describe('runProcess', () => {
     const child = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { stdio: 'ignore' }); setInterval(() => {}, 1000)`
     const result = await runProcess(
       { ...node(child), cwd: process.cwd() },
-      { timeoutMs: 700, killGraceMs: 300 },
+      { timeoutMs: 700, graceMs: 300 },
     )
     expect(result.timedOut).toBe(true)
     await new Promise((resolve) => setTimeout(resolve, 3500))
