@@ -19,6 +19,7 @@
  */
 
 import { redactString } from '../core/logger/redact-patterns.ts'
+import { redactSecretPaths } from '../core/logger/secret-paths.ts'
 import {
   DEFAULT_SENSITIVE_KEYS,
   DEFAULT_SENSITIVE_WORDS,
@@ -163,7 +164,8 @@ export function isSensitive(name: string): boolean {
 }
 
 /**
- * The request's path and query, with sensitive query values replaced by `[REDACTED]`.
+ * The request's path and query, with sensitive query values replaced by `[REDACTED]` and
+ * registered secret path segments by `{name}` (`registerSecretPathSegments`).
  *
  * @example
  * redactPath('http://x/reset?token=abc&page=2') // '/reset?token=[REDACTED]&page=2'
@@ -175,7 +177,11 @@ export function redactPath(raw: string): string {
       ? `${encodeURIComponent(name)}=${REDACTED}`
       : `${encodeURIComponent(name)}=${encodeURIComponent(value)}`,
   )
-  return cut(pairs.length === 0 ? url.pathname : `${url.pathname}?${pairs.join('&')}`, MAX_PATH)
+  const full = pairs.length === 0 ? url.pathname : `${url.pathname}?${pairs.join('&')}`
+  // Registered secret path segments (framework#56), in the path and in query values that hold a
+  // path (`?next=%2Fteam-invitations%2F…`), are hidden before the cut, so a cut never keeps part
+  // of a token.
+  return cut(redactSecretPaths(full), MAX_PATH)
 }
 
 /**

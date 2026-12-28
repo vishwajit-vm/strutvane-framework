@@ -1,3 +1,36 @@
+# fix/queue-flaky-and-path-redaction: flaky `--max-time` test (#79) + secret path segments (#56)
+
+Worktree `packages/_work/fw-flaky-redact`, cut from `origin/main` e4231e8, `origin/main` f6b42e0 merged in.
+One patch changeset (`.changeset/secret-path-segments.md`), **not versioned** (no `changeset version` here).
+
+## Done
+- **#79** (`test/queue/database.test.ts`): the real-time `--max-time=2` test wraps the driver so the second job is
+  only on offer 250 ms after the deadline. Cause: the rest's timer can wake a few ms before the worker's own
+  `Date.now()` says the limit is reached (seen on Windows CI), and the worker then rightly took the waiting job.
+  Asserts unchanged (reason `max-time`, `processed: 1`, 1.9–3.5 s) plus: the held job is still queued afterwards.
+  No worker change: taking a job a few ms before the limit is within the limit.
+- **#56**: `src/core/logger/secret-paths.ts` (`registerSecretPathSegments`, `redactSecretPaths`, exported from
+  `/core` and `/log`), applied in `redactString` (every log record, core fallback logger and pipeline), the exception
+  handler's logged path and problem `instance`, the v1 `createHttpApp` 404/500 `instance` and log path, and the
+  error page's `redactPath`. Docs: `docs/logging.md` "Secret path segments" (incl. nginx for reverse proxies).
+  Tests: `test/core/secret-paths.test.ts` (66: validation, matching, except, encoded/backslash/dot/empty/repeated
+  segments, malformed `%`, fast-check property, 1 MB hostile inputs + 4× scaling check, pipeline/logger/handler/page).
+
+## Verified locally (Windows, lane b, `STRUTVANE_TEST_DOCKER=off`, before the main merge; the merge only added an import)
+- biome check: clean (1,066 files); `tsc --noEmit` and `tsc --noEmit -p test/database/orm/tsconfig.json`: clean.
+- Targeted files (secret-paths, queue/database, exceptions/*, logging/redact*, internal-redaction,
+  core logger-value-redaction + sensitive-keys, http orm-errors + transient-database-errors), 3 clean runs:
+  15 files, 539 passed / 71 skipped each. One extra run in between failed only because the laptop entered
+  Modern Standby (19:31–21:10): a pglite `beforeEach` hook timed out and two vitest workers did not start; re-run green.
+- `test/queue/database.test.ts` 10× in a row: 39 passed / 71 skipped each.
+
+## Next
+1. GitHub CI on all OS is the full evidence (decision #151). Re-run cancelled macOS jobs if runners are short.
+2. auth can then drop its own `problemInstance` regex and call
+   `registerSecretPathSegments([{ pattern: 'team-invitations/{token}', except: ['accept'] }, 'email-link/{token}',
+   'reset-password/{token}'])` in its provider (separate auth PR, after this framework version is published).
+3. Public API is additive (`/core`, `/log`); if the lead wants an RFC note for it, extend RFC-0004 §6 in the hub.
+
 # feat/database-missing-64: `database_missing` for the CLI (framework#64, from `origin/main` d4cbe72, 0.5.8)
 
 Worktree `packages/_work/fw-dbmissing`. One patch changeset (`.changeset/database-missing-64.md`), **not versioned**

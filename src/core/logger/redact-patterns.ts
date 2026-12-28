@@ -13,6 +13,8 @@
  * - well-known prefixed API keys (`sk_live_…`, `ghp_…`, `AKIA…`, `xoxb-…`, …)
  * - PEM private keys
  * - Luhn-valid card numbers
+ * - path segments a package registered as secret (`/team-invitations/{token}`, see
+ *   `secret-paths.ts`); always applied, not a rule that can be disabled
  *
  * Why it lives in core: core may import only the contracts, and the redaction rules must be the
  * same in core's fallback logger and in the full pipeline (RFC-0004 §6: "one matcher shared by
@@ -21,6 +23,8 @@
  *
  * @module
  */
+import { hasSecretPathRules, redactSecretPaths } from './secret-paths.ts'
+
 /** The replacement for a redacted value. */
 export const REDACTED = '[REDACTED]'
 
@@ -220,5 +224,7 @@ export function redactString(
     g.lastIndex = 0
     out = out.replace(g, REDACTED)
   }
+  // Registered secret path segments (framework#56): free when none is registered.
+  if (hasSecretPathRules()) out = redactSecretPaths(out)
   return out
 }
