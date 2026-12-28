@@ -78,7 +78,12 @@ export function storageFromConfig(
   const roots: { readonly name: string; readonly root: string }[] = []
   for (const [name, disk] of entries) {
     const signing = secret !== undefined ? { signingSecret: secret } : {}
-    const common = { name, ...signing, ...(disk.url ? { url: disk.url } : {}) }
+    const common = {
+      name,
+      ...signing,
+      ...(disk.url ? { url: disk.url } : {}),
+      exposure: diskExposure(disk),
+    }
     if (disk.driver === 'local') {
       const folder = disk.root ?? defaultLocalRoot(name)
       const root = resolve(isAbsolute(folder) ? folder : join(options.root, folder))
@@ -104,6 +109,22 @@ export function storageFromConfig(
   if (!disks.some((d) => d.name === defaultDisk))
     throw new Error(`config/filesystems.ts: default disk "${defaultDisk}" is not configured`)
   return { default: defaultDisk, disks, signedFiles }
+}
+
+/**
+ * Whether a configured disk's files are reachable without the app (RFC-0029 §5.3), decided here,
+ * where `config/filesystems.ts` is read, so nobody reads it a second time with other rules:
+ * - a `url` (a web server or CDN serves the files) → `'public'`;
+ * - `visibility: 'public'` (the app serves it under `/storage`, see `public-files.ts`) → `'public'`;
+ * - otherwise `'private'`: files leave only through the app (signed links are served by the app).
+ *
+ * @example
+ * diskExposure({ driver: 'local' }) // 'private'
+ * diskExposure({ driver: 'local', visibility: 'public' }) // 'public'
+ */
+export function diskExposure(disk: AppDiskConfig): 'private' | 'public' {
+  if (typeof disk.url === 'string' && disk.url !== '') return 'public'
+  return disk.visibility === 'public' ? 'public' : 'private'
 }
 
 /**

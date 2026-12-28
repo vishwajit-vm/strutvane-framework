@@ -79,6 +79,12 @@ export interface LocalDiskOptions {
   readonly url?: string
   /** Secret for `temporaryUrl` (at least 32 bytes). */
   readonly signingSecret?: string
+  /**
+   * Whether files are reachable without the app (RFC-0002, RFC-0029 §5.3): `'private'` only when
+   * no file can be fetched except through the app (signed links included). Absent: unknown, which
+   * `StorageManager.isPrivate()` treats as not private.
+   */
+  readonly exposure?: 'private' | 'public'
   readonly now?: () => Date
 }
 
@@ -123,6 +129,7 @@ export function createLocalDisk(options: LocalDiskOptions): StorageDisk {
 
   return {
     name,
+    ...(options.exposure === undefined ? {} : { exposure: options.exposure }),
     async put(key: string, body: FileBody, put: PutOptions = {}): Promise<StoredFile> {
       const target = pathOf(key)
       assertStorableContentType(put.contentType)
