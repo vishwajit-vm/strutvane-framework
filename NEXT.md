@@ -1,3 +1,30 @@
+# fix/v2-hooks-44: `manifest.build` and `resource.beforeWrite` on the v2 Application (framework#44)
+
+Worktree `packages/_work/fw-hooks-44`, from `origin/main` e4231e8. Patch changeset `.changeset/v2-hooks-44.md`.
+Not merged (the coordinator merges; `changeset version` not run).
+
+## Done
+- `test/database/orm/v2-hooks.test.ts` (SQLite + PostgreSQL/MySQL/MariaDB via Docker): failed on `origin/main` (no handler
+  ran; the manifest was served unadapted), passes with the fix. Unit tests for the hooks option in `test/app/manifest.test.ts`.
+- `ResourceController` runs `resource.beforeWrite` (module-private `runBeforeWrite`) after policy + validation, before
+  reference checks / `prepareFor*` / any write; v1 payload. `buildAppManifest` takes `hooks`; `Application#manifest` passes
+  `HooksToken`; handlers run before `pruneManifestRelations`; a payload without a manifest fails closed.
+- Docs: `docs/crud-api.md`.
+
+## Other hooks of hub docs/17 §4 on the v2 runtime (not fixed here)
+- `resource.beforeQuery`, `resource.serialize`: not run by the v2 `ResourceController`. Not the same wiring: v2 scopes with
+  `Constraint` (policy `viewScope`), not `QueryFilter`, and serialises model instances through `present()` / `readableFields`.
+  Auth's `auth.fieldRead` therefore does nothing on v2. Needs its own issue (+ RFC: translate filters, or deprecate in favour
+  of policy `readableFields`).
+- `errors.unhandled`, `upload.validated`, `resource.after*`, `cli.register`: run by neither runtime (planned in docs/17).
+- `http.onRequest`, `http.onResponse`: already run by v2.
+
+## Next
+1. CI on all OS green on the PR; coordinator review + merge.
+2. Hub docs/17 §4 table row `manifest.build` still says "The v2 runtime runs no handlers": update in the hub (blueprint-sync).
+
+---
+
 # fix/mysql-savepoint-deadlock-65: deadlock inside a savepoint (framework#65, PR #68)
 
 Worktree `packages/_work/fw-sp65`, from `origin/main` d4cbe72. Patch changeset
