@@ -23,6 +23,7 @@ import type { Logger } from '../contracts/logger.ts'
 import type { Problem } from '../contracts/problem.ts'
 import { StrutvaneError } from '../core/errors/errors.ts'
 import type { ErrorRegistry } from '../core/errors/registry.ts'
+import { redactSecretPaths } from '../core/logger/secret-paths.ts'
 import type { Messages } from '../core/messages/catalog.ts'
 import { isBootError } from '../foundation/boot-error.ts'
 import {
@@ -461,10 +462,15 @@ function throttleKey(error: unknown): string {
   return `${error.name}:${error.message.slice(0, 200)}:${at}`
 }
 
-/** The request path without the query string (queries can carry tokens). */
+/**
+ * The request path without the query string (queries can carry tokens), with registered secret
+ * path segments shown as `{token}` (framework#56). Used for the log record and the problem's
+ * `instance`: a problem body is logged and shown in support tools too, so neither may echo a
+ * one-time link token, whichever logger is bound.
+ */
 function safePathname(url: string): string {
   try {
-    return new URL(url).pathname
+    return redactSecretPaths(new URL(url).pathname)
   } catch {
     return '/'
   }

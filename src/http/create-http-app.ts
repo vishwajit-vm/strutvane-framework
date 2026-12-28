@@ -33,6 +33,7 @@ import {
   LoggerToken,
   MessagesToken,
   negotiateLocale,
+  redactSecretPaths,
   runWithContext,
   StrutvaneError,
   UnauthenticatedError,
@@ -536,7 +537,7 @@ export function createHttpApp(app: Application, options: HttpAppOptions): HttpAp
       registry: errors,
       locale: s?.locale ?? 'en',
       traceId: s?.requestId ?? ids(),
-      instance: new URL(c.req.url).pathname,
+      instance: redactSecretPaths(new URL(c.req.url).pathname),
     })
     const response = problemResponse(problem)
     // `node strut dev`: the adapter hands this request to Vite instead (and sends this 404 if Vite
@@ -555,14 +556,14 @@ export function createHttpApp(app: Application, options: HttpAppOptions): HttpAp
       registry: errors,
       locale: s?.locale ?? 'en',
       traceId,
-      instance: new URL(c.req.url).pathname,
+      instance: redactSecretPaths(new URL(c.req.url).pathname),
       ...(s?.labels ? { labels: s.labels } : {}),
     })
     if (problem.status >= 500) {
       logger.error('Unhandled error while serving a request', {
         traceId,
         method: c.req.method,
-        path: new URL(c.req.url).pathname,
+        path: redactSecretPaths(new URL(c.req.url).pathname),
         error:
           raw instanceof Error
             ? { name: raw.name, message: raw.message, stack: raw.stack }
