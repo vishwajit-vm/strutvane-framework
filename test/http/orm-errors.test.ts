@@ -106,15 +106,15 @@ const CASES: readonly {
     code: 'tenant_required',
   },
   {
-    name: 'not-found-in-nested-hook',
+    name: 'tenant-required-in-nested-hook',
     error: () =>
       new HookError('http.onRequest', 'outer', 'Hook failed', {
         cause: new HookError('resource.onWrite', 'inner', 'Hook failed', {
-          cause: new ModelNotFoundError('customers', 7),
+          cause: new TenantRequiredError('customers'),
         }),
       }),
-    status: 404,
-    code: 'not_found',
+    status: 403,
+    code: 'tenant_required',
   },
   {
     name: 'mass-assignment',
@@ -250,6 +250,31 @@ describe('ORM errors as problems', () => {
     expect(response.text).not.toMatch(/UNIQUE constraint|pasword|password|Did you mean|not-a-uuid/)
     const thrown = item.error()
     if (thrown instanceof Error) expect(response.text).not.toContain(thrown.message)
+  })
+
+  test("other ORM errors inside a hook stay wrapped: the handler's bug, a 500", async () => {
+    // Only TenantRequiredError is unwrapped from a HookError (RFC-0029 §3); every other ORM error
+    // a handler meets is a fault of the handler, so the request is not told about it.
+    const inHook = (cause: Error) =>
+      new HookError('resource.onWrite', 'audit', 'Hook failed', { cause })
+    const causes: readonly Error[] = [
+      new UniqueViolationError('users', ['email'], { cause: driver }),
+      new ModelNotFoundError('customers', 7),
+      new MassAssignmentError('users', 'is_admin', 'not-fillable'),
+      new OrmUsageError('invalid_page', 'Page numbers start at 1; got 0.'),
+    ]
+    for (const cause of causes) {
+      const wrapped = inHook(cause)
+      expect(normalizeError(wrapped), cause.name).toBe(wrapped)
+    }
+    const routes = defineRoutes([
+      Route.get('/unique-in-hook', () => {
+        throw inHook(new UniqueViolationError('users', ['email'], { cause: driver }))
+      }),
+    ])
+    const res = await testClient(appWith(routes)).getJson('/api/unique-in-hook')
+    res.assertProblem(500, 'internal_error')
+    expect(res.text).not.toMatch(/UNIQUE constraint|email/)
   })
 
   test('an ORM error that only a bug can cause stays a 500', async () => {
