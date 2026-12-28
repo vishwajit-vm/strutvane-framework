@@ -11,7 +11,12 @@ import { createContainer } from '../../src/core/container.ts'
 import { Connection } from '../../src/database/db/connection.ts'
 import { defaultConnection, runWithConnection } from '../../src/database/db/manager.ts'
 import { sqliteDriver } from '../../src/database/db/sqlite-driver.ts'
-import { configureOrm, ormConfig } from '../../src/database/orm/config.ts'
+import {
+  configureOrm,
+  isTenancyKnown,
+  ormConfig,
+  resetTenancyForTests,
+} from '../../src/database/orm/config.ts'
 import {
   registerRelationAllowList,
   relationAllowListVersion,
@@ -23,6 +28,7 @@ import { loadConfig } from '../../src/foundation/config.ts'
 import {
   bindDatabase,
   configureTenancy,
+  configureTenancyFromFiles,
   DatabaseConnectionToken,
   databaseEnv,
   loadRelationAllowList,
@@ -253,6 +259,58 @@ describe('configureTenancy', () => {
     const off = folder({ 'config/tenancy.ts': 'export default { enabled: false }\n' })
     expect(await configureTenancy(off, loadConfig({}, {}))).toBeUndefined()
     expect(ormConfig().tenancy).toBe(false)
+  })
+})
+
+describe('configureTenancyFromFiles: the schema commands decide like the booted app', () => {
+  /** A config tree the way `config/index.ts` exports it (a `defineConfig` has `build(env)`). */
+  const treeWithTenancy = (body: string): string =>
+    `export default { tenancy: { build: (env) => (${body}) } }\n`
+
+  test("the config tree's tenancy key wins over config/tenancy.ts, built with the env", async () => {
+    const root = folder({
+      'config/tenancy.ts': 'export default { enabled: false }\n',
+      'config/index.ts': treeWithTenancy(
+        "{ enabled: env.string('TEAMS', 'off') === 'on', column: 'team_id' }",
+      ),
+    })
+    expect(await configureTenancyFromFiles(root, { TEAMS: 'on' })).toBe('team_id')
+    expect(ormConfig().tenancy).toEqual({ column: 'team_id' })
+    expect(await configureTenancyFromFiles(root, { TEAMS: 'off' })).toBeUndefined()
+    expect(ormConfig().tenancy).toBe(false)
+  })
+
+  test('a config tree without a tenancy key falls back to config/tenancy.ts', async () => {
+    const root = folder({
+      'config/index.ts': 'export default { app: { build: () => ({}) } }\n',
+      'config/tenancy.ts': "export default { enabled: true, column: 'org_id' }\n",
+    })
+    expect(await configureTenancyFromFiles(root, {})).toBe('org_id')
+  })
+
+  test('enabled: false turns tenancy off even when it was on (no stale setting)', async () => {
+    configureOrm({ tenancy: { column: 'tenant_id' } })
+    const root = folder({ 'config/tenancy.ts': 'export default { enabled: false }\n' })
+    expect(await configureTenancyFromFiles(root, {})).toBeUndefined()
+    expect(ormConfig().tenancy).toBe(false)
+  })
+
+  test('tenancy is known only after a decision: a file that fails to load leaves it unknown', async () => {
+    resetTenancyForTests()
+    const broken = folder({
+      'config/tenancy.ts': "throw new Error('config/tenancy.ts is broken')\nexport default {}\n",
+    })
+    await expect(configureTenancyFromFiles(broken, {})).rejects.toThrow(
+      'config/tenancy.ts is broken',
+    )
+    expect(isTenancyKnown()).toBe(false)
+
+    const brokenTree = folder({ 'config/index.ts': "throw new Error('index is broken')\n" })
+    await expect(configureTenancyFromFiles(brokenTree, {})).rejects.toThrow('index is broken')
+    expect(isTenancyKnown()).toBe(false)
+
+    expect(await configureTenancyFromFiles(folder(), {})).toBeUndefined()
+    expect(isTenancyKnown()).toBe(true)
   })
 })
 
