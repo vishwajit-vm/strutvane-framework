@@ -1,6 +1,6 @@
 # feat/extension-points-rfc29: framework extension points for add-ons (RFC-0029), 2026-12-28
 
-Worktree `packages/_work/fw-rfc29`, from `origin/main` 3fd71cb. RFC: hub `docs/rfcs/0029-framework-extension-points.md`
+Worktree `packages/_work/fw-rfc29`, from `origin/main` 3fd71cb, rebased onto e4231e8 (#68, #75). RFC: hub `docs/rfcs/0029-framework-extension-points.md`
 (accepted 2026-12-28, decision #153, all items A–L; gap 6 deferred). Not merged; `changeset version` not run.
 (The previous branch's notes are in git history: `git show 3fd71cb:NEXT.md`.)
 
