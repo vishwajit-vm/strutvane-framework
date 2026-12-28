@@ -1,8 +1,8 @@
 ---
-'@strutvane/framework': patch
+'@strutvane/framework': minor
 ---
 
-Framework extension points for add-ons (RFC-0029, accepted as decision #153): shared answers that replace code several add-ons had copied. All additive for the `^0.5` peer range, except the small breaks listed at the end.
+Framework extension points for add-ons (RFC-0029, accepted as decision #153): shared answers that replace code several add-ons had copied. Part of **framework 0.6.0** (decided by the project lead on 28 Dec 2026, with the https `APP_URL` requirement of framework#61). Mostly additive; the small breaks are listed at the end, and add-ons widen their `@strutvane/framework` peer range to accept 0.6 (see docs/upgrading.md, "0.5 → 0.6").
 
 - **Tenancy, read the way the ORM reads it** (`/database`): `tenantColumn()` and `tenantMode(table)`. They throw `tenancy_unknown` until the app has set tenancy, so a provider's `register()` can never read "single-tenant" in a teams app.
 - **Tenancy at install time** (`/devkit`): `readAppTenancy(fs)` and `tenancyFromSources()` read `config/tenancy.ts` as text, never running it, and see staged dry-run edits. They throw `tenancy_unreadable` when the answer is computed in code, or when the file uses any other shape than `export default { enabled: …, column: … }` with plain names.
@@ -17,7 +17,7 @@ Framework extension points for add-ons (RFC-0029, accepted as decision #153): sh
 - **`TenantDirectory`** (`/contracts`), **`TenantDirectoryToken`** (`/core`) and **`tenantDirectoryContract()`** (`/testing`): list every tenant id for maintenance work. Auth provides the directory.
 - **Faster listing:** the local disk lists a prefix without walking the whole disk.
 
-Breaks (RFC-0029 §12; whether this ships as a patch or as 0.6.0 is the lead's decision):
+Breaks (RFC-0029 §12; the reason this ships as 0.6.0):
 
 - The root `TenantRequiredError` is no longer a `StrutvaneError`. It has no `.status`, and its constructor needs the table.
 - `SanitizeOptions.disable` and `SanitizeOptions.redact` are no longer public, and `PatternRule` gained three members (`basicAuth`, `tokenAuth`, `authorizationHeader`).

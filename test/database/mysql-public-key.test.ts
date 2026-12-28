@@ -278,6 +278,8 @@ const target = (prefix?: string): ConnectionTarget => ({
   username: 'app',
   keys: 'DB_HOST / DB_PORT',
   loginKeys: 'DB_USERNAME / DB_PASSWORD',
+  database: 'crm',
+  databaseKeys: 'DB_DATABASE',
   secrets: ['s3cret-pw'],
   ...(prefix === undefined ? {} : { prefix }),
 })

@@ -7,6 +7,12 @@ Worktree `packages/_work/fw-rfc29`, from `origin/main` 3fd71cb, rebased onto e42
 Local runs: `cmd //c "..\capped-b.cmd <command>"` under the lane-b lock (`packages/_work/.gate-lock-b`);
 the full gate is GitHub CI only (decision #151).
 
+## 0.6.0 (2026-12-28 evening)
+The lead decided: framework **0.6.0** = this PR + #81 (https `APP_URL`, framework#61); 0.5.9 ships first, then the
+coordinator merges both. Merged `origin/main` f6b42e0 (#67 database_missing, #73 admin guard) into this branch (only
+NEXT.md conflicted; kept this branch's). Changeset is now `minor` and says it is part of 0.6.0. The "0.5 → 0.6"
+upgrade notes for both PRs live in `docs/upgrading.md` on #81's branch.
+
 ## Items (RFC §11.1)
 | Item | What | State |
 |---|---|---|
