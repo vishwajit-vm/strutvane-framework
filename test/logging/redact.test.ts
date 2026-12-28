@@ -9,10 +9,10 @@ import {
   DEFAULT_SANITIZE,
   luhnValid,
   normaliseKey,
-  type PatternRule,
   REDACTED,
   redactString,
 } from '../../src/logging/redact.ts'
+import { LEAK, RULES, SECRETS } from './fixtures/pattern-secrets.ts'
 
 const sanitize = createSanitizer()
 
@@ -33,30 +33,6 @@ const json = (v: unknown): string => JSON.stringify(sanitize(v))
  * in the source: secret scanners (GitHub push protection and others) would rightly flag one.
  */
 const fakeKey = (prefix: string, body: string): string => `${prefix}${body}`
-const FAKE_STRIPE_KEY = fakeKey('sk_live_', '51HxAbCdEfGh12345678')
-
-const SECRETS: Record<PatternRule, string> = {
-  jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJlLXZhbHVl',
-  bearer: 'Bearer abcdefghijklmnop1234',
-  urlCredentials: 'postgres://app:hunter2secret@db:5432/main', // trufflehog:ignore
-  privateKey: '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
-  pan: '4111 1111 1111 1111',
-  queryString: 'https://app.test/callback?code=q7Zr4Ns9Kp2&state=1',
-  apiKey: FAKE_STRIPE_KEY,
-  webhook: 'https://hooks.slack.com/services/T0000/B0000/hookSecretValue9',
-  keyValue: 'host=db user=app password=kvSecretValue9',
-}
-const LEAK: Record<PatternRule, string> = {
-  jwt: 'c2lnbmF0dXJlLXZhbHVl',
-  bearer: 'abcdefghijklmnop1234',
-  urlCredentials: 'hunter2secret',
-  queryString: 'q7Zr4Ns9Kp2',
-  apiKey: FAKE_STRIPE_KEY,
-  privateKey: 'MIIEowIBAAKCAQEA',
-  pan: '4111 1111 1111 1111',
-  webhook: 'hookSecretValue9',
-  keyValue: 'kvSecretValue9',
-}
 
 describe('key-based redaction', () => {
   test.each([
@@ -107,7 +83,7 @@ describe('key-based redaction', () => {
 })
 
 describe('pattern-based redaction', () => {
-  for (const rule of Object.keys(SECRETS) as PatternRule[]) {
+  for (const rule of RULES) {
     test(`${rule}: redacted inside free text`, () => {
       const out = redactString(`before ${SECRETS[rule]} after`)
       expect(out).not.toContain(LEAK[rule])

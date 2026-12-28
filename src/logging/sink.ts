@@ -20,11 +20,12 @@
  *
  * @module
  */
+
+import { redactThenTruncate } from '../core/logger/redact-bounded.ts'
 import { dayKeyOf } from './files.ts'
 import type { Formatter } from './format/formatter.ts'
 import { LEVEL_PRIORITY, type Level, type LevelName, toLevel } from './levels.ts'
 import { BoundedQueue, DEFAULT_QUEUE_LIMITS, type QueueItem, type QueueLimits } from './queue.ts'
-import { redactString } from './redact.ts'
 import { DEFAULT_MAX_RECORD_BYTES, MIN_RECORD_BYTES, serializeRecord } from './serialize.ts'
 import { stderrTransport } from './transports/console.ts'
 import type { Batch, Transport } from './transports/types.ts'
@@ -378,8 +379,8 @@ export function describeTransportError(error: unknown): Record<string, unknown> 
 const MAX_ERROR_TEXT = 1_024
 
 function safeText(value: unknown): string {
-  const text = String(value)
-  return redactString(text.length > MAX_ERROR_TEXT ? `${text.slice(0, MAX_ERROR_TEXT)}…` : text)
+  // Redact, then cut (`redact-bounded.ts`): a transport error can quote a connection string.
+  return redactThenTruncate(String(value), MAX_ERROR_TEXT, undefined, () => '…')
 }
 
 function drain(state: State, timeoutMs: number): Promise<FlushResult> {
