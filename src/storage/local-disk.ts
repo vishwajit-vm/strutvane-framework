@@ -17,17 +17,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import {
-  cp,
-  stat as fsStat,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from 'node:fs/promises'
+import { cp, stat as fsStat, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import type {
@@ -39,12 +29,15 @@ import type {
 } from '../contracts/index.ts'
 import { FileNotFoundError, measuring, toStream } from './body.ts'
 import { assertSafeKey, assertSafePrefix, UnsafeKeyError } from './keys.ts'
+import { listLocalKeys } from './local-list.ts'
 import { assertStorableContentType } from './mime.ts'
 import { signUrl } from './signing.ts'
 
 /** Where versions before 0.2.0-next.3 kept the sidecars: inside the root (moved out on first use). */
 const LEGACY_META_DIR = '.strutvane-meta'
 const LEGACY_TMP_DIR = '.strutvane-tmp'
+/** Folders `list()` never reports, at any level (an older version's sidecars). */
+const LEGACY_DIRS: ReadonlySet<string> = new Set([LEGACY_META_DIR, LEGACY_TMP_DIR])
 /** The folder, next to a disk's root, that holds the sidecars of every root in that parent. */
 export const SIDECAR_DIR = '.strutvane-disks'
 
@@ -212,35 +205,19 @@ export function createLocalDisk(options: LocalDiskOptions): StorageDisk {
       assertSafePrefix(prefix)
       await ready()
       const limit = Math.min(Math.max(opts.limit ?? 100, 1), 1000)
-      const keys: string[] = []
-      const walk = async (dir: string, parts: string[]): Promise<void> => {
-        let entries: import('node:fs').Dirent[]
-        try {
-          entries = await readdir(dir, { withFileTypes: true })
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-          throw error
-        }
-        for (const e of entries) {
-          if (e.name === LEGACY_META_DIR || e.name === LEGACY_TMP_DIR) continue
-          if (e.isDirectory()) await walk(join(dir, e.name), [...parts, e.name])
-          else if (e.isFile()) keys.push([...parts, e.name].join('/'))
-        }
-      }
-      await walk(root, [])
-      const matching = keys.filter((k) => k.startsWith(prefix)).sort()
-      const start = opts.cursor ? matching.findIndex((k) => k > (opts.cursor as string)) : 0
-      const slice = start < 0 ? [] : matching.slice(start, start + limit)
+      // Walks only the prefix's folder, in key order, and stops after the page (local-list.ts).
+      const page = await listLocalKeys(root, prefix, {
+        cursor: opts.cursor,
+        limit,
+        skip: LEGACY_DIRS,
+      })
       const items: StoredFile[] = []
-      for (const k of slice) {
+      for (const k of page.keys) {
         const meta = await readMeta(k)
         if (meta) items.push(meta)
       }
-      const last = slice.at(-1)
-      return {
-        items,
-        ...(start >= 0 && start + limit < matching.length && last ? { nextCursor: last } : {}),
-      }
+      const last = page.keys.at(-1)
+      return { items, ...(page.more && last ? { nextCursor: last } : {}) }
     },
     async url(key) {
       const meta = await readMeta(key)
