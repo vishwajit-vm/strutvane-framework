@@ -381,8 +381,9 @@ async function withMigrationConnection<T>(
 
 /**
  * A missing GRANT becomes a {@link DatabaseAccessError} with the statement to run (acceptance
- * B-14); a server that can't be reached or a refused login becomes a `DatabaseConnectionError`
- * (`database_unreachable`, `database_login_failed`; framework#60). Every other error, and one
+ * B-14); a server that can't be reached, a refused login or a sign-in that needs the server's
+ * public key becomes a `DatabaseConnectionError` (`database_unreachable`, `database_login_failed`,
+ * framework#60; `database_public_key_required`, framework#70). Every other error, and one
  * that already carries its own hint, is returned unchanged.
  *
  * `settings` are the ones the command connected with (`DB_MIGRATION_*` applied); `runtime` the
@@ -458,6 +459,8 @@ export function connectionTarget(
     keys,
     loginKeys,
     secrets,
+    prefix: settings.prefix ?? 'DB_',
+    ...(settings.serverPublicKey !== undefined ? { pinnedPublicKey: true } : {}),
   }
 }
 
