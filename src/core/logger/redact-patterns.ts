@@ -63,10 +63,15 @@ const PATTERNS: readonly PatternDef[] = [
     re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
     replace: '[REDACTED:private-key]',
   },
-  // JSON Web Tokens: three base64url segments, starting with the encoded '{"' header.
+  // JSON Web Tokens: three base64url segments, the first containing the encoded '{"' header.
+  // Linear time: a match may only start where a base64url run starts (the lookbehind), the run is
+  // taken whole (lookahead + backreference: JavaScript's atomic group), and a lookahead checks that
+  // it holds `eyJ`. The simpler `eyJ[…]{2,}\.…` restarted at every `eyJ` inside one long run
+  // (`eyJeyJeyJ…`), which is quadratic: 80 KB took seconds. A token glued to a longer run
+  // (`xyzeyJ….….…`) is hidden together with the glued prefix: more hidden, never less.
   {
     rule: 'jwt',
-    re: /eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*/g,
+    re: /(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?eyJ[A-Za-z0-9_-]{2})(?=([A-Za-z0-9_-]+))\1\.(?=([A-Za-z0-9_-]{2,}))\2\.[A-Za-z0-9_-]*/g,
     replace: '[REDACTED:jwt]',
   },
   // HTTP credentials in free text: "Bearer abc…", "Basic dXNlcjpwYXNz", "Token …".

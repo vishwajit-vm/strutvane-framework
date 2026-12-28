@@ -7,7 +7,7 @@
  *    - circular references and very deep nesting
  *    - `BigInt`, `Error` (with cause chains), `Map`/`Set`, binary data and functions
  *    - throwing getters and Proxies
- *    - huge strings, arrays and objects
+ *    - huge strings (redacted first, then cut: `core/logger/redact-bounded.ts`), arrays and objects
  * 2. **Redaction before storage** (RFC-0004 §6):
  *    - *By key:* any key whose normalised name contains a sensitive fragment (`password`,
  *      `token`, `passphrase`, `signature`, `totp`, `cvv`, …) or one of the short whole words (`pin`,
@@ -36,6 +36,7 @@
  * @module
  */
 
+import { redactThenTruncate, truncationNote } from '../core/logger/redact-bounded.ts'
 import {
   asGlobal,
   looksLikeCardNumber,
@@ -125,12 +126,14 @@ export function createSanitizer(options: Partial<SanitizeOptions> = {}): Sanitiz
   const extraPatterns = o.extraPatterns.map(asGlobal)
   const redactPan = o.redact && !o.disable.has('pan')
 
+  // Redact first, then cut (`redact-bounded.ts`): cutting first could leave the start of a secret
+  // that crosses the cut, no longer recognisable, in plain text.
+  const patternOptions = { disable: o.disable, extraPatterns }
   const str = (s: string): string => {
-    const cut =
-      s.length > o.maxStringLength
-        ? `${s.slice(0, o.maxStringLength)}…[truncated ${s.length - o.maxStringLength} chars]`
-        : s
-    return o.redact ? redactString(cut, { disable: o.disable, extraPatterns }) : cut
+    if (o.redact) return redactThenTruncate(s, o.maxStringLength, patternOptions)
+    return s.length > o.maxStringLength
+      ? `${s.slice(0, o.maxStringLength)}${truncationNote(s.length - o.maxStringLength)}`
+      : s
   }
 
   const walk = (value: unknown, depth: number, seen: WeakSet<object>): unknown => {

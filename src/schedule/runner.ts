@@ -12,6 +12,7 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { createWriteStream, mkdirSync, type WriteStream } from 'node:fs'
 import { dirname } from 'node:path'
+import { windowsSystemTool } from './system-tool.ts'
 import type { OutputTarget } from './task.ts'
 
 /**
@@ -217,14 +218,18 @@ export function runProcess(
 /**
  * Stop a child and everything it started. POSIX: signal its process group (it was spawned
  * `detached`, so it leads one). Windows has no signals: `taskkill /T /F` ends the whole tree at
- * once (run without a shell). Errors are ignored: the process may already be gone.
+ * once, run without a shell and by its absolute path (a bare name would be looked up in the task's
+ * working directory first: see `system-tool.ts`). Errors are ignored: the process may already be
+ * gone.
  */
 function killTree(child: ChildProcess, signal: NodeJS.Signals): void {
   const pid = child.pid
   if (pid === undefined) return
   if (process.platform === 'win32') {
-    execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {
-      // Fall back to the direct child if taskkill is unavailable.
+    const taskkill = windowsSystemTool('taskkill.exe')
+    execFile(taskkill, ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {
+      // Fall back to the direct child if taskkill is unavailable. Never retry by bare name: that
+      // would bring back the working-directory lookup the absolute path avoids.
       if (child.exitCode === null && child.signalCode === null) child.kill(signal)
     })
     return
