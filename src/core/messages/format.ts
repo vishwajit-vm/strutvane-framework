@@ -139,7 +139,7 @@ function parse(src: string): Run {
 
   const atEnd: Run = { piece: undefined, rest: undefined, end: n, malformed: false }
   // Answers by depth × index. The fill order below guarantees an answer is present before it is
-  // read; the `?? atEnd` / `?? undefined` fallbacks only satisfy the type checker.
+  // read; the `?? atEnd` / `?? null` fallbacks only satisfy the type checker.
   const runs: (Run | undefined)[] = new Array((MESSAGE_MAX_DEPTH + 1) * stride)
   const optionsAt: (Options | null | undefined)[] = new Array(MESSAGE_MAX_DEPTH * stride)
   const heads: (Head | null | undefined)[] = new Array(n)
