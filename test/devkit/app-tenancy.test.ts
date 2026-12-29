@@ -205,6 +205,27 @@ describe('readAppTenancy: answers only what the files say for certain', () => {
       ).rejects.toThrow(unreadable)
   })
 
+  test('config/index.ts: a default export that is not an object literal throws, even with no `tenancy` text', async () => {
+    const off = 'export default { enabled: false }'
+    for (const index of [
+      // The tree comes from code the reader can't follow: the key could be in there.
+      "import { buildTree } from './tree.ts'\nexport default buildTree()",
+      "import base from './base.ts'\nexport default base",
+      "import * as parts from './parts.ts'\nexport default Object.assign({}, ...Object.values(parts))",
+      'const tree = {}\nexport { tree as default }',
+      'export default { app: {} }\nexport default { app: {} }',
+    ]) {
+      await expect(
+        read({ 'config/tenancy.ts': off, 'config/index.ts': index }),
+        index,
+      ).rejects.toThrow(unreadable)
+      // The message names the file and the fix.
+      await expect(read({ 'config/tenancy.ts': off, 'config/index.ts': index })).rejects.toThrow(
+        /config\/index\.ts .*export default \{ … \}.*--tenancy \/ --no-tenancy/s,
+      )
+    }
+  })
+
   test("config/index.ts: only the skeleton's import of ./tenancy.ts is accepted for the key", async () => {
     const on = "export default { enabled: true, column: 'team_id' }"
     for (const index of [

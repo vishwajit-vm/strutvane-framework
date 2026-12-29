@@ -121,12 +121,14 @@ export function tenancyFromSources(sources: TenancySources): AppTenancy | undefi
 function checkConfigIndex(code: string): void {
   const found = defaultExport(code)
   if (found.kind === 'none') return
-  // Not `export default { … }`: the runtime gets its config tree some way we can't follow.
-  if (found.kind === 'other') {
-    if (/\btenancy\b/.test(code))
-      throw unreadable(CONFIG_INDEX, `${found.why}, so its tenancy key cannot be read`)
-    return
-  }
+  // Not `export default { … }`: the runtime gets its config tree some way we can't follow, so the
+  // tree could hold a tenancy key under any spelling (a spread, a helper, another module). Refuse
+  // whatever the text says, never read it as "no tenancy key".
+  if (found.kind === 'other')
+    throw unreadable(
+      CONFIG_INDEX,
+      `${found.why}, so its tenancy key cannot be read (keep the skeleton's \`export default { … }\` object)`,
+    )
   const entries = topLevelEntries(found.body)
   const opaque = entries.find((entry) => entry.key === undefined && !entry.spread)
   if (opaque !== undefined)
