@@ -8,6 +8,8 @@
  * @module
  */
 
+import { ftypMime, isFtyp, readFtypBrands } from './isobmff.ts'
+
 /** How many leading bytes detection needs. */
 export const SNIFF_BYTES = 512
 
@@ -16,7 +18,16 @@ const startsWith = (b: Uint8Array, sig: readonly number[], offset = 0): boolean 
 
 const ascii = (s: string): number[] => [...s].map((c) => c.charCodeAt(0))
 
-/** Detect a MIME type from the first bytes of a file. */
+/**
+ * Detect a MIME type from the first bytes of a file.
+ *
+ * ISO-BMFF files (MP4, QuickTime, 3GP, HEIC/HEIF, AVIF) are told apart by their `ftyp` brands,
+ * so a phone photo is `image/heic` or `image/avif`, never `video/mp4` (framework#90). An `ftyp`
+ * box that is malformed or names only unknown brands is `application/octet-stream`.
+ *
+ * @example
+ * detectMime(head) // 'image/heic' for an iPhone photo, 'video/mp4' for an `mp42` video
+ */
 export function detectMime(head: Uint8Array): string {
   if (head.length === 0) return 'application/x-empty'
   if (startsWith(head, ascii('%PDF-'))) return 'application/pdf'
@@ -32,7 +43,10 @@ export function detectMime(head: Uint8Array): string {
   if (startsWith(head, [0x1f, 0x8b])) return 'application/gzip'
   if (startsWith(head, ascii('MZ'))) return 'application/x-msdownload'
   if (startsWith(head, [0x7f, 0x45, 0x4c, 0x46])) return 'application/x-executable'
-  if (startsWith(head, ascii('ftyp'), 4)) return 'video/mp4'
+  if (isFtyp(head)) {
+    const brands = readFtypBrands(head)
+    return (brands && ftypMime(brands)) ?? 'application/octet-stream'
+  }
   return detectText(head)
 }
 
