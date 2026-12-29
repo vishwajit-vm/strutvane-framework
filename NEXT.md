@@ -31,7 +31,9 @@ not versioned. **Merge after framework 0.6.0 ships and after E2 (#123).** Once E
 ## Verified locally
 - `tsc --noEmit` (root and `test/database/orm/tsconfig.json`): clean. biome: clean.
 - In-process engines only (`STRUTVANE_TEST_DOCKER=off`): safe-writes 31 passed; sqlite-lock 6 passed.
-- Docker engines + neighbours: see the PR (lane-c run).
+- Docker engines (MySQL, MariaDB, PostgreSQL) and neighbour suites (transactions, tenancy, query builder, dialects,
+  migrations v2, cache, queue): not run locally (the coordinator stopped local suites: laptop overloaded). They rely on
+  GitHub CI, which runs the full suite on real servers.
 
 ## Next
 - Watch CI on the PR; rerun cancelled macOS jobs / Windows 3221225477 with `gh run rerun --failed`. Do not merge.
