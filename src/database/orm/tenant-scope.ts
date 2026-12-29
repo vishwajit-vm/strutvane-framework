@@ -155,7 +155,11 @@ export function assertSelectScoped(ast: SelectAst, bypass: ReadonlySet<string>):
  * connection the active tenant even when its own table is global, because PostgreSQL's RLS on the
  * scoped table reads the tenant from the transaction setting, not from the WHERE clause. Without
  * it, a query on a global table joined to a tenant pivot saw no pivot rows at all (framework#130:
- * `include=tags` from a product returned `[]`). Setting the tenant only narrows what RLS shows.
+ * `include=tags` from a product returned `[]`). Only the ACTIVE tenant is ever sent, and every
+ * tenant reference in the tree must already carry the ORM's own `tenant_id = <active>` condition
+ * (`assertSelectScoped` runs first), so RLS can never show more than that tenant's rows. Raw
+ * conditions are not walked: an audited `unsafeRaw` naming a tenant table is the caller's
+ * responsibility, as everywhere else.
  *
  * @example
  * touchesScopedTable(tagsJoinedToProjectTagAst) // true when project_tag carries tenant_id
