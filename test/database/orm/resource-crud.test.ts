@@ -377,11 +377,29 @@ describe.each(ENGINES)('the generated CRUD API over ORM models on $name', (engin
           )
         ).json as typeof page
         expect(inList.data).toHaveLength(4)
-        // A comma is part of the value, never a separator: "active,inactive" is one value, and
-        // not one of the enum's, so the request is refused rather than read as two statuses.
-        const commaList = await admin.getJson('/api/customers?filter[status][in]=active,inactive')
-        commaList.assertProblem(422, 'validation_failed')
-        expect(commaList.text).toContain('invalid_filter_value')
+        // A-11: on an enum none of whose options holds a comma, "active,inactive" can only mean
+        // two values, so it is split; the array form `[in][]` is the same filter.
+        const commaList = (await admin.getJson('/api/customers?filter[status][in]=active,inactive'))
+          .json as typeof page
+        expect(commaList.data).toHaveLength(4)
+        const arrayForm = (
+          await admin.getJson(
+            '/api/customers?filter[status][in][]=active&filter[status][in][]=inactive',
+          )
+        ).json as typeof page
+        expect(arrayForm.data).toHaveLength(4)
+        const onlyActive = (await admin.getJson('/api/customers?filter[status][in]=active'))
+          .json as typeof page
+        expect(onlyActive.data).toHaveLength(3)
+        // On a free-text column a comma is part of the value, never a separator.
+        const commaName = (await admin.getJson('/api/customers?filter[name][in]=Acme,Crane'))
+          .json as typeof page
+        expect(commaName.data).toEqual([])
+        for (const bad of ['active,', 'active,,inactive', 'active,unknown']) {
+          const refused = await admin.getJson(`/api/customers?filter[status][in]=${bad}`)
+          refused.assertProblem(422, 'validation_failed')
+          expect(refused.text).toContain('invalid_filter_value')
+        }
         // The documented shorthand filter[field]=value means eq (acceptance F-16: it was 422
         // unknown_parameter), with the same allow-lists as the operator form.
         const shorthand = (await admin.getJson('/api/customers?filter[status]=active&sort=-name'))

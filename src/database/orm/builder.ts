@@ -46,7 +46,7 @@ import type {
 } from '../sql/ast.ts'
 import { columnSql, compileSelect } from '../sql/compile.ts'
 import { concat, SqlFragment, text, value } from '../sql/fragment.ts'
-import type { RenderedSql } from '../sql/grammar.ts'
+import { foldedText, type RenderedSql } from '../sql/grammar.ts'
 import {
   type AbortState,
   assertTimeout,
@@ -426,9 +426,10 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     // (which refuses raw SQL naming tenant tables) doesn't mistake the alias for a raw reference.
     const fragment = markScoped(
       concat(
-        text(`substr(${grammar.lowerFunction}(`),
-        columnSql(ref),
-        text('), 1, '),
+        text('substr('),
+        // Cast first on PostgreSQL, like contains and search (A-03): lower() takes text only.
+        foldedText(grammar, columnSql(ref)),
+        text(', 1, '),
         value([...folded].length),
         text(') = '),
         grammar.textParameter(folded),
@@ -1594,7 +1595,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   #containsFragment(ref: ColumnRef, needle: string): SqlFragment {
     const grammar = this.#model.connection().grammar
     // Fold both sides to lower case so matching is case-insensitive on every engine and collation.
-    const haystack = concat(text(`${grammar.lowerFunction}(`), columnSql(ref), text(')'))
+    // foldedText casts first on PostgreSQL, where lower() takes text only (uuid columns, A-03).
+    const haystack = foldedText(grammar, columnSql(ref))
     return markScoped(
       concat(grammar.position(haystack, grammar.textParameter(needle.toLowerCase())), text(' > 0')),
     )
