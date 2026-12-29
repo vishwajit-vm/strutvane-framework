@@ -35,7 +35,8 @@ export const DRIZZLE_KIT_INSTALL = 'npm install --save-dev drizzle-kit@0.31.11'
  * the unquoted path, so it is not mistaken for a missing drizzle-kit.
  *
  * @example
- * isMissingModule(Object.assign(new Error("Cannot find package 'drizzle-kit' imported from /a.mjs"), { code: 'ERR_MODULE_NOT_FOUND' }), 'drizzle-kit') // true
+ * const error = await import('drizzle-kit/api').catch((e: unknown) => e)
+ * isMissingModule(error, 'drizzle-kit') // true when drizzle-kit is not installed
  */
 export function isMissingModule(error: unknown, name: string): boolean {
   if (!(error instanceof Error)) return false
