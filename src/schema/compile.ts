@@ -21,12 +21,22 @@
  * @module
  */
 import { createHash } from 'node:crypto'
-import { type SQL, sql } from 'drizzle-orm'
-import * as pg from 'drizzle-orm/pg-core'
-import * as lite from 'drizzle-orm/sqlite-core'
+import type * as Drizzle from 'drizzle-orm'
+import type { SQL } from 'drizzle-orm'
+import type * as Pg from 'drizzle-orm/pg-core'
+import type * as Lite from 'drizzle-orm/sqlite-core'
 import { columnName, type ModelDefinition } from '../model/define-model.ts'
 import type { FieldDef } from '../model/field.ts'
 import { dependencyOrder } from '../model/registry.ts'
+import { lazyImport } from '../support/lazy.ts'
+
+// drizzle-orm (about 140 modules) loads on the first compile, not when this module loads: the root
+// entry re-exports this file, so a static import put drizzle-orm on the start-up path of every
+// app and every `node strut` command, although only v1 migration planning uses it (issue #35).
+// lazyImport loads the ES module build, the same instance drizzle-kit and an app's import get.
+const drizzle = lazyImport<typeof Drizzle>('drizzle-orm')
+const pgCore = lazyImport<typeof Pg>('drizzle-orm/pg-core')
+const liteCore = lazyImport<typeof Lite>('drizzle-orm/sqlite-core')
 
 /** Kinds of named schema objects. */
 export type ConstraintKind = 'unique' | 'index' | 'check' | 'fk' | 'tenantIndex'
@@ -80,7 +90,7 @@ const quoteLiteral = (v: string): string => `'${v.replaceAll("'", "''")}'`
 
 /** CHECK expression restricting an enum column to its allowed values. */
 export function enumCheck(column: string, values: readonly string[]): SQL {
-  return sql.raw(`"${column}" IN (${values.map(quoteLiteral).join(', ')})`)
+  return drizzle().sql.raw(`"${column}" IN (${values.map(quoteLiteral).join(', ')})`)
 }
 
 /** The default as the database should store it (decimals and big integers as strings). */
@@ -103,10 +113,11 @@ export function tableColumns(model: ModelDefinition): string[] {
 // ───────────────────────────── Postgres ─────────────────────────────
 
 /** A compiled Postgres table. */
-export type PgTable = ReturnType<typeof pg.pgTable>
-type PgBuilder = pg.PgColumnBuilderBase & { notNull(): PgBuilder; default(v: unknown): PgBuilder }
+export type PgTable = ReturnType<typeof Pg.pgTable>
+type PgBuilder = Pg.PgColumnBuilderBase & { notNull(): PgBuilder; default(v: unknown): PgBuilder }
 
 function pgColumn(def: FieldDef, col: string): PgBuilder {
+  const pg = pgCore()
   const make = (): unknown => {
     switch (def.kind) {
       case 'string':
@@ -156,18 +167,19 @@ export function compilePg(
   models: readonly ModelDefinition[],
   options: CompileOptions = {},
 ): Record<string, PgTable> {
+  const pg = pgCore()
   const naming = options.naming ?? defaultNaming
   const tables: Record<string, PgTable> = {}
   const byModel = new Map<string, PgTable>()
-  const targetId = (target: string): pg.AnyPgColumn => {
-    const t = byModel.get(target) as unknown as { id?: pg.AnyPgColumn } | undefined
+  const targetId = (target: string): Pg.AnyPgColumn => {
+    const t = byModel.get(target) as unknown as { id?: Pg.AnyPgColumn } | undefined
     if (!t?.id) throw new Error(`Unknown belongsTo target "${target}"`)
     return t.id
   }
 
   // Targets before dependants, so foreign keys reference already-compiled tables.
   for (const m of dependencyOrder(models)) {
-    const cols: Record<string, pg.PgColumnBuilderBase> = { id: pg.uuid('id').primaryKey() }
+    const cols: Record<string, Pg.PgColumnBuilderBase> = { id: pg.uuid('id').primaryKey() }
     if (m.options.tenant) Object.assign(cols, { tenant_id: pg.uuid('tenant_id').notNull() })
     for (const [key, def] of Object.entries(m.fields)) {
       const col = columnName(key, def)
@@ -184,9 +196,9 @@ export function compilePg(
     }
 
     const table = pg.pgTable(m.table, cols, (t) => {
-      const c = t as unknown as Record<string, pg.AnyPgColumn>
-      const at = (col: string): pg.AnyPgColumn => c[col] as pg.AnyPgColumn
-      const extras: (pg.IndexBuilder | pg.CheckBuilder | pg.ForeignKeyBuilder)[] = []
+      const c = t as unknown as Record<string, Pg.AnyPgColumn>
+      const at = (col: string): Pg.AnyPgColumn => c[col] as Pg.AnyPgColumn
+      const extras: (Pg.IndexBuilder | Pg.CheckBuilder | Pg.ForeignKeyBuilder)[] = []
       if (m.options.tenant)
         extras.push(pg.index(naming('tenantIndex', m.table, 'tenant_id')).on(at('tenant_id')))
       if (m.options.softDeletes)
@@ -226,13 +238,14 @@ export function compilePg(
 // ───────────────────────────── SQLite ─────────────────────────────
 
 /** A compiled SQLite table. */
-export type LiteTable = ReturnType<typeof lite.sqliteTable>
-type LiteBuilder = lite.SQLiteColumnBuilderBase & {
+export type LiteTable = ReturnType<typeof Lite.sqliteTable>
+type LiteBuilder = Lite.SQLiteColumnBuilderBase & {
   notNull(): LiteBuilder
   default(v: unknown): LiteBuilder
 }
 
 function liteColumn(def: FieldDef, col: string): LiteBuilder {
+  const lite = liteCore()
   const make = (): unknown => {
     switch (def.kind) {
       case 'integer':
@@ -266,17 +279,18 @@ export function compileSqlite(
   models: readonly ModelDefinition[],
   options: CompileOptions = {},
 ): Record<string, LiteTable> {
+  const lite = liteCore()
   const naming = options.naming ?? defaultNaming
   const tables: Record<string, LiteTable> = {}
   const byModel = new Map<string, LiteTable>()
-  const targetId = (target: string): lite.AnySQLiteColumn => {
-    const t = byModel.get(target) as unknown as { id?: lite.AnySQLiteColumn } | undefined
+  const targetId = (target: string): Lite.AnySQLiteColumn => {
+    const t = byModel.get(target) as unknown as { id?: Lite.AnySQLiteColumn } | undefined
     if (!t?.id) throw new Error(`Unknown belongsTo target "${target}"`)
     return t.id
   }
 
   for (const m of dependencyOrder(models)) {
-    const cols: Record<string, lite.SQLiteColumnBuilderBase> = { id: lite.text('id').primaryKey() }
+    const cols: Record<string, Lite.SQLiteColumnBuilderBase> = { id: lite.text('id').primaryKey() }
     if (m.options.tenant) Object.assign(cols, { tenant_id: lite.text('tenant_id').notNull() })
     for (const [key, def] of Object.entries(m.fields)) {
       const col = columnName(key, def)
@@ -293,9 +307,9 @@ export function compileSqlite(
     if (m.options.softDeletes) Object.assign(cols, { deleted_at: lite.text('deleted_at') })
 
     const table = lite.sqliteTable(m.table, cols, (t) => {
-      const c = t as unknown as Record<string, lite.AnySQLiteColumn>
-      const at = (col: string): lite.AnySQLiteColumn => c[col] as lite.AnySQLiteColumn
-      const extras: (lite.IndexBuilder | lite.CheckBuilder | lite.ForeignKeyBuilder)[] = []
+      const c = t as unknown as Record<string, Lite.AnySQLiteColumn>
+      const at = (col: string): Lite.AnySQLiteColumn => c[col] as Lite.AnySQLiteColumn
+      const extras: (Lite.IndexBuilder | Lite.CheckBuilder | Lite.ForeignKeyBuilder)[] = []
       if (m.options.tenant)
         extras.push(lite.index(naming('tenantIndex', m.table, 'tenant_id')).on(at('tenant_id')))
       if (m.options.softDeletes)

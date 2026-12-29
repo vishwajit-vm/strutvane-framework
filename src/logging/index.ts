@@ -30,6 +30,12 @@
  * @module
  */
 export type { LogError, LogFields, Logger, LogRecord } from '../contracts/logger.ts'
+export {
+  MAX_SECRET_PATH_RULES,
+  redactSecretPaths,
+  registerSecretPathSegments,
+  type SecretPathRule,
+} from '../core/logger/secret-paths.ts'
 export { report } from '../exceptions/report.ts'
 export {
   Log,
