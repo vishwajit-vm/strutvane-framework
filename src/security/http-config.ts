@@ -21,6 +21,11 @@
  * naming the key. A resolver function can't be configured here (config is data); bind your own
  * client for that, as before.
  *
+ * These settings apply to every request through the bound client and the `Http` facade: an
+ * allowed host or range is reached on any port. They are for the app's own services, so a URL a
+ * user supplied goes through `Http.untrusted()` (no allow list, default ports, `'dns'`), never
+ * through the client as it is.
+ *
  * @module
  */
 import { BootError } from '../foundation/boot-error.ts'

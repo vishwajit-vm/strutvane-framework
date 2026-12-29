@@ -155,6 +155,8 @@ export interface PendingRequestSettings {
   readonly allow: AllowList
   readonly ports: PortSetting
   readonly form: boolean
+  /** This request's own resolver (set by `untrusted()`); otherwise the client's. */
+  readonly resolver?: ResolverSetting
 }
 
 /**
@@ -298,6 +300,31 @@ export class PendingRequest {
   }
 
   /**
+   * Treat this request's URL as untrusted (one a user typed or saved: a webhook, an avatar or
+   * import URL). It drops the client's allow list, which in an app includes `config/http.ts`
+   * `allow`, goes back to the default ports (80 and 443), and resolves names with `'dns'`, which
+   * is cancelled at the deadline instead of holding a thread of the OS resolver. Without it, a
+   * user URL naming a host or range the app allows for its own services would be let through,
+   * on any port.
+   *
+   * Call it first: `allow()` and `ports()` called after it add only what this request names
+   * (keep that to your own package's needs). A function resolver given to the client (tests,
+   * custom resolvers) is kept, since it already receives the deadline's signal.
+   *
+   * @example
+   * await http.untrusted().check(form.webhookUrl) // when the URL is saved
+   * await http.untrusted().timeout(5_000).post(hook.url, payload)
+   */
+  untrusted(): PendingRequest {
+    const clientResolver = this.#state.resolver
+    return this.#with({
+      allow: ALLOW_NOTHING,
+      ports: DEFAULT_PORTS,
+      resolver: typeof clientResolver === 'function' ? clientResolver : 'dns',
+    })
+  }
+
+  /**
    * Check a URL with this request's allow list, ports, resolver and timeout, without sending
    * anything: it throws exactly when a request would be refused before sending (`invalid_url`,
    * `ssrf_blocked`, `port_not_allowed`, `dns_failed`, `timeout`). While faking, names are not
@@ -326,7 +353,7 @@ export class PendingRequest {
       allow: settings.allow,
       ports: settings.ports,
       timeoutMs: settings.timeoutMs,
-      ...(this.#state.resolver !== undefined ? { resolver: this.#state.resolver } : {}),
+      ...resolverOption(settings, this.#state),
     })
   }
 
@@ -429,7 +456,7 @@ export class PendingRequest {
       maxRedirects: this.#settings.maxRedirects,
       allow: this.#settings.allow,
       ports: this.#settings.ports,
-      ...(state.resolver !== undefined ? { resolver: state.resolver } : {}),
+      ...resolverOption(this.#settings, state),
     })
   }
 
@@ -668,6 +695,17 @@ export class HttpClient {
   }
 
   /**
+   * Start a request to an untrusted (user-supplied) URL: no allow list, default ports, the `'dns'`
+   * resolver. See {@link PendingRequest.untrusted}.
+   *
+   * @example
+   * await http.untrusted().post(hook.url, payload)
+   */
+  untrusted(): PendingRequest {
+    return this.#pending().untrusted()
+  }
+
+  /**
    * Start a request that may reach internal ranges or hosts. See {@link PendingRequest.allow}.
    *
    * @example
@@ -754,6 +792,15 @@ export class HttpClient {
  * app.make(HttpClientToken).fake()
  */
 export const HttpClientToken: Token<HttpClient> = token<HttpClient>('strutvane.http-client')
+
+/** The resolver option for one request: its own (from `untrusted()`), else the client's. */
+function resolverOption(
+  settings: PendingRequestSettings,
+  state: HttpClientState,
+): { readonly resolver?: ResolverSetting } {
+  const resolver = settings.resolver ?? state.resolver
+  return resolver === undefined ? {} : { resolver }
+}
 
 function bounded(name: string, value: number, min: number, max: number): number {
   if (!Number.isInteger(value) || value < min || value > max)
