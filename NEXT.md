@@ -3,6 +3,11 @@
 Worktree `packages/_work/fw-deleted-91`, cut from `origin/main` 8bb3336. One minor changeset
 (`.changeset/model-deleted-key-text.md`), **not versioned** (targets framework 0.6.0).
 
+## Review follow-up (2026-12-29, 0.6.0 train review)
+- `canonicalKeyText()` canonicalises numeric strings of at most 40 digits (an optional sign allowed); longer digit
+  strings are returned unchanged instead of being parsed. Tests: the 40/41-digit boundary and a 1 MB string
+  guard. Changeset and docs/package-authors.md say so.
+
 ## Finding: the event already existed
 The v2 ORM has emitted `<singular table>.deleted` since 071c641 (2026-11-18). `delete()` (soft or
 hard) and `forceDelete()` emit it after the outermost COMMIT through `Connection.afterCommit`. It

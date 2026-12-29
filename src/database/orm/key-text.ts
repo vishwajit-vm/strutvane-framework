@@ -15,13 +15,21 @@ import type { ColumnKind } from '../../schema/columns.ts'
 /** Column kinds whose values are integers. */
 const INTEGER_KINDS: ReadonlySet<ColumnKind> = new Set(['id', 'integer', 'bigInteger', 'foreignId'])
 
-const DECIMAL_INTEGER = /^[+-]?\d+$/
+/**
+ * A numeric string short enough to canonicalise: at most 40 digits, which holds every integer key
+ * a database column can store (a 64-bit integer has 20 digits; PostgreSQL `numeric` keys are
+ * rare and still fit). Longer digit strings are not integer keys any engine returns, and parsing
+ * them would cost time that grows with their length after every committed write, so they stay
+ * text, unchanged.
+ */
+const DECIMAL_INTEGER = /^[+-]?\d{1,40}$/
 
 /**
  * The canonical text of a primary-key value, given its column kind:
  *
  * - **integer columns** (`id`, `integer`, `bigInteger`, `foreignId`): base 10 without leading
- *   zeros or a `+` sign, from a `number`, a `bigint` or a numeric string alike;
+ *   zeros or a `+` sign, from a `number`, a `bigint` or a numeric string of up to 40 digits alike
+ *   (a longer string is returned unchanged);
  * - **`uuid` columns**: lower case;
  * - **any other column**: the value as text, unchanged (a `string` key is case- and
  *   zero-sensitive, so `"007"` and `"7"` stay two keys).

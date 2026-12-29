@@ -193,6 +193,24 @@ describe('canonicalKeyText', () => {
     expect(canonicalKeyText(1.5, 'id')).toBe('1.5')
   })
 
+  test('numeric strings are canonicalised up to 40 digits; longer ones stay as they are', () => {
+    const forty = `1${'0'.repeat(39)}`
+    expect(canonicalKeyText(forty, 'bigInteger')).toBe(forty)
+    expect(canonicalKeyText(`000${'9'.repeat(37)}`, 'id')).toBe('9'.repeat(37)) // 40 digits
+    expect(canonicalKeyText(`+${'0'.repeat(39)}7`, 'id')).toBe('7') // sign + 40 digits
+    const fortyOne = `0${'1'.repeat(40)}`
+    expect(canonicalKeyText(fortyOne, 'id')).toBe(fortyOne) // 41 digits: unchanged, zero kept
+    expect(canonicalKeyText(`-${fortyOne}`, 'integer')).toBe(`-${fortyOne}`)
+  })
+
+  test('a huge digit string costs no more than a short one (never parsed)', () => {
+    const huge = '7'.repeat(1_000_000)
+    const started = performance.now()
+    for (let i = 0; i < 20; i += 1) expect(canonicalKeyText(huge, 'id')).toBe(huge)
+    // BigInt parsing 1 MB of digits takes ~0.2 s each (seconds for 20); the bounded check is a quick miss.
+    expect(performance.now() - started).toBeLessThan(1_000)
+  })
+
   test('the event name add-ons subscribe to', () => {
     expect(modelEventName(Project, 'deleted')).toBe('project.deleted')
   })
