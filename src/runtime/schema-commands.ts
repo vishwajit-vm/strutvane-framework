@@ -234,18 +234,21 @@ export async function replayProject(root: string, timeoutMs?: number): Promise<R
  * `sync`): the table names the app configured for the framework's modules (`config/queue.ts`,
  * `config/cache.ts`, `config/notifications.ts`) are flagged internal, so a migration generated
  * before the `{ internal: true }` flag existed still yields no resource, model or factory. The
- * queue's tables (default names included) are flagged global unless they hold a `t.tenant()`
- * column, so a `queue:table` migration written before 0.6.1 still yields shared framework tables
- * that the tenant guard lets the queue use inside a tenant job (hub RFC-0042 §3.4).
+ * queue's tables (default names included; matched by name and columns) are flagged global unless
+ * they hold a tenant column (`t.tenant()`, or the column `config/tenancy.ts` names), so a
+ * `queue:table` migration written before 0.6.1 still yields shared framework tables that the
+ * tenant guard lets the queue use inside a tenant job (hub RFC-0042 §3.4).
  */
 async function replayForGeneration(ctx: CommandContextLike, root: string): Promise<Replay> {
   const replay = await replayProject(root, replayTimeout(ctx))
   const config = await readFrameworkModuleConfig(root, commandEnv(ctx))
   const internal = withInternalTables(replay.state, configuredFrameworkTables(config))
-  return {
-    ...replay,
-    state: withGlobalFrameworkTables(internal, queueFrameworkTables(config.queue)),
-  }
+  const global = withGlobalFrameworkTables(
+    internal,
+    queueFrameworkTables(config.queue),
+    await tenancyColumn(root),
+  )
+  return { ...replay, state: global }
 }
 
 /** The replay timeout a command runs with: `--replay-timeout`, `DB_MIGRATION_REPLAY_TIMEOUT` or 10 s. */
@@ -351,13 +354,20 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
 /** Point the ORM at a replayed schema and the app's tenancy switch (`config/tenancy.ts`, #90). */
 async function prepareOrm(root: string, replay: Replay): Promise<void> {
   registerSchema(schemaSnapshot(replay.state))
+  const column = await tenancyColumn(root)
+  if (column !== undefined) configureOrm({ tenancy: { column } })
+}
+
+/**
+ * The tenant column `config/tenancy.ts` turns on (`tenant_id` when enabled without one), or
+ * `undefined` when the app has no tenancy file or it is off.
+ */
+async function tenancyColumn(root: string): Promise<string | undefined> {
   const file = join(root, 'config', 'tenancy.ts')
-  if (!existsSync(file)) return
+  if (!existsSync(file)) return undefined
   const config = (await importDefault(file)) as { enabled?: unknown; column?: unknown } | undefined
-  if (config?.enabled === true)
-    configureOrm({
-      tenancy: { column: typeof config.column === 'string' ? config.column : 'tenant_id' },
-    })
+  if (config?.enabled !== true) return undefined
+  return typeof config.column === 'string' ? config.column : 'tenant_id'
 }
 
 async function withMigrationConnection<T>(

@@ -22,8 +22,8 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import type { Clock } from '../../src/core/clock.ts'
 import type { Connection } from '../../src/database/db/connection.ts'
 import { configureOrm } from '../../src/database/orm/config.ts'
-import '../../src/database/orm/tenant-scope.ts'
 import { currentTenant, runWithTenant } from '../../src/database/orm/tenancy.ts'
+import { tenantMode } from '../../src/database/orm/tenant-scope.ts'
 import { registeredSchema, registerSchema } from '../../src/database/schema/registry.ts'
 import { registerGlobalFrameworkTables } from '../../src/foundation/database.ts'
 import { queueFrameworkTables } from '../../src/foundation/framework-tables.ts'
@@ -38,6 +38,7 @@ import {
   type QueueTables,
   queueTablesMigration,
 } from '../../src/queue/tables.ts'
+import { withGlobalFrameworkTables } from '../../src/schema/internal-tables.ts'
 import type { Replay } from '../../src/schema/replay.ts'
 import { discoverMigrations, loadMigrations, replayMigrations } from '../../src/schema/replay.ts'
 import { schemaSnapshot } from '../../src/schema/snapshot.ts'
@@ -267,11 +268,64 @@ describe('a queue table with a tenant column', () => {
     expect(warnings).toHaveLength(1)
     expect(warnings[0]?.fields).toEqual({ code: 'queue_table_has_tenant_column', table: 'jobs' })
     expect(warnings[0]?.message).toContain('"jobs" has a tenant column (tenant_id)')
-    expect(warnings[0]?.message).toContain('Drop the tenant_id column from "jobs"')
-    expect(warnings[0]?.message).toContain('node strut queue:table')
+    expect(warnings[0]?.message).toContain('drop the tenant_id column from it in a new migration')
+    expect(warnings[0]?.message).toContain('give the queue other table names in config/queue.ts')
     expect(registeredSchema()?.tables['jobs']?.global).toBeUndefined()
     // The other queue tables are still marked.
     expect(registeredSchema()?.tables['failed_jobs']?.global).toBe(true)
+  })
+
+  test('an app table that only shares a queue name is never made global, nor warned about', async () => {
+    // An app's own `jobs` table (a job board), with or without a tenant column. It is not the
+    // queue's table (other columns), so it keeps the tenant guard's normal rules: without a
+    // tenant column it stays unscopable and every statement on it is refused.
+    const source = `import { migration } from '@strutvane/framework/schema'
+
+export default migration({
+  up(schema) {
+    schema.create('jobs', (t) => {
+      t.uuid('id').primary()
+      t.string('title', 200)
+      t.uuid('project_id')
+    })
+    schema.create('failed_jobs', (t) => {
+      t.uuid('id').primary()
+      t.tenant()
+      t.string('reason', 200)
+    })
+  },
+  down(schema) {
+    schema.dropIfExists('failed_jobs')
+    schema.dropIfExists('jobs')
+  },
+})
+`
+    configureOrm({ tenancy: { column: 'tenant_id' } })
+    const replay = await replayed(source)
+    registerSchema(schemaSnapshot(replay.state))
+    const warnings: unknown[] = []
+    registerGlobalFrameworkTables(queueFrameworkTables(undefined), 'tenant_id', (...args) =>
+      warnings.push(args),
+    )
+    expect(warnings).toEqual([])
+    expect(registeredSchema()?.tables['jobs']?.global).toBeUndefined()
+    expect(registeredSchema()?.tables['failed_jobs']?.global).toBeUndefined()
+    expect(tenantMode('jobs')).toBe('unscopable')
+    expect(tenantMode('failed_jobs')).toBe('scoped')
+    // The schema commands' path applies the same rule.
+    const generated = withGlobalFrameworkTables(replay.state, queueFrameworkTables(undefined))
+    expect(generated.tables.find((table) => table.name === 'jobs')?.global).toBeUndefined()
+  })
+
+  test('the schema commands leave a queue table with a same-named tenant column un-marked', async () => {
+    const replay = await replayed(withTenantJobs('tenant_id', false))
+    const generated = withGlobalFrameworkTables(
+      replay.state,
+      queueFrameworkTables(undefined),
+      'tenant_id',
+    )
+    expect(generated.tables.find((table) => table.name === 'jobs')?.global).toBeUndefined()
+    expect(generated.tables.find((table) => table.name === 'failed_jobs')?.global).toBe(true)
   })
 
   test('without a registered schema there is nothing to mark or warn about', () => {
@@ -286,7 +340,7 @@ describe('a queue table with a tenant column', () => {
 
 describe('queueFrameworkTables: the names the queue module really uses', () => {
   test('defaults when config/queue.ts sets nothing', () => {
-    expect([...queueFrameworkTables(undefined)].sort()).toEqual(
+    expect([...queueFrameworkTables(undefined).keys()].sort()).toEqual(
       Object.values(DEFAULT_QUEUE_TABLES).sort(),
     )
   })
@@ -300,7 +354,7 @@ describe('queueFrameworkTables: the names the queue module really uses', () => {
       outbox: { table: 'work_outbox' },
       completed: { table: 'work_done' },
     })
-    expect([...names].sort()).toEqual(
+    expect([...names.keys()].sort()).toEqual(
       [
         'work_batch_members',
         'work_batches',
@@ -333,7 +387,7 @@ describe('queueFrameworkTables: the names the queue module really uses', () => {
     })
     expect(names.has('jobs')).toBe(true)
     expect(names.has('email_jobs')).toBe(true)
-    expect([...names].some((name) => name.includes(' '))).toBe(false)
+    expect([...names.keys()].some((name) => name.includes(' '))).toBe(false)
     expect(names.has('queue_locks')).toBe(false)
   })
 })

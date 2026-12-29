@@ -45,6 +45,63 @@ export const DEFAULT_QUEUE_TABLES: QueueTables = Object.freeze({
 })
 
 /**
+ * The columns of each queue table, by role: what `queue:table` and {@link createQueueTables}
+ * create, and what the queue's stores read and write. Used to tell the queue's own table from an
+ * app table that only shares its name (an app's own `jobs` table): only a table with every column
+ * of its role is treated as the queue's (`queueFrameworkTables`).
+ *
+ * @example
+ * QUEUE_TABLE_COLUMNS.locks // ['key', 'owner', 'expires_at']
+ */
+export const QUEUE_TABLE_COLUMNS: Readonly<Record<keyof QueueTables, readonly string[]>> =
+  Object.freeze({
+    jobs: Object.freeze([
+      'id',
+      'queue',
+      'payload',
+      'attempts',
+      'available_at',
+      'reserved_until',
+      'reservation',
+      'created_at',
+    ]),
+    failed: Object.freeze([
+      'id',
+      'connection',
+      'queue',
+      'job',
+      'payload',
+      'exception',
+      'failed_at',
+    ]),
+    locks: Object.freeze(['key', 'owner', 'expires_at']),
+    batches: Object.freeze([
+      'id',
+      'name',
+      'total_jobs',
+      'pending_jobs',
+      'failed_jobs',
+      'created_at',
+      'cancelled_at',
+      'finished_at',
+      'caught_at',
+    ]),
+    batchJobs: Object.freeze(['batch_id', 'job_id', 'state']),
+    outbox: Object.freeze([
+      'id',
+      'connection',
+      'queue',
+      'payload',
+      'available_at',
+      'created_at',
+      'claimed_until',
+      'claim',
+      'dispatched_at',
+    ]),
+    completed: Object.freeze(['connection', 'id', 'outcome', 'completed_at']),
+  })
+
+/**
  * Create the queue tables if they don't exist (tests, scripts). Apps use `queue:table`.
  *
  * @example

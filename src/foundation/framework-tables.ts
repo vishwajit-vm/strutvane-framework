@@ -24,7 +24,7 @@
  *
  * @module
  */
-import { DEFAULT_QUEUE_TABLES } from '../queue/tables.ts'
+import { DEFAULT_QUEUE_TABLES, QUEUE_TABLE_COLUMNS, type QueueTables } from '../queue/tables.ts'
 import { BootError } from './boot-error.ts'
 import { readConfigFile } from './config-file.ts'
 import type { EnvSource } from './env.ts'
@@ -76,31 +76,34 @@ export function configuredFrameworkTables(config: FrameworkModuleConfig): Readon
 }
 
 /**
- * The table names the queue module uses with this `config/queue.ts`, **default names included**:
- * the jobs table of every `database` connection (the built-in `database` connection too, unless
- * the app replaced it), the failed-job table (unless the failed store is the memory store), the
- * unique-lock, batch, batch-member, outbox and completed-job tables. The names are resolved
- * exactly as the queue module resolves them (`queue/config.ts`), so the set names the tables the
- * queue really reads and writes, and nothing else.
+ * The tables the queue module uses with this `config/queue.ts`, **default names included**, each
+ * with the columns its role has ({@link QUEUE_TABLE_COLUMNS}): the jobs table of every `database`
+ * connection (the built-in `database` connection too, unless the app replaced it), the failed-job
+ * table (unless the failed store is the memory store), the unique-lock, batch, batch-member,
+ * outbox and completed-job tables. The names are resolved exactly as the queue module resolves
+ * them (`queue/config.ts`).
  *
  * Why it exists: the queue keeps tenants apart itself (each envelope carries its signed tenant),
  * so its tables are shared framework bookkeeping, `{ global: true }` like the cache and scheduler
  * lock tables. Migrations written by `queue:table` before 0.6.1 lack that flag; boot and the
- * schema commands mark these names global (`withGlobalFrameworkTables`) so those apps work under
- * tenancy without a new migration.
+ * schema commands mark these tables global (`withGlobalFrameworkTables`), so those apps work under
+ * tenancy without a new migration. The columns let that marking tell the queue's table from an
+ * app table that only shares the name (an app's own `jobs` table stays as it was: refused under
+ * tenancy until it gets a tenant column).
  *
  * @example
- * queueFrameworkTables(undefined)
- * // Set { 'jobs', 'failed_jobs', 'queue_locks', 'job_batches', 'job_batch_jobs', 'queue_outbox', 'queue_completed' }
- * queueFrameworkTables({ connections: { database: { driver: 'database', table: 'work_items' } } }).has('work_items') // true
+ * [...queueFrameworkTables(undefined).keys()]
+ * // ['jobs', 'failed_jobs', 'queue_locks', 'job_batches', 'job_batch_jobs', 'queue_outbox', 'queue_completed']
+ * queueFrameworkTables({ completed: { table: 'work_done' } }).get('work_done') // ['connection', 'id', 'outcome', 'completed_at']
  */
-export function queueFrameworkTables(queueConfig: unknown): ReadonlySet<string> {
-  const found = new Set<string>()
-  const add = (value: unknown, fallback: string): void => {
+export function queueFrameworkTables(queueConfig: unknown): ReadonlyMap<string, readonly string[]> {
+  const found = new Map<string, readonly string[]>()
+  const add = (value: unknown, role: keyof QueueTables): void => {
     // An unset name means the default; a set name that is not a plain table name is refused by
     // the queue module at boot, so it names no table here.
-    if (value === undefined) found.add(fallback)
-    else if (typeof value === 'string' && TABLE_NAME.test(value)) found.add(value)
+    if (value === undefined) found.set(DEFAULT_QUEUE_TABLES[role], QUEUE_TABLE_COLUMNS[role])
+    else if (typeof value === 'string' && TABLE_NAME.test(value))
+      found.set(value, QUEUE_TABLE_COLUMNS[role])
   }
   const queue = record(queueConfig)
   // The built-in connections, then the app's (which may replace them), as `bindQueue` does.
@@ -110,15 +113,14 @@ export function queueFrameworkTables(queueConfig: unknown): ReadonlySet<string> 
     ...record(queue['connections']),
   }
   for (const connection of Object.values(connections))
-    if (record(connection)['driver'] === 'database')
-      add(record(connection)['table'], DEFAULT_QUEUE_TABLES.jobs)
+    if (record(connection)['driver'] === 'database') add(record(connection)['table'], 'jobs')
   const failed = record(queue['failed'])
-  if (failed['driver'] !== 'memory') add(failed['table'], DEFAULT_QUEUE_TABLES.failed)
-  add(queue['locksTable'], DEFAULT_QUEUE_TABLES.locks)
-  add(record(queue['batching'])['table'], DEFAULT_QUEUE_TABLES.batches)
-  add(record(queue['batching'])['jobsTable'], DEFAULT_QUEUE_TABLES.batchJobs)
-  add(record(queue['outbox'])['table'], DEFAULT_QUEUE_TABLES.outbox)
-  add(record(queue['completed'])['table'], DEFAULT_QUEUE_TABLES.completed)
+  if (failed['driver'] !== 'memory') add(failed['table'], 'failed')
+  add(queue['locksTable'], 'locks')
+  add(record(queue['batching'])['table'], 'batches')
+  add(record(queue['batching'])['jobsTable'], 'batchJobs')
+  add(record(queue['outbox'])['table'], 'outbox')
+  add(record(queue['completed'])['table'], 'completed')
   return found
 }
 

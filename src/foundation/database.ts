@@ -33,6 +33,7 @@ import { registerRelationAllowList } from '../database/orm/relation-allow-list.t
 import { SKIPPED_REASONS, type SkippedReason } from '../database/orm/relation-methods.ts'
 import { registeredSchema, registerSchema } from '../database/schema/registry.ts'
 import {
+  type FrameworkTableShapes,
   frameworkTablesWithTenantColumn,
   snapshotWithGlobalFrameworkTables,
   snapshotWithInternalTables,
@@ -203,7 +204,8 @@ export function loadSchemaSnapshot(
 
 /**
  * Mark the framework's shared bookkeeping tables (`globalTables`, the queue's, from
- * `queueFrameworkTables`) `{ global: true }` in the registered schema, after tenancy is
+ * `queueFrameworkTables`: matched by name and columns, so an app table that only shares a name is
+ * never marked) `{ global: true }` in the registered schema, after tenancy is
  * configured, so the tenant guard does not refuse the queue's own statements inside a tenant
  * request or job. Apps whose `queue:table` migration predates the flag (before 0.6.1) work without
  * a new migration.
@@ -219,7 +221,7 @@ export function loadSchemaSnapshot(
  * )
  */
 export function registerGlobalFrameworkTables(
-  globalTables: ReadonlySet<string>,
+  globalTables: FrameworkTableShapes,
   tenantColumn: string | undefined,
   warn: (message: string, fields: { readonly code: string; readonly table: string }) => void,
 ): void {
@@ -234,7 +236,7 @@ export function registerGlobalFrameworkTables(
   ))
     warn(
       `The queue table "${table}" has a tenant column (${column}), but the queue's tables are shared framework tables: the queue keeps tenants apart itself, and its statements on "${table}" are refused inside a tenant job. ` +
-        `Drop the ${column} column from "${table}" in a new migration (node strut make:migration), or recreate the queue tables with node strut queue:table. Framework 0.7 refuses to boot with this table.`,
+        `If "${table}" is the queue's table, drop the ${column} column from it in a new migration (node strut make:migration). If it is your own table, give the queue other table names in config/queue.ts and run node strut queue:table. Framework 0.7 refuses to boot with this table.`,
       { code: 'queue_table_has_tenant_column', table },
     )
 }

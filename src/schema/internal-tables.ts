@@ -104,28 +104,38 @@ function markInternal(table: TableState, names: ReadonlySet<string>): TableState
 }
 
 /**
- * The schema with every table named in `names` flagged `{ global: true }`, for the framework
+ * The shared framework tables to mark global: table name → the columns that table must have to be
+ * the framework's (`queueFrameworkTables`). A table that only shares the name is not the
+ * framework's and is never marked.
+ */
+export type FrameworkTableShapes = ReadonlyMap<string, readonly string[]>
+
+/**
+ * The schema with every table named in `shapes` flagged `{ global: true }`, for the framework
  * tables that are shared bookkeeping (the queue's, see `queueFrameworkTables`): a migration
  * written before the flag existed still yields a global table, so the tenant guard does not
  * refuse the queue's own statements inside a tenant job.
  *
- * Only a table that is already internal (flagged, or a default name on {@link INTERNAL_TABLES})
- * and has **no tenant column** is marked: a table that holds a tenant column belongs to one tenant
- * per row and is never made global (see {@link frameworkTablesWithTenantColumn} for the warning).
- * Tables not marked are kept as they are (the same objects).
+ * Fail closed: a table is marked only when it is already internal (flagged, or a default name on
+ * {@link INTERNAL_TABLES}), has **every column** its role has (so an app's own `jobs` table, which
+ * only shares the name, stays unscopable and refused under tenancy), and has **no tenant column**
+ * (one declared with `t.tenant()`, or one named `tenantColumn`): a table holding a tenant column
+ * belongs to one tenant per row and is never made global (see
+ * {@link frameworkTablesWithTenantColumn} for the warning). Tables not marked are kept as they are
+ * (the same objects).
  *
  * @example
- * withGlobalFrameworkTables(replay.state, new Set(['jobs'])).tables.find((t) => t.name === 'jobs')?.global // true
+ * withGlobalFrameworkTables(replay.state, queueFrameworkTables(undefined), 'tenant_id')
  */
 export function withGlobalFrameworkTables(
   state: SchemaState,
-  names: ReadonlySet<string>,
+  shapes: FrameworkTableShapes,
   tenantColumn?: string,
 ): SchemaState {
-  if (names.size === 0) return state
+  if (shapes.size === 0) return state
   return {
     ...state,
-    tables: state.tables.map((table) => markGlobal(table, names, tenantColumn)),
+    tables: state.tables.map((table) => markGlobal(table, shapes, tenantColumn)),
   }
 }
 
@@ -134,18 +144,18 @@ export function withGlobalFrameworkTables(
  * name). Returns the same object when nothing changes.
  *
  * @example
- * snapshotWithGlobalFrameworkTables(snapshot, new Set(['jobs']), 'tenant_id').tables['jobs']?.global // true
+ * snapshotWithGlobalFrameworkTables(snapshot, queueFrameworkTables(undefined), 'tenant_id').tables['jobs']?.global // true
  */
 export function snapshotWithGlobalFrameworkTables(
   snapshot: SchemaSnapshot,
-  names: ReadonlySet<string>,
+  shapes: FrameworkTableShapes,
   tenantColumn?: string,
 ): SchemaSnapshot {
-  if (names.size === 0) return snapshot
+  if (shapes.size === 0) return snapshot
   let changed = false
   const tables: Record<string, TableState> = {}
   for (const [key, table] of Object.entries(snapshot.tables)) {
-    const marked = markGlobal(table, names, tenantColumn)
+    const marked = markGlobal(table, shapes, tenantColumn)
     if (marked !== table) changed = true
     tables[key] = marked
   }
@@ -153,21 +163,22 @@ export function snapshotWithGlobalFrameworkTables(
 }
 
 /**
- * The tables named in `names` that have a tenant column (one declared with `t.tenant()`, or one
- * named `tenantColumn`), with that column: shared framework bookkeeping that a migration scoped
- * to one tenant. {@link withGlobalFrameworkTables} leaves them as they are; boot warns about each.
+ * The framework tables in `shapes` (matched by name **and** columns, so an app table that only
+ * shares the name is not one) that have a tenant column (one declared with `t.tenant()`, or one
+ * named `tenantColumn`), with that column: shared framework bookkeeping that a migration scoped to
+ * one tenant. {@link withGlobalFrameworkTables} leaves them as they are; boot warns about each.
  *
  * @example
- * frameworkTablesWithTenantColumn(snapshot, new Set(['jobs']), 'tenant_id') // [{ table: 'jobs', column: 'tenant_id' }]
+ * frameworkTablesWithTenantColumn(snapshot, queueFrameworkTables(undefined), 'tenant_id') // [{ table: 'jobs', column: 'tenant_id' }]
  */
 export function frameworkTablesWithTenantColumn(
   snapshot: SchemaSnapshot,
-  names: ReadonlySet<string>,
+  shapes: FrameworkTableShapes,
   tenantColumn?: string,
 ): readonly { readonly table: string; readonly column: string }[] {
   const found: { table: string; column: string }[] = []
   for (const table of Object.values(snapshot.tables)) {
-    if (!names.has(table.name)) continue
+    if (!hasShape(table, shapes)) continue
     const column = tenantColumnOf(table, tenantColumn)
     if (column !== undefined) found.push({ table: table.name, column })
   }
@@ -176,13 +187,21 @@ export function frameworkTablesWithTenantColumn(
 
 function markGlobal(
   table: TableState,
-  names: ReadonlySet<string>,
+  shapes: FrameworkTableShapes,
   tenantColumn: string | undefined,
 ): TableState {
-  if (!names.has(table.name) || table.global === true) return table
+  if (table.global === true || !hasShape(table, shapes)) return table
   const internal = table.internal === true || isInternalTable(table.name)
   if (!internal || tenantColumnOf(table, tenantColumn) !== undefined) return table
   return { ...table, global: true }
+}
+
+/** Whether the table is named in `shapes` and has every column listed for that name. */
+function hasShape(table: TableState, shapes: FrameworkTableShapes): boolean {
+  const required = shapes.get(table.name)
+  if (required === undefined) return false
+  const columns = new Set(table.columns.map((column) => column.name))
+  return required.every((column) => columns.has(column))
 }
 
 /** The table's tenant column: one declared with `t.tenant()`, or one named `tenantColumn`. */

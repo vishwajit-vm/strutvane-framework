@@ -36,6 +36,7 @@ import {
   loadSchemaSnapshot,
 } from '../../src/foundation/database.ts'
 import { defineConfig } from '../../src/index.ts'
+import { QUEUE_TABLE_COLUMNS } from '../../src/queue/tables.ts'
 import { APP_KEY } from '../app/helpers.ts'
 
 const folders: string[] = []
@@ -303,24 +304,23 @@ describe('the model connection inside and outside an application', () => {
 })
 
 describe('boot marks the queue tables global under tenancy (hub RFC-0042 §3.4)', () => {
-  /** A snapshot as `migrate` wrote it before 0.6.1: the queue tables internal, not global. */
-  function snapshot(jobsColumns: readonly Readonly<Record<string, unknown>>[]): string {
-    const table = (name: string, columns = [{ name: 'id', kind: 'string', nullable: false }]) => ({
+  /**
+   * A snapshot as `migrate` wrote it before 0.6.1: the queue tables internal, not global, with
+   * their real columns ({@link QUEUE_TABLE_COLUMNS}); `jobsExtra` adds columns to the jobs table.
+   */
+  function snapshot(jobsExtra: readonly string[] = []): string {
+    const table = (name: string, columns: readonly string[]) => ({
       name,
       internal: true,
-      columns,
+      columns: columns.map((column) => ({ name: column, kind: 'string', nullable: false })),
       indexes: [],
     })
     return JSON.stringify({
       version: 1,
       tables: {
-        jobs: table('jobs', [{ name: 'id', kind: 'string', nullable: false }, ...jobsColumns] as {
-          name: string
-          kind: string
-          nullable: boolean
-        }[]),
-        failed_jobs: table('failed_jobs'),
-        work_done: table('work_done'),
+        jobs: table('jobs', [...QUEUE_TABLE_COLUMNS.jobs, ...jobsExtra]),
+        failed_jobs: table('failed_jobs', QUEUE_TABLE_COLUMNS.failed),
+        work_done: table('work_done', QUEUE_TABLE_COLUMNS.completed),
       },
     })
   }
@@ -347,7 +347,7 @@ describe('boot marks the queue tables global under tenancy (hub RFC-0042 §3.4)'
 
   test('an app migrated before the flag boots with its queue tables global, renamed ones included', async () => {
     const root = folder({
-      '.strutvane/schema.json': snapshot([]),
+      '.strutvane/schema.json': snapshot(),
       'config/tenancy.ts': 'export default { enabled: true }\n',
     })
     await boot(root, { completed: { table: 'work_done' } })
@@ -359,7 +359,7 @@ describe('boot marks the queue tables global under tenancy (hub RFC-0042 §3.4)'
 
   test('a queue table with the tenant column stays scoped, and boot warns naming it and the fix', async () => {
     const root = folder({
-      '.strutvane/schema.json': snapshot([{ name: 'tenant_id', kind: 'uuid', nullable: false }]),
+      '.strutvane/schema.json': snapshot(['tenant_id']),
       'config/tenancy.ts': 'export default { enabled: true }\n',
     })
     await boot(root)
