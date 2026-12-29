@@ -470,29 +470,37 @@ export function browsableUrl(
 }
 
 /**
- * A warning for the "Server started" log when the printed URL is not `APP_URL`'s origin, or
- * `undefined` when they agree (or there is no usable `APP_URL`). Why: auth accepts a sign-in only
- * from `APP_URL`'s origin, so opening any other address (another port after `--port`, another host
- * name) is refused with 403; this names the fix before anyone tries. A wildcard bind
- * never warns: inside a container the published port legitimately differs from the bound one.
+ * A warning for the "Server started" log when this is a local setup (`APP_URL` a plain-http
+ * loopback URL) and the printed URL is not `APP_URL`'s origin, else `undefined`. Why: auth
+ * accepts a sign-in only from a page at `APP_URL`'s origin or the address it posts to, so after
+ * `--port 3100` with `APP_URL` still on 3000 the UI's sign-in is refused with 403; this names the
+ * fix before anyone tries. Never for an https or non-loopback `APP_URL`: that is a proxy in front
+ * (production behind nginx binds `127.0.0.1` on purpose), and advice to point `APP_URL` at a
+ * plain-http loopback address there would make the session cookie lose `Secure`. Never for a
+ * wildcard bind either: inside a container the published port legitimately differs.
  *
  * @example
  * appUrlMismatch({ url: 'http://127.0.0.1:3100', port: 3100 }, 'http://localhost:3000')
- * // 'APP_URL is http://localhost:3000, but this server listens on port 3100: …'
+ * // 'APP_URL is http://localhost:3000, but this server listens on http://127.0.0.1:3100: …'
  */
 export function appUrlMismatch(
   server: Pick<RunningServer, 'url' | 'port'>,
   appUrl: string | undefined,
 ): string | undefined {
-  if (!URL.canParse(server.url) || isWildcardAddress(new URL(server.url).hostname)) return undefined
+  if (!URL.canParse(server.url)) return undefined
+  const bound = new URL(server.url)
+  if (isWildcardAddress(bound.hostname)) return undefined
   const configured = httpAppUrl(appUrl)
-  if (configured === undefined) return undefined
-  const shown = browsableUrl(server, appUrl)
-  if (URL.canParse(shown) && new URL(shown).origin === configured.origin) return undefined
-  const fix = `set APP_URL=http://localhost:${server.port} in .env (or the address you open)`
-  if (isLoopbackHost(configured.hostname) && configured.protocol === 'http:')
-    return `APP_URL is ${configured.origin}, but this server listens on port ${server.port}: sign-in is refused from any other address (403). Open ${configured.origin} after starting on that port, or ${fix}.`
-  return `APP_URL is ${configured.origin}, but this server is opened at ${server.url}: sign-in is refused from any address other than APP_URL (403). Open ${configured.origin}, or ${fix}.`
+  if (
+    configured === undefined ||
+    configured.protocol !== 'http:' ||
+    !isLoopbackHost(configured.hostname)
+  )
+    return undefined
+  if (sameLoopbackServer(bound, configured, server.port)) return undefined
+  // `localhost` names a loopback bind of any spelling (sameLoopbackServer); `[::1]` only itself.
+  const suggested = bound.hostname === '[::1]' ? bound.origin : `http://localhost:${server.port}`
+  return `APP_URL is ${configured.origin}, but this server listens on ${bound.origin}: sign-in from the page you open is refused (403) unless it is at APP_URL. Set APP_URL=${suggested} in .env, or start the server on APP_URL's port.`
 }
 
 /** `APP_URL` as a URL when it is an absolute http(s) URL, else `undefined`. */
@@ -509,13 +517,17 @@ function shownUrl(url: URL): string {
 }
 
 /**
- * `true` when a loopback bind and a plain-http loopback `APP_URL` name the same server: both
- * hosts loopback, same port. https is excluded: this server speaks plain http, so an https
- * `APP_URL` is a proxy in front, which is not this address.
+ * `true` when a loopback bind and a plain-http loopback `APP_URL` name the same server: same
+ * port, and the same host, or `APP_URL` says `localhost` (the name the skeleton writes, which the
+ * browser resolves to this machine's loopback). Two different addresses (`127.0.0.1` and `[::1]`)
+ * are never the same: another local process can listen on the other family's port. https is
+ * excluded: this server speaks plain http, so an https `APP_URL` is a proxy in front.
  */
 function sameLoopbackServer(bound: URL, configured: URL, port: number): boolean {
   if (configured.protocol !== 'http:') return false
   if (!isLoopbackHost(bound.hostname) || !isLoopbackHost(configured.hostname)) return false
+  const host = configured.hostname.toLowerCase()
+  if (host !== 'localhost' && host !== bound.hostname.toLowerCase()) return false
   const configuredPort = configured.port === '' ? 80 : Number(configured.port)
   return configuredPort === port
 }

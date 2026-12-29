@@ -471,10 +471,13 @@ describe('DOCK-2: listening on every interface inside a container', () => {
   it('a loopback bind prints a loopback APP_URL on the same port, so the printed link can sign in', () => {
     for (const url of ['http://127.0.0.1:3100', 'http://[::1]:3100', 'http://localhost:3100']) {
       const server = { url, port: 3100 }
+      // `localhost` (what the skeleton writes) names a loopback bind of any spelling.
       expect(browsableUrl(server, 'http://localhost:3100')).toBe('http://localhost:3100')
-      expect(browsableUrl(server, 'http://127.0.0.1:3100/')).toBe('http://127.0.0.1:3100')
-      expect(appUrlMismatch(server, 'http://localhost:3100')).toBeUndefined()
+      expect(appUrlMismatch(server, 'http://localhost:3100/')).toBeUndefined()
     }
+    expect(
+      browsableUrl({ url: 'http://127.0.0.1:3100', port: 3100 }, 'http://127.0.0.1:3100/'),
+    ).toBe('http://127.0.0.1:3100')
     // Port 80 is implied by a plain-http APP_URL without a port.
     expect(browsableUrl({ url: 'http://127.0.0.1:80', port: 80 }, 'http://localhost')).toBe(
       'http://localhost',
@@ -486,24 +489,36 @@ describe('DOCK-2: listening on every interface inside a container', () => {
     )
   })
 
-  it('a loopback bind keeps its own URL and warns when APP_URL names another port or host', () => {
-    const server = { url: 'http://127.0.0.1:3100', port: 3100 }
-    // `--port 3100` with APP_URL still on 3000 (acceptance A-06): the warning names both fixes.
-    expect(browsableUrl(server, 'http://localhost:3000')).toBe(server.url)
-    const port = appUrlMismatch(server, 'http://localhost:3000')
-    expect(port).toContain('APP_URL is http://localhost:3000')
-    expect(port).toContain('port 3100')
-    expect(port).toContain('(403)')
-    expect(port).toContain('APP_URL=http://localhost:3100')
-    // A non-loopback APP_URL (a local proxy name) or https: not this address, so it warns.
-    for (const appUrl of ['http://myapp.test', 'https://localhost:3100']) {
-      expect(browsableUrl(server, appUrl)).toBe(server.url)
-      expect(appUrlMismatch(server, appUrl)).toContain(`APP_URL is ${new URL(appUrl).origin}`)
-    }
+  it('two different loopback addresses are never treated as one server (another process may own the other)', () => {
+    const v6 = { url: 'http://[::1]:3100', port: 3100 }
+    expect(browsableUrl(v6, 'http://127.0.0.1:3100')).toBe(v6.url)
+    expect(appUrlMismatch(v6, 'http://127.0.0.1:3100')).toContain('APP_URL=http://[::1]:3100')
+    const v4 = { url: 'http://127.0.0.1:3100', port: 3100 }
+    expect(browsableUrl(v4, 'http://[::1]:3100')).toBe(v4.url)
+    expect(appUrlMismatch(v4, 'http://[::1]:3100')).toContain('APP_URL=http://localhost:3100')
   })
 
-  it('no warning without a usable APP_URL, or for a wildcard bind (container ports are mapped)', () => {
+  it('a local APP_URL on another port keeps the bind URL and warns with the fix (A-06)', () => {
     const server = { url: 'http://127.0.0.1:3100', port: 3100 }
+    expect(browsableUrl(server, 'http://localhost:3000')).toBe(server.url)
+    const warning = appUrlMismatch(server, 'http://localhost:3000')
+    expect(warning).toContain('APP_URL is http://localhost:3000')
+    expect(warning).toContain('listens on http://127.0.0.1:3100')
+    expect(warning).toContain('(403)')
+    expect(warning).toContain('APP_URL=http://localhost:3100')
+  })
+
+  it('no warning for a proxy APP_URL (https or another host), without a usable APP_URL, or on a wildcard bind', () => {
+    const server = { url: 'http://127.0.0.1:3100', port: 3100 }
+    // Production behind nginx binds 127.0.0.1 on purpose; never advise a plain-http APP_URL there.
+    for (const appUrl of [
+      'https://app.example.com',
+      'http://myapp.test',
+      'https://localhost:3100',
+    ]) {
+      expect(browsableUrl(server, appUrl)).toBe(server.url)
+      expect(appUrlMismatch(server, appUrl)).toBeUndefined()
+    }
     for (const appUrl of [undefined, '', 'not a url', 'ftp://files.example.test'])
       expect(appUrlMismatch(server, appUrl)).toBeUndefined()
     expect(
@@ -531,12 +546,21 @@ describe('DOCK-2: listening on every interface inside a container', () => {
     started = await startApplication({ root, port: 0, load: async () => app })
     expect(startedUrl(started)).toBe(started.server.url)
     expect(started.server.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
-    // That address is not APP_URL, so sign-in from it would be refused: the log says so (#127).
+    // An https APP_URL is a proxy in front: no advice to change it (#127).
+    const logger = app.make(LoggerToken) as MemoryLogger
+    expect(logger.entries.some((entry) => entry.message.startsWith('APP_URL is'))).toBe(false)
+  })
+
+  it('a started app whose local APP_URL names another port logs the fix (#127, A-06)', async () => {
+    const root = appFolder()
+    const app = buildApp(root, { APP_URL: 'http://localhost:1' })
+    started = await startApplication({ root, port: 0, load: async () => app })
+    expect(startedUrl(started)).toBe(started.server.url)
     const logger = app.make(LoggerToken) as MemoryLogger
     const warning = logger.entries.find(
       (entry) => entry.level === 'warn' && entry.message.startsWith('APP_URL is'),
     )
-    expect(warning?.message).toContain('https://app.example.test')
+    expect(warning?.message).toContain(`APP_URL=http://localhost:${started.server.port}`)
   })
 
   it('reads APP_HOST and refuses a value that is not an address', async () => {
