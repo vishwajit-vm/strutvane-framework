@@ -8,8 +8,9 @@
  *
  * @module
  */
-import { mkdir, open, stat } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { openRegularFile, regularFileStats } from '../../support/safe-file.ts'
 import {
   applyRetention,
   DEFAULT_LOG_BASE,
@@ -21,13 +22,23 @@ import {
 } from '../files.ts'
 import type { Batch, FileWriter, FileWriterFactory, Transport } from './types.ts'
 
+/** How to fix a refused log file: part of the error message. */
+const LOG_FILE_HINT =
+  'Replace it with a regular file (or remove it), or point the channel at the real directory ' +
+  'with LOG_PATH; to send logs to the terminal, use the stderr channel instead.'
+
 /**
  * Strutvane's own append-only writer (ADR-0015: as fast as sonic-boom or faster, no dependency).
- * It opens with flag `a` (O_APPEND). Each batch is ONE logical write of whole lines, and partial
- * writes are completed in a loop, so we never leave a line half-written.
+ * It opens with O_APPEND, creates new files with mode `0o640`, and refuses a symbolic link or
+ * anything but a regular file in the file's place (`support/safe-file.ts`). Each batch is ONE
+ * logical write of whole lines, and partial writes are completed in a loop, so we never leave a
+ * line half-written.
  */
 export const appendFileWriter: FileWriterFactory = async (path) => {
-  const handle = await open(path, 'a')
+  const handle = await openRegularFile(path, 'append', {
+    label: 'log file',
+    hint: LOG_FILE_HINT,
+  })
   return {
     async append(text: string): Promise<void> {
       // The buffer's own length is the exact byte count (the caller's `bytes` is only used for
@@ -128,7 +139,8 @@ export function fileTransport(options: FileTransportOptions): FileTransport {
         newest = parsed.part
     }
     part = newest
-    const existing = await stat(join(options.dir, nameFor(day, part))).catch(() => undefined)
+    // lstat, not stat: a link in the part's place is not measured (the open refuses it anyway).
+    const existing = await regularFileStats(join(options.dir, nameFor(day, part)))
     if (existing && existing.size >= maxFileBytes) part++
     await openPart(day, existing && existing.size < maxFileBytes ? existing.size : 0)
   }

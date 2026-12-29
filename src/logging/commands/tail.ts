@@ -16,8 +16,8 @@
  *
  * @module
  */
-import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
+import { regularFileStats } from '../../support/safe-file.ts'
 import { compareLogFiles, listLogFiles, parseLogFileName, streamKey } from '../files.ts'
 import { envLabel, formatLine } from '../format/line.ts'
 import { type ParsedRecord, parseLogLine } from '../format/parse.ts'
@@ -216,11 +216,10 @@ export async function* tailLogs(options: TailLogsOptions): AsyncGenerator<TailEn
     const out: Array<{ dir: string; file: string; size: number }> = []
     for (const source of options.sources) {
       for (const file of await listLogFiles(source.dir, source.bases)) {
-        try {
-          out.push({ dir: source.dir, file, size: (await stat(join(source.dir, file))).size })
-        } catch {
-          // Gone meanwhile.
-        }
+        // A symbolic link named like a log file is skipped, never followed; so is a file gone
+        // meanwhile.
+        const stats = await regularFileStats(join(source.dir, file))
+        if (stats) out.push({ dir: source.dir, file, size: stats.size })
       }
     }
     return out
