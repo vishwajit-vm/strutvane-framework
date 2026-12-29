@@ -412,9 +412,15 @@ async function removeTemporary(temporary: string, deps: ReplaceEnvSecretDeps): P
   }
 }
 
+/**
+ * The Node warning code for a temporary file left behind. A process warning code (upper case by
+ * Node's convention), not an error code.
+ */
+const TEMP_LEFT_WARNING = 'STRUTVANE_ENV_TEMP_LEFT'
+
 /** A Node process warning: shown on stderr once, without the framework's logger (devkit has none). */
 function processWarning(message: string): void {
-  process.emitWarning(message, { type: 'Warning', code: 'STRUTVANE_ENV_TEMP_LEFT' })
+  process.emitWarning(message, { type: 'Warning', code: TEMP_LEFT_WARNING })
 }
 
 /** The part of a file handle {@link keepOwner} needs (a seam for tests that can't be root). */
