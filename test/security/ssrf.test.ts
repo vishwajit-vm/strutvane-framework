@@ -273,6 +273,24 @@ describe('safeFetch refuses private, loopback, link-local and metadata targets',
     }
   })
 
+  it('refuses DNS answers that embed the cloud host-agent address in an IPv6 form', async () => {
+    for (const address of [
+      '::ffff:168.63.129.16',
+      '::ffff:a83f:8110',
+      '::ffff:0:a83f:8110',
+      '64:ff9b::a83f:8110',
+      '2002:a83f:8110::',
+    ])
+      for (const allow of [[], ['*.test']]) {
+        const error = await refused(`http://service.test:${port}/`, {
+          resolver: resolverTo([address]),
+          allow,
+        })
+        expect(error.code, `${address} with [${allow.join(', ')}]`).toBe('ssrf_blocked')
+        expect(error.message).toContain('cloud host agent')
+      }
+  })
+
   it('refuses failed, empty or junk DNS answers', async () => {
     const url = `http://service.test:${port}/`
     const broken: Resolver = async () => {
