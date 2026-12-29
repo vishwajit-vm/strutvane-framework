@@ -15,6 +15,22 @@
  */
 
 /**
+ * Options for {@link BootError}: the standard `cause`, plus the values its catalog entry needs.
+ *
+ * @example
+ * const options: BootErrorOptions = { params: { origin: 'http://app.example.com' } }
+ */
+export interface BootErrorOptions extends ErrorOptions {
+  /**
+   * The values the CLI catalog's `cli.error.<code>` / `cli.hint.<code>` entries are rendered with
+   * (RFC-0003: the wording lives in the catalog, never only where the error is thrown). Strings
+   * only, and only values that are safe to print: they reach the terminal and `--json` output.
+   * A code with no catalog entry is printed from `message` and `hint` as before.
+   */
+  readonly params?: Readonly<Record<string, string>>
+}
+
+/**
  * A developer-facing error with a stable code and a fix-it hint.
  *
  * @example
@@ -25,12 +41,16 @@ export class BootError extends Error {
   readonly code: string
   /** One sentence on how to fix it. */
   readonly hint: string
+  /** The catalog parameters (see {@link BootErrorOptions.params}). Empty when none were given. */
+  readonly params: Readonly<Record<string, string>>
 
-  constructor(code: string, message: string, hint: string, options?: ErrorOptions) {
+  constructor(code: string, message: string, hint: string, options?: BootErrorOptions) {
+    // Error reads only `cause` from the options; `params` is ignored there.
     super(message, options)
     this.name = 'BootError'
     this.code = code
     this.hint = hint
+    this.params = Object.freeze({ ...(options?.params ?? {}) })
   }
 
   /**

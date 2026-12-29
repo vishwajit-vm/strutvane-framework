@@ -152,7 +152,7 @@ export {
   type RequestInfo,
   type RoutingOptions,
 } from './foundation/application.ts'
-export { BootError, isBootError } from './foundation/boot-error.ts'
+export { BootError, type BootErrorOptions, isBootError } from './foundation/boot-error.ts'
 export {
   ConfigError,
   type ConfigFiles,

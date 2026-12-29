@@ -336,6 +336,7 @@ Not implemented yet: queued mailables (`Mail.queue()`), mail views and API mail 
 | Logging | [docs/logging.md](docs/logging.md) | [Logging](https://strutvane-docs.vercel.app/docs/latest/logging/) |
 | Extension points and admin screens | [docs/package-authors.md](docs/package-authors.md) | [Providers](https://strutvane-docs.vercel.app/docs/latest/providers/) |
 | The model DSL (`defineModel`) and its runtime | [docs/model-dsl.md](docs/model-dsl.md) | — |
+| Upgrading between minor versions (0.5 → 0.6) | [docs/upgrading.md](docs/upgrading.md) | — |
 | What's deferred | [docs/deferred.md](docs/deferred.md) | — |
 | Developing the framework | [docs/development.md](docs/development.md) | — |
 | The absorbed packages (core, contracts, devkit, cli) | [docs/absorbed/](docs/absorbed/) | [Framework package](https://strutvane-docs.vercel.app/docs/latest/packages/framework/) |
