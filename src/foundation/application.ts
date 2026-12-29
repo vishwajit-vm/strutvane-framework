@@ -76,6 +76,7 @@ import { leaveTenantFreeScope, runWithTenant } from '../database/orm/tenancy.ts'
 import { runWithoutTenant } from '../database/orm/tenant-scope.ts'
 import { ExceptionHandler, ExceptionsConfig } from '../exceptions/handler.ts'
 import { ExceptionHandlerToken } from '../exceptions/report.ts'
+import { type AdminExposure, adminExposure, isLocalRequest } from '../http/app/admin-guard.ts'
 import { type HttpContext as Ctx, HttpContext, runWithHttpContext } from '../http/app/context.ts'
 import { cspReportRoutes } from '../http/app/csp-report.ts'
 import { checkCsrf } from '../http/app/csrf.ts'
@@ -498,6 +499,11 @@ export class Application implements CoreApplication<object> {
   #registering = false
   #forceDebug = false
   #webUi: WebUiOptions | undefined
+  /**
+   * The admin guard's answer at boot (RFC-0030 §4, `http/app/admin-guard.ts`): `loopback-only` when
+   * a UI is served without sign-in in local development.
+   */
+  #adminExposure: AdminExposure = 'everyone'
   /** The resources the manifest describes, collected on the first manifest request. */
   #manifestResources: Promise<ManifestResource[]> | undefined
   /** `.strutvane/resources.json`, read on the first manifest request. */
@@ -1193,6 +1199,13 @@ export class Application implements CoreApplication<object> {
 
   /** The last boot step, after every provider booted: the route checks (unless a route cache vouches). */
   async #bootChecks(): Promise<void> {
+    // First: a UI without sign-in outside local development stops the boot, whatever else is
+    // cached. After every provider registered, so auth's PermissionProviderToken is seen.
+    this.#adminExposure = adminExposure({
+      environment: this.#booted('the admin guard').environment,
+      servesUi: this.#webUi !== undefined,
+      signIn: this.container.has(PermissionProviderToken),
+    })
     await this.#checkScreens()
     if (this.cacheStatus.routes === 'used') return
     await this.#checkRoutes()
@@ -1616,6 +1629,7 @@ export class Application implements CoreApplication<object> {
     const ids = this.make(IdGeneratorToken)
     return {
       ip: client.ip ?? 'unknown',
+      peer: info.ip,
       secure: client.secure,
       host: client.host,
       nonce: createCspNonce(),
@@ -1699,7 +1713,8 @@ export class Application implements CoreApplication<object> {
                 status: 405,
                 headers: { Allow: allowed.join(', ') },
               })
-            const ui = await booted.ui?.(ctx.request)
+            // Without sign-in the UI is for this machine only (RFC-0030 §4): elsewhere a 404.
+            const ui = this.#adminAllowed(ctx) ? await booted.ui?.(ctx.request) : undefined
             if (ui instanceof Response) return ui
             if (ui === 'fallthrough') return this.#uiFallthrough(ctx, run, booted)
             throw new NotFoundError()
@@ -1717,12 +1732,19 @@ export class Application implements CoreApplication<object> {
     )
   }
 
+  /** May this request get the UI and the manifest (the admin guard, RFC-0030 §4)? */
+  #adminAllowed(ctx: Ctx): boolean {
+    return this.#adminExposure === 'everyone' || isLocalRequest(ctx.state.peer, ctx.request.headers)
+  }
+
   /**
    * `GET /.well-known/strutvane.json`: the resources this actor may use, built from the app's
    * resource routes and `.strutvane/resources.json` (`http/app/manifest.ts`). Per actor, so never
    * cached by a shared cache.
    */
   async #manifest(ctx: Ctx): Promise<Response> {
+    // Without sign-in the manifest (what the admin draws) is for this machine only (RFC-0030 §4).
+    if (!this.#adminAllowed(ctx)) throw new NotFoundError()
     const booted = this.#booted('the manifest')
     const resources = await this.#manifestResourcesOnce(booted)
     this.#appMetadata ??= { value: readAppMetadata(this.basePath) }

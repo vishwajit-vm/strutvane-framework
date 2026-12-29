@@ -141,13 +141,23 @@ export function embeddedIpv4(ip: ParsedIp): ParsedIp | undefined {
   return undefined
 }
 
-/** Special-purpose ranges, named for error messages (IANA special-purpose registries). */
+/**
+ * Special-purpose ranges, named for error messages (IANA special-purpose registries), plus cloud
+ * host addresses that sit in public space.
+ *
+ * Most cloud metadata and host-agent endpoints live inside ranges already listed here
+ * (169.254.169.254 and 169.254.170.2 in link-local, 100.100.100.200 in carrier-grade NAT,
+ * 192.0.0.192 in the IETF block, fd00:ec2::254 and fd20:ce::254 in unique local). A few are
+ * ordinary public addresses that only mean something from inside a cloud VM, so they are listed one
+ * by one: a server must never be steered into its own host agent.
+ */
 const SPECIAL_RANGES: readonly { readonly name: string; readonly range: string }[] = [
   { name: 'this network', range: '0.0.0.0/8' },
   { name: 'private (10/8)', range: '10.0.0.0/8' },
   { name: 'carrier-grade NAT (includes cloud metadata 100.100.100.200)', range: '100.64.0.0/10' },
   { name: 'loopback', range: '127.0.0.0/8' },
   { name: 'link-local (includes cloud metadata 169.254.169.254)', range: '169.254.0.0/16' },
+  { name: 'cloud host agent (168.63.129.16)', range: '168.63.129.16/32' },
   { name: 'private (172.16/12)', range: '172.16.0.0/12' },
   { name: 'IETF protocol assignments', range: '192.0.0.0/24' },
   { name: 'documentation', range: '192.0.2.0/24' },

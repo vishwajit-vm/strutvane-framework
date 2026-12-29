@@ -33,6 +33,8 @@ import {
   LoggerToken,
   MessagesToken,
   negotiateLocale,
+  PermissionProviderToken,
+  redactSecretPaths,
   runWithContext,
   StrutvaneError,
   UnauthenticatedError,
@@ -54,6 +56,7 @@ import {
   signedFilePrefix,
 } from '../storage/serve-signed.ts'
 import { DatabaseToken, ModelRegistryToken } from '../tokens.ts'
+import { adminExposure, isLocalRequest } from './app/admin-guard.ts'
 import { type CsrfOptions, csrfProtection, exactOrigin, resolveCsrf } from './csrf.ts'
 import { DOCS_PAGE_CSP, renderDocsPage } from './docs-page.ts'
 import { normalizeError, problemResponse, toProblemBody } from './errors.ts'
@@ -245,6 +248,14 @@ export function createHttpApp(app: Application, options: HttpAppOptions): HttpAp
         r.timeoutMs ?? (appTimeoutMs === 0 ? 0 : Math.max(appTimeoutMs, UPLOAD_REQUEST_TIMEOUT_MS)),
       ),
     }))
+  // The admin guard (RFC-0030 §4): a UI served without sign-in outside local development stops
+  // here, even with publicApi (an admin without accounts is reachable by anyone). In local
+  // development the UI and the manifest answer this machine only.
+  const exposure = adminExposure({
+    environment: env,
+    servesUi: options.staticFiles !== undefined || options.uiFallthrough === true,
+    signIn: app.container.has(PermissionProviderToken),
+  })
   const logger = app.make(LoggerToken)
   const permissions = resolvePermissionProvider(app, {
     env,
@@ -485,7 +496,12 @@ export function createHttpApp(app: Application, options: HttpAppOptions): HttpAp
     })
   }
 
+  /** May this request get the UI and the manifest (the admin guard, RFC-0030 §4)? */
+  const adminAllowed = (env: HttpBindings | undefined, request: Request): boolean =>
+    exposure === 'everyone' || isLocalRequest(peerAddress(env), request.headers)
+
   http.get(MANIFEST_PATH, async (c) => {
+    if (!adminAllowed(c.env, c.req.raw)) throw new StrutvaneError('not_found', { status: 404 })
     const manifest = await buildManifest(c.get('sv').actor, {
       app: { name: info.title, apiVersion: basePath.split('/').pop() ?? 'v1' },
       resources,
@@ -528,20 +544,21 @@ export function createHttpApp(app: Application, options: HttpAppOptions): HttpAp
     : undefined
 
   http.notFound(async (c) => {
-    const served = staticFiles ? await staticFiles(c.req.raw) : undefined
+    const s = c.get('sv') as RequestState | undefined
+    const ui = adminAllowed(c.env, c.req.raw)
+    const served = ui && staticFiles ? await staticFiles(c.req.raw) : undefined
     if (served) return served
-    const s = c.get('sv')
     const problem = toProblemBody(new StrutvaneError('not_found', { status: 404 }), {
       messages,
       registry: errors,
       locale: s?.locale ?? 'en',
       traceId: s?.requestId ?? ids(),
-      instance: new URL(c.req.url).pathname,
+      instance: redactSecretPaths(new URL(c.req.url).pathname),
     })
     const response = problemResponse(problem)
     // `node strut dev`: the adapter hands this request to Vite instead (and sends this 404 if Vite
     // passes). Only UI requests are marked: API paths keep their problem+json 404.
-    if (options.uiFallthrough === true && isUiRequest(c.req.raw, uiExclude))
+    if (ui && options.uiFallthrough === true && isUiRequest(c.req.raw, uiExclude))
       response.headers.set(UI_FALLTHROUGH_HEADER, '1')
     return response
   })
@@ -555,14 +572,14 @@ export function createHttpApp(app: Application, options: HttpAppOptions): HttpAp
       registry: errors,
       locale: s?.locale ?? 'en',
       traceId,
-      instance: new URL(c.req.url).pathname,
+      instance: redactSecretPaths(new URL(c.req.url).pathname),
       ...(s?.labels ? { labels: s.labels } : {}),
     })
     if (problem.status >= 500) {
       logger.error('Unhandled error while serving a request', {
         traceId,
         method: c.req.method,
-        path: new URL(c.req.url).pathname,
+        path: redactSecretPaths(new URL(c.req.url).pathname),
         error:
           raw instanceof Error
             ? { name: raw.name, message: raw.message, stack: raw.stack }

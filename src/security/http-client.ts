@@ -18,6 +18,19 @@
  * for an *allowed* internal address could otherwise be reused by a later request whose own
  * resolution said "public".
  *
+ * **Allow lists** say what an app reaches on purpose (an internal service), with two kinds of entry
+ * that are trusted differently:
+ * - an **exact host name** (`billing.internal`) or a **CIDR range / address** (`10.20.0.0/16`) is
+ *   one specific, deliberately named target, so its addresses are not checked against the
+ *   special ranges: the name is reached whatever it resolves to, the range whatever name points
+ *   into it.
+ * - a **wildcard host** (`*.internal`) covers names the app does not list one by one, and whoever
+ *   controls DNS under that suffix decides what they resolve to. So a wildcard only lets the name
+ *   through the name checks; every address it resolves to is still checked like any other, and a
+ *   private, loopback, link-local or metadata address is refused unless an allowed range covers
+ *   it. To reach internal addresses under a wildcard, allow their range as well
+ *   (`['*.internal', '10.20.0.0/16']`).
+ *
  * **Redirects** are followed by hand, and every hop is checked again. Credentials
  * (`Authorization`, `Cookie`, `Proxy-Authorization`) are dropped when a redirect leaves the
  * origin, as browsers do, so a redirect can't carry an API token to another site.
@@ -53,8 +66,12 @@ export type Resolver = (hostname: string) => Promise<readonly string[]>
  * What a request may reach despite the SSRF guard: CIDR ranges and host names (exact, or
  * `*.example.com` for subdomains). Empty by default.
  *
+ * Exact host names and ranges skip the address checks for what they name. A wildcard host only
+ * passes the name checks: the addresses it resolves to are still checked, and an internal one is
+ * refused unless a range in the same list covers it (see the module docs for why).
+ *
  * @example
- * const allow: AllowList = parseAllowList(['10.20.0.0/16', 'billing.internal'])
+ * const allow: AllowList = parseAllowList(['10.20.0.0/16', 'billing.internal', '*.svc.internal'])
  */
 export interface AllowList {
   readonly ranges: readonly Cidr[]
@@ -70,7 +87,8 @@ const HOST =
 /**
  * Check an allow list: each entry is a CIDR range, an address, a host name or `*.domain`.
  * Throws a `BootError` (`invalid_http_allow`) naming every bad entry (`*` alone is refused: it
- * would switch the guard off).
+ * would switch the guard off). A `*.domain` entry still has its resolved addresses checked; see
+ * {@link AllowList}.
  *
  * @example
  * parseAllowList(['10.0.0.0/8', 'internal.example.com'])
@@ -112,7 +130,10 @@ export interface SafeFetchOptions {
   /** Default 3; each hop is checked like the first. */
   readonly maxRedirects?: number
   readonly resolver?: Resolver
-  /** Ranges and hosts you deliberately allow (an internal service). Empty by default. */
+  /**
+   * Ranges and hosts you deliberately allow (an internal service). Empty by default. Exact hosts
+   * and ranges skip the address checks; `*.domain` entries keep them (see {@link AllowList}).
+   */
   readonly allow?: AllowList | readonly string[]
 }
 
@@ -210,7 +231,7 @@ export function checkLiteralTarget(url: URL, allow: AllowList): ParsedIp | undef
   const host = url.hostname
   const literal = parseIp(host)
   if (literal === undefined) {
-    if ((host === 'localhost' || host.endsWith('.localhost')) && !hostAllowed(host, allow))
+    if ((host === 'localhost' || host.endsWith('.localhost')) && !loopbackNameAllowed(host, allow))
       throw new HttpClientError('ssrf_blocked', `${host} is a loopback name.`)
     return undefined
   }
@@ -285,12 +306,37 @@ async function defaultResolver(hostname: string): Promise<readonly string[]> {
   return (await dnsLookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address)
 }
 
+/** Whether an entry (exact or `*.domain`) names the host. Used for the name checks only. */
 function hostAllowed(host: string, allow: AllowList): boolean {
   return allow.hosts.some((pattern) =>
     pattern.startsWith('*.')
       ? host.endsWith(pattern.slice(1)) && host.length > pattern.length - 1
       : host === pattern,
   )
+}
+
+const LOOPBACK = ['127.0.0.1', '::1'].flatMap((text) => parseIp(text) ?? [])
+
+/**
+ * Whether a `localhost` name may be used. An exact entry allows it. A `*.localhost` entry allows
+ * it only when an allowed range also covers the loopback address it stands for, the same answer
+ * the address checks give after resolving, so faked requests (which never resolve) agree with
+ * real ones.
+ */
+function loopbackNameAllowed(host: string, allow: AllowList): boolean {
+  if (exactHostAllowed(host, allow)) return true
+  return (
+    hostAllowed(host, allow) &&
+    LOOPBACK.some((ip) => allow.ranges.some((range) => inCidr(ip, range)))
+  )
+}
+
+/**
+ * Whether an exact (non-wildcard) entry names the host. Only these skip the address checks: a
+ * wildcard covers names nobody listed, whose DNS answers the app does not control.
+ */
+function exactHostAllowed(host: string, allow: AllowList): boolean {
+  return allow.hosts.some((pattern) => !pattern.startsWith('*.') && host === pattern)
 }
 
 function checkAddress(host: string, ip: ParsedIp, allow: AllowList): void {
@@ -326,8 +372,10 @@ async function checkedAddress(url: URL, resolver: Resolver, allow: AllowList): P
   }
   const [first] = addresses
   if (first === undefined) throw new HttpClientError('dns_failed', `${host} did not resolve.`)
-  // An allowed host name is trusted for whatever it resolves to; everything else is checked.
-  if (!hostAllowed(host, allow)) for (const ip of addresses) checkAddress(host, ip, allow)
+  // An exactly allowed host name is trusted for whatever it resolves to. Every other name,
+  // including one matched only by a `*.domain` entry, has each address checked (allowed ranges
+  // still pass inside checkAddress).
+  if (!exactHostAllowed(host, allow)) for (const ip of addresses) checkAddress(host, ip, allow)
   return first
 }
 

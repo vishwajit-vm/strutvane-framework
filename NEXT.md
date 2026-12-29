@@ -1,29 +1,35 @@
-# fix/v2-hooks-44: `manifest.build` and `resource.beforeWrite` on the v2 Application (framework#44)
+# fix/queue-flaky-and-path-redaction: flaky `--max-time` test (#79) + secret path segments (#56)
 
-Worktree `packages/_work/fw-hooks-44`, from `origin/main` e4231e8. Patch changeset `.changeset/v2-hooks-44.md`.
-Not merged (the coordinator merges; `changeset version` not run).
+Worktree `packages/_work/fw-flaky-redact`, cut from `origin/main` e4231e8, `origin/main` f6b42e0 merged in.
+One patch changeset (`.changeset/secret-path-segments.md`), **not versioned** (no `changeset version` here).
 
 ## Done
-- `test/database/orm/v2-hooks.test.ts` (SQLite + PostgreSQL/MySQL/MariaDB via Docker): failed on `origin/main` (no handler
-  ran; the manifest was served unadapted), passes with the fix. Unit tests for the hooks option in `test/app/manifest.test.ts`.
-- `ResourceController` runs `resource.beforeWrite` (module-private `runBeforeWrite`) after policy + validation, before
-  reference checks / `prepareFor*` / any write; v1 payload. `buildAppManifest` takes `hooks`; `Application#manifest` passes
-  `HooksToken`; handlers run before `pruneManifestRelations`; a payload without a manifest fails closed.
-- Docs: `docs/crud-api.md`.
+- **#79** (`test/queue/database.test.ts`): the real-time `--max-time=2` test wraps the driver so the second job is
+  only on offer 250 ms after the deadline. Cause: the rest's timer can wake a few ms before the worker's own
+  `Date.now()` says the limit is reached (seen on Windows CI), and the worker then rightly took the waiting job.
+  Asserts unchanged (reason `max-time`, `processed: 1`, 1.9–3.5 s) plus: the held job is still queued afterwards.
+  No worker change: taking a job a few ms before the limit is within the limit.
+- **#56**: `src/core/logger/secret-paths.ts` (`registerSecretPathSegments`, `redactSecretPaths`, exported from
+  `/core` and `/log`), applied in `redactString` (every log record, core fallback logger and pipeline), the exception
+  handler's logged path and problem `instance`, the v1 `createHttpApp` 404/500 `instance` and log path, and the
+  error page's `redactPath`. Docs: `docs/logging.md` "Secret path segments" (incl. nginx for reverse proxies).
+  Tests: `test/core/secret-paths.test.ts` (66: validation, matching, except, encoded/backslash/dot/empty/repeated
+  segments, malformed `%`, fast-check property, 1 MB hostile inputs + 4× scaling check, pipeline/logger/handler/page).
 
-## Other hooks of hub docs/17 §4 on the v2 runtime (not fixed here)
-- `resource.beforeQuery`, `resource.serialize`: not run by the v2 `ResourceController`. Not the same wiring: v2 scopes with
-  `Constraint` (policy `viewScope`), not `QueryFilter`, and serialises model instances through `present()` / `readableFields`.
-  Auth's `auth.fieldRead` therefore does nothing on v2. Needs its own issue (+ RFC: translate filters, or deprecate in favour
-  of policy `readableFields`).
-- `errors.unhandled`, `upload.validated`, `resource.after*`, `cli.register`: run by neither runtime (planned in docs/17).
-- `http.onRequest`, `http.onResponse`: already run by v2.
+## Verified locally (Windows, lane b, `STRUTVANE_TEST_DOCKER=off`, before the main merge; the merge only added an import)
+- biome check: clean (1,066 files); `tsc --noEmit` and `tsc --noEmit -p test/database/orm/tsconfig.json`: clean.
+- Targeted files (secret-paths, queue/database, exceptions/*, logging/redact*, internal-redaction,
+  core logger-value-redaction + sensitive-keys, http orm-errors + transient-database-errors), 3 clean runs:
+  15 files, 539 passed / 71 skipped each. One extra run in between failed only because the laptop entered
+  Modern Standby (19:31–21:10): a pglite `beforeEach` hook timed out and two vitest workers did not start; re-run green.
+- `test/queue/database.test.ts` 10× in a row: 39 passed / 71 skipped each.
 
 ## Next
-1. CI on all OS green on the PR; coordinator review + merge.
-2. Hub docs/17 §4 table row `manifest.build` still says "The v2 runtime runs no handlers": update in the hub (blueprint-sync).
-
----
+1. GitHub CI on all OS is the full evidence (decision #151). Re-run cancelled macOS jobs if runners are short.
+2. auth can then drop its own `problemInstance` regex and call
+   `registerSecretPathSegments([{ pattern: 'team-invitations/{token}', except: ['accept'] }, 'email-link/{token}',
+   'reset-password/{token}'])` in its provider (separate auth PR, after this framework version is published).
+3. Public API is additive (`/core`, `/log`); if the lead wants an RFC note for it, extend RFC-0004 §6 in the hub.
 
 # feat/database-missing-64: `database_missing` for the CLI (framework#64, from `origin/main` d4cbe72, 0.5.8)
 
@@ -222,3 +228,31 @@ Worktree `packages/_work/fw-mysql2`, from `origin/main` d4cbe72. PR framework#69
   local Docker MySQL uses `DB_SSLMODE=require` or `DB_ALLOW_PUBLIC_KEY_RETRIEVAL=true`. auth#42's integration job
   likely needs the same opt-in for its test servers.
 - Other repos whose origin/main lockfile resolves mysql2 3.24.6 (dev-only): charts, dashboards, queue-dashboard.
+
+---
+
+# fix/v2-hooks-44: `manifest.build` and `resource.beforeWrite` on the v2 Application (framework#44)
+
+Worktree `packages/_work/fw-hooks-44`, from `origin/main` e4231e8. Patch changeset `.changeset/v2-hooks-44.md`.
+Not merged (the coordinator merges; `changeset version` not run).
+
+## Done
+- `test/database/orm/v2-hooks.test.ts` (SQLite + PostgreSQL/MySQL/MariaDB via Docker): failed on `origin/main` (no handler
+  ran; the manifest was served unadapted), passes with the fix. Unit tests for the hooks option in `test/app/manifest.test.ts`.
+- `ResourceController` runs `resource.beforeWrite` (module-private `runBeforeWrite`) after policy + validation, before
+  reference checks / `prepareFor*` / any write; v1 payload. `buildAppManifest` takes `hooks`; `Application#manifest` passes
+  `HooksToken`; handlers run before `pruneManifestRelations`; a payload without a manifest fails closed.
+- Docs: `docs/crud-api.md`.
+
+## Other hooks of hub docs/17 §4 on the v2 runtime (not fixed here)
+- `resource.beforeQuery`, `resource.serialize`: not run by the v2 `ResourceController`. Not the same wiring: v2 scopes with
+  `Constraint` (policy `viewScope`), not `QueryFilter`, and serialises model instances through `present()` / `readableFields`.
+  Auth's `auth.fieldRead` therefore does nothing on v2. Needs its own issue (+ RFC: translate filters, or deprecate in favour
+  of policy `readableFields`).
+- `errors.unhandled`, `upload.validated`, `resource.after*`, `cli.register`: run by neither runtime (planned in docs/17).
+- `http.onRequest`, `http.onResponse`: already run by v2.
+
+## Next
+1. CI on all OS green on the PR; coordinator review + merge.
+2. Hub docs/17 §4 table row `manifest.build` still says "The v2 runtime runs no handlers": update in the hub (blueprint-sync).
+

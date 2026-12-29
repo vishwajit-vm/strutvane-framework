@@ -99,6 +99,12 @@ export {
 } from './hooks.ts'
 export { type CoreLogger, createLogger, type LoggerOptions, type LogSink } from './logger/logger.ts'
 export {
+  MAX_SECRET_PATH_RULES,
+  redactSecretPaths,
+  registerSecretPathSegments,
+  type SecretPathRule,
+} from './logger/secret-paths.ts'
+export {
   DEFAULT_SENSITIVE_KEYS,
   DEFAULT_SENSITIVE_WORDS,
   normalizeSensitiveKey,
