@@ -87,6 +87,8 @@ const DEVKIT_EXIT: Readonly<Record<string, ExitCode>> = {
   file_not_found: EXIT.FAILURE,
   invalid_env_key: EXIT.VALIDATION,
   invalid_env_value: EXIT.VALIDATION,
+  unsafe_env_path: EXIT.VALIDATION,
+  env_write_failed: EXIT.FAILURE,
   invalid_package_json: EXIT.VALIDATION,
   local_dependency_spec: EXIT.VALIDATION,
   config_not_found: EXIT.VALIDATION,

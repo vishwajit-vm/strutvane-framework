@@ -52,6 +52,7 @@ test('runtime exports', () => {
       'recordEjection',
       'recoverTransactions',
       'renderUpgradePreview',
+      'replaceEnvSecret',
       'resolveInsideProject',
       'runGenerator',
       'runInstaller',

@@ -48,6 +48,12 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.owned_file': '{path} is tracked in .strutvane/lock.json and is never overwritten.',
   'cli.hint.owned_file': 'Use `node strut upgrade` to merge template changes into owned files.',
   'cli.error.file_exists': '{detail}',
+  'cli.error.unsafe_env_path': '{detail}',
+  'cli.hint.unsafe_env_path':
+    '.env must be a regular file (not a symbolic link, not hard-linked) so a secret is never written into another file.',
+  'cli.error.env_write_failed': '{detail}',
+  'cli.hint.env_write_failed':
+    'Nothing was changed. On Windows, an editor or file watcher holding .env causes this; close it and try again.',
   'cli.hint.file_exists':
     'Pass --force to overwrite generated files, or --dry-run --diff to compare.',
   'cli.error.registry_errors':
