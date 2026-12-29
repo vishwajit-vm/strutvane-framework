@@ -548,6 +548,7 @@ export function tenantOption(flag: boolean | undefined, root: string): { tenant?
 
 export const makeModelCommand: AnyCommand = defineCommand({
   name: 'make:model',
+  supportsDryRun: true,
   description: 'Create a model with its policy, factory, seeder and feature test',
   details: makeModelDetails(process.platform),
   args: {
@@ -750,6 +751,7 @@ export const makeModelCommand: AnyCommand = defineCommand({
 
 export const makeResourceCommand: AnyCommand = defineCommand({
   name: 'make:resource',
+  supportsDryRun: true,
   description: 'Create the resource file (custom actions and hooks) for a model',
   args: { model: { required: true, description: 'Model name' } },
   flags: {
@@ -786,6 +788,7 @@ export const makeResourceCommand: AnyCommand = defineCommand({
 
 export const makePolicyCommand: AnyCommand = defineCommand({
   name: 'make:policy',
+  supportsDryRun: true,
   description: 'Create a deny-by-default policy for a model',
   args: { model: { required: true, description: 'Model name' } },
   flags: {
@@ -849,6 +852,7 @@ export const makePolicyCommand: AnyCommand = defineCommand({
 
 export const makeFactoryCommand: AnyCommand = defineCommand({
   name: 'make:factory',
+  supportsDryRun: true,
   description: "Create a factory with fake data matching a model's field types",
   args: { model: { required: true, description: 'Model name' } },
   examples: ['node strut make:factory Invoice'],
@@ -874,6 +878,7 @@ export const makeFactoryCommand: AnyCommand = defineCommand({
 
 export const makeSeederCommand: AnyCommand = defineCommand({
   name: 'make:seeder',
+  supportsDryRun: true,
   description: 'Create a database seeder',
   args: { name: { required: true, description: 'Seeder name, e.g. Invoice or DemoData' } },
   flags: {
@@ -946,6 +951,7 @@ export const makeSeederCommand: AnyCommand = defineCommand({
 
 export const makeTestCommand: AnyCommand = defineCommand({
   name: 'make:test',
+  supportsDryRun: true,
   description: 'Create a feature (default), unit or end-to-end test',
   args: { name: { required: true, description: 'Test name, e.g. invoice-totals' } },
   flags: {
@@ -988,6 +994,7 @@ export const makeTestCommand: AnyCommand = defineCommand({
 
 export const makeMigrationCommand: AnyCommand = defineCommand({
   name: 'make:migration',
+  supportsDryRun: true,
   description: 'Create a migration (and, for create_*_table, its model)',
   details:
     'Migration-first apps: create_posts_table creates a table and app/models/post.ts; add_x_to_posts_table alters one; any other name gets a blank migration. --seeder adds the seeder and its factory and registers the seeder in database/seeders/database.seeder.ts; --factory adds only the factory. In a teams app (config/tenancy.ts enabled) create_*_table adds t.tenant(), and --global makes data every team shares instead. v1 apps (strutvane.config.ts, no Laravel-named migrations) get a hand-written stub.',

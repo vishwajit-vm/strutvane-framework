@@ -106,6 +106,7 @@ export function planDesignSwitch(
 
 export const designUseCommand: AnyCommand = defineCommand({
   name: 'design:use',
+  supportsDryRun: true,
   description: 'Switch the UI to another design package (crisp, vivid)',
   details:
     'Installs @strutvane/design-<name>, points config/ui.ts and resources/ui/main.tsx at it and removes the old design. resources/ui/theme.css (your overrides) is kept.',

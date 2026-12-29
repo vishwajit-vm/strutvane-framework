@@ -86,6 +86,13 @@ export interface ContributedCommand {
   readonly description: string
   readonly details?: string
   readonly destructive?: boolean
+  /**
+   * The command honours `--dry-run` (see the CLI's `CommandDefinition.supportsDryRun`). None of
+   * the database commands here declare it: they can't preview through `--dry-run`, so the CLI
+   * refuses it before they open a connection (A-02). `migrate --pretend` and
+   * `migrate:rollback --pretend` are their previews.
+   */
+  readonly supportsDryRun?: boolean
   readonly flags?: Readonly<
     Record<
       string,

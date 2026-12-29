@@ -107,6 +107,7 @@ node strut remove auth --dry-run
 ```
 
 - **`node strut add <name>`** (every version) installs the package with the project's package manager if needed, then runs its installer. Every file, `.env` entry, dependency and provider registration is staged and committed as one transaction.
+- **`--dry-run`** previews only on commands that can (the generators, `add`, `remove`, `install:<name>`, `design:use`, `upgrade`, …); every other command refuses it and changes nothing. Database commands preview with `--pretend` instead ([docs/database.md](docs/database.md#running-migrations)).
 - **`node strut install:<name>`** (new in 0.5) runs the same installer for a package that is already a dependency (`npm install @strutvane/inspector`, then `node strut install:inspector`), with the same flags and safety checks, without calling the package manager. The commands come from the project's dependencies (`strutvane.installer` in each package.json), never from a list of known names, and appear in `node strut list`. A package that ships its own `install:<name>` command (such as `install:auth`) keeps it.
 
 ## A tour of the framework

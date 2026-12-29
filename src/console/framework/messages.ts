@@ -108,6 +108,10 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
     'The installed @strutvane/framework does not provide `node strut {command}`.',
   'cli.hint.framework_command_missing':
     'Run `node strut doctor` to see why its commands were not loaded (e.g. a version mismatch), then `node strut upgrade`.',
+  'cli.error.dry_run_unsupported':
+    '`node strut {command}` does not support --dry-run, so it was not run and nothing changed.',
+  'cli.hint.dry_run_unsupported':
+    'Run it without --dry-run to make the change. To preview database changes, use `node strut migrate --pretend`, `node strut migrate:rollback --pretend` or `node strut migrate:status`.',
   'cli.error.production_guard':
     '`node strut {command}` is destructive and APP_ENV is {env}; it runs without confirmation only in local, test, testing or development.',
   'cli.hint.production_guard':
