@@ -11,6 +11,8 @@
 
 </div>
 
+**npm:** [`@strutvane/framework`](https://www.npmjs.com/package/@strutvane/framework) · **Changelog:** [CHANGELOG.md](CHANGELOG.md) · **Docs:** [strutvane-docs.vercel.app](https://strutvane-docs.vercel.app/)
+
 > [!NOTE]
 > **Status: released on npm as plain `0.x`** (see the badge for the current version). Before 1.0 a minor version can still change public APIs; each change is listed in the [CHANGELOG](CHANGELOG.md). It follows the [package spec](https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md) and the accepted ADRs and RFCs in the [hub](https://github.com/vishwajit-vm/strutvane/tree/main/docs). Items not implemented yet are listed under [What's deferred](#whats-deferred).
 
