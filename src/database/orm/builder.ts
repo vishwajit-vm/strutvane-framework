@@ -24,7 +24,7 @@
  */
 import type { Actor, QueryFilter } from '../../contracts/index.ts'
 import { bindFilter } from '../../query/bind.ts'
-import { tableQueryFields } from '../../query/table-fields.ts'
+import { fieldKindOf, tableQueryFields } from '../../query/table-fields.ts'
 import type { RunOptions } from '../db/connection.ts'
 import type { QueryResult, Row } from '../db/driver.ts'
 import type { ColumnOf, RowOf } from '../schema/registry.ts'
@@ -1103,6 +1103,27 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   // -------------------------------------------------------------------------------------------
   // For relations (internal API: not part of what app code is meant to call)
   // -------------------------------------------------------------------------------------------
+
+  /**
+   * @internal `column = value` compared the way policies compare (ADR-0008): text byte for byte
+   * on every engine, so a list constraint (`viewScope`, `indexConstraints`) admits exactly the
+   * rows the in-memory `view` check does, also under MySQL's and MariaDB's case- and
+   * accent-folding collations. The value is converted like {@link Builder.filter}'s (casts, stored
+   * form); a hidden column is refused like there. `null` is not a value here: use `filter(…,
+   * 'null', true)`.
+   */
+  whereExactly(column: string, operand: string | number | boolean): this {
+    const ref = this.#requestColumn(column)
+    this.#where.push({
+      kind: 'compare',
+      conjunction: 'and',
+      column: ref,
+      operator: '=',
+      value: this.#bind(ref, operand),
+      exactKind: fieldKindOf(this.#definition(ref.column)),
+    })
+    return this
+  }
 
   /** @internal Add a prepared condition node that the query's own conditions can't OR away. */
   addCondition(node: WhereNode): void {

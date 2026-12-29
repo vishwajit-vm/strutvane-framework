@@ -51,12 +51,29 @@ export function filterColumn(field: Pick<BoundField, 'column'>, alias?: string):
     : concat(identifier(alias), text('.'), identifier(field.column))
 }
 
-/** The column as compared for equality and membership (binary text on MySQL). */
-function equalityExpr(field: BoundField, dialect: Dialect, alias?: string): SqlFragment {
-  const column = filterColumn(field, alias)
-  if (isMysql(dialect) && isTextual(field.kind))
+/**
+ * A column expression as compared for equality and membership: text under a binary collation on
+ * MySQL and MariaDB, unchanged everywhere else (PostgreSQL `=` and SQLite BINARY already compare
+ * text exactly). The one place this rule lives: policy filters use it, and so do the ORM's list
+ * constraints (`viewScope`, `indexConstraints`), so both compare text the way the in-memory
+ * check does (ADR-0008).
+ *
+ * @example
+ * exactEquality(identifier('title'), 'string', 'mysql') // `title` COLLATE utf8mb4_0900_bin
+ */
+export function exactEquality(
+  column: SqlFragment,
+  kind: BoundField['kind'],
+  dialect: Dialect,
+): SqlFragment {
+  if (isMysql(dialect) && isTextual(kind))
     return concat(column, text(` COLLATE ${binaryCollation(dialect)}`))
   return column
+}
+
+/** The column as compared for equality and membership (binary text on MySQL). */
+function equalityExpr(field: BoundField, dialect: Dialect, alias?: string): SqlFragment {
+  return exactEquality(filterColumn(field, alias), field.kind, dialect)
 }
 
 /**

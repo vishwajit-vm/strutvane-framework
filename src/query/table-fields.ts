@@ -31,8 +31,19 @@ const KIND: Readonly<Record<ColumnKind, FieldKind>> = {
   json: 'json',
 }
 
+/**
+ * The v1 field kind a migration column maps to: the kind whose canonical values and comparison
+ * rules the binder and the policy compiler apply to it.
+ *
+ * @example
+ * fieldKindOf({ name: 'title', kind: 'string', nullable: true }) // 'string'
+ */
+export function fieldKindOf(column: Pick<ColumnDef, 'kind'>): FieldKind {
+  return KIND[column.kind]
+}
+
 function definition(column: ColumnDef): FieldDef {
-  const kind = KIND[column.kind]
+  const kind = fieldKindOf(column)
   return {
     kind,
     required: !column.nullable,

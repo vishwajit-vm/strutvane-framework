@@ -676,7 +676,8 @@ function applyConstraint(
       return
     }
     if (constraint.equals === null) target.filter(constraint.column, 'null', true)
-    else target.filter(constraint.column, 'eq', constraint.equals)
+    // Exact, like the policy's own `view`: MySQL's default collations would fold case and accents.
+    else target.whereExactly(constraint.column, constraint.equals)
   }
   if (conjunction === 'and') add(builder)
   else builder.orWhere((group) => add(group))

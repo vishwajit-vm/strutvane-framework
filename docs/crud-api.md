@@ -10,7 +10,7 @@
 
 What `ResourceController` enforces, deny by default (a resource without a policy file serves admins only, or follows the role map with the opt-in; a missing policy method refuses):
 
-- **Lists show exactly what `view` allows.** A policy whose `view(user, record)` reads the record must also say the same rule as list conditions, which the database runs; boot stops with `view_scope_missing` otherwise. Every listed row is checked against `view` as well.
+- **Lists show exactly what `view` allows.** A policy whose `view(user, record)` reads the record must also say the same rule as list conditions, which the database runs; boot stops with `view_scope_missing` otherwise. Every listed row is checked against `view` as well. List conditions (`viewScope`, `indexConstraints`) compare text exactly, as JavaScript's `===` in `view` does, on every engine: on MySQL and MariaDB they use a binary collation, because the default ones fold case and accents (#85).
 
   ```ts
   // app/policies/invoice.policy.ts (node strut make:policy Invoice --template owner)
