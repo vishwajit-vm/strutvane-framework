@@ -108,6 +108,10 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
     'The installed @strutvane/framework does not provide `node strut {command}`.',
   'cli.hint.framework_command_missing':
     'Run `node strut doctor` to see why its commands were not loaded (e.g. a version mismatch), then `node strut upgrade`.',
+  'cli.error.framework_command_planned':
+    '`node strut {command}` is planned but not available in any @strutvane/framework release yet.',
+  'cli.hint.framework_command_planned':
+    'Run `node strut list` to see the commands this project has. Track the plans in the framework changelog.',
   'cli.error.production_guard':
     '`node strut {command}` is destructive and APP_ENV is {env}; it runs without confirmation only in local, test, testing or development.',
   'cli.hint.production_guard':

@@ -68,7 +68,10 @@ import type { ResourceMetadata } from './resource-model.ts'
 export interface ManifestResource {
   /** The path below the API base path (`customers` for `/api/customers`). */
   readonly path: string
-  /** The resource actions that have a route (`index`, `store`, `show`, `update`, `destroy`). */
+  /**
+   * The resource actions that have a route (`index`, `store`, `show`, `update`, `destroy`, and
+   * `restore` for a `POST …/{id}/restore` route to the same controller).
+   */
   readonly actions: ReadonlySet<string>
   /** The controller's metadata (table, model name, labels, fields). */
   readonly metadata: ResourceMetadata
@@ -271,9 +274,12 @@ async function capabilitiesFor(
     create: has('store') && (await allows(policy, 'create', user)),
     update: has('update') && onSomeRows('update'),
     delete: has('destroy') && onSomeRows('delete'),
-    // Restore and export have no resource routes yet (`ResourceController` serves the five
-    // API actions); never offer a button whose request would 404.
-    restore: false,
+    // Restore: only with a restore route (POST /<path>/{id}/restore, written by resources.gen.ts
+    // for soft-deleting tables), on a table that soft-deletes, when the policy may allow it on
+    // some row (A-16). Without the route the button's request would 404.
+    restore:
+      has('restore') && resource.metadata.softDeletes === true && onSomeRows('restore'),
+    // Export has no route yet; never offer a button whose request would 404.
     export: false,
   }
 }

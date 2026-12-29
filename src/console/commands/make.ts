@@ -750,7 +750,8 @@ export const makeModelCommand: AnyCommand = defineCommand({
 
 export const makeResourceCommand: AnyCommand = defineCommand({
   name: 'make:resource',
-  description: 'Create the resource file (custom actions and hooks) for a model',
+  description:
+    'Create the resource file (custom actions and hooks) for a model (strutvane.config.ts projects only; apps use make:controller --resource)',
   args: { model: { required: true, description: 'Model name' } },
   flags: {
     actions: {

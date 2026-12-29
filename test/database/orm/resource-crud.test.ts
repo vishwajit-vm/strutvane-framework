@@ -19,6 +19,7 @@ import { dirname, join } from 'node:path'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
 import { type CommandContextLike, commands } from '../../../src/commands.ts'
 import { HTTP_HOOKS, type HttpRequestHookPayload } from '../../../src/contracts/http-hooks.ts'
+import { MANIFEST_PATH } from '../../../src/contracts/index.ts'
 import { HooksToken, LoggerToken } from '../../../src/core/tokens.ts'
 import {
   configureOrm,
@@ -371,6 +372,21 @@ describe.each(ENGINES)('the generated CRUD API over ORM models on $name', (engin
         const byId = (await admin.getJson(`/api/customers?search=${String(acme.data['id'])}`))
           .json as typeof page
         expect(byId.data.map((row) => row.name)).toContain('Acme')
+        // A-16: customers soft-delete and have a restore route, so an admin is offered restore;
+        // orders don't soft-delete, and the member's policy has no restore ability.
+        type Manifest = {
+          resources: { name: string; capabilities: { restore: boolean } }[]
+        }
+        const restoreOf = async (
+          client: typeof admin,
+          name: string,
+        ): Promise<boolean | undefined> =>
+          ((await client.getJson(MANIFEST_PATH)).json as Manifest).resources.find(
+            (resource) => resource.name === name,
+          )?.capabilities.restore
+        expect(await restoreOf(admin, 'Customer')).toBe(true)
+        expect(await restoreOf(admin, 'Order')).toBe(false)
+        expect(await restoreOf(member, 'Customer')).toBe(false)
         const inList = (
           await admin.getJson(
             '/api/customers?filter[status][in]=active&filter[status][in]=inactive',
