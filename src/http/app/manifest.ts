@@ -277,8 +277,7 @@ async function capabilitiesFor(
     // Restore: only with a restore route (POST /<path>/{id}/restore, written by resources.gen.ts
     // for soft-deleting tables), on a table that soft-deletes, when the policy may allow it on
     // some row (A-16). Without the route the button's request would 404.
-    restore:
-      has('restore') && resource.metadata.softDeletes === true && onSomeRows('restore'),
+    restore: has('restore') && resource.metadata.softDeletes === true && onSomeRows('restore'),
     // Export has no route yet; never offer a button whose request would 404.
     export: false,
   }

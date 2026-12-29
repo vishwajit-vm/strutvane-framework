@@ -456,9 +456,7 @@ export function renderMessages(failure: CliFailure): { message: string; hint?: s
   const detail = params['detail']
   if (detail !== undefined && !fillable(messages.resolve(key), params))
     return { message: String(detail) }
-  const message = messages.has(key)
-    ? messages.format(key, params)
-    : String(detail ?? failure.code)
+  const message = messages.has(key) ? messages.format(key, params) : String(detail ?? failure.code)
   return messages.has(hintKey) && fillable(messages.resolve(hintKey), params)
     ? { message, hint: messages.format(hintKey, params) }
     : { message }
