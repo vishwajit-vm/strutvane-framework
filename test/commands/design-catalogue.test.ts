@@ -4,9 +4,10 @@
  * instead of a hard-coded list, and the derived list is still an install allowlist: every doubt
  * is a refusal before anything is installed or written.
  */
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { exportsSubpath } from '../../src/console/commands/design.ts'
 import {
   checkCatalogueManifest,
   checkDesignManifest,
@@ -131,6 +132,7 @@ describe('design ids and package manifests', () => {
       'design_not_declared',
       'design_id_mismatch',
       'design_catalogue_unavailable',
+      'design_subpath_missing',
     ]
     for (const code of codes) {
       expect(CLI_MESSAGES_EN.messages[`cli.error.${code}`]).toBeTypeOf('string')
@@ -353,5 +355,71 @@ describe('design:use reads the catalogue (#83)', () => {
     expect(commandLines(spawn.calls)).not.toContain('npm uninstall @strutvane/design-crisp')
     expect(read(root, 'config/ui.ts')).toContain("design: 'crisp'")
     expect(read(root, 'resources/ui/main.tsx')).toBe(MAIN_TSX)
+  })
+
+  it('rewrites a subpath import (fonts.css) the new design exports, and leaves other imports alone', async () => {
+    const main =
+      "import * as designs from '@strutvane/design-crisp'\n" +
+      'import "@strutvane/design-crisp/fonts.css"\n' +
+      "import '@strutvane/design-crisp-dark/extra.css'\n" +
+      "import { App } from '@strutvane/ui'\n" +
+      "const design = designs['crisp']\n"
+    const root = crispApp({ 'resources/ui/main.tsx': main })
+    const spawn = fakeRegistry(root, {
+      respond: (call) => {
+        if (call.args[0] !== 'install') return undefined
+        const dir = join(root, 'node_modules', '@strutvane', 'design-strata')
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(
+          join(dir, 'package.json'),
+          JSON.stringify({
+            name: '@strutvane/design-strata',
+            version: '0.6.0',
+            strutvane: { kind: 'design', id: 'strata' },
+            exports: { '.': './dist/index.js', './fonts.css': './fonts.css' },
+          }),
+        )
+        return {}
+      },
+    })
+    const run = await cli(['design:use', 'strata'], { cwd: root, env, spawn })
+    expect(run.code).toBe(0)
+    expect(read(root, 'resources/ui/main.tsx')).toBe(
+      "import * as designs from '@strutvane/design-strata'\n" +
+        'import "@strutvane/design-strata/fonts.css"\n' +
+        "import '@strutvane/design-crisp-dark/extra.css'\n" +
+        "import { App } from '@strutvane/ui'\n" +
+        "const design = designs['strata']\n",
+    )
+  })
+
+  it('refuses a subpath import the new design does not export, naming the file and line, and changes no file', async () => {
+    const main = `${MAIN_TSX}import '@strutvane/design-crisp/print.css'\n`
+    const root = crispApp({ 'resources/ui/main.tsx': main })
+    const spawn = fakeRegistry(root)
+    const run = await cli(['design:use', 'strata', '--json'], { cwd: root, env, spawn })
+    expect(run.code).toBe(3)
+    expect(run.json().error?.code).toBe('design_subpath_missing')
+    expect(run.json().error?.message).toContain('resources/ui/main.tsx line 3 imports /print.css')
+    expect(commandLines(spawn.calls)).toContain('npm uninstall @strutvane/design-strata')
+    expect(commandLines(spawn.calls)).not.toContain('npm uninstall @strutvane/design-crisp')
+    expect(read(root, 'config/ui.ts')).toContain("design: 'crisp'")
+    expect(read(root, 'resources/ui/main.tsx')).toBe(main)
+  })
+})
+
+describe('subpath exports', () => {
+  it('reads exact keys, single-star patterns, null and the folder when there is no exports map', () => {
+    const root = appFolder({ 'node_modules/x/fonts.css': '' })
+    const dir = join(root, 'node_modules', 'x')
+    const exports = { '.': './i.js', './fonts.css': './f.css', './css/*': './c/*', './gone': null }
+    expect(exportsSubpath({ exports }, dir, '/fonts.css')).toBe(true)
+    expect(exportsSubpath({ exports }, dir, '/css/base.css')).toBe(true)
+    expect(exportsSubpath({ exports }, dir, '/gone')).toBe(false)
+    expect(exportsSubpath({ exports }, dir, '/print.css')).toBe(false)
+    expect(exportsSubpath({ exports: './i.js' }, dir, '/fonts.css')).toBe(false)
+    expect(exportsSubpath({}, dir, '/fonts.css')).toBe(true)
+    expect(exportsSubpath({}, dir, '/print.css')).toBe(false)
+    expect(exportsSubpath({}, dir, '/../../package.json')).toBe(false)
   })
 })

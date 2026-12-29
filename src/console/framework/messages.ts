@@ -125,6 +125,10 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
     '{package} declares the design id "{declared}", not "{id}", so design:use will not install it.',
   'cli.hint.design_id_mismatch':
     'The package @strutvane/design-<name> must declare the same name in "strutvane": { "id": "<name>" }. Ask the package author to fix it, or choose a design from the catalogue ({designs}).',
+  'cli.error.design_subpath_missing':
+    '{file} line {line} imports {subpath} from the design, but {package} does not export {subpath}, so design:use stops before changing any file.',
+  'cli.hint.design_subpath_missing':
+    'Remove that import or change it to a file {package} provides (see "exports" in its package.json), then run design:use again.',
   'cli.error.design_catalogue_unavailable':
     'Could not check {package} in the npm registry ({detail}), so design:use stops here.',
   'cli.hint.design_catalogue_unavailable':
