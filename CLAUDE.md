@@ -44,7 +44,7 @@ It is one repo of the **Strutvane** ecosystem. On branch `v2/consolidate` it als
 
 ## Gotchas learned while building it
 
-- drizzle-kit opens interactive prompts on any diff that both adds and removes tables/columns; only call it through `planner.ts` (guarded by `assertPromptFree`). It is loaded lazily.
+- drizzle-kit opens interactive prompts on any diff that both adds and removes tables/columns; only call it through `planner.ts` (guarded by `assertPromptFree`). It is loaded lazily through `src/migrations/drizzle-kit.ts` and is an optional peer + dev dependency since 0.6 (#55): never import it anywhere else, and never statically (`test/migrations/drizzle-kit-optional.test.ts` and `scripts/smoke-dist.mjs` run without it).
 - Remove columns in a separate diff before dropping tables: Postgres `DROP TABLE … CASCADE` silently removes FKs that a later `DROP CONSTRAINT` then can't find.
 - Postgres error `23001` (restrict_violation) is what `ON DELETE RESTRICT` raises, not `23503`.
 - libSQL throws for integers beyond 2^53 unless the client uses `intMode: 'bigint'` (what `connectDatabase` does).

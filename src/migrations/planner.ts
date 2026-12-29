@@ -30,6 +30,7 @@ import {
   type Naming,
   tableColumns,
 } from '../schema/compile.ts'
+import { loadDrizzleKit } from './drizzle-kit.ts'
 import { disableTenantRls, enableTenantRls } from './rls.ts'
 
 /** A possible rename the planner will not guess about. */
@@ -579,8 +580,8 @@ async function drizzleDiff(
   toNaming: Naming,
 ): Promise<string[]> {
   assertPromptFree(from, to)
-  // Loaded on demand: drizzle-kit is large and only migration planning needs it, never a request.
-  const kit = await import('drizzle-kit/api')
+  // Loaded on demand, and an optional peer since 0.6 (#55): see drizzle-kit.ts.
+  const kit = await loadDrizzleKit()
   if (dialect === 'postgres') {
     const a = kit.generateDrizzleJson(compilePg(from, { naming: fromNaming }))
     const b = kit.generateDrizzleJson(compilePg(to, { naming: toNaming }))
