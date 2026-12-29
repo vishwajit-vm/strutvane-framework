@@ -12,8 +12,10 @@
  * - accepts only `https:` URLs without user info (`safeFetch` alone would also take `http:`);
  * - never follows a redirect (a webhook that redirects is misconfigured, and a redirect is the
  *   classic way past an allow check);
- * - caps the time of the whole exchange **including DNS resolution**, so a resolver that never
- *   answers can't hold the channel's sink (audit 2026-11-15);
+ * - resolves with `resolver: 'dns'` (DNS servers only, cancelled at the deadline), and relies on
+ *   the client's one deadline, which covers **name resolution** too, so a resolver that never
+ *   answers can't hold the channel's sink (audit 2026-11-15; RFC-0042 N1 moved the deadline into
+ *   the shared client, replacing this module's own copy);
  * - reads at most 64 KiB of the answer, and needs a 2xx.
  *
  * It throws on refusal or failure; the caller (a log sink) turns that into its stderr fallback.
@@ -22,7 +24,7 @@
  */
 import {
   HttpClientError,
-  type Resolver,
+  type ResolverSetting,
   type SafeFetchOptions,
   type SafeResponse,
   safeFetch,
@@ -32,8 +34,8 @@ import {
 export interface WebhookPostOptions {
   /** Deadline for the whole exchange, DNS included. Default: 5,000 ms. */
   readonly timeoutMs?: number
-  /** DNS resolution. Default: the OS resolver. */
-  readonly resolver?: Resolver
+  /** DNS resolution. Default `'dns'`: DNS servers only, cancelled at the deadline. */
+  readonly resolver?: ResolverSetting
   /**
    * Ranges or hosts deliberately allowed despite the SSRF guard (`safeFetch`'s `allow`). Empty by
    * default; only tests and a self-hosted, internal chat server need it.
@@ -66,24 +68,6 @@ export function checkWebhookUrl(value: string): URL {
   return url
 }
 
-/** Settle with `work`, or reject with `error()` once `ms` have passed (whichever comes first). */
-function withDeadline<T>(work: Promise<T>, ms: number, error: () => Error): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(error()), ms)
-    timer.unref()
-    work.then(
-      (value) => {
-        clearTimeout(timer)
-        resolve(value)
-      },
-      (reason: unknown) => {
-        clearTimeout(timer)
-        reject(reason)
-      },
-    )
-  })
-}
-
 /**
  * POST a JSON `body` to a webhook safely (see the module notes). Resolves when the server answered
  * 2xx.
@@ -102,19 +86,16 @@ export async function postWebhook(
   const target = checkWebhookUrl(url)
   const timeoutMs = options.timeoutMs ?? 5_000
   const send = options.fetch ?? safeFetch
-  const answer = await withDeadline(
-    send(target.href, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body,
-      timeoutMs,
-      maxBytes: MAX_ANSWER_BYTES,
-      maxRedirects: 0,
-      ...(options.resolver === undefined ? {} : { resolver: options.resolver }),
-      ...(options.allow === undefined ? {} : { allow: options.allow }),
-    }),
+  // The client's deadline covers resolution, connecting, TLS and the answer (RFC-0042 N1).
+  const answer = await send(target.href, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body,
     timeoutMs,
-    () => new HttpClientError('timeout', `The webhook timed out after ${timeoutMs} ms.`),
-  )
+    maxBytes: MAX_ANSWER_BYTES,
+    maxRedirects: 0,
+    resolver: options.resolver ?? 'dns',
+    ...(options.allow === undefined ? {} : { allow: options.allow }),
+  })
   if (!answer.ok) throw new Error(`The webhook answered HTTP ${answer.status}.`)
 }
