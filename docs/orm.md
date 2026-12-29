@@ -17,6 +17,28 @@ export class Post extends Model('posts', { fillable: ['title'] }) {
 const page = await Post.query().with('author').orderBy('created_at', 'desc').paginate(25)
 ```
 
+## Timestamps and the app clock
+
+`created_at`, `updated_at` and `deleted_at` are the ORM's own columns: `create()` and `save()` set them, `delete()` on a soft-deleting table sets `deleted_at`, and `restore()` clears it. Since 0.7.0 (RFC-0042 E2) their time comes from the app's clock, `ClockToken`, not straight from the system clock: the `Application` hands the bound clock to the ORM at kernel boot, after every provider's `register()`, so a provider or a test that rebinds `ClockToken` is honoured. In production nothing changes (the default clock is the system clock). In a test, rows, logs and events then show one time:
+
+```ts
+import { ClockToken, createTestClock } from '@strutvane/framework/core'
+
+const clock = createTestClock(Date.UTC(2030, 0, 1))
+app.container.value(ClockToken, clock) // before app.boot()
+await app.boot()
+const post = await Post.create({ title: 'Hi' })
+post.created_at?.toISOString() // '2030-01-01T00:00:00.000Z'
+clock.advance(60_000)
+await post.save() // updated_at is one minute later
+```
+
+Scripts without an `Application` call `configureOrm({ clock })` (`@strutvane/framework/database`) themselves.
+
+- **Process-wide.** The ORM has one clock per process: two apps booted in one test worker share the clock of the one booted last. An app puts the system clock back when it shuts down, unless a later app has set its own.
+- **Not the app clock:** `timeout(ms)` deadlines (they must be real time) and UUIDv7 keys (they must stay unique while a test clock stands still).
+- A clock whose `now()` returns anything but a finite number of milliseconds is refused (`RangeError`) before a row is written.
+
 ## Aggregates, buckets and plain rows
 
 - **Aggregates, buckets and plain rows** (RFC-0014). Next to `count()`, the builder has `sum`, `avg`, `min`, `max` and `count(column)`, a grouped `aggregate()`, and `selectRows()`.

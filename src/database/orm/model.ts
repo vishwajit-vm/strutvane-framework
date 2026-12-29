@@ -48,7 +48,7 @@ import { compileDelete, compileInsert, compileUpdate } from '../sql/compile.ts'
 import { assertIdentifier, sql } from '../sql/fragment.ts'
 import { Builder, loadRelations, parseRelationPaths } from './builder.ts'
 import { applyCast, type Cast, fromDatabase, toDatabase } from './casts.ts'
-import { ormConfig } from './config.ts'
+import { ormConfig, ormNow } from './config.ts'
 import { translateConstraintError } from './constraint-errors.ts'
 import {
   LazyLoadingError,
@@ -786,7 +786,7 @@ export class ModelBase {
   async delete(): Promise<void> {
     const info = this.#assertPersisted('delete')
     if (!info.softDeletes) return this.forceDelete()
-    defineColumn(this, SYSTEM_COLUMNS.deletedAt, new Date())
+    defineColumn(this, SYSTEM_COLUMNS.deletedAt, ormNow())
     // #update, not save(): a soft delete is announced as `deleted`, never as `updated`.
     await this.#update()
     await this.#announce('deleted', { soft: true })
@@ -978,7 +978,7 @@ export class ModelBase {
     if (info.primaryKey.kind === 'uuid' && attribute(this, 'id') == null)
       defineColumn(this, 'id', uuidv7())
     if (info.timestamps) {
-      const now = new Date()
+      const now = ormNow()
       if (attribute(this, SYSTEM_COLUMNS.createdAt) == null)
         defineColumn(this, SYSTEM_COLUMNS.createdAt, now)
       defineColumn(this, SYSTEM_COLUMNS.updatedAt, now)
@@ -1146,7 +1146,7 @@ export class ModelBase {
     if (tenant !== undefined && tenant in dirty)
       throw new TenantMismatchError(info.name, `${tenant} of a saved row was changed`)
     if (info.timestamps && !(SYSTEM_COLUMNS.updatedAt in dirty)) {
-      defineColumn(this, SYSTEM_COLUMNS.updatedAt, new Date())
+      defineColumn(this, SYSTEM_COLUMNS.updatedAt, ormNow())
       dirty[SYSTEM_COLUMNS.updatedAt] = attribute(this, SYSTEM_COLUMNS.updatedAt)
     }
     const changes = this.#storedValues(info, Object.keys(dirty))
