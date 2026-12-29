@@ -50,12 +50,29 @@ export interface MultipartLimits {
   readonly tempDir?: string
 }
 
-/** A parsed multipart request. Call `cleanup()` when done (also safe after `store()`). */
+/**
+ * A parsed multipart request. Call `cleanup()` when done (also safe after `store()`).
+ *
+ * Files are listed in the order the client sent them (request order), in `files` and in
+ * `filesIn()`, whatever order their temp files finished writing in: a large file sent first is
+ * still first. Forms rely on it for several files in one field (`attachments[]`, the pages of a
+ * scan).
+ *
+ * @example
+ * const upload = await parseMultipart(request)
+ * try {
+ *   const pages = upload.filesIn('pages') // in the order the client sent them
+ * } finally {
+ *   await upload.cleanup()
+ * }
+ */
 export interface MultipartResult {
   readonly fields: Readonly<Record<string, readonly string[]>>
+  /** Every file, in request order. */
   readonly files: readonly UploadedFile[]
-  /** Files received in one field. */
+  /** The first file the client sent in one field. */
   file(name: string): UploadedFile | undefined
+  /** The files of one field, in request order. */
   filesIn(name: string): UploadedFile[]
   cleanup(): Promise<void>
 }
@@ -89,7 +106,11 @@ export async function parseMultipart(
 
   // A prototype-free map: field names like `__proto__` or `constructor` are just names.
   const fields: Record<string, string[]> = Object.create(null) as Record<string, string[]>
-  const files: UploadedFile[] = []
+  // One slot per file part, taken when the part starts (busboy reports parts in request order)
+  // and filled when its temp file is closed. Temp files close in whatever order the disk finishes
+  // them (a large file sent first closes after a small one sent next), so the result is read from
+  // the slots, never from completion order.
+  const slots: (UploadedFile | undefined)[] = []
   const cleanup = async (): Promise<void> => {
     // Retries: Windows may hold a just-closed temp file for a moment (EBUSY/EPERM).
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
@@ -157,7 +178,9 @@ export async function parseMultipart(
         fail(new ValidationError([{ path: [name], code: 'unknown_field' }]))
         return
       }
-      const tempPath = join(dir, `${files.length + pending.length}-${randomUUID()}`)
+      const slot = slots.length
+      slots.push(undefined)
+      const tempPath = join(dir, `${slot}-${randomUUID()}`)
       const out = createWriteStream(tempPath, { flags: 'wx' })
       // A disk error, or a write racing `fail()` destroying the stream, must reject the upload,
       // never surface as an uncaught exception.
@@ -207,17 +230,15 @@ export async function parseMultipart(
             out.end(() => {
               writers.delete(out)
               if (failure === undefined) {
-                files.push(
-                  new UploadedFile({
-                    fieldName: name,
-                    clientName: sanitizeFileName(info.filename),
-                    clientMime: info.mimeType,
-                    detectedMime: detectMime(new Uint8Array(Buffer.concat(head))),
-                    size,
-                    sha256: hash.digest('hex'),
-                    tempPath,
-                  }),
-                )
+                slots[slot] = new UploadedFile({
+                  fieldName: name,
+                  clientName: sanitizeFileName(info.filename),
+                  clientMime: info.mimeType,
+                  detectedMime: detectMime(new Uint8Array(Buffer.concat(head))),
+                  size,
+                  sha256: hash.digest('hex'),
+                  tempPath,
+                })
               }
               resolveFile()
             })
@@ -283,6 +304,8 @@ export async function parseMultipart(
     await cleanup().catch(() => undefined)
     throw error
   }
+  // Every slot is filled once the parse succeeded (a file that did not finish fails the upload).
+  const files = slots.filter((file): file is UploadedFile => file !== undefined)
   return {
     fields,
     files,
