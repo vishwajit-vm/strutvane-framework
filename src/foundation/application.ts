@@ -173,6 +173,7 @@ import { isHttpsAppUrl } from '../security/app-url.ts'
 import { checkBootGuards } from '../security/boot-guards.ts'
 import { Encrypter, EncrypterToken } from '../security/encrypter.ts'
 import { HttpClient, HttpClientToken } from '../security/http.ts'
+import { httpClientOptionsFromConfig } from '../security/http-config.ts'
 import { inCidr, parseIp } from '../security/ip.ts'
 import { type Keyring, KeyringToken } from '../security/keyring.ts'
 import { createCspNonce } from '../security/secure-headers.ts'
@@ -1270,7 +1271,12 @@ export class Application implements CoreApplication<object> {
       UrlSignerToken,
       () => new UrlSigner(keyring, { usedSignatures: container.make(UsedSignatureStoreToken) }),
     )
-    fill(HttpClientToken, () => new HttpClient())
+    // config/http.ts (optional, RFC-0042 N1) is checked now, so a bad value stops the boot even
+    // when the client is first used much later (or a provider binds its own).
+    const httpOptions = httpClientOptionsFromConfig(
+      this.configRepository.has('http') ? this.configRepository.get('http') : undefined,
+    )
+    fill(HttpClientToken, () => new HttpClient(httpOptions))
     fill(MaintenanceCheckToken, () => checkMaintenance)
     fill(CacheManagerToken, () => {
       const drivers = container.make(CacheDriverRegistryToken)
