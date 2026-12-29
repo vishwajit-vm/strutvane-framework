@@ -1,6 +1,6 @@
 /**
  * The policy of a generated CRUD resource that has no `app/policies/<model>.policy.ts`, when the
- * app opts in with `generatedResources: 'role-map'` in `config/auth.ts` (acceptance B-02,
+ * app opts in with `generatedResources: 'role-map'` in `config/api.ts` (acceptance B-02,
  * 2026-12-15; `generated-resources.ts`): **the role map decides**, through the bound
  * `PermissionProvider` (`@strutvane/auth` builds it from `config/auth.ts` `roles`).
  *

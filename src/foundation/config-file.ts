@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url'
 import { Env, type EnvSource } from './env.ts'
 
 /** The config files read outside a booted app (a fixed set: never a name from input). */
-export type ReadableConfigFile = 'database' | 'queue' | 'cache' | 'notifications'
+export type ReadableConfigFile = 'database' | 'queue' | 'cache' | 'notifications' | 'api'
 
 /**
  * `<root>/config/<name>.ts` as the app would see it, or `undefined` without the file or when it

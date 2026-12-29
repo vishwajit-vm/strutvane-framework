@@ -64,4 +64,24 @@ export interface PermissionProvider {
    * framework intersects the two and rejects any other field (`filter_not_allowed` / `sort_not_allowed`).
    */
   filterableFields?(actor: Actor | null, resourceType: string): Promise<ReadonlySet<string>>
+
+  /**
+   * The names of the roles this provider knows (for `@strutvane/auth`: the keys of its role map),
+   * admin roles included or not: the framework leaves admin roles out itself.
+   *
+   * **For reports only, never for decisions.** `node strut permissions` asks {@link can} and
+   * {@link filterFor} once per role named here to show what the `generatedResources: 'role-map'`
+   * opt-in gives each role. Decisions still come only from `can()` / `filterFor()`.
+   *
+   * Why on the provider (RFC-0027 §10 Q2, framework 0.6): before, the framework read the role
+   * names from the app's `config/auth.ts`, a file the auth package owns and a read docs/17 does not
+   * allow. The provider is the one place that knows its roles, whatever it stores them in.
+   *
+   * Optional, so simple providers stay simple. Without it, framework 0.6 still reads the names
+   * from `config/auth.ts` (deprecated; 0.7 stops, and the report then lists no roles).
+   *
+   * @example
+   * await provider.roleNames?.() // ['admin', 'member', 'owner']
+   */
+  roleNames?(): Promise<readonly string[]>
 }

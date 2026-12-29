@@ -102,7 +102,7 @@ const NO_ROWS: Constraint = Object.freeze({ anyOf: Object.freeze([]) })
 /**
  * Admins may do everything, everyone else nothing (blueprint §5). Admin means `hasAdminRole()`:
  * `roles` includes `admin`. Generated resources now use {@link generatedPolicy}, which is
- * exactly this unless `config/auth.ts` opts in to the role map (`generatedResources: 'role-map'`).
+ * exactly this unless `config/api.ts` opts in to the role map (`generatedResources: 'role-map'`).
  *
  * @example
  * await allows(ADMIN_ONLY, 'delete', user, post) // true only for an admin
@@ -117,7 +117,7 @@ const roleMapPolicies = new Map<string, Policy<unknown>>()
 /**
  * The policy of a generated resource without `app/policies/<model>.policy.ts`. By default
  * {@link ADMIN_ONLY}, as in every release before 0.5.6. With `generatedResources: 'role-map'` in
- * `config/auth.ts` (opt in; `generated-resources.ts`), the role map of the bound
+ * `config/api.ts` (opt in; `generated-resources.ts`), the role map of the bound
  * PermissionProvider decides, admins always (acceptance B-02; `role-map-policy.ts`); without a
  * provider that is admins only again. Read from the current app on every call.
  *
@@ -694,7 +694,7 @@ export abstract class ResourceController<
    * The policy when neither the controller nor `app/policies` has one. `undefined` (the default)
    * makes boot fail with `missing_policy`, so a hand-written controller can't go live unguarded.
    * Generated controllers ({@link resourceController}) answer {@link generatedPolicy}: admins
-   * only, or with `generatedResources: 'role-map'` in `config/auth.ts` the role map of the bound
+   * only, or with `generatedResources: 'role-map'` in `config/api.ts` the role map of the bound
    * PermissionProvider, admins always. Deny by default either way, until the app writes its
    * policy (blueprint §5).
    *

@@ -11,6 +11,8 @@ import {
   defineConfig,
   defineEnv,
   defineProvider,
+  type GeneratedResourcesAccess,
+  GeneratedResourcesToken,
   LoggerToken,
   token,
 } from '../../src/core/index.ts'
@@ -101,5 +103,16 @@ describe('providers', () => {
     createApp({ config: { db: { url: 'x' } }, providers: [appProvider] })
     // @ts-expect-error this app has no "db.url" config
     createApp({ config: { other: true }, providers: [appProvider] })
+  })
+})
+
+describe('GeneratedResourcesToken (RFC-0027 §10 Q2)', () => {
+  test('resolves to one of the two names only', () => {
+    expectTypeOf<GeneratedResourcesAccess>().toEqualTypeOf<'admin-only' | 'role-map'>()
+    const c = createContainer().value(GeneratedResourcesToken, 'role-map')
+    expectTypeOf(c.make(GeneratedResourcesToken)).toEqualTypeOf<GeneratedResourcesAccess>()
+    // @ts-expect-error a typo is not a setting
+    const typo: GeneratedResourcesAccess = 'rolemap'
+    void typo
   })
 })

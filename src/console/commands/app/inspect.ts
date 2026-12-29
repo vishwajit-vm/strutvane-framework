@@ -11,7 +11,8 @@
  *   policy (registered or discovered in `app/policies`) and its abilities, and the routes that use
  *   `can:<ability>`. A model without a policy is still deny by default, but not "every action is
  *   denied": the controller's fallback policy applies (for the generated controller admins only,
- *   or the role map of `config/auth.ts` with `generatedResources: 'role-map'`, acceptance B-02;
+ *   or the permission provider's role map with `generatedResources: 'role-map'` in
+ *   `config/api.ts`, acceptance B-02;
  *   admins only for the `make:controller --resource` stub), and both commands now say so
  *   (acceptance G-08). `permissions` also lists what that opt-in would open, per role.
  *
@@ -133,7 +134,7 @@ export function runAppModels(
 /**
  * Who gets in when a model has no policy file. `routes/resources.gen.ts` serves a model with the
  * generated controller (fallback `ADMIN_ONLY`, or the role map with the `generatedResources:
- * 'role-map'` opt-in of `config/auth.ts`) unless `app/http/controllers/<model>.controller.ts`
+ * 'role-map'` opt-in of `config/api.ts`) unless `app/http/controllers/<model>.controller.ts`
  * exists; that controller then decides with its own `fallbackPolicy()` (the `make:controller
  * --resource` stub answers `ADMIN_ONLY` too; a controller without one fails the boot with
  * `missing_policy`, so it never serves unguarded).
@@ -147,7 +148,7 @@ function noPolicyText(model: string, fallback: 'admins' | 'controller' | null): 
   const write = `node strut make:policy ${model}`
   return fallback === 'controller'
     ? `none: its controller's fallbackPolicy() decides (admins only in the generated stub); ${write} to open it up`
-    : `none: admins only (the generated controller's fallback), or the role map of config/auth.ts with generatedResources: 'role-map' there; ${write} for rules of your own`
+    : `none: admins only (the generated controller's fallback), or the role map with generatedResources: 'role-map' in config/api.ts; ${write} for rules of your own`
 }
 
 /** One line of `node strut permissions`. */
@@ -220,8 +221,8 @@ export async function appPermissions(app: Application): Promise<AppPermissionRow
         source:
           fallback === 'admins'
             ? access === 'role-map'
-              ? `role map of config/auth.ts + admins (generated controller, generatedResources: 'role-map'); app/policies/${kebabCase(resource.model)}.policy.ts replaces it`
-              : `admins only (generated controller); others denied until app/policies/${kebabCase(resource.model)}.policy.ts, or generatedResources: 'role-map' in config/auth.ts`
+              ? `role map + admins (generated controller, generatedResources: 'role-map' in config/api.ts); app/policies/${kebabCase(resource.model)}.policy.ts replaces it`
+              : `admins only (generated controller); others denied until app/policies/${kebabCase(resource.model)}.policy.ts, or generatedResources: 'role-map' in config/api.ts`
             : `its controller's fallbackPolicy(); others denied until app/policies/${kebabCase(resource.model)}.policy.ts`,
         routes: [],
       })
@@ -240,7 +241,7 @@ export async function appPermissions(app: Application): Promise<AppPermissionRow
 
 /** One line of the opt-in report: what a role reaches on a policy-less generated resource. */
 export interface RoleMapExposureRow {
-  /** The role name, from `config/auth.ts` `roles`. */
+  /** The role name, from the permission provider's `roleNames()` (0.5.x: `config/auth.ts` `roles`). */
   readonly role: string
   /** `platform` (outside every team) or `team` (inside one). */
   readonly where: 'platform' | 'team'
@@ -254,11 +255,11 @@ export interface RoleMapExposureRow {
 const SOME_TEAM = '00000000-0000-4000-8000-000000000000'
 
 /**
- * What `generatedResources: 'role-map'` gives (or, when it is on, gives) each role of
- * `config/auth.ts` on the generated resources that have no policy file: the provider is asked
- * for every role, outside a team and inside one, about `viewAny` and `create`, and for the rows
- * `view`, `update` and `delete` reach. Empty without a permission provider (then only admins get
- * in either way). Admin roles are left out: they get everything regardless.
+ * What `generatedResources: 'role-map'` gives (or, when it is on, gives) each role the permission
+ * provider names (`roleNames()`) on the generated resources that have no policy file: the provider
+ * is asked for every role, outside a team and inside one, about `viewAny` and `create`, and for
+ * the rows `view`, `update` and `delete` reach. Empty without a permission provider (then only
+ * admins get in either way). Admin roles are left out: they get everything regardless.
  *
  * @example
  * await roleMapExposure(app) // [{ role: 'member', where: 'platform', model: 'Ticket', abilities: ['viewAny', 'view (all rows)'] }]
@@ -342,18 +343,38 @@ export async function resourceColumns(app: Application): Promise<ResourceColumns
   return rows
 }
 
-/** The role names of `config/auth.ts` (plain data), admin roles left out. */
+/**
+ * The role names the report asks the provider about, admin roles left out, sorted, each once.
+ *
+ * From the bound provider's optional `roleNames()` (RFC-0027 §10 Q2, 0.6). A provider without it
+ * gets the 0.5.x answer, the keys of `roles` in the auth config tree or `config/auth.ts`: a
+ * deprecated read of another package's file, kept until 0.7 so the report keeps working with
+ * permission packages that don't have `roleNames()` yet. Only strings count: anything else a
+ * provider returns is ignored, never printed.
+ */
 async function roleNames(app: Application): Promise<string[]> {
-  // The same source the opt-in itself is read from: the config tree first, else config/auth.ts.
+  const provider = app.container.has(PermissionProviderToken)
+    ? app.make(PermissionProviderToken)
+    : undefined
+  const names: readonly unknown[] =
+    provider?.roleNames !== undefined ? await provider.roleNames() : await authConfigRoles(app)
+  const roles = new Set<string>()
+  for (const role of names)
+    if (
+      typeof role === 'string' &&
+      role !== '' &&
+      !hasAdminRole({ id: '0', type: 'user', roles: [role], attrs: {} } as AuthUser)
+    )
+      roles.add(role)
+  return [...roles].sort()
+}
+
+/** The keys of `roles` in the auth config tree or `config/auth.ts` (deprecated; gone in 0.7). */
+async function authConfigRoles(app: Application): Promise<string[]> {
   const auth = await readAuthConfig(app.basePath, app.make(ConfigRepositoryToken))
   const roles: unknown =
     typeof auth === 'object' && auth !== null ? Reflect.get(auth, 'roles') : undefined
-  if (typeof roles !== 'object' || roles === null) return []
-  return Object.keys(roles)
-    .filter(
-      (role) => !hasAdminRole({ id: '0', type: 'user', roles: [role], attrs: {} } as AuthUser),
-    )
-    .sort()
+  return typeof roles === 'object' && roles !== null ? Object.keys(roles) : []
 }
 
 /** `node strut permissions` for a booted application. */
@@ -398,15 +419,15 @@ export async function runAppPermissions(
     // An empty report would read as "the opt-in opens nothing"; say why it is empty instead.
     out.line()
     out.line(
-      "What generatedResources: 'role-map' would open: roles not found (no roles other than admin in the auth config or config/auth.ts), so nothing could be checked.",
+      "What generatedResources: 'role-map' would open: roles not found (neither the permission provider's roleNames() nor config/auth.ts names a role other than admin), so nothing could be checked.",
     )
   }
   if (exposure.length > 0) {
     out.line()
     out.line(
       access === 'role-map'
-        ? "generatedResources: 'role-map' (config/auth.ts): these roles reach resources that have no policy file:"
-        : "With generatedResources: 'role-map' in config/auth.ts, these roles would reach resources that have no policy file (today: admins only):",
+        ? "generatedResources: 'role-map' (config/api.ts): these roles reach resources that have no policy file:"
+        : "With generatedResources: 'role-map' in config/api.ts, these roles would reach resources that have no policy file (today: admins only):",
     )
     out.table(
       ['Role', 'Where', 'Model', 'Abilities'],

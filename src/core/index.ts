@@ -135,6 +135,8 @@ export {
   ClockToken,
   ErrorRegistryToken,
   EventBusToken,
+  type GeneratedResourcesAccess,
+  GeneratedResourcesToken,
   HooksToken,
   IdGeneratorToken,
   LoggerToken,
