@@ -285,7 +285,9 @@ describe('key:generate', () => {
     const forced = await cli(['key:generate', '--force', '--json'], { cwd: root })
     expect(forced.code).toBe(0)
     const after = read(root, '.env')
-    expect(after).not.toContain('old')
+    // The old value is gone from the APP_KEY line. Not a substring check: a fresh random key can
+    // itself contain the letters `old` (base64url).
+    expect(after).not.toMatch(/APP_KEY=old\r?$/m)
     expect(after).toMatch(/APP_KEY=[A-Za-z0-9_-]{43}(\r?\n)APP_ENV=local\1$/)
     expect(after.startsWith('\uFEFF')).toBe(env.startsWith('\uFEFF'))
   })
@@ -300,7 +302,7 @@ describe('key:generate', () => {
     const keys = lines.filter((l) => l.includes('APP_KEY='))
     expect(keys).toHaveLength(2)
     expect(new Set(keys.map((l) => l.split('=')[1])).size).toBe(1)
-    expect(read(root, '.env')).not.toContain('real')
+    expect(read(root, '.env')).not.toMatch(/APP_KEY=real$/m) // a random key may contain `real`
     expect(keys[1]?.startsWith('export APP_KEY=')).toBe(true)
   })
 

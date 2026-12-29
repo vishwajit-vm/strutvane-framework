@@ -95,6 +95,7 @@ export {
   modelEventName,
   runWithModelEvents,
 } from './orm/events.ts'
+export { canonicalKeyText } from './orm/key-text.ts'
 export { loadMany, Model, ModelBase, type ModelClass, type ModelInstance } from './orm/model.ts'
 export {
   type AnyModelClass,
