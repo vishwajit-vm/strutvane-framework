@@ -22,7 +22,12 @@ import {
   tenantColumnOf,
 } from './columns.ts'
 import { SchemaError } from './errors.ts'
-import type { CreateTableOptions, SchemaOperation, TableAction } from './operations.ts'
+import type {
+  AlterTableOptions,
+  CreateTableOptions,
+  SchemaOperation,
+  TableAction,
+} from './operations.ts'
 
 /**
  * Apply one operation and return the new state. The input state is never mutated, so callers can
@@ -36,7 +41,7 @@ export function applyOperation(state: SchemaState, operation: SchemaOperation): 
     case 'createTable':
       return createTable(state, operation.table, operation.actions, operation.options)
     case 'alterTable':
-      return alterTable(state, operation.table, operation.actions)
+      return alterTable(state, operation.table, operation.actions, operation.options)
     case 'dropTable':
       return dropTable(state, operation.table, operation.ifExists)
     case 'renameTable':
@@ -107,9 +112,20 @@ function alterTable(
   state: SchemaState,
   name: string,
   actions: readonly TableAction[],
+  options: AlterTableOptions | undefined,
 ): SchemaState {
-  requireTable(state, name)
-  return applyTableActions(state, name, actions, 'alter')
+  const table = requireTable(state, name)
+  // `{ global: true }` marks the table before its actions run, so the tenancy check on the
+  // finished table refuses a tenant column, existing or added in the same call (RFC-0027 Q4).
+  const marked: SchemaState =
+    options?.global === true && table.global !== true
+      ? {
+          tables: state.tables.map((candidate) =>
+            candidate.name === name ? { ...candidate, global: true } : candidate,
+          ),
+        }
+      : state
+  return applyTableActions(marked, name, actions, 'alter')
 }
 
 function applyTableActions(

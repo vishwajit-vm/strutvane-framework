@@ -48,4 +48,9 @@ export type {
 } from '../schema/columns.ts'
 export { SchemaError, type SchemaErrorCode } from '../schema/errors.ts'
 export { type Migration, migration, type SchemaBuilder } from '../schema/migration.ts'
-export type { CreateTableOptions, SchemaOperation, TableAction } from '../schema/operations.ts'
+export type {
+  AlterTableOptions,
+  CreateTableOptions,
+  SchemaOperation,
+  TableAction,
+} from '../schema/operations.ts'

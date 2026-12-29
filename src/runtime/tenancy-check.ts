@@ -1,7 +1,8 @@
 /**
  * `node strut migrate` in a teams app refuses a table that tenancy can never serve (acceptance
  * B-01, 2026-12-15). With tenancy on, the ORM classifies every table as `scoped` (it has the
- * tenant column), `global` (created with `{ global: true }`) or `unscopable` (neither), and
+ * tenant column), `global` (created with `{ global: true }`, or marked so later with
+ * `schema.table(name, fn, { global: true })`) or `unscopable` (neither), and
  * refuses every statement on an unscopable one (`tenant-scope.ts`). Migrate used to apply such a
  * table anyway and print `registered: API … · UI … · menu …` for a resource that answered every
  * request with an error; only a seeder warning hinted at the cause.
@@ -129,7 +130,7 @@ export function tenancyGapMessage(gap: TenancyGap, column: string): string {
     `"${gap.table}" has no ${column} column and is not marked global, but teams are on (config/tenancy.ts), so tenancy refuses every query on it` +
     `${gap.model ? ' and its API, screen and menu entry could never work' : ''}. ` +
     `If its rows belong to one team, add ${tenant} to ${file} (if that migration has already run here: node strut migrate:rollback first, or add the column in a new migration). ` +
-    `If every team may see all of it, create it with { global: true } as schema.create's third argument.`
+    `If every team may see all of it, create it with { global: true } as schema.create's third argument (or, once it has run, mark it in a new migration: schema.table('${gap.table}', () => {}, { global: true })).`
   )
 }
 
@@ -142,7 +143,7 @@ export function existingGapMessage(gap: TenancyGap, column: string): string {
   return (
     `"${gap.table}" is already migrated without a ${column} column and is not marked global, but teams are on (config/tenancy.ts), so tenancy refuses every query on it and its API, screen and menu entry can't work. ` +
     `If its rows belong to one team, add ${tenant} in a new migration (schema.table('${gap.table}', (t) => { ${tenant} })) and fill the column for the existing rows. ` +
-    `If every team may see all of it, roll back its create migration and create it with { global: true } as schema.create's third argument. Other migrations still run.`
+    `If every team may see all of it, mark it global in a new migration: schema.table('${gap.table}', () => {}, { global: true }). Other migrations still run.`
   )
 }
 

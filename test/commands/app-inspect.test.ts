@@ -421,6 +421,44 @@ describe('permissions: tenant and inferred owner column per generated resource (
     expect(text.stdout).toMatch(/Order\s+│?\s*orders\s+│?\s*tenant_id\s+│?\s*owner_id/)
   })
 
+  it('permissions and doctor list every global table (RFC-0027 Q4)', async () => {
+    const files = { 'config/tenancy.ts': tenancy, '.strutvane/schema.json': schema([]) }
+    const run = await cli(['permissions', '--json'], { cwd: inspectableApp(files), env })
+    expect(run.code).toBe(0)
+    expect((run.json().data as { globalTables: unknown }).globalTables).toEqual([
+      'customers',
+      'users',
+    ])
+    const text = await cli(['permissions'], { cwd: inspectableApp(files), env })
+    expect(text.stdout).toContain(
+      'Global tables (no tenant scope: every team reads all of their rows): customers, users',
+    )
+    const doctor = await cli(['doctor', '--json'], { cwd: inspectableApp(files), env })
+    const checks = (
+      doctor.json().data as { checks: { id: string; status: string; message: string }[] }
+    ).checks
+    expect(checks.find((check) => check.id === 'global-tables')).toMatchObject({
+      status: 'ok',
+      message: expect.stringContaining('customers, users'),
+    })
+    // No global table: no line, an empty list, and no doctor check.
+    const none = JSON.stringify({ version: 1, tables: {} })
+    const empty = await cli(['permissions', '--json'], {
+      cwd: inspectableApp({ '.strutvane/schema.json': none }),
+      env,
+    })
+    expect((empty.json().data as { globalTables: unknown }).globalTables).toEqual([])
+    const quiet = await cli(['doctor', '--json'], {
+      cwd: inspectableApp({ '.strutvane/schema.json': none }),
+      env,
+    })
+    expect(
+      (quiet.json().data as { checks: { id: string }[] }).checks.some(
+        (check) => check.id === 'global-tables',
+      ),
+    ).toBe(false)
+  })
+
   it('user_id counts only when it references users; no tenancy means no tenant column', async () => {
     const run = await cli(['permissions', '--json'], {
       cwd: inspectableApp({

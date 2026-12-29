@@ -77,6 +77,10 @@ import { runWithoutTenant } from '../database/orm/tenant-scope.ts'
 import { ExceptionHandler, ExceptionsConfig } from '../exceptions/handler.ts'
 import { ExceptionHandlerToken } from '../exceptions/report.ts'
 import { type AdminExposure, adminExposure, isLocalRequest } from '../http/app/admin-guard.ts'
+import {
+  checkAmbiguousResourceTypes,
+  governedModels,
+} from '../http/app/ambiguous-resource-types.ts'
 import { type HttpContext as Ctx, HttpContext, runWithHttpContext } from '../http/app/context.ts'
 import { cspReportRoutes } from '../http/app/csp-report.ts'
 import { checkCsrf } from '../http/app/csrf.ts'
@@ -1049,10 +1053,19 @@ export class Application implements CoreApplication<object> {
     this.#tenantColumn = await configureTenancy(this.basePath, config)
     // Who may use a policy-less generated resource (config/auth.ts generatedResources; 0.5.6).
     container.value(GeneratedResourcesToken, await readGeneratedResources(this.basePath, config))
-    for (const { type, tables } of ambiguousResourceTypes())
-      logger.warn(
-        `The tables ${tables.join(' and ')} share the resource name "${type}", so the role map of config/auth.ts applies to neither (admins only) and a PermissionProvider is never asked about them. Rename one of the tables, or give each model a policy file (node strut make:policy).`,
-      )
+    // Two tables, one resource type: a warning, or a boot error when the role-map opt-in can't
+    // reach a policy-less generated resource because of it (RFC-0027 §10 Q3).
+    const ambiguous = ambiguousResourceTypes()
+    if (ambiguous.length > 0)
+      await checkAmbiguousResourceTypes({
+        access: container.make(GeneratedResourcesToken),
+        ambiguous,
+        resources: readAppMetadata(this.basePath)?.resources ?? [],
+        governed: governedModels(this.basePath, (name) =>
+          container.make(PolicyRegistryToken).discover({ name }),
+        ),
+        warn: (message) => logger.warn(message),
+      })
     container.value(ServedPoliciesToken, { policyFor: (model) => this.#servedPolicy(model) })
     // Every connection checks its settings on first use and its runtime role when it opens
     // (CONSISTENCY #132): production refuses, elsewhere the log says what production would refuse.

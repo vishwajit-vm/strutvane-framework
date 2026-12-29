@@ -15,6 +15,7 @@ import type {
   StringColumnBuilder,
 } from '../../src/schema/blueprint.ts'
 import type { SchemaBuilder } from '../../src/schema/migration.ts'
+import type { AlterTableOptions } from '../../src/schema/operations.ts'
 import type {
   NewPost,
   PostJson,
@@ -92,6 +93,24 @@ describe('migration builder types', () => {
       t.uuid('project_id').constrained('projects')
       // @ts-expect-error a UUID foreign key holds text, not a number
       t.foreignUuid('project_id').default(1)
+    }
+    expectTypeOf(misuse).toBeFunction()
+  })
+
+  test('schema.table takes only { global: true } (RFC-0027 Q4)', () => {
+    const valid = (schema: SchemaBuilder): void => {
+      schema.table('countries', () => {}, { global: true })
+      schema.table('countries', (t) => void t.string('name'))
+    }
+    expectTypeOf(valid).toBeFunction()
+    expectTypeOf<AlterTableOptions>().toEqualTypeOf<{ readonly global?: true }>()
+    const misuse = (schema: SchemaBuilder): void => {
+      // @ts-expect-error a table can't be unmarked in place
+      schema.table('countries', () => {}, { global: false })
+      // @ts-expect-error internal is a create-time option only
+      schema.table('countries', () => {}, { internal: true })
+      // @ts-expect-error the options are an object
+      schema.table('countries', () => {}, 'global')
     }
     expectTypeOf(misuse).toBeFunction()
   })

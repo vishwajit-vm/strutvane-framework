@@ -314,7 +314,7 @@ function unscopable(table: string): TenantScopeMissingError {
   return new TenantScopeMissingError(
     table,
     `it has no "${tenantColumn() ?? ''}" column and is not marked global, so tenancy cannot protect it. ` +
-      `Add t.tenant() to its migration, or create it with { global: true } if every tenant may see all of it`,
+      `Add t.tenant() to its migration, or mark it { global: true } if every tenant may see all of it (schema.create's third argument, or schema.table('${table}', () => {}, { global: true }) in a new migration)`,
   )
 }
 
