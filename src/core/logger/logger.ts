@@ -28,13 +28,19 @@ import {
 import { type Clock, systemClock } from '../clock.ts'
 import { currentContext, type RequestContext } from '../context.ts'
 import { escapeUnsafeText } from './escape.ts'
-import { redactString } from './redact-patterns.ts'
+import { redactThenTruncate } from './redact-bounded.ts'
 import {
   DEFAULT_SENSITIVE_KEYS,
   sensitiveKeyMatcher,
   serializeError,
   toLoggable,
 } from './serialize.ts'
+
+/**
+ * The longest message a record keeps (8 KiB, the same limit as a string value in `serialize.ts`).
+ * A longer one is redacted, then cut, with a note saying how many characters were dropped.
+ */
+export const MAX_MESSAGE_LENGTH = 8_192
 
 /** Receives one complete JSON line (without the trailing newline). */
 export type LogSink = (line: string) => void
@@ -144,7 +150,9 @@ export function createLogger(options: LoggerOptions = {}): CoreLogger {
         const record: LogRecord = {
           time: new Date(clock.now()).toISOString(),
           level,
-          msg: redactString(typeof msg === 'string' ? msg : String(msg)),
+          // Redact, then cut (`redact-bounded.ts`): only a bounded window of the message is read, so
+          // an enormous message costs a few milliseconds instead of exhausting the regex engine.
+          msg: redactThenTruncate(typeof msg === 'string' ? msg : String(msg), MAX_MESSAGE_LENGTH),
           ...(ctx?.requestId ? { requestId: ctx.requestId } : {}),
           ...(ctx?.traceId ? { traceId: ctx.traceId } : {}),
           ...(ctx?.tenant ? { tenantId: ctx.tenant.id } : {}),

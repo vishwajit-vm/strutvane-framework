@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { lazy, lazyRequire } from '../../src/support/lazy.ts'
+import { lazy, lazyImport, lazyRequire } from '../../src/support/lazy.ts'
 
 describe('lazy', () => {
   it('does not run the loader until the first call', () => {
@@ -67,11 +67,37 @@ describe('lazyRequire', () => {
   })
 })
 
-describe('lazy.ts stays a leaf', () => {
-  // devkit may import only contracts (CLAUDE.md "Boundaries"); it may use this helper only because
-  // the helper imports nothing of ours. A relative or package import here would break that.
-  it('imports only Node built-ins', () => {
-    const source = readFileSync(new URL('../../src/support/lazy.ts', import.meta.url), 'utf8')
+describe('lazyImport', () => {
+  it('loads the ES module build of a dual package: the same instance import() gives', async () => {
+    const drizzle = lazyImport<typeof import('drizzle-orm')>('drizzle-orm')
+    const imported = await import('drizzle-orm')
+    expect(drizzle().sql).toBe(imported.sql)
+    expect(drizzle().is).toBe(imported.is)
+    expect(drizzle()).toBe(drizzle())
+  })
+
+  it('is why plain require() is not enough here: it loads the second (CommonJS) copy', async () => {
+    const required = lazyRequire<typeof import('drizzle-orm')>('drizzle-orm')
+    const imported = await import('drizzle-orm')
+    expect(required().sql).not.toBe(imported.sql)
+  })
+
+  it('loads a subpath export', async () => {
+    const pgCore = lazyImport<typeof import('drizzle-orm/pg-core')>('drizzle-orm/pg-core')
+    expect(pgCore().pgTable).toBe((await import('drizzle-orm/pg-core')).pgTable)
+  })
+
+  it('throws for a missing package on every call (failures are not cached)', () => {
+    const missing = lazyImport<unknown>('@strutvane/this-package-does-not-exist')
+    for (let i = 0; i < 2; i++) expect(() => missing()).toThrow(/this-package-does-not-exist/)
+  })
+})
+
+describe('the shared support leaves stay leaves', () => {
+  // devkit may import only contracts (CLAUDE.md "Boundaries"); it may use these helpers only
+  // because they import nothing of ours. A relative or package import here would break that.
+  it.each(['lazy.ts', 'safe-file.ts'])('%s imports only Node built-ins', (file) => {
+    const source = readFileSync(new URL(`../../src/support/${file}`, import.meta.url), 'utf8')
     const specifiers = [...source.matchAll(/^import[^'"]*['"]([^'"]+)['"]/gm)].map((m) => m[1])
     expect(specifiers.length).toBeGreaterThan(0)
     for (const specifier of specifiers) expect(specifier).toMatch(/^node:/)

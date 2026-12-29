@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { Policy } from '../../src/auth/gate.ts'
 import type { ResourceManifest } from '../../src/contracts/index.ts'
 import { MANIFEST_PATH } from '../../src/contracts/index.ts'
+import { createHooks, HookError } from '../../src/core/hooks.ts'
 import {
   apiVersionOf,
   buildAppManifest,
@@ -416,6 +417,71 @@ describe('buildAppManifest: fields from resources.json', () => {
       update: false,
       delete: false,
     })
+  })
+})
+
+describe('buildAppManifest: manifest.build hooks (framework#44)', () => {
+  const withHooks = (hooks: ReturnType<typeof createHooks<Record<string, unknown>>>) =>
+    buildAppManifest({
+      app: { name: 'Northwind', apiVersion: '' },
+      resources: [resource('customers', CUSTOMERS, allowAll)],
+      metadata: GENERATED,
+      user,
+      now: () => new Date(Date.UTC(2026, 10, 20)),
+      hooks,
+    })
+
+  it('runs the handlers in order with the actor, and serves what they return', async () => {
+    const hooks = createHooks<Record<string, unknown>>()
+    const order: string[] = []
+    hooks.on(
+      'manifest.build',
+      (payload) => {
+        const p = payload as { actor: unknown; manifest: ResourceManifest }
+        order.push('a')
+        expect(p.actor).toBe(user)
+        return {
+          ...p,
+          manifest: {
+            ...p.manifest,
+            resources: p.manifest.resources.map((r) => ({ ...r, label: 'Client' })),
+          },
+        }
+      },
+      { name: 'test.a' },
+    )
+    hooks.on(
+      'manifest.build',
+      (payload) => {
+        order.push('b')
+        expect(
+          byName((payload as { manifest: ResourceManifest }).manifest, 'Customer')?.label,
+        ).toBe('Client')
+        return undefined
+      },
+      { name: 'test.b' },
+    )
+    const manifest = await withHooks(hooks)
+    expect(order).toEqual(['a', 'b'])
+    expect(byName(manifest, 'Customer')?.label).toBe('Client')
+  })
+
+  it('fails closed on a handler error or a payload without a manifest', async () => {
+    const throwing = createHooks<Record<string, unknown>>()
+    throwing.on(
+      'manifest.build',
+      () => {
+        throw new Error('bug')
+      },
+      { name: 'test.bug' },
+    )
+    await expect(withHooks(throwing)).rejects.toBeInstanceOf(HookError)
+
+    for (const returned of [{ actor: null }, { manifest: {} }, { manifest: null }]) {
+      const broken = createHooks<Record<string, unknown>>()
+      broken.on('manifest.build', () => returned, { name: 'test.broken' })
+      await expect(withHooks(broken)).rejects.toThrow(/returned a payload without a manifest/)
+    }
   })
 })
 
