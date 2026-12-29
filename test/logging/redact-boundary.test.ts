@@ -12,7 +12,12 @@ import fc from 'fast-check'
 import { describe, expect, test } from 'vitest'
 import { REDACT_LOOKAHEAD, redactThenTruncate } from '../../src/core/logger/redact-bounded.ts'
 import { serializeError, toLoggable } from '../../src/core/logger/serialize.ts'
-import { createSanitizer, type PatternRule, redactString } from '../../src/logging/redact.ts'
+import {
+  createInternalSanitizer,
+  createSanitizer,
+  type PatternRule,
+  redactString,
+} from '../../src/logging/redact.ts'
 import { LEAK, RULES, SECRETS } from './fixtures/pattern-secrets.ts'
 
 /**
@@ -77,7 +82,15 @@ describe('a secret crossing the cut is never partly logged', () => {
     })
     // Rules whose secret needs its end to be recognised leak under the old order.
     expect(leaks).toEqual(
-      expect.arrayContaining(['urlCredentials', 'bearer', 'jwt', 'pan', 'apiKey']),
+      expect.arrayContaining([
+        'urlCredentials',
+        'bearer',
+        'basicAuth',
+        'tokenAuth',
+        'jwt',
+        'pan',
+        'apiKey',
+      ]),
     )
   })
 })
@@ -113,7 +126,7 @@ describe('the cut itself', () => {
   })
 
   test('redact: false keeps the plain cut and its note', () => {
-    expect(createSanitizer({ redact: false, maxStringLength: 4 })('abcdefg')).toBe(
+    expect(createInternalSanitizer({ redact: false, maxStringLength: 4 })('abcdefg')).toBe(
       'abcd…[truncated 3 chars]',
     )
   })

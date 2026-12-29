@@ -98,6 +98,8 @@ const DEVKIT_EXIT: Readonly<Record<string, ExitCode>> = {
   generator_input_invalid: EXIT.VALIDATION,
   transaction_aborted: EXIT.FAILURE,
   interrupted_transaction: EXIT.FAILURE,
+  // RFC-0029 §2.3: config/tenancy.ts can't be read for certain; the fix is in the app's files.
+  tenancy_unreadable: EXIT.VALIDATION,
   // Not devkit's, but matched the same way: the registry compiler refusing to write via a link.
   unsafe_output_path: EXIT.VALIDATION,
   // The framework's: a project file that cannot be loaded, and a boot that never finished.

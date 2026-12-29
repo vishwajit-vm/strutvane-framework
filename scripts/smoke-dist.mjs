@@ -7,7 +7,13 @@
 // import (the root entry, /database, /schema), with a module-load hook, and fails if a package
 // that is meant to load on first use (issue #35) is loaded at startup: the bundler could hoist a
 // lazy load back into a shared chunk, which the source scan in test/support cannot see.
+//
+// And it checks RFC-0029 §3.4 on the bundles: the root and /database export the same
+// TenantRequiredError constructor, and the ORM's tenancy state lives in one chunk, so
+// tenantColumn() read through /database sees what the root Application configured.
+
 import { spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -101,13 +107,13 @@ try {
       .map((file) => `import '${new URL(`../dist/${file}`, import.meta.url).href}'\n`)
       .join(''),
   )
-  const app = spawnSync(process.execPath, ['--import', pathToFileURL(hook).href, entries], {
+  const entriesRun = spawnSync(process.execPath, ['--import', pathToFileURL(hook).href, entries], {
     cwd: dir,
     env: { ...process.env, TRACE_OUT: out },
     encoding: 'utf8',
   })
-  if (app.status !== 0)
-    throw new Error(`importing the entries failed (${app.status}): ${app.stderr}`)
+  if (entriesRun.status !== 0)
+    throw new Error(`importing the entries failed (${entriesRun.status}): ${entriesRun.stderr}`)
   const loadedByApp = new Set(JSON.parse(readFileSync(out, 'utf8')))
   const eagerInApp = LAZY_PACKAGES.filter((pkg) => loadedByApp.has(pkg))
   if (eagerInApp.length > 0) {
@@ -116,6 +122,27 @@ try {
     )
   }
   process.stdout.write('dist smoke test: the root, database and schema entries load none of them\n')
+
+  // RFC-0029 §3.4: one TenantRequiredError, one copy of the ORM's tenancy state.
+  const root = await import(new URL('../dist/index.mjs', import.meta.url).href)
+  const database = await import(new URL('../dist/database.mjs', import.meta.url).href)
+  if (root.TenantRequiredError !== database.TenantRequiredError)
+    throw new Error('the root and /database export different TenantRequiredError classes')
+  const app = root.Application.configure({
+    basePath: join(dir, 'tenancy-app'),
+    env: { APP_ENV: 'testing', APP_KEY: `base64:${randomBytes(32).toString('base64')}` },
+  })
+    .withConfig({ tenancy: root.defineConfig(() => ({ enabled: true, column: 'team_id' })) })
+    .create()
+  await app.boot()
+  try {
+    const column = database.tenantColumn()
+    if (column !== 'team_id')
+      throw new Error(`tenantColumn() through /database read ${column}, not the app's team_id`)
+  } finally {
+    await app.shutdown()
+  }
+  process.stdout.write('dist smoke test: one TenantRequiredError, one tenancy state\n')
 } finally {
   rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 }

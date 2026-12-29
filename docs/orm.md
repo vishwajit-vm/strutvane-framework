@@ -17,6 +17,19 @@ export class Post extends Model('posts', { fillable: ['title'] }) {
 const page = await Post.query().with('author').orderBy('created_at', 'desc').paginate(25)
 ```
 
+### Models for a package's own tables
+
+A package can't add its tables to the app's generated types, so it uses `packageModel(table, options)`: the same ORM class (tenant scope, events, soft deletes, transactions, `aggregate()`), with column names as plain strings and rows as `Readonly<Record<string, unknown>>`. The app's own models keep `Model(table)` and its compile-time column checks.
+
+```ts
+import { count, packageModel } from '@strutvane/framework/database'
+
+export class Reaction extends packageModel('reactions', { fillable: ['comment_id', 'emoji'] }) {}
+const totals = await Reaction.query().where('comment_id', id).aggregate({ by: { emoji: 'emoji' }, values: { n: count() } })
+```
+
+`tenantColumn()` and `tenantMode(table)` tell code outside the app which column the tenant guard enforces ([database.md](database.md)).
+
 ## Aggregates, buckets and plain rows
 
 - **Aggregates, buckets and plain rows** (RFC-0014). Next to `count()`, the builder has `sum`, `avg`, `min`, `max` and `count(column)`, a grouped `aggregate()`, and `selectRows()`.

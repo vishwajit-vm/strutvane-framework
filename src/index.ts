@@ -108,7 +108,6 @@ export {
   type Repository,
   type RepositoryOptions,
   type Scope,
-  TenantRequiredError,
   type WriteOptions,
 } from './data/repository.ts'
 export {
@@ -130,6 +129,11 @@ export {
   pgDatabase,
   pgliteDatabase,
 } from './database/drivers.ts'
+/**
+ * The ORM's one `TenantRequiredError` (RFC-0029 §3): the same constructor `/database` exports,
+ * thrown by the v1 repository and the ORM alike, so `instanceof` works across entries.
+ */
+export { TenantRequiredError } from './database/orm/errors.ts'
 // Database
 export type { Database, Dialect, Row, TransactionOptions } from './database/types.ts'
 export {
@@ -168,6 +172,12 @@ export {
 export { APP_ENVIRONMENTS, Env } from './foundation/env.ts'
 export { app, config, now, redirect } from './foundation/helpers.ts'
 export { loadApplication } from './foundation/load.ts'
+export {
+  type ModelCatalog,
+  type ModelCatalogEntry,
+  ModelCatalogToken,
+  type RegistrableModel,
+} from './foundation/model-catalog.ts'
 export { type NavigationItem, NavigationRegistry } from './foundation/navigation.ts'
 export { type AnyProvider, ServiceProvider } from './foundation/provider.ts'
 export type {
@@ -715,6 +725,11 @@ export {
   type StoreOptions,
   UploadedFile,
 } from './storage/uploaded-file.ts'
+/**
+ * Stop a child process and everything it started (SIGTERM, then SIGKILL after a grace; `taskkill
+ * /T /F` on Windows). The one implementation behind the scheduler and packages that run programs.
+ */
+export { type KillProcessTreeOptions, killProcessTree } from './support/process-tree.ts'
 export {
   DatabaseToken,
   ModelRegistryToken,

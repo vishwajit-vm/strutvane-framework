@@ -28,7 +28,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { type Container, type Token, token } from '../core/container.ts'
 import type { Connection } from '../database/db/connection.ts'
-import { configureOrm, ormConfig } from '../database/orm/config.ts'
+import { configureOrm, markTenancyKnown, ormConfig } from '../database/orm/config.ts'
 import { registerRelationAllowList } from '../database/orm/relation-allow-list.ts'
 import { SKIPPED_REASONS, type SkippedReason } from '../database/orm/relation-methods.ts'
 import { registerSchema } from '../database/schema/registry.ts'
@@ -42,7 +42,7 @@ import {
   DatabaseManagerToken,
 } from './database-connections.ts'
 import { defaultDatabaseSettings, openAppConnection } from './database-safety.ts'
-import type { EnvSource } from './env.ts'
+import { Env, type EnvSource } from './env.ts'
 import { withTestDatabase } from './test-database.ts'
 
 /**
@@ -269,7 +269,53 @@ export async function configureTenancy(
   config: ConfigRepository,
 ): Promise<string | undefined> {
   const setting = config.has('tenancy') ? config.get('tenancy') : await tenancyFile(basePath)
+  return applyTenancySetting(setting)
+}
+
+/**
+ * {@link configureTenancy} for commands that run without booting the app (`migrate --seed`,
+ * `db:seed`): the same source order, read from the files. The `tenancy` key of
+ * `config/index.ts`'s default export (its `defineConfig` run with `env`, as the app would), else
+ * `config/tenancy.ts`. Tenancy counts as known only once a decision was made: a file that fails
+ * to load throws, and leaves the readers failing closed (RFC-0029 §2.3).
+ *
+ * @example
+ * await configureTenancyFromFiles('/srv/blog', process.env) // 'tenant_id' in a teams app
+ */
+export async function configureTenancyFromFiles(
+  basePath: string,
+  env: EnvSource,
+): Promise<string | undefined> {
+  return applyTenancySetting(await tenancySettingFromFiles(basePath, env))
+}
+
+/** The `tenancy` key of the config tree in `config/index.ts` when it lists one, else the file. */
+async function tenancySettingFromFiles(basePath: string, env: EnvSource): Promise<unknown> {
+  const index = join(basePath, 'config', 'index.ts')
+  if (existsSync(index)) {
+    const module = (await import(pathToFileURL(index).href)) as { readonly default?: unknown }
+    const tree = module.default
+    if (isRecord(tree) && Object.hasOwn(tree, 'tenancy')) {
+      const definition: unknown = tree['tenancy']
+      const build = isRecord(definition) ? definition['build'] : undefined
+      return typeof build === 'function'
+        ? Reflect.apply(build, definition, [new Env(env)])
+        : definition
+    }
+  }
+  return tenancyFile(basePath)
+}
+
+/**
+ * Apply one tenancy setting to the ORM: the one rule set behind {@link configureTenancy} and
+ * {@link configureTenancyFromFiles}. `undefined` (no setting anywhere) keeps the ORM's current
+ * value and records that it is the answer; anything else sets it (`enabled: true` → on).
+ */
+function applyTenancySetting(setting: unknown): string | undefined {
   if (setting === undefined) {
+    // No tenancy setting at all: the ORM's current value (off, unless a script configured it) is
+    // the real answer now, so the public readers may answer (RFC-0029 §2.3).
+    markTenancyKnown()
     const current = ormConfig().tenancy
     return current === false ? undefined : current.column
   }

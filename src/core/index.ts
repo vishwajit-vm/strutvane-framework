@@ -142,6 +142,7 @@ export {
   PermissionProviderToken,
   ResourceCatalogToken,
   ScreenRegistryToken,
+  TenantDirectoryToken,
 } from './tokens.ts'
 export {
   createUuidV7Generator,

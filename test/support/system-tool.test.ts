@@ -5,7 +5,7 @@
 import { existsSync } from 'node:fs'
 import { win32 } from 'node:path'
 import { describe, expect, test } from 'vitest'
-import { windowsSystemTool } from '../../src/schedule/system-tool.ts'
+import { windowsSystemTool } from '../../src/support/system-tool.ts'
 
 describe('windowsSystemTool', () => {
   test('uses SystemRoot when it is a drive-qualified absolute path', () => {

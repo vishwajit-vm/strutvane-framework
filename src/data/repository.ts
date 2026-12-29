@@ -30,6 +30,7 @@ import {
   StrutvaneError,
   ValidationError,
 } from '../core/index.ts'
+import { TenantRequiredError } from '../database/orm/errors.ts'
 import { frag, ident, join, render, type SqlFragment } from '../database/sql.ts'
 import type { Database, Row } from '../database/types.ts'
 import { columnName, type ModelDefinition } from '../model/define-model.ts'
@@ -124,12 +125,12 @@ export interface ListPage {
   readonly page: PageInfo
 }
 
-/** Thrown when a tenant-scoped model is used without a tenant. */
-export class TenantRequiredError extends StrutvaneError {
-  constructor() {
-    super('tenant_required', { status: 403 })
-  }
-}
+/**
+ * Thrown when a tenant-scoped model is used without a tenant: the ORM's one
+ * `TenantRequiredError` (RFC-0029 §3), so `instanceof` works whichever entry it came from.
+ * Re-exported here because v1 code imports it from this module.
+ */
+export { TenantRequiredError }
 
 /** Options for {@link createRepository}. */
 export interface RepositoryOptions {
@@ -195,7 +196,8 @@ export function createRepository(options: RepositoryOptions): Repository {
 
   const tenantOf = (scope: Scope): string | undefined => {
     if (!model.options.tenant) return undefined
-    if (typeof scope.tenantId !== 'string' || scope.tenantId === '') throw new TenantRequiredError()
+    if (typeof scope.tenantId !== 'string' || scope.tenantId === '')
+      throw new TenantRequiredError(model.table)
     return scope.tenantId
   }
 
@@ -264,7 +266,8 @@ export function createRepository(options: RepositoryOptions): Repository {
       const conditions: SqlFragment[] = [frag('"id" = ?', [encodeValue(def, values[key], dialect)])]
       if (target.options.tenant) {
         const tenantId = scope.tenantId
-        if (typeof tenantId !== 'string' || tenantId === '') throw new TenantRequiredError()
+        if (typeof tenantId !== 'string' || tenantId === '')
+          throw new TenantRequiredError(target.table)
         conditions.push(frag('"tenant_id" = ?', [tenantId]))
       }
       if (target.options.softDeletes) conditions.push(frag('"deleted_at" IS NULL'))

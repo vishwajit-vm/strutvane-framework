@@ -54,7 +54,6 @@ import {
   isConnectionName,
   useConnection,
 } from '../database/db/manager.ts'
-import { configureOrm } from '../database/orm/config.ts'
 import { SKIPPED_REASONS } from '../database/orm/relation-methods.ts'
 import { runWithoutTenant } from '../database/orm/tenant-scope.ts'
 import { registerSchema } from '../database/schema/registry.ts'
@@ -63,6 +62,7 @@ import { runSeeders, seederNameForFile, seedPending } from '../database/seeding/
 import type { SeederLike } from '../database/seeding/seeder.ts'
 import { assertTenantId } from '../database/types.ts'
 import { isBootError } from '../foundation/boot-error.ts'
+import { configureTenancyFromFiles } from '../foundation/database.ts'
 import {
   connectionEnvPrefix,
   declaredConnections,
@@ -70,6 +70,7 @@ import {
   readConnectionsFromConfig,
   readDatabaseConfig,
 } from '../foundation/database-connections.ts'
+import type { EnvSource } from '../foundation/env.ts'
 import { readConfiguredFrameworkTables } from '../foundation/framework-tables.ts'
 import {
   assertSeparateTestDatabase,
@@ -333,16 +334,14 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** Point the ORM at a replayed schema and the app's tenancy switch (`config/tenancy.ts`, #90). */
-async function prepareOrm(root: string, replay: Replay): Promise<void> {
+/**
+ * Point the ORM at a replayed schema and the app's tenancy switch, read exactly as the booted app
+ * reads it (`configureTenancyFromFiles`: the config tree's `tenancy` key, else `config/tenancy.ts`,
+ * #90). Tenancy counts as known only after that decision succeeded (RFC-0029 §2.3).
+ */
+async function prepareOrm(root: string, replay: Replay, env: EnvSource): Promise<void> {
   registerSchema(schemaSnapshot(replay.state))
-  const file = join(root, 'config', 'tenancy.ts')
-  if (!existsSync(file)) return
-  const config = (await importDefault(file)) as { enabled?: unknown; column?: unknown } | undefined
-  if (config?.enabled === true)
-    configureOrm({
-      tenancy: { column: typeof config.column === 'string' ? config.column : 'tenant_id' },
-    })
+  await configureTenancyFromFiles(root, env)
 }
 
 async function withMigrationConnection<T>(
@@ -918,7 +917,7 @@ async function seedWith(
     readonly appEnv: string | undefined
   },
 ): Promise<string[]> {
-  await prepareOrm(root, replay)
+  await prepareOrm(root, replay, commandEnv(ctx))
   const { names, byName } = await loadSeeders(root)
   const wanted = options.className ?? 'DatabaseSeeder'
   const root_ = byName.get(wanted)
@@ -995,7 +994,7 @@ async function seedNewInDevelopment(
   appEnv: string | undefined,
 ): Promise<string[]> {
   if (appEnv !== 'local' || !existsSync(join(root, SEEDERS_DIR, 'database.seeder.ts'))) return []
-  await prepareOrm(root, replay)
+  await prepareOrm(root, replay, commandEnv(ctx))
   const { names, byName } = await loadSeeders(root)
   const database = byName.get('DatabaseSeeder')
   if (database === undefined) return []
