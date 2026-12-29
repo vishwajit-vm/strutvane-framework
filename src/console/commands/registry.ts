@@ -62,8 +62,7 @@ function errorCount(result: CompileResult): number {
 
 export const registryBuildCommand: AnyCommand = defineCommand({
   name: 'registry:build',
-  description:
-    'Compile app conventions into the typed .strutvane/registry.gen.ts (strutvane.config.ts projects only)',
+  description: 'Compile app conventions into the typed .strutvane/registry.gen.ts',
   details: [
     'Reads app/models, app/resources, app/policies, app/http/routes, app/jobs, app/listeners,',
     'app/commands and web/pages without running them. With --check nothing is written and the',
@@ -123,8 +122,7 @@ export const registryBuildCommand: AnyCommand = defineCommand({
 
 export const registryWatchCommand: AnyCommand = defineCommand({
   name: 'registry:watch',
-  description:
-    'Rebuild the registry whenever app/ or web/ changes (strutvane.config.ts projects only)',
+  description: 'Rebuild the registry whenever app/ or web/ changes (Ctrl+C to stop)',
   flags: {
     debounce: {
       type: 'string',
