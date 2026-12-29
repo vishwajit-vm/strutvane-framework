@@ -11,9 +11,17 @@
  * 4. `strutvane.json`: the recorded design and package, when the installer wrote them;
  * 5. removes the old design package.
  *
- * Failure scenarios, named: an unknown or malformed name is refused before anything runs; an
- * install that fails changes no file; a file in a shape it does not recognise is left alone and
- * the line to change is printed (never a guess); a failing removal of the old package is a
+ * **Which designs.** Derived from the catalogue (`design-catalogue.ts`, issue #83): a package
+ * `@strutvane/design-<name>` whose package.json declares `"strutvane": { "kind": "design", "id":
+ * "<name>" }`. There is no list of names in this package, so a new design needs no framework
+ * release. The derived list is still an install allowlist: anything the catalogue does not
+ * declare a design is refused, and so is every check the registry can't answer.
+ *
+ * Failure scenarios, named: an unknown or malformed name, a package that does not declare itself a
+ * design, and an unreachable registry are refused before anything runs; an install that fails
+ * changes no file; a package that turns out not to be a design once installed is removed again
+ * and changes no file; a file in a shape it does not recognise is left alone and the line to
+ * change is printed (never a guess); a failing removal of the old package is a
  * warning with the command to run, since the switch itself is done. `theme.css` is the app's own
  * and is never touched, so overrides survive the switch. `--dry-run` writes and installs nothing.
  *
@@ -31,15 +39,13 @@ import {
   readInstalledPackage,
 } from '../project/project.ts'
 import { commandError } from './app/support.ts'
+import {
+  assertDesignId,
+  designPackage,
+  resolveDesign,
+  verifyInstalledDesign,
+} from './design-catalogue.ts'
 import { installSpec, runPackageManager } from './packages.ts'
-
-/** The first-party designs (the catalogue; a new design package is added here). */
-export const DESIGNS: readonly string[] = Object.freeze(['crisp', 'vivid'])
-
-/** The package of a design. */
-export function designPackage(name: string): string {
-  return `@strutvane/design-${name}`
-}
 
 /** `design: 'crisp'` in config/ui.ts (single or double quotes). */
 const CONFIG_DESIGN = /(\bdesign\s*:\s*)(['"])([a-z][a-z0-9-]*)\2/
@@ -106,22 +112,18 @@ export function planDesignSwitch(
 
 export const designUseCommand: AnyCommand = defineCommand({
   name: 'design:use',
-  description: 'Switch the UI to another design package (crisp, vivid)',
+  description: 'Switch the UI to another design package from the catalogue',
   details:
-    'Installs @strutvane/design-<name>, points config/ui.ts and resources/ui/main.tsx at it and removes the old design. resources/ui/theme.css (your overrides) is kept.',
-  args: { name: { required: true, description: DESIGNS.join(', ') } },
+    'Installs @strutvane/design-<name>, points config/ui.ts and resources/ui/main.tsx at it and removes the old design. resources/ui/theme.css (your overrides) is kept. Only packages whose package.json declares "strutvane": { "kind": "design" } are used.',
+  args: {
+    name: { required: true, description: 'the design id (the package @strutvane/design-<name>)' },
+  },
   examples: ['node strut design:use vivid', 'node strut design:use crisp --dry-run'],
   async run(ctx) {
     const project = ctx.requireProject()
     const root = project.root
     const name = ctx.args.name.trim().toLowerCase()
-    if (!DESIGNS.includes(name))
-      throw commandError(
-        'unknown_design',
-        `There is no design called "${name.slice(0, 40)}".`,
-        `Choose one of: ${DESIGNS.join(', ')}.`,
-        EXIT.USAGE,
-      )
+    await assertDesignId(ctx, project, name)
     const from = currentDesign(root)
     if (from === undefined)
       throw commandError(
@@ -130,12 +132,16 @@ export const designUseCommand: AnyCommand = defineCommand({
         `Add the UI first (an app made with --ui admin has it), or set design: '${name}' in config/ui.ts yourself.`,
         EXIT.VALIDATION,
       )
-    const target = designPackage(name)
-    const installed = readInstalledPackage(root, target) !== undefined
-    if (from === name && installed) {
+    // Nothing to install or write: no catalogue check needed (it may be an older design package
+    // from before the `strutvane` block, and refusing it would help nobody).
+    if (from === name && readInstalledPackage(root, designPackage(name)) !== undefined) {
       ctx.out.success(`The UI already uses the ${name} design.`)
       return { data: { design: name, changed: false } }
     }
+    // Checked against the catalogue before anything is installed or written (fail closed).
+    const design = await resolveDesign(ctx, project, name)
+    const target = design.package
+    const installed = readInstalledPackage(root, target) !== undefined
     const plan = planDesignSwitch(root, from, name)
     if (ctx.globals.dryRun) {
       if (!installed) ctx.out.line(`  would install ${target}`)
@@ -144,7 +150,16 @@ export const designUseCommand: AnyCommand = defineCommand({
       return { data: { design: name, changed: false, dryRun: true } }
     }
     // Install first: if it fails, no file has changed and the app still builds.
-    if (!installed) await runPackageManager(ctx, project, 'add', [installSpec(target, ctx.version)])
+    if (!installed) {
+      await runPackageManager(ctx, project, 'add', [installSpec(target, ctx.version)])
+      try {
+        await verifyInstalledDesign(ctx, project, design)
+      } catch (error) {
+        // Not a design after all: take it out again (best effort) before refusing.
+        await removePackage(ctx, project, target)
+        throw error
+      }
+    }
     for (const edit of plan.edits) writeFileSync(join(root, edit.file), edit.after)
     for (const line of plan.manual) ctx.out.warn(`Change by hand: ${line}`)
     await removeOldDesign(ctx, project, from, name)
@@ -166,11 +181,20 @@ async function removeOldDesign(
 ): Promise<void> {
   const old = designPackage(from)
   if (from === to || !dependencyNames(project.packageJson).includes(old)) return
+  await removePackage(ctx, project, old)
+}
+
+/** Remove a package; a failure is a warning with the command to run. */
+async function removePackage(
+  ctx: CommandContext,
+  project: ReturnType<CommandContext['requireProject']>,
+  name: string,
+): Promise<void> {
   try {
-    await runPackageManager(ctx, project, 'remove', [old])
+    await runPackageManager(ctx, project, 'remove', [name])
   } catch (error) {
     if (!(error instanceof CliError)) throw error
-    const { command, args } = packageManagerCommand(detectPackageManager(project), 'remove', [old])
-    ctx.out.warn(`${old} could not be removed; remove it yourself (${command} ${args.join(' ')}).`)
+    const { command, args } = packageManagerCommand(detectPackageManager(project), 'remove', [name])
+    ctx.out.warn(`${name} could not be removed; remove it yourself (${command} ${args.join(' ')}).`)
   }
 }
