@@ -23,6 +23,7 @@ import { UI_FALLTHROUGH_HEADER } from '../../src/http/ui-paths.ts'
 import { defineRoutes, Route } from '../../src/routing/route.ts'
 import { isWildcardAddress, requestUrlHost } from '../../src/runtime/serve.ts'
 import {
+  appUrlMismatch,
   browsableUrl,
   configuredHost,
   isApplicationProject,
@@ -465,6 +466,52 @@ describe('DOCK-2: listening on every interface inside a container', () => {
     }
   })
 
+  // framework#127 (acceptance A-05): sign-in accepts only APP_URL's origin, so a loopback bind
+  // prints APP_URL when both name this server, and warns when the printed address is not APP_URL.
+  it('a loopback bind prints a loopback APP_URL on the same port, so the printed link can sign in', () => {
+    for (const url of ['http://127.0.0.1:3100', 'http://[::1]:3100', 'http://localhost:3100']) {
+      const server = { url, port: 3100 }
+      expect(browsableUrl(server, 'http://localhost:3100')).toBe('http://localhost:3100')
+      expect(browsableUrl(server, 'http://127.0.0.1:3100/')).toBe('http://127.0.0.1:3100')
+      expect(appUrlMismatch(server, 'http://localhost:3100')).toBeUndefined()
+    }
+    // Port 80 is implied by a plain-http APP_URL without a port.
+    expect(browsableUrl({ url: 'http://127.0.0.1:80', port: 80 }, 'http://localhost')).toBe(
+      'http://localhost',
+    )
+    // Never print user info, a query or a fragment from APP_URL here either.
+    const withUserInfo = 'http://user:secret@localhost:3100/?token=x#y' // trufflehog:ignore
+    expect(browsableUrl({ url: 'http://127.0.0.1:3100', port: 3100 }, withUserInfo)).toBe(
+      'http://localhost:3100',
+    )
+  })
+
+  it('a loopback bind keeps its own URL and warns when APP_URL names another port or host', () => {
+    const server = { url: 'http://127.0.0.1:3100', port: 3100 }
+    // `--port 3100` with APP_URL still on 3000 (acceptance A-06): the warning names both fixes.
+    expect(browsableUrl(server, 'http://localhost:3000')).toBe(server.url)
+    const port = appUrlMismatch(server, 'http://localhost:3000')
+    expect(port).toContain('APP_URL is http://localhost:3000')
+    expect(port).toContain('port 3100')
+    expect(port).toContain('(403)')
+    expect(port).toContain('APP_URL=http://localhost:3100')
+    // A non-loopback APP_URL (a local proxy name) or https: not this address, so it warns.
+    for (const appUrl of ['http://myapp.test', 'https://localhost:3100']) {
+      expect(browsableUrl(server, appUrl)).toBe(server.url)
+      expect(appUrlMismatch(server, appUrl)).toContain(`APP_URL is ${new URL(appUrl).origin}`)
+    }
+  })
+
+  it('no warning without a usable APP_URL, or for a wildcard bind (container ports are mapped)', () => {
+    const server = { url: 'http://127.0.0.1:3100', port: 3100 }
+    for (const appUrl of [undefined, '', 'not a url', 'ftp://files.example.test'])
+      expect(appUrlMismatch(server, appUrl)).toBeUndefined()
+    expect(
+      appUrlMismatch({ url: 'http://0.0.0.0:3002', port: 3002 }, 'http://localhost:8080'),
+    ).toBe(undefined)
+    expect(appUrlMismatch({ url: 'not a url', port: 1 }, 'http://localhost:1')).toBeUndefined()
+  })
+
   it('a started app on 0.0.0.0 prints and logs APP_URL; the bind address stays in the log', async () => {
     const root = appFolder()
     const app = buildApp(root, { APP_URL: 'http://localhost:3002', APP_HOST: '0.0.0.0' })
@@ -484,6 +531,12 @@ describe('DOCK-2: listening on every interface inside a container', () => {
     started = await startApplication({ root, port: 0, load: async () => app })
     expect(startedUrl(started)).toBe(started.server.url)
     expect(started.server.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+    // That address is not APP_URL, so sign-in from it would be refused: the log says so (#127).
+    const logger = app.make(LoggerToken) as MemoryLogger
+    const warning = logger.entries.find(
+      (entry) => entry.level === 'warn' && entry.message.startsWith('APP_URL is'),
+    )
+    expect(warning?.message).toContain('https://app.example.test')
   })
 
   it('reads APP_HOST and refuses a value that is not an address', async () => {
