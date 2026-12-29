@@ -65,7 +65,14 @@ export async function killProcessTree(
     }
     // The SIGTERM reaches the group while the child (its leader) is alive, so the group id is
     // still this tree's; it stays so while any member is left, which is all the poll watches.
-    if (!signalTree(child, pid, 'SIGTERM')) return
+    if (!signalTree(child, pid, 'SIGTERM')) {
+      // The child leads no group (not spawned `detached`), so it got the SIGTERM alone. It still
+      // gets the SIGKILL after the grace, as promised above; only its own descendants are out of
+      // reach, which is why callers should spawn it `detached`.
+      await waitFor(() => running(child), graceMs)
+      if (running(child)) child.kill('SIGKILL')
+      return
+    }
     await waitFor(() => running(child) || groupAlive(pid), graceMs)
     if (running(child) || groupAlive(pid)) signalTree(child, pid, 'SIGKILL')
   } catch {

@@ -7,6 +7,8 @@
  * - Calling it twice is safe; a child that already exited resolves at once and is sent **no**
  *   signal (its id, and its old group's, may belong to another process by then).
  * - A child that never started (no pid) resolves.
+ * - POSIX: a child that leads no group (not spawned `detached`) and ignores SIGTERM still gets
+ *   SIGKILL after `graceMs`, like a group would.
  * - It stays a leaf: only Node built-ins and the system-tool leaf.
  */
 import { type ChildProcess, spawn } from 'node:child_process'
@@ -118,6 +120,56 @@ describe('killProcessTree', () => {
       expect(kill).not.toHaveBeenCalled()
     }
     expect(groupSignals).not.toHaveBeenCalled()
+  })
+
+  test.skipIf(process.platform === 'win32')(
+    'POSIX: a child that leads no group and ignores SIGTERM gets SIGKILL after the grace',
+    async () => {
+      // Not detached: the group signal fails, so the child is signalled alone.
+      const child = spawn(
+        process.execPath,
+        [
+          '-e',
+          "process.on('SIGTERM', () => {}); process.stdout.write('ready\\n'); setInterval(() => {}, 1000)",
+        ],
+        { stdio: ['ignore', 'pipe', 'ignore'] },
+      )
+      try {
+        await new Promise<void>((resolve, reject) => {
+          child.stdout?.once('data', () => resolve())
+          child.once('error', reject)
+        })
+        const exited = new Promise<NodeJS.Signals | null>((resolve) =>
+          child.once('exit', (_code, signal) => resolve(signal)),
+        )
+        const started = Date.now()
+        await killProcessTree(child, { graceMs: 500 })
+        // It waited out the grace (SIGTERM was ignored) before the SIGKILL.
+        expect(Date.now() - started).toBeGreaterThanOrEqual(400)
+        expect(await exited).toBe('SIGKILL')
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      }
+    },
+    30_000,
+  )
+
+  test('no group to signal: the child alone gets SIGTERM, then SIGKILL after the grace (any OS)', async () => {
+    // The POSIX path on every OS: the group signal fails (the child leads no group).
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+    try {
+      const groupSignals = vi.spyOn(process, 'kill').mockImplementation(() => {
+        throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' })
+      })
+      const kill = vi.fn((_signal?: NodeJS.Signals) => true)
+      const stubborn = { pid: 4_242_425, exitCode: null, signalCode: null, kill }
+      await killProcessTree(stubborn as unknown as ChildProcess, { graceMs: 100 })
+      expect(kill.mock.calls.map(([signal]) => signal)).toEqual(['SIGTERM', 'SIGKILL'])
+      expect(groupSignals).toHaveBeenCalledWith(-4_242_425, 'SIGTERM')
+    } finally {
+      if (platform !== undefined) Object.defineProperty(process, 'platform', platform)
+    }
   })
 
   test('a child that never started resolves', async () => {
