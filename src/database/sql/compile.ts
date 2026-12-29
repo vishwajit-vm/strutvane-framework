@@ -16,7 +16,8 @@
  *   no NOT around arbitrary groups) an unknown comparison behaves exactly like false, so this is
  *   still two-valued at the level the caller sees.
  */
-import { compileFilterSql } from '../../query/compile-sql.ts'
+import type { BoundField } from '../../query/bind.ts'
+import { compileFilterSql, exactEquality } from '../../query/compile-sql.ts'
 import type {
   AggregateItem,
   AggregateOrderNode,
@@ -268,7 +269,7 @@ export function compileWhere(
 function whereNodeSql(node: WhereNode, grammar: Grammar): SqlFragment {
   switch (node.kind) {
     case 'compare':
-      return compareSql(node.column, node.operator, node.value, grammar)
+      return compareSql(node.column, node.operator, node.value, grammar, node.exactKind)
     case 'null':
       return concat(columnSql(node.column), text(node.negated ? ' IS NOT NULL' : ' IS NULL'))
     case 'in':
@@ -299,6 +300,7 @@ function compareSql(
   operator: CompareOperator,
   bound: unknown,
   grammar: Grammar,
+  exactKind?: BoundField['kind'],
 ): SqlFragment {
   const isNotEqual = operator === '!=' || operator === '<>'
   if (bound === null) {
@@ -309,7 +311,12 @@ function compareSql(
     return text('1 = 0')
   }
   if (isNotEqual) return grammar.nullSafeNotEqual(columnSql(column), value(bound))
-  return concat(columnSql(column), text(` ${operator} `), value(bound))
+  // An exact `=` (list constraints) compares text the way policies do: the same expression.
+  const left =
+    exactKind !== undefined && operator === '='
+      ? exactEquality(columnSql(column), exactKind, grammar.dialect)
+      : columnSql(column)
+  return concat(left, text(` ${operator} `), value(bound))
 }
 
 function inSql(column: ColumnRef, values: readonly unknown[], negated: boolean): SqlFragment {
