@@ -21,6 +21,11 @@
  * a policy found another way (a second discovery, a guess from the class name) may not be the
  * one the API enforces.
  *
+ * **The policy is not a sign-in check.** The API's routes can require sign-in on top of the
+ * policy (an `auth` middleware or route gate), and that requirement is not part of the entry. A
+ * policy may allow a guest (`user` `null`). An add-on route that serves a table's records
+ * decides itself whether guests may use it, and refuses them unless it means to be public.
+ *
  * **Fail closed:** `forTable()` answers `undefined` when no class is known, when two different
  * classes claim the table (one warning names both; a served resource that isn't an ORM class
  * counts as a class too), or when the API serves the table to admins only (a route gate, or
@@ -63,6 +68,8 @@ export interface ModelCatalogEntry {
    * The policy to authorize every add-on action on the table with, and the only one: the
    * served controller's policy, else `app/policies`, else the controller's fallback. A
    * registered model no route serves gets its `app/policies` policy, else one that allows nothing.
+   * It does not say whether the API's routes require sign-in: an add-on refuses guests itself
+   * (unless it means to serve them), then calls the policy.
    */
   readonly policy: Policy<unknown>
 }
@@ -72,10 +79,11 @@ export interface ModelCatalogEntry {
  * `Application` (not on the v1 runtime).
  *
  * @example
+ * if (user === null) throw new UnauthenticatedError() // the catalog never requires sign-in for you
  * const found = await app.make(ModelCatalogToken).forTable('invoices')
  * if (found === undefined) throw new NotFoundError() // refuse, never guess
  * const invoice = await found.model.query().find(subjectId)
- * await authorize(found.policy, user, 'view', invoice) // the API's policy, never another
+ * await authorize(found.policy, 'view', user, invoice) // the API's policy, never another
  */
 export interface ModelCatalog {
   /**

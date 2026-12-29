@@ -13,6 +13,15 @@ coordinator merges both. Merged `origin/main` f6b42e0 (#67 database_missing, #73
 NEXT.md conflicted; kept this branch's). Changeset is now `minor` and says it is part of 0.6.0. The "0.5 → 0.6"
 upgrade notes for both PRs live in `docs/upgrading.md` on #81's branch.
 
+## Review follow-up 2 (2026-12-29, 0.6.0 train review)
+- `killProcessTree()`: a child that leads no process group (not spawned `detached`) now also gets SIGKILL after
+  `graceMs`, as the TSDoc said. Tests: a stubbed run on every OS, and a real POSIX child that ignores SIGTERM.
+- `readAppTenancy()` / `tenancyFromSources()`: a `config/index.ts` whose default export is not an object literal
+  is `tenancy_unreadable` whether or not its text says `tenancy` (the message names the fix). Test added.
+- Model catalog: TSDoc and docs/package-authors.md say the `policy` is not a sign-in check (add-on routes refuse
+  guests themselves); the TSDoc example now passes `authorize(policy, ability, user, model)` in the right order.
+- Merged `origin/main` c9af499 (0.5.9) first; see the merge commit for the resolved files.
+
 ## Items (RFC §11.1)
 | Item | What | State |
 |---|---|---|
