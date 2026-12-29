@@ -1,0 +1,7 @@
+---
+"@strutvane/framework": minor
+---
+
+Safe writes in the query builder (RFC-0042 W1). `Builder.update(values)` updates the rows a query selects and returns how many matched. It is scoped exactly like `get()` (tenant, soft deletes, global scopes, `wherePolicy()`), so it works as a compare-and-set. Values go through the model's casts and serialisation, `updated_at` comes from the app clock, and no model events fire. `Builder.lockForUpdate()` locks the rows a read returns until the transaction ends (`FOR UPDATE` on PostgreSQL, MySQL and MariaDB; on SQLite the transaction starts as `BEGIN IMMEDIATE` with a 5 s busy timeout, so another process waits).
+
+New `OrmUsageError` codes, each thrown before any SQL runs: `update_without_condition`, `update_forbidden_column` (tenant column, primary key, time columns), `update_unsupported` (order, limit, offset, eager loads, joins, a same-table `whereHas`, empty values), `lock_outside_transaction`, `lock_unsupported_query` (counts, aggregates, pages, joins) and `lock_unsupported` (SQLite: the lock must be the transaction's first query). `RunOptions.lock` and `SQLITE_LOCK_BUSY_TIMEOUT_MS` are new. The MySQL driver now always sets `CLIENT_FOUND_ROWS`, so affected rows count matched rows on every engine. SQLite transactions now send `BEGIN` with their first statement, which means an empty transaction sends nothing. Documented in `docs/orm.md` ("Safe writes").

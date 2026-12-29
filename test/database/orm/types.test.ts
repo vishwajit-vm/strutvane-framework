@@ -306,6 +306,23 @@ async function plainRows(): Promise<void> {
   if (rows[0] !== undefined) rows[0].title = 'changed'
 }
 
+async function safeWrites(): Promise<void> {
+  // RFC-0042 W1: update() takes the table's columns with their types and returns matched rows.
+  const matched = await Post.query().where('status', 'draft').update({ status: 'published' })
+  expectTypeOf(matched).toEqualTypeOf<number>()
+  await Post.query().where('id', 1).update({ meta: { tags: ['a'] }, body: null })
+  // @ts-expect-error: no column "titel" (typo)
+  await Post.query().where('id', 1).update({ titel: 'x' })
+  // @ts-expect-error: "archived" is not one of the enum values
+  await Post.query().where('id', 1).update({ status: 'archived' })
+  // @ts-expect-error: view_count is a number
+  await Post.query().where('id', 1).update({ view_count: 'many' })
+  // lockForUpdate() keeps the builder (and its result type).
+  const locked = Post.query().where('id', 1).lockForUpdate()
+  expectTypeOf(locked).toEqualTypeOf(Post.query())
+  expectTypeOf(await locked.first()).toEqualTypeOf<Post | undefined>()
+}
+
 describe('types', () => {
   test('the checks in this file compiled (tsc runs before vitest in npm test)', () => {
     expectTypeOf(columnsAndValues).toBeFunction()
@@ -319,5 +336,6 @@ describe('types', () => {
     expectTypeOf(scalarAggregates).toBeFunction()
     expectTypeOf(groupedAggregates).toBeFunction()
     expectTypeOf(plainRows).toBeFunction()
+    expectTypeOf(safeWrites).toBeFunction()
   })
 })

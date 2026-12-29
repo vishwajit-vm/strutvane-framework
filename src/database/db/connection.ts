@@ -34,10 +34,21 @@
  * running in autocommit mode), and the outermost `transaction()` rolls back and rethrows the
  * server's original error, so retry logic keyed on deadlocks still sees one. Fail closed: even
  * when the callback catches the error and returns, nothing is committed.
+ *
+ * **Row locks on SQLite (RFC-0042 W1).** SQLite has no row locks: a write transaction locks the
+ * whole file, and within one process the driver already runs one statement at a time. The lock
+ * question only arises across processes on one file (a web server and a queue worker). So a
+ * SQLite transaction sends its `BEGIN` with its first statement: when that statement locks
+ * (`lockForUpdate()`), the transaction begins `BEGIN IMMEDIATE` with a busy timeout of
+ * {@link SQLITE_LOCK_BUSY_TIMEOUT_MS}, and holds the write lock before it reads, so a second
+ * process waits instead of reading rows it is about to overwrite. Every other transaction still
+ * begins with a plain, deferred `BEGIN`. A lock after other statements already ran in a deferred
+ * transaction can't be taken safely (upgrading a read lock can deadlock), so it is refused with
+ * `lock_unsupported`, never silently ignored.
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { abortErrorFor, QueryAbortedError } from '../orm/abort.ts'
-import { TenantMismatchError, TransactionRolledBackError } from '../orm/errors.ts'
+import { OrmUsageError, TenantMismatchError, TransactionRolledBackError } from '../orm/errors.ts'
 import type { SqlFragment } from '../sql/fragment.ts'
 import { type Grammar, grammarFor, type RenderedSql } from '../sql/grammar.ts'
 import { StatementCancelledError, StatementTimeLimitError } from './cancel.ts'
@@ -81,7 +92,23 @@ export interface RunOptions {
    * has no server-side bound.
    */
   readonly timeoutMs?: number
+  /**
+   * The statement locks the rows it reads (`Builder.lockForUpdate()`, RFC-0042 W1). Only inside
+   * {@link Connection.transaction}: outside one it is refused with `lock_outside_transaction`.
+   * PostgreSQL, MySQL and MariaDB lock with the statement's own `FOR UPDATE`; SQLite has no row
+   * locks, so there the transaction starts as `BEGIN IMMEDIATE` (it holds the database's write
+   * lock before its first read, waiting up to {@link SQLITE_LOCK_BUSY_TIMEOUT_MS} for another
+   * process to finish). See the module notes.
+   */
+  readonly lock?: boolean
 }
+
+/**
+ * How long a SQLite transaction that locks (`lockForUpdate()`) waits for another process's write
+ * lock before it fails with `SQLITE_BUSY` ("database is locked"): long enough for a short write
+ * elsewhere to finish, short enough that a stuck process surfaces as an error, not a hang.
+ */
+export const SQLITE_LOCK_BUSY_TIMEOUT_MS = 5_000
 
 /** Why a transaction or pinned session was cancelled (RFC-0014 §4 rule 5). */
 interface Cancelled {
@@ -149,6 +176,15 @@ interface TransactionState {
      * Connection.afterCommit). Each remembers its level, so a savepoint rollback drops its own.
      */
     readonly afterCommit: AfterCommitEntry[]
+    /**
+     * SQLite only (RFC-0042 W1): how the transaction began. SQLite's BEGIN is sent with the first
+     * statement, so a transaction whose first statement locks can begin `immediate` (holding the
+     * write lock before it reads); `undefined` until then. Other engines begin at once (`deferred`
+     * here only means "begun").
+     */
+    begun: 'deferred' | 'immediate' | undefined
+    /** SQLite: the busy timeout to put back when a locking transaction ends. */
+    busyTimeoutBefore: number | undefined
   }
   /** True while a nested level is open (two parallel savepoints on one connection would interleave). */
   childOpen: boolean
@@ -303,8 +339,10 @@ export class Connection {
     const state = this.#transactions.getStore()
     if (state !== undefined) {
       await this.#applyTenant(state, options.tenantId)
-      return this.#executeIn(state, rendered, statementOf(options))
+      return this.#executeIn(state, rendered, statementOf(options), options.lock === true)
     }
+    // A lock that ends with its own statement protects nothing (RFC-0042 W1): fail closed.
+    if (options.lock === true) throw lockOutsideTransaction()
     if (options.tenantId !== undefined && this.grammar.dialect === 'postgres') {
       // RLS reads the tenant from a transaction-local setting, so the statement needs a transaction.
       return this.transaction(async () => {
@@ -356,6 +394,8 @@ export class Connection {
         cancelled: undefined,
         rolledBack: undefined,
         afterCommit: [],
+        begun: undefined,
+        busyTimeoutBefore: undefined,
       },
       childOpen: false,
       level: { undone: false, parent: undefined },
@@ -365,7 +405,11 @@ export class Connection {
     let failed = false
     let failure: unknown
     try {
-      await this.#execute(session, plain('BEGIN'))
+      // SQLite begins with its first statement (see the module notes); the others begin now.
+      if (this.grammar.dialect !== 'sqlite') {
+        await this.#execute(session, plain('BEGIN'))
+        state.shared.begun = 'deferred'
+      }
       await this.#applyTenant(state, options.tenantId)
       result = await this.#transactions.run(state, fn)
       // Mark the end *before* COMMIT/ROLLBACK: work still running inside (an un-awaited promise,
@@ -378,7 +422,9 @@ export class Connection {
       // nothing in it, while statements the callback ran after catching the error are refused.
       const rolledBack = state.shared.rolledBack
       if (rolledBack !== undefined) throw rolledBack.error
-      await this.#execute(session, plain('COMMIT'))
+      // A SQLite transaction that ran no statement never began: nothing to commit.
+      if (state.shared.begun !== undefined) await this.#execute(session, plain('COMMIT'))
+      broken = await this.#restoreBusyTimeout(state)
     } catch (error) {
       state.shared.ended = true
       const cancelled = state.shared.cancelled
@@ -387,7 +433,10 @@ export class Connection {
       broken =
         cancelled?.inFlight === true
           ? true
-          : (await this.#rollback(session)) || cancelled !== undefined
+          : state.shared.begun === undefined
+            ? cancelled !== undefined
+            : (await this.#rollback(session)) || cancelled !== undefined
+      if (!broken) broken = await this.#restoreBusyTimeout(state)
       failed = true
       // framework#65: whatever the callback made of it (caught it, wrapped it, hit a refused
       // statement), the transaction failed because the server rolled it back: rethrow the server's
@@ -523,6 +572,7 @@ export class Connection {
     state: TransactionState,
     rendered: RenderedSql,
     statement: StatementOptions = {},
+    lock = false,
   ): Promise<QueryResult> {
     if (state.shared.ended) {
       throw new Error(
@@ -534,6 +584,7 @@ export class Connection {
     // framework#65: the connection is out of the transaction; this statement would autocommit.
     const rolledBack = state.shared.rolledBack
     if (rolledBack !== undefined) throw new TransactionRolledBackError(rolledBack.error)
+    if (this.grammar.dialect === 'sqlite') await this.#beginSqlite(state, lock)
     try {
       return await this.#execute(state.session, rendered, statement, (abort) => {
         state.shared.cancelled ??= abort
@@ -550,6 +601,50 @@ export class Connection {
       )
         state.shared.rolledBack ??= { error }
       throw error
+    }
+  }
+
+  /**
+   * SQLite: send the transaction's BEGIN with its first statement (RFC-0042 W1, module notes).
+   * A first statement that locks begins `BEGIN IMMEDIATE` under a bounded busy timeout; a lock
+   * in a transaction that already began deferred is refused (`lock_unsupported`).
+   */
+  async #beginSqlite(state: TransactionState, lock: boolean): Promise<void> {
+    const { shared, session } = state
+    if (shared.begun === undefined) {
+      if (!lock) {
+        await this.#execute(session, plain('BEGIN'))
+        shared.begun = 'deferred'
+        return
+      }
+      const { rows } = await this.#execute(session, plain('PRAGMA busy_timeout'))
+      const before = Number(Object.values(rows[0] ?? {})[0] ?? 0)
+      shared.busyTimeoutBefore = Number.isSafeInteger(before) && before >= 0 ? before : 0
+      await this.#execute(session, plain(`PRAGMA busy_timeout = ${SQLITE_LOCK_BUSY_TIMEOUT_MS}`))
+      await this.#execute(session, plain('BEGIN IMMEDIATE'))
+      shared.begun = 'immediate'
+      return
+    }
+    if (lock && shared.begun !== 'immediate')
+      throw new OrmUsageError(
+        'lock_unsupported',
+        'On SQLite, lockForUpdate() must be the first query of its transaction: SQLite has no row locks, so the transaction takes the database write lock (BEGIN IMMEDIATE) when it starts, and a transaction that already read can not take it safely. Move the lockForUpdate() query to the start of transaction(…), outside nested transactions.',
+      )
+  }
+
+  /**
+   * Put a locking SQLite transaction's busy timeout back once it ended; `true` when that failed,
+   * so the caller destroys the connection rather than reuse it with the longer timeout.
+   */
+  async #restoreBusyTimeout(state: TransactionState): Promise<boolean> {
+    const before = state.shared.busyTimeoutBefore
+    if (before === undefined) return false
+    state.shared.busyTimeoutBefore = undefined
+    try {
+      await this.#execute(state.session, plain(`PRAGMA busy_timeout = ${before}`))
+      return false
+    } catch {
+      return true
     }
   }
 
@@ -713,6 +808,14 @@ async function runRollbackHooks(entries: readonly AfterCommitEntry[]): Promise<v
       // Ignored by design (see above): hooks report their own errors (the queue logs them).
     }
   }
+}
+
+/** `lock_outside_transaction`: a row lock outside `transaction()` (RFC-0042 W1). */
+function lockOutsideTransaction(): OrmUsageError {
+  return new OrmUsageError(
+    'lock_outside_transaction',
+    'lockForUpdate() only works inside transaction(…): a lock that ends with its own statement protects nothing. Wrap the read and the writes that depend on it in db.transaction(async () => { … }).',
+  )
 }
 
 /** A new error for a statement refused because its transaction or session was cancelled. */

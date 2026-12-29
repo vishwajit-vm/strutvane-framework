@@ -39,6 +39,42 @@ Scripts without an `Application` call `configureOrm({ clock })` (`@strutvane/fra
 - **Not the app clock:** `timeout(ms)` deadlines (they must be real time) and UUIDv7 keys (they must stay unique while a test clock stands still).
 - A clock whose `now()` returns anything but a finite number of milliseconds is refused (`RangeError`) before a row is written.
 
+## Safe writes: `update()` and `lockForUpdate()`
+
+Since 0.7.0 (RFC-0042 W1) the builder has a conditional update and a row lock. Both are the builder's own statements, so the tenant scope, soft deletes, global scopes, `wherePolicy()` filters, `withSignal()` and `timeout()` apply exactly as they do on `get()`.
+
+**`update(values)`** changes the rows the query selects and returns how many **matched**. Rows that already held the value still count. That makes it a compare-and-set, the safe way to claim work:
+
+```ts
+const won = await Delivery.query().where('id', id).where('state', 'pending').update({ state: 'sending' })
+if (won === 0) return // another worker claimed it first
+```
+
+- Values go through the model's casts and column serialisation, as `save()` writes them. `updated_at` comes from the app clock. `fillable` does not apply: this is server code choosing its columns, never request input.
+- It fires no model events (a query-level write, as in Laravel).
+- Refused with an `OrmUsageError` before any SQL runs:
+  - no `where()` of its own (`update_without_condition`; the tenant scope doesn't count);
+  - the tenant column, the primary key, `created_at`, `updated_at` or `deleted_at` in `values` (`update_forbidden_column`);
+  - `orderBy()`, `limit()`, `offset()`, `with()`, `withCount()`, `selectRows()`, `lockForUpdate()`, a join, a `whereHas()` that reads the same table (MySQL refuses those), or empty `values` (`update_unsupported`);
+  - an unknown column (`unknown_column`).
+- A tenant can't update another tenant's rows: the tenant condition is AND-ed outside your conditions, so a crafted `orWhere` can't widen it. On PostgreSQL, row-level security still holds after `unsafeWithoutTenancy(reason)`.
+- On MySQL and MariaDB the "matched rows" count relies on the client flag `CLIENT_FOUND_ROWS`. mysql2 sets it by default, and the framework forces it on even when the connection options say `flags: '-FOUND_ROWS'`.
+
+**`lockForUpdate()`** locks the rows a read returns (`SELECT … FOR UPDATE`) until the transaction ends. For caps ("at most 50 versions"), lock the **parent** row, then count and insert:
+
+```ts
+await db.transaction(async () => {
+  const form = await Form.query().where('id', formId).lockForUpdate().firstOrFail()
+  const versions = await FormVersion.query().where('form_id', form.id).count()
+  if (versions >= 50) throw new Error('version cap reached')
+  await FormVersion.create({ form_id: form.id, version: versions + 1 })
+})
+```
+
+- It only works inside `transaction(…)` (`lock_outside_transaction` otherwise).
+- It works with `get()`, `first()`, `find()`, `exists()` and `selectRows()`. `count()`, the other aggregates, `paginate()`, `cursorPaginate()` and joined (`belongsToMany`) queries throw `lock_unsupported_query`. Relations loaded with `with()` are separate reads and are not locked.
+- **SQLite** has no row locks. A transaction whose first query locks starts as `BEGIN IMMEDIATE`, so it holds the database's write lock before it reads. Another process then waits (up to 5 s) instead of failing at once. Every other SQLite transaction still starts with a plain `BEGIN`, now sent with its first statement, so an empty transaction sends nothing. A `lockForUpdate()` that is not the first query of its transaction throws `lock_unsupported`. PGlite has one connection, so the lock is always held.
+
 ## Aggregates, buckets and plain rows
 
 - **Aggregates, buckets and plain rows** (RFC-0014). Next to `count()`, the builder has `sum`, `avg`, `min`, `max` and `count(column)`, a grouped `aggregate()`, and `selectRows()`.

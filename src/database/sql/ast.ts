@@ -190,4 +190,10 @@ export interface SelectAst {
   readonly aggregateOrder?: readonly AggregateOrderNode[]
   readonly limit?: number
   readonly offset?: number
+  /**
+   * `update`: lock the selected rows until the transaction ends (`Builder.lockForUpdate()`,
+   * RFC-0042 W1). Compiled to `FOR UPDATE` on PostgreSQL, MySQL and MariaDB; SQLite has no row
+   * locks and gets nothing here (its transaction begins `BEGIN IMMEDIATE` instead).
+   */
+  readonly lock?: 'update'
 }
