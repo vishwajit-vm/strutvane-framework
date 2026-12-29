@@ -116,6 +116,64 @@ try {
     )
   }
   process.stdout.write('dist smoke test: the root, database and schema entries load none of them\n')
+
+  // drizzle-kit is an optional peer (#55): an app that never installed it must load every entry
+  // and run commands, and only the v1 planner may ask for it. drizzle-kit is resolved from an
+  // empty folder, so Node's own resolver fails exactly as in such an app.
+  const outside = join(dir, 'outside')
+  mkdirSync(outside)
+  const noKit = join(dir, 'no-drizzle-kit.mjs')
+  writeFileSync(
+    noKit,
+    `import { registerHooks } from 'node:module'
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === 'drizzle-kit' || specifier.startsWith('drizzle-kit/'))
+      return next(specifier, { ...context, parentURL: ${JSON.stringify(pathToFileURL(join(outside, 'x.mjs')).href)} })
+    return next(specifier, context)
+  },
+})
+`,
+  )
+  const listed = spawnSync(process.execPath, ['--import', pathToFileURL(noKit).href, bin, 'list'], {
+    cwd: dir,
+    env: { ...process.env, NO_COLOR: '1' },
+    encoding: 'utf8',
+  })
+  if (listed.status !== 0)
+    throw new Error(
+      `strutvane list failed without drizzle-kit (${listed.status}): ${listed.stderr}`,
+    )
+  const withoutKit = join(dir, 'without-kit.mjs')
+  const dist = (file) => JSON.stringify(new URL(`../dist/${file}`, import.meta.url).href)
+  writeFileSync(
+    withoutKit,
+    `${[
+      'database.mjs',
+      'schema.mjs',
+      'provider.mjs',
+      'http.mjs',
+      'commands.mjs',
+      'testing/index.mjs',
+      'console/index.mjs',
+    ]
+      .map((file) => `await import(${dist(file)})\n`)
+      .join('')}const { planMigration } = await import(${dist('index.mjs')})
+const code = await planMigration({ dialect: 'sqlite', previous: [], next: [] }).then(() => 'planned', (error) => error?.code)
+process.stdout.write(String(code))
+`,
+  )
+  const planned = spawnSync(process.execPath, ['--import', pathToFileURL(noKit).href, withoutKit], {
+    cwd: dir,
+    encoding: 'utf8',
+  })
+  if (planned.status !== 0 || planned.stdout !== 'drizzle_kit_missing')
+    throw new Error(
+      `without drizzle-kit, expected the entries to load and the planner to answer drizzle_kit_missing, got (${planned.status}) ${planned.stdout} ${planned.stderr}`,
+    )
+  process.stdout.write(
+    'dist smoke test: without drizzle-kit every entry loads, list runs, and the v1 planner says how to install it\n',
+  )
 } finally {
   rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 }
