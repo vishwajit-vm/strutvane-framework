@@ -48,13 +48,13 @@ import {
   ValidationError,
 } from '../../core/errors/errors.ts'
 import { camelCase } from '../../core/inflection.ts'
+import { resourceTypeOf } from '../../core/resource-type.ts'
 import { HooksToken } from '../../core/tokens.ts'
 import { ReferenceViolationError } from '../../database/orm/constraint-errors.ts'
 import { tableState } from '../../database/schema/registry.ts'
 import { BootError } from '../../foundation/boot-error.ts'
 import { currentApplication } from '../../foundation/current.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
-import { lowerCamel } from '../../model/naming.ts'
 import { UrlGeneratorToken } from '../../routing/url.ts'
 import type { FormRequest } from '../../validation/form-request.ts'
 import { MetadataRequest } from '../../validation/from-metadata.ts'
@@ -177,10 +177,12 @@ async function runBeforeWrite(
   ctx: HttpContext,
 ): Promise<void> {
   const hooks = currentApplication('ResourceController').container.make(HooksToken)
-  const name = model.metadata().model
+  const metadata = model.metadata()
   await hooks.run('resource.beforeWrite', {
-    resource: name,
-    type: lowerCamel(name),
+    resource: metadata.model,
+    // The permission resource name, from the table like the catalog and role maps (not the class
+    // name), so a model with a custom `table` is named the same everywhere.
+    type: resourceTypeOf(metadata.table),
     action,
     actor: ctx.user,
     tenantId: ctx.tenant?.id,
