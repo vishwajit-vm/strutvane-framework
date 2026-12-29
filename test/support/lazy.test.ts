@@ -93,11 +93,11 @@ describe('lazyImport', () => {
   })
 })
 
-describe('lazy.ts stays a leaf', () => {
-  // devkit may import only contracts (CLAUDE.md "Boundaries"); it may use this helper only because
-  // the helper imports nothing of ours. A relative or package import here would break that.
-  it('imports only Node built-ins', () => {
-    const source = readFileSync(new URL('../../src/support/lazy.ts', import.meta.url), 'utf8')
+describe('the shared support leaves stay leaves', () => {
+  // devkit may import only contracts (CLAUDE.md "Boundaries"); it may use these helpers only
+  // because they import nothing of ours. A relative or package import here would break that.
+  it.each(['lazy.ts', 'safe-file.ts'])('%s imports only Node built-ins', (file) => {
+    const source = readFileSync(new URL(`../../src/support/${file}`, import.meta.url), 'utf8')
     const specifiers = [...source.matchAll(/^import[^'"]*['"]([^'"]+)['"]/gm)].map((m) => m[1])
     expect(specifiers.length).toBeGreaterThan(0)
     for (const specifier of specifiers) expect(specifier).toMatch(/^node:/)
