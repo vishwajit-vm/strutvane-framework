@@ -501,6 +501,19 @@ describe('replaceEnvSecret: reading the file like the app does', () => {
     expect((caught as DevkitError).message).not.toContain('SECRET-VALUE')
   })
 
+  it('refuses to append after a blank value that parseEnv reads as taking the next line', () => {
+    // parseEnv('A= \nT=1') gives A = 'T=1': an appended TOKEN line would become A's value.
+    expect(parseEnv('A= \nT=1')).toEqual({ A: 'T=1' })
+    let caught: unknown
+    try {
+      withSecret('A= ', 'TOKEN', 'NEW')
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toMatchObject({ code: 'invalid_env_value' })
+    expect((caught as DevkitError).message).toContain('(A)')
+  })
+
   it('refuses a .env that is not valid UTF-8 and leaves it byte for byte', async () => {
     const dir = app()
     const bytes = Buffer.from([0x41, 0x3d, 0xff, 0xfe, 0x0a, 0x54, 0x4f, 0x4b, 0x3d, 0x31, 0x0a])
@@ -511,7 +524,9 @@ describe('replaceEnvSecret: reading the file like the app does', () => {
   })
 
   it('keeps every other line byte for byte when the file is valid UTF-8 (property)', () => {
-    const value = fc.stringMatching(/^[a-zA-Z0-9 ]{0,6}$/)
+    // No trailing blank after `=`: parseEnv reads `A= ` + newline as swallowing the next line
+    // (covered by its own test below), so those layouts are refused rather than edited.
+    const value = fc.stringMatching(/^([a-zA-Z0-9]([a-zA-Z0-9 ]{0,4}[a-zA-Z0-9])?)?$/)
     const entry = fc.oneof(
       value.map((v) => `A=${v}`),
       value.map((v) => `PEM="${v}\nTOKEN=${v}\n${v}"`),
