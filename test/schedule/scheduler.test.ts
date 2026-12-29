@@ -3,7 +3,7 @@
  * one server, expiry, a failing store), child processes (success, failure, timeout, missing
  * program, output files), callbacks and jobs (errors, timeouts, signals), hooks and logs.
  */
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createTestClock } from '../../src/core/clock.ts'
@@ -420,6 +420,31 @@ describe('child processes', () => {
     expect(readFileSync(join(folder, 'storage', 'logs', 'append.log'), 'utf8')).toBe(
       'ok ["b"]\nok ["b"]\n',
     )
+  })
+
+  it('warns, writes nothing, and still runs when the output file is a symbolic link', async () => {
+    const folder = tempFolder()
+    mkdirSync(join(folder, 'storage', 'logs'), { recursive: true })
+    const target = join(folder, 'target.txt')
+    writeFileSync(target, 'keep me\n')
+    try {
+      symlinkSync(target, join(folder, 'storage', 'logs', 'send.log'), 'file')
+    } catch {
+      // Windows without the "Create symbolic links" privilege: nothing to test here.
+      return
+    }
+    const { scheduler, logger } = harness(
+      [(s) => void s.command('ok', ['a']).sendOutputTo('storage/logs/send.log')],
+      { app: fakeApp({ basePath: folder }), launcher: fakeCli(folder) },
+    )
+    const report = await scheduler.runDue(T0)
+    expect(report.results[0]?.status).toBe('success')
+    expect(readFileSync(target, 'utf8')).toBe('keep me\n')
+    const warning = logger.entries.find(
+      (e) => e.message === 'Scheduled task output file not written',
+    )
+    expect(warning?.level).toBe('warn')
+    expect(warning?.fields?.['code']).toBe('file_is_symlink')
   })
 
   it('fails (never crashes) when the program does not exist', async () => {

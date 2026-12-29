@@ -14,6 +14,9 @@
  *   409 when a race still hits the unique index. The write and a re-read of the row through
  *   `view` (and `update`, after an update) share one transaction: a row the write moved out of
  *   the caller's reach is rolled back with a 403;
+ * - **package write checks:** every store and update runs the `resource.beforeWrite` hook handlers
+ *   (integration map §4, e.g. `@strutvane/auth`'s field-level write rules) before anything is
+ *   written; a refusal stores nothing (`runBeforeWrite`);
  * - **field-level read rules:** the policy's `readableFields(user)` limits what lists, single
  *   records and included relations return, and what may be filtered, sorted or searched;
  * - **deny by default:** the policy is the controller's `policy`, else the registered or
@@ -46,11 +49,13 @@ import {
   ValidationError,
 } from '../../core/errors/errors.ts'
 import { camelCase } from '../../core/inflection.ts'
+import { HooksToken } from '../../core/tokens.ts'
 import { ReferenceViolationError } from '../../database/orm/constraint-errors.ts'
 import { tableState } from '../../database/schema/registry.ts'
 import { BootError } from '../../foundation/boot-error.ts'
 import { currentApplication } from '../../foundation/current.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
+import { lowerCamel } from '../../model/naming.ts'
 import { UrlGeneratorToken } from '../../routing/url.ts'
 import type { FormRequest } from '../../validation/form-request.ts'
 import { MetadataRequest } from '../../validation/from-metadata.ts'
@@ -149,6 +154,42 @@ async function relatedPolicy(model: ResourceModel<ResourceRecord>): Promise<Poli
 }
 
 /**
+ * `resource.beforeWrite` (integration map §4): the last check before a create or update reaches
+ * the database. `@strutvane/auth` registers `auth.fieldWrite` here to refuse (403) a write that
+ * sends a field the actor may not write. Until framework#44 only the v1 runtime ran it, so on a
+ * v2 app those rules silently refused nothing.
+ *
+ * It runs after the policy allowed the action (for an update, after the row was found and
+ * `update` allowed it) and validation, and before reference checks, `prepareForStore` /
+ * `prepareForUpdate` and any write, so a refused write leaves nothing behind. The payload is the
+ * v1 one: `resource` (the model name), `type` (its permission prefix, `InvoiceLine` →
+ * `invoiceLine`), `action`, `actor`, `tenantId`, and `input`, a frozen copy of the validated
+ * fields the client sent (never what server code adds later). Handlers run in registration order
+ * and can refuse but not change the write. Fail closed: a handler's error is never swallowed. A
+ * Strutvane error (auth's `ForbiddenError`) becomes that problem, anything else a 500, and no
+ * later handler runs, so a refusal can't be overruled (deny wins).
+ *
+ * Module-private on purpose: a subclass overriding a protected step must not be able to skip it.
+ */
+async function runBeforeWrite(
+  model: ResourceModel<ResourceRecord>,
+  action: 'create' | 'update',
+  input: Readonly<Record<string, unknown>>,
+  ctx: HttpContext,
+): Promise<void> {
+  const hooks = currentApplication('ResourceController').container.make(HooksToken)
+  const name = model.metadata().model
+  await hooks.run('resource.beforeWrite', {
+    resource: name,
+    type: lowerCamel(name),
+    action,
+    actor: ctx.user,
+    tenantId: ctx.tenant?.id,
+    input: Object.freeze({ ...input }),
+  })
+}
+
+/**
  * The base for CRUD controllers. Set `model`; set `policy` or let it be discovered; optionally
  * `storeRequest`, `updateRequest`, `indexConstraints()` and `prepareForStore()`.
  *
@@ -217,6 +258,7 @@ export abstract class ResourceController<
     await authorize(await this.resolvedPolicy(), 'create', ctx.user)
     const request = this.storeRequest ?? this.defaultRequest('create')
     const input = this.massAssignable(await request.validate(ctx))
+    await runBeforeWrite(this.model, 'create', input, ctx)
     await this.assertReferencesVisible(input, ctx)
     const values = await this.prepareForStore({ ...input }, ctx)
     await this.assertPivotParentsUpdatable(ctx, [values])
@@ -245,6 +287,7 @@ export abstract class ResourceController<
     await authorize(await this.resolvedPolicy(), 'update', ctx.user, record)
     const request = this.updateRequest ?? this.defaultRequest('update')
     const input = this.massAssignable(await request.validate(ctx))
+    await runBeforeWrite(this.model, 'update', input, ctx)
     await this.assertReferencesVisible(input, ctx)
     const values = await this.prepareForUpdate({ ...input }, record, ctx)
     // A moved link changes the parents before and after: both need `update` (RFC-0009 §5).

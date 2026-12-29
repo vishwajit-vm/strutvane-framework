@@ -10,6 +10,9 @@
  * imports) far more often than developers expect, and the classic SSRF targets (cloud metadata
  * at `169.254.169.254`, `localhost` admin ports, the private network) are one request away. An
  * internal service is reached deliberately with `allow(['10.20.0.0/16'])` or `allow(['billing.internal'])`.
+ * A wildcard entry (`allow(['*.internal'])`) lets the names through but still checks the addresses
+ * they resolve to, so add the internal range too when those names point inside the network
+ * (`allow(['*.internal', '10.20.0.0/16'])`); see {@link AllowList}.
  *
  * **Tests** call `fake()` (every request, or a URL-pattern map, or a function) and then
  * `assertSent(…)`; `preventStrayRequests()` makes any request without a fake throw instead of
@@ -102,7 +105,10 @@ export type HttpFakes = HttpFakeHandler | Readonly<Record<string, HttpFakeStub |
 export interface HttpClientOptions {
   /** DNS resolver (tests inject one). Default: the OS resolver. */
   readonly resolver?: Resolver
-  /** Internal ranges and hosts every request may reach. Default none. */
+  /**
+   * Internal ranges and hosts every request may reach. Default none. `*.domain` entries keep the
+   * address checks; exact hosts and ranges skip them (see {@link AllowList}).
+   */
   readonly allow?: readonly string[]
   /** Default 10 s for the whole exchange. */
   readonly timeoutMs?: number
@@ -241,6 +247,10 @@ export class PendingRequest {
   /**
    * Let this request reach internal ranges or hosts the SSRF guard would block (CIDR ranges,
    * addresses, host names or `*.domain`). Adds to the client's own allow list.
+   *
+   * An exact host name is reached whatever it resolves to, and a range whatever name points into
+   * it. A `*.domain` entry only lets the names through: their addresses are still checked, so an
+   * internal address under a wildcard also needs its range (`['*.svc.internal', '10.20.0.0/16']`).
    *
    * @example
    * http.allow(['10.20.0.0/16', 'billing.internal']).get('http://billing.internal/health')

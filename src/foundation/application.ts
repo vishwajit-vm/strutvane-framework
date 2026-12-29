@@ -1796,6 +1796,8 @@ export class Application implements CoreApplication<object> {
       now: () => new Date(clock.now()),
       // What the list APIs accept as `page[size]`, so the admin pages links without a 422.
       maxPerPage: maxListPageSize(),
+      // `manifest.build` handlers adapt it to the actor (auth's field rules, framework#44).
+      hooks: this.make(HooksToken),
     })
     // RFC-0016: the screens and sidebar links this actor may see (deny by default).
     const container = this.container

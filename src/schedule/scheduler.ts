@@ -380,6 +380,12 @@ export class Scheduler {
         ...(task.output === undefined ? {} : { output: task.output }),
         captureBytes: LOGGED_OUTPUT_BYTES,
       })
+      if (result.outputError !== undefined)
+        this.#log.warn('Scheduled task output file not written', {
+          ...task.logFields(),
+          code: result.outputError.code,
+          message: result.outputError.message,
+        })
       return { outcome: processOutcome(result, elapsed(), task) }
     }
     const log = this.#log.child({ task: task.label })

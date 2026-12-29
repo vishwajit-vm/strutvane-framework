@@ -3,7 +3,7 @@
  * file that can't be opened, a grandchild that keeps the pipes open after its parent exited, the
  * capture size, and in-process work with and without a timeout.
  */
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runInProcess, runProcess } from '../../src/schedule/runner.ts'
@@ -51,6 +51,43 @@ describe('runProcess', () => {
     )
     expect(result.exitCode).toBe(0)
   })
+
+  it('replaces the output file (sendOutputTo) or appends to it (appendOutputTo)', async () => {
+    const folder = tempFolder()
+    const path = join(folder, 'out.log')
+    writeFileSync(path, 'old\n')
+    const spec = { ...node('process.stdout.write("hi\\n")'), cwd: folder }
+    await runProcess(spec, { output: { path, append: true } })
+    expect(readFileSync(path, 'utf8')).toBe('old\nhi\n')
+    const replaced = await runProcess(spec, { output: { path, append: false } })
+    expect(readFileSync(path, 'utf8')).toBe('hi\n')
+    expect(replaced.outputError).toBeUndefined()
+  })
+
+  it.each([false, true])(
+    'refuses an output file that is a symbolic link, leaves its target untouched, and still runs (append: %s)',
+    async (append) => {
+      const folder = tempFolder()
+      const target = join(folder, 'target.txt')
+      writeFileSync(target, 'keep me\n')
+      const path = join(folder, 'out.log')
+      try {
+        symlinkSync(target, path, 'file')
+      } catch {
+        // Windows without the "Create symbolic links" privilege: nothing to test here.
+        return
+      }
+      const result = await runProcess(
+        { ...node('process.stdout.write("hi")'), cwd: folder },
+        { output: { path, append } },
+      )
+      expect(result.exitCode).toBe(0)
+      expect(result.output).toBe('hi')
+      expect(result.outputError?.code).toBe('file_is_symlink')
+      expect(result.outputError?.message).toContain(`"${path}": it is a symbolic link`)
+      expect(readFileSync(target, 'utf8')).toBe('keep me\n')
+    },
+  )
 
   it('does not wait forever for pipes a grandchild keeps open', async () => {
     // The repository as working directory: Windows locks the folder a lingering process runs in.
