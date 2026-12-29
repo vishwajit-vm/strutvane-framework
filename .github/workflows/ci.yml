@@ -9,6 +9,8 @@
 #   repeat         R2: the test suite three times in a row; one red run means a flaky test.
 #   security       R3: `npm audit --omit=dev --audit-level=high` and a TruffleHog secrets scan.
 #   package-check  R5: tarball contents, publint and @arethetypeswrong/cli on the packed tarball.
+#   integration    R2: `npm run test:integration` against real servers (Docker on the Linux runner),
+#                  only in repos that define that script; elsewhere the job checks and passes.
 # Every job runs Node with --unhandled-rejections=strict (R2): a forgotten rejection crashes the
 # test run instead of passing silently.
 # npm only (hub docs/18 §7). Dependencies always come from the npm registry exactly as pinned in
@@ -48,6 +50,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         node: [24, 26]
+        # macOS runs on Node 24 only (the minimum we support): GitHub's free plan runs at most
+        # five macOS jobs at a time across the org, and macOS × Node 26 doubled that queue.
+        # Node 26 is still tested on Linux and Windows; `verify (macos-latest, node 24)` stays a
+        # required check (the lead, 2026-12-28).
+        exclude:
+          - os: macos-latest
+            node: 26
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,7 +64,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node ${{ matrix.node }} (npm cache keyed on package-lock.json)
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -91,7 +100,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node 24
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -127,7 +136,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Node 24
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -143,7 +152,7 @@ jobs:
       # pinning only the action SHA would still run whatever "latest" is. Verified and unknown
       # findings fail the job; unverified pattern matches (test fixtures) are not reported.
       - name: Secrets scan (commits in this push or pull request)
-        uses: trufflesecurity/trufflehog@3bd2b5887eb0efb8fa18bfd1d296032924e4ffdc # v3.99.9
+        uses: trufflesecurity/trufflehog@3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47 # v3.101.0
         with:
           version: 3.99.9@sha256:2ec535840f860aa27f11fee20222fb790326ecd66325c96bd49d02ec6af46eca
           extra_args: --results=verified,unknown
@@ -159,7 +168,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node 24
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -192,3 +201,52 @@ jobs:
       - name: Are the types wrong? (exports resolve in TypeScript, node16 and bundler)
         shell: bash
         run: npm exec --yes --package=@arethetypeswrong/cli@0.18.5 -- attw "$RUNNER_TEMP"/pack/*.tgz --profile esm-only
+
+  # Suites that need a real server (Redis with ACL users and TLS, Postgres, S3-compatible storage)
+  # live in `npm run test:integration`, which `npm run ci` doesn't run. Before this job they ran only
+  # when someone remembered to start them locally (strutvane-tooling#5). A repo opts in by defining
+  # the script; GitHub's Linux runners have Docker, and STRUTVANE_TEST_DOCKER=require makes suites
+  # that use the shared server helper fail instead of skipping when Docker is missing.
+  integration:
+    name: integration (real servers, when the repo has test:integration)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      STRUTVANE_TEST_DOCKER: require
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Does this repo define test:integration?
+        id: suite
+        shell: bash
+        run: |
+          present=$(node -p "Boolean(require('./package.json').scripts?.['test:integration'])")
+          echo "present=$present" >> "$GITHUB_OUTPUT"
+          [ "$present" = true ] || echo "No test:integration script: nothing to run."
+
+      - name: Set up Node 24
+        if: steps.suite.outputs.present == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Use npm 11.19.0
+        if: steps.suite.outputs.present == 'true'
+        run: npm install --global npm@11.19.0
+
+      - name: Install
+        if: steps.suite.outputs.present == 'true'
+        run: npm ci
+
+      # Some suites test the built output, so build once first.
+      - name: Build
+        if: steps.suite.outputs.present == 'true'
+        run: npm run build
+
+      - name: Integration tests against real servers
+        if: steps.suite.outputs.present == 'true'
+        run: npm run test:integration
