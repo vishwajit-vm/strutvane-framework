@@ -25,6 +25,10 @@
  * `relations`, with the pivot's API path, keys and per-actor link capabilities (RFC-0011,
  * `manifest-relations.ts`).
  *
+ * **Packages adapt it:** given the app's hooks, the `manifest.build` handlers run on the built
+ * manifest (`@strutvane/auth` hides unreadable fields and marks unwritable ones `readOnly`), and
+ * the relation pass runs after the last one, so a handler can never widen `relations`.
+ *
  * @module
  */
 import { existsSync, readFileSync } from 'node:fs'
@@ -40,6 +44,7 @@ import {
   type ResourceManifest,
   type ResourceRelationDescriptor,
 } from '../../contracts/index.ts'
+import type { HookRegistry } from '../../core/hooks.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
 import type {
   AppMetadata,
@@ -86,6 +91,13 @@ export interface AppManifestOptions {
    * through the `ResourceModel` contract). Default: 100, the ORM's own default.
    */
   readonly maxPerPage?: number
+  /**
+   * The app's hook registry (`HooksToken`). When given, the `manifest.build` handlers run on the
+   * built manifest with `{ actor, manifest }` (integration map §4; `@strutvane/auth` hides the
+   * fields an actor may not read and marks the ones they may not write `readOnly`), and the
+   * relation pass runs after the last one. Omitted: no handlers run (unit tests, tools).
+   */
+  readonly hooks?: HookRegistry<Record<string, unknown>>
 }
 
 /** `resources.json` filter operators → the manifest's (contracts) operators. */
@@ -187,14 +199,45 @@ export async function buildAppManifest(options: AppManifestOptions): Promise<Res
     // missing member as none.
     resources.push(relations.length > 0 ? { ...entry.descriptor, relations } : entry.descriptor)
   }
-  // The last step, and the one the v1 runtime repeats after its `manifest.build` hooks: whatever
-  // changed the resources, a relation never outlives its target or names a hidden title field.
-  return pruneManifestRelations({
+  const built: ResourceManifest = {
     manifestVersion: MANIFEST_VERSION,
     app: options.app,
     generatedAt: options.now().toISOString(),
     resources,
-  })
+  }
+  const manifest =
+    options.hooks === undefined ? built : await runManifestHooks(options.hooks, options.user, built)
+  // The last step, after the `manifest.build` handlers, exactly as in the v1 runtime: whatever
+  // changed the resources, a relation never outlives its target or names a hidden title field.
+  return pruneManifestRelations(manifest)
+}
+
+/**
+ * Run the `manifest.build` handlers (framework#44: the v2 runtime used to skip them, so an
+ * add-on's handler silently did nothing). Handlers run in registration order (adjusted by their
+ * `before`/`after` hints), each receiving what the one before it returned. Fail closed: a
+ * handler's error propagates and fails the request, and so does a handler that returns a payload
+ * without a manifest, because serving the unadapted manifest could show an actor fields a handler
+ * meant to hide.
+ */
+async function runManifestHooks(
+  hooks: HookRegistry<Record<string, unknown>>,
+  actor: AuthUser | null,
+  manifest: ResourceManifest,
+): Promise<ResourceManifest> {
+  const hooked = (await hooks.run('manifest.build', { actor, manifest })) as {
+    readonly manifest?: unknown
+  }
+  const result = hooked.manifest
+  if (
+    typeof result !== 'object' ||
+    result === null ||
+    !Array.isArray((result as { resources?: unknown }).resources)
+  )
+    throw new TypeError(
+      'A manifest.build hook handler returned a payload without a manifest. Return the payload with a changed `manifest` (`{ ...payload, manifest }`), or nothing to keep it unchanged.',
+    )
+  return result as ResourceManifest
 }
 
 /** {@link AppManifestOptions.maxPerPage} when the caller doesn't say: the ORM's default cap. */

@@ -8,11 +8,14 @@
  * - **Bounded:** a line longer than 1 MiB (far above any record this logger writes) is skipped
  *   without being buffered.
  * - **Never throws:** a file that disappears or can't be read just yields nothing more.
+ * - **Never follows a link at the file:** a symbolic link (or anything but a regular file) named
+ *   like a log file is skipped in listings and read as empty (`support/safe-file.ts`).
  *
  * @module
  */
-import { open, stat } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
+import { openRegularFile, regularFileStats } from '../support/safe-file.ts'
 import { DEFAULT_BASES, dayKeyOf, listLogFiles, parseLogFileName } from './files.ts'
 
 /** One log file, as listed by the viewer and `log:list`. */
@@ -43,22 +46,20 @@ export async function describeFiles(
   for (const name of (await listLogFiles(dir, bases)).reverse()) {
     const parsed = parseLogFileName(name)
     if (!parsed) continue
-    try {
-      const s = await stat(join(dir, name))
-      if (s.isFile())
-        out.push({
-          name,
-          day: parsed.day ?? dayKeyOf(s.mtimeMs),
-          base: parsed.base,
-          kind: parsed.kind,
-          ...(parsed.worker === undefined ? {} : { worker: parsed.worker }),
-          part: parsed.part,
-          size: s.size,
-          modified: s.mtime.toISOString(),
-        })
-    } catch {
-      // Deleted between listing and stat (retention or clear): skip it.
-    }
+    // lstat, not stat: a symbolic link named like a log file is skipped, never followed; so is a
+    // file deleted between listing and stat (retention or clear).
+    const s = await regularFileStats(join(dir, name))
+    if (s)
+      out.push({
+        name,
+        day: parsed.day ?? dayKeyOf(s.mtimeMs),
+        base: parsed.base,
+        kind: parsed.kind,
+        ...(parsed.worker === undefined ? {} : { worker: parsed.worker }),
+        part: parsed.part,
+        size: s.size,
+        modified: s.mtime.toISOString(),
+      })
   }
   return out
 }
@@ -92,9 +93,9 @@ export async function* readLinesBackward(
   end?: number,
   chunkBytes: number = CHUNK_BYTES,
 ): AsyncGenerator<FileLine> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined
+  let handle: FileHandle | undefined
   try {
-    handle = await open(path, 'r')
+    handle = await openRegularFile(path, 'read', { label: 'log file' })
     const size = (await handle.stat()).size
     let pos = Math.min(end ?? size, size)
     let tail = Buffer.alloc(0) // bytes of a line whose start hasn't been read yet
@@ -143,9 +144,9 @@ export async function* readLinesBackward(
 /** Read bytes `[start, end)` of a file. Returns an empty buffer if the file is gone. */
 export async function readRange(path: string, start: number, end: number): Promise<Buffer> {
   if (end <= start) return Buffer.alloc(0)
-  let handle: Awaited<ReturnType<typeof open>> | undefined
+  let handle: FileHandle | undefined
   try {
-    handle = await open(path, 'r')
+    handle = await openRegularFile(path, 'read', { label: 'log file' })
     const buffer = Buffer.alloc(end - start)
     let offset = 0
     while (offset < buffer.length) {

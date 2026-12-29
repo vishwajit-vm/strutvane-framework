@@ -151,6 +151,35 @@ describe('the special-range table', () => {
     if (ip !== undefined) expect(blockedReason(ip)).toBe(reason)
   })
 
+  // Cloud metadata and host-agent endpoints, in every spelling the guard must recognise.
+  it.each([
+    ['168.63.129.16', 'cloud host agent (168.63.129.16)'],
+    ['::ffff:168.63.129.16', 'cloud host agent (168.63.129.16)'],
+    ['::ffff:a83f:8110', 'cloud host agent (168.63.129.16)'],
+    ['64:ff9b::a83f:8110', 'cloud host agent (168.63.129.16)'],
+    ['2002:a83f:8110::', 'cloud host agent (168.63.129.16)'],
+    ['169.254.169.254', 'link-local (includes cloud metadata 169.254.169.254)'],
+    ['169.254.170.2', 'link-local (includes cloud metadata 169.254.169.254)'],
+    ['169.254.169.253', 'link-local (includes cloud metadata 169.254.169.254)'],
+    ['169.254.0.23', 'link-local (includes cloud metadata 169.254.169.254)'],
+    ['100.100.100.200', 'carrier-grade NAT (includes cloud metadata 100.100.100.200)'],
+    ['192.0.0.192', 'IETF protocol assignments'],
+    ['fd00:ec2::254', 'unique local (includes AWS metadata fd00:ec2::254)'],
+    ['fd00:ec2::253', 'unique local (includes AWS metadata fd00:ec2::254)'],
+    ['fd20:ce::254', 'unique local (includes AWS metadata fd00:ec2::254)'],
+  ])('cloud host address %s is blocked (%s)', (address, reason) => {
+    const ip = parseIp(address)
+    expect(ip).toBeDefined()
+    if (ip !== undefined) expect(blockedReason(ip)).toBe(reason)
+  })
+
+  it('the host-agent entry is exactly one address, not its neighbours', () => {
+    for (const address of ['168.63.129.15', '168.63.129.17', '168.63.128.16']) {
+      const ip = parseIp(address)
+      expect(ip !== undefined && blockedReason(ip), address).toBeUndefined()
+    }
+  })
+
   it('leaves public addresses alone', () => {
     for (const address of [
       '93.184.216.34',
@@ -208,6 +237,10 @@ describe('safeFetch refuses private, loopback, link-local and metadata targets',
     'http://169.254.169.254/latest/meta-data/',
     'http://[fd00:ec2::254]/latest/meta-data/',
     'http://100.100.100.200/latest/meta-data/',
+    'http://168.63.129.16/machine?comp=goalstate',
+    'http://[::ffff:168.63.129.16]/',
+    'http://[fd20:ce::254]/computeMetadata/v1/',
+    'http://169.254.170.2/v2/credentials/',
     'http://10.0.0.1/',
     'http://127.0.0.1\t:PORT/',
   ])('%s', async (template) => {
@@ -221,6 +254,23 @@ describe('safeFetch refuses private, loopback, link-local and metadata targets',
     expect(
       (await refused(url, { resolver: resolverTo(['93.184.216.34', '169.254.169.254']) })).code,
     ).toBe('ssrf_blocked')
+  })
+
+  it('refuses names that resolve to a cloud host address, also under a wildcard allow entry', async () => {
+    for (const address of [
+      '168.63.129.16',
+      '169.254.169.254',
+      'fd00:ec2::254',
+      '100.100.100.200',
+    ]) {
+      for (const allow of [[], ['*.test']]) {
+        const error = await refused(`http://service.test:${port}/`, {
+          resolver: resolverTo([address]),
+          allow,
+        })
+        expect(error.code, `${address} with [${allow.join(', ')}]`).toBe('ssrf_blocked')
+      }
+    }
   })
 
   it('refuses failed, empty or junk DNS answers', async () => {
@@ -263,17 +313,121 @@ describe('safeFetch refuses private, loopback, link-local and metadata targets',
       HttpClientError,
     )
     expect(checkLiteralTarget(new URL('http://example.com/'), ALLOW_NOTHING)).toBeUndefined()
-    // An allowed host name is reached even though it resolves to a private address.
-    const viaName = await safeFetch(`http://svc.internal:${port}/hello`, {
-      resolver: resolverTo(['127.0.0.1']),
+  })
+})
+
+describe('allow lists: exact hosts and ranges skip the address checks, wildcards keep them', () => {
+  // Every internal kind the guard refuses, each reached through a name.
+  const internal: ReadonlyArray<readonly [string, string]> = [
+    ['loopback', '127.0.0.1'],
+    ['private', '10.1.2.3'],
+    ['private (192.168)', '192.168.1.10'],
+    ['link-local', '169.254.10.20'],
+    ['cloud metadata', '169.254.169.254'],
+    ['IPv6 loopback', '::1'],
+    ['IPv6 unique local', 'fd00::1'],
+    ['IPv4-mapped loopback', '::ffff:127.0.0.1'],
+    ['IPv4-mapped metadata', '::ffff:169.254.169.254'],
+  ]
+
+  it.each(internal)(
+    'a wildcard entry does not let a name reach a %s address (%s)',
+    async (_kind, address) => {
+      for (const allow of [
+        ['*.internal'],
+        ['*.svc.internal'],
+        ['billing.internal', '*.internal'],
+      ]) {
+        const error = await refused(`http://svc.internal:${port}/hello`, {
+          resolver: resolverTo([address]),
+          allow,
+        })
+        expect(error.code, `${address} with ${allow.join(', ')}`).toBe('ssrf_blocked')
+      }
+    },
+  )
+
+  it('a wildcard entry still refuses when only one of several answers is internal', async () => {
+    const error = await refused(`http://svc.internal:${port}/hello`, {
+      resolver: resolverTo(['93.184.216.34', '169.254.169.254']),
       allow: ['*.internal'],
     })
-    expect(viaName.text()).toBe(`hello svc.internal:${port}`)
-    const viaLocalName = await safeFetch(`http://app.localhost:${port}/hello`, {
+    expect(error.code).toBe('ssrf_blocked')
+  })
+
+  it('a wildcard entry does not cover the bare domain or other suffixes', async () => {
+    for (const host of ['internal', 'svc.internal.example', 'svcinternal']) {
+      const error = await refused(`http://${host}:${port}/hello`, {
+        resolver: resolverTo(['127.0.0.1']),
+        allow: ['*.internal'],
+      })
+      expect(error.code, host).toBe('ssrf_blocked')
+    }
+  })
+
+  it('a wildcard name pointing at an allowed range is reached', async () => {
+    const response = await safeFetch(`http://svc.internal:${port}/hello`, {
+      resolver: resolverTo(['127.0.0.1']),
+      allow: ['*.internal', '127.0.0.1/32'],
+    })
+    expect(response.text()).toBe(`hello svc.internal:${port}`)
+  })
+
+  it('an exact host entry is reached whatever it resolves to', async () => {
+    const response = await safeFetch(`http://billing.internal:${port}/hello`, {
+      resolver: resolverTo(['127.0.0.1']),
+      allow: ['billing.internal'],
+    })
+    expect(response.text()).toBe(`hello billing.internal:${port}`)
+    // The exact entry names only that host: a sibling under the same domain is still checked.
+    const sibling = await refused(`http://other.internal:${port}/hello`, {
+      resolver: resolverTo(['127.0.0.1']),
+      allow: ['billing.internal'],
+    })
+    expect(sibling.code).toBe('ssrf_blocked')
+  })
+
+  it('a CIDR entry is reached by address and by any name pointing into it', async () => {
+    const byName = await safeFetch(`http://anything.test:${port}/hello`, {
+      resolver: resolverTo(['127.0.0.1']),
+      allow: ['127.0.0.0/8'],
+    })
+    expect(byName.text()).toBe(`hello anything.test:${port}`)
+    const byAddress = await safeFetch(`http://127.0.0.1:${port}/hello`, { allow: ['127.0.0.1'] })
+    expect(byAddress.status).toBe(200)
+    // Outside the range is still refused.
+    const outside = await refused(`http://anything.test:${port}/hello`, {
+      resolver: resolverTo(['169.254.169.254']),
+      allow: ['127.0.0.0/8'],
+    })
+    expect(outside.code).toBe('ssrf_blocked')
+  })
+
+  it('localhost names: an exact entry allows one, a wildcard needs a loopback range too', async () => {
+    const exact = await safeFetch(`http://app.localhost:${port}/hello`, {
+      resolver: resolverTo(['127.0.0.1']),
+      allow: ['app.localhost'],
+    })
+    expect(exact.status).toBe(200)
+    const wildcardOnly = await refused(`http://app.localhost:${port}/hello`, {
       resolver: resolverTo(['127.0.0.1']),
       allow: ['*.localhost'],
     })
-    expect(viaLocalName.status).toBe(200)
+    expect(wildcardOnly.code).toBe('ssrf_blocked')
+    expect(() =>
+      checkLiteralTarget(new URL('http://app.localhost/'), parseAllowList(['*.localhost'])),
+    ).toThrow(HttpClientError)
+    const withRange = await safeFetch(`http://app.localhost:${port}/hello`, {
+      resolver: resolverTo(['127.0.0.1']),
+      allow: ['*.localhost', '127.0.0.0/8'],
+    })
+    expect(withRange.status).toBe(200)
+    expect(
+      checkLiteralTarget(
+        new URL('http://app.localhost/'),
+        parseAllowList(['*.localhost', '::1/128']),
+      ),
+    ).toBeUndefined()
   })
 })
 

@@ -116,10 +116,10 @@ export interface RelationContext {
  * parent row the actor may not update answers 403 `forbidden`; a related id they can't see, or a
  * link that already exists, 422 `validation_failed` (a `not_found` issue / one `unique_combination` issue).
  *
- * `resource.beforeWrite` handlers (the v1 runtime's last write check, which `auth.fieldWrite`
- * uses) decide on a concrete payload, so they can't be asked here; the v2 `ResourceController`
- * doesn't run them. `attach` therefore rests on the pivot's policy and its field rules
- * (`fillable`), and the API refuses anything else.
+ * `resource.beforeWrite` handlers (the last write check, which `auth.fieldWrite` uses; the v2
+ * `ResourceController` runs them on every create and update since framework#44) decide on a
+ * concrete payload, so they can't be asked here. `attach` therefore rests on the pivot's policy
+ * and its field rules (`fillable`); the API refuses anything else, the handlers included.
  *
  * @example
  * await manyToManyOf(productTags, products, context)
@@ -264,8 +264,8 @@ async function pivotCapabilities(
 
 /**
  * The manifest with every resource's `relations` checked against the resources as they finally
- * are: run last, after anything that may have changed them (the v1 runtime's `manifest.build`
- * hooks, where `@strutvane/auth` limits fields per actor and spreads the rest of each resource,
+ * are: run last, after anything that may have changed them (the `manifest.build` hooks, in both
+ * runtimes, where `@strutvane/auth` limits fields per actor and spreads the rest of each resource,
  * `relations` included). A relation is dropped when its kind is not one this framework describes,
  * or its target is no longer in the manifest; a target title field that is no longer a described
  * field falls back to `id` (or the relation is dropped when the target has no `id` field either),
