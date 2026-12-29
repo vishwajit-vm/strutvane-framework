@@ -97,7 +97,7 @@ export {
 } from './orm/events.ts'
 export { loadMany, Model, ModelBase, type ModelClass, type ModelInstance } from './orm/model.ts'
 export type { CursorPage, Page } from './orm/pagination.ts'
-export type { RelationKind } from './orm/relation-methods.ts'
+export { type RelationKind, relationSingular } from './orm/relation-methods.ts'
 export type { BelongsTo, BelongsToMany, HasMany } from './orm/relations.ts'
 export {
   MAX_PAGE_DEPTH,

@@ -80,6 +80,12 @@ export type JsonLimits = Pick<BodyLimits, 'maxDepth' | 'maxKeys'>
  * Parse JSON text, refusing bodies nested deeper than `maxDepth`, with more than `maxKeys` object
  * keys in total, or containing `__proto__` keys or `constructor.prototype` objects.
  *
+ * Public on the root entry (RFC-0042 X1): it is the reader the framework uses for request
+ * bodies, and an add-on that parses untrusted JSON of its own (incoming webhook payloads, import
+ * files) should use it rather than `JSON.parse`, so prototype keys and depth bombs are refused the
+ * same way everywhere. Bytes are not limited here: cap the text before calling. Throws
+ * {@link JsonLimitError}; `error.code` says why, `error.toHttpError()` gives the 400/413 problem.
+ *
  * @example
  * parseJsonSafely('{"title":"Hi"}') // { title: 'Hi' }
  * parseJsonSafely('{"__proto__":{"admin":true}}') // throws forbidden_json_key
