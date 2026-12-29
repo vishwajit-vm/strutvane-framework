@@ -10,7 +10,9 @@ export {
   type AfterCommitCallback,
   type AfterCommitOptions,
   Connection,
+  type ConnectionOptions,
   type QueryEvent,
+  UNNAMED_CONNECTION,
 } from './db/connection.ts'
 export type {
   AcquireOptions,
