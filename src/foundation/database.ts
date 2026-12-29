@@ -31,8 +31,12 @@ import type { Connection } from '../database/db/connection.ts'
 import { configureOrm, ormConfig } from '../database/orm/config.ts'
 import { registerRelationAllowList } from '../database/orm/relation-allow-list.ts'
 import { SKIPPED_REASONS, type SkippedReason } from '../database/orm/relation-methods.ts'
-import { registerSchema } from '../database/schema/registry.ts'
-import { snapshotWithInternalTables } from '../schema/internal-tables.ts'
+import { registeredSchema, registerSchema } from '../database/schema/registry.ts'
+import {
+  frameworkTablesWithTenantColumn,
+  snapshotWithGlobalFrameworkTables,
+  snapshotWithInternalTables,
+} from '../schema/internal-tables.ts'
 import { parseSchemaSnapshot } from '../schema/snapshot.ts'
 import { BootError } from './boot-error.ts'
 import type { ConfigRepository } from './config.ts'
@@ -195,6 +199,44 @@ export function loadSchemaSnapshot(
     )
   }
   return true
+}
+
+/**
+ * Mark the framework's shared bookkeeping tables (`globalTables`, the queue's, from
+ * `queueFrameworkTables`) `{ global: true }` in the registered schema, after tenancy is
+ * configured, so the tenant guard does not refuse the queue's own statements inside a tenant
+ * request or job. Apps whose `queue:table` migration predates the flag (before 0.6.1) work without
+ * a new migration.
+ *
+ * A named table with a tenant column (declared with `t.tenant()`, or named like `tenantColumn`)
+ * is left as it is, and `warn` is called once for it with the code
+ * `queue_table_has_tenant_column`, the table and the fix. Framework 0.7 refuses to boot with
+ * such a table (hub RFC-0042 §3.4).
+ *
+ * @example
+ * registerGlobalFrameworkTables(queueFrameworkTables(config.get('queue')), 'tenant_id', (message, fields) =>
+ *   logger.warn(message, fields),
+ * )
+ */
+export function registerGlobalFrameworkTables(
+  globalTables: ReadonlySet<string>,
+  tenantColumn: string | undefined,
+  warn: (message: string, fields: { readonly code: string; readonly table: string }) => void,
+): void {
+  const snapshot = registeredSchema()
+  if (snapshot === undefined) return
+  const marked = snapshotWithGlobalFrameworkTables(snapshot, globalTables, tenantColumn)
+  if (marked !== snapshot) registerSchema(marked)
+  for (const { table, column } of frameworkTablesWithTenantColumn(
+    snapshot,
+    globalTables,
+    tenantColumn,
+  ))
+    warn(
+      `The queue table "${table}" has a tenant column (${column}), but the queue's tables are shared framework tables: the queue keeps tenants apart itself, and its statements on "${table}" are refused inside a tenant job. ` +
+        `Drop the ${column} column from "${table}" in a new migration (node strut make:migration), or recreate the queue tables with node strut queue:table. Framework 0.7 refuses to boot with this table.`,
+      { code: 'queue_table_has_tenant_column', table },
+    )
 }
 
 /** The logger calls {@link loadRelationAllowList} needs. */

@@ -213,11 +213,12 @@ import {
   databaseEnv,
   loadRelationAllowList,
   loadSchemaSnapshot,
+  registerGlobalFrameworkTables,
 } from './database.ts'
 import { DatabaseManagerToken } from './database-connections.ts'
 import { defaultDatabaseSettings } from './database-safety.ts'
 import { type EnvSource, loadEnvSource } from './env.ts'
-import { configuredFrameworkTables } from './framework-tables.ts'
+import { configuredFrameworkTables, queueFrameworkTables } from './framework-tables.ts'
 import { buildUnchecked } from './inject.ts'
 import { ListenerRegistry } from './listeners.ts'
 import { bindMail } from './mail.ts'
@@ -1047,6 +1048,13 @@ export class Application implements CoreApplication<object> {
     // RFC-0009: the relations `migrate` allow-listed; skipped ones are logged once, here.
     loadRelationAllowList(this.basePath, logger)
     this.#tenantColumn = await configureTenancy(this.basePath, config)
+    // The queue's tables are shared framework tables under tenancy (hub RFC-0042 §3.4): marked
+    // global here, so a `queue:table` migration written before the flag still works.
+    registerGlobalFrameworkTables(
+      queueFrameworkTables(config.has('queue') ? config.get('queue') : undefined),
+      this.#tenantColumn,
+      (message, fields) => logger.warn(message, fields),
+    )
     // Who may use a policy-less generated resource (config/auth.ts generatedResources; 0.5.6).
     container.value(GeneratedResourcesToken, await readGeneratedResources(this.basePath, config))
     for (const { type, tables } of ambiguousResourceTypes())

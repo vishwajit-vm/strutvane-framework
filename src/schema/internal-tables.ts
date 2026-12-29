@@ -102,3 +102,93 @@ export function snapshotWithInternalTables(
 function markInternal(table: TableState, names: ReadonlySet<string>): TableState {
   return names.has(table.name) && table.internal !== true ? { ...table, internal: true } : table
 }
+
+/**
+ * The schema with every table named in `names` flagged `{ global: true }`, for the framework
+ * tables that are shared bookkeeping (the queue's, see `queueFrameworkTables`): a migration
+ * written before the flag existed still yields a global table, so the tenant guard does not
+ * refuse the queue's own statements inside a tenant job.
+ *
+ * Only a table that is already internal (flagged, or a default name on {@link INTERNAL_TABLES})
+ * and has **no tenant column** is marked: a table that holds a tenant column belongs to one tenant
+ * per row and is never made global (see {@link frameworkTablesWithTenantColumn} for the warning).
+ * Tables not marked are kept as they are (the same objects).
+ *
+ * @example
+ * withGlobalFrameworkTables(replay.state, new Set(['jobs'])).tables.find((t) => t.name === 'jobs')?.global // true
+ */
+export function withGlobalFrameworkTables(
+  state: SchemaState,
+  names: ReadonlySet<string>,
+  tenantColumn?: string,
+): SchemaState {
+  if (names.size === 0) return state
+  return {
+    ...state,
+    tables: state.tables.map((table) => markGlobal(table, names, tenantColumn)),
+  }
+}
+
+/**
+ * {@link withGlobalFrameworkTables} for the runtime snapshot (`.strutvane/schema.json`, tables by
+ * name). Returns the same object when nothing changes.
+ *
+ * @example
+ * snapshotWithGlobalFrameworkTables(snapshot, new Set(['jobs']), 'tenant_id').tables['jobs']?.global // true
+ */
+export function snapshotWithGlobalFrameworkTables(
+  snapshot: SchemaSnapshot,
+  names: ReadonlySet<string>,
+  tenantColumn?: string,
+): SchemaSnapshot {
+  if (names.size === 0) return snapshot
+  let changed = false
+  const tables: Record<string, TableState> = {}
+  for (const [key, table] of Object.entries(snapshot.tables)) {
+    const marked = markGlobal(table, names, tenantColumn)
+    if (marked !== table) changed = true
+    tables[key] = marked
+  }
+  return changed ? { ...snapshot, tables } : snapshot
+}
+
+/**
+ * The tables named in `names` that have a tenant column (one declared with `t.tenant()`, or one
+ * named `tenantColumn`), with that column: shared framework bookkeeping that a migration scoped
+ * to one tenant. {@link withGlobalFrameworkTables} leaves them as they are; boot warns about each.
+ *
+ * @example
+ * frameworkTablesWithTenantColumn(snapshot, new Set(['jobs']), 'tenant_id') // [{ table: 'jobs', column: 'tenant_id' }]
+ */
+export function frameworkTablesWithTenantColumn(
+  snapshot: SchemaSnapshot,
+  names: ReadonlySet<string>,
+  tenantColumn?: string,
+): readonly { readonly table: string; readonly column: string }[] {
+  const found: { table: string; column: string }[] = []
+  for (const table of Object.values(snapshot.tables)) {
+    if (!names.has(table.name)) continue
+    const column = tenantColumnOf(table, tenantColumn)
+    if (column !== undefined) found.push({ table: table.name, column })
+  }
+  return found
+}
+
+function markGlobal(
+  table: TableState,
+  names: ReadonlySet<string>,
+  tenantColumn: string | undefined,
+): TableState {
+  if (!names.has(table.name) || table.global === true) return table
+  const internal = table.internal === true || isInternalTable(table.name)
+  if (!internal || tenantColumnOf(table, tenantColumn) !== undefined) return table
+  return { ...table, global: true }
+}
+
+/** The table's tenant column: one declared with `t.tenant()`, or one named `tenantColumn`. */
+function tenantColumnOf(table: TableState, tenantColumn: string | undefined): string | undefined {
+  return table.columns.find(
+    (column) =>
+      column.tenant === true || (tenantColumn !== undefined && column.name === tenantColumn),
+  )?.name
+}

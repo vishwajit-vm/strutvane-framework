@@ -92,12 +92,13 @@ describe('generated migrations create internal tables', () => {
     ])
   })
 
-  test('queue:table: every table internal', () => {
+  test('queue:table: every table internal and global (the queue keeps tenants apart itself)', () => {
     const tables = creates(queueTablesMigration())
     expect(tables.map((table) => table.table).sort()).toEqual(
       Object.values(DEFAULT_QUEUE_TABLES).sort(),
     )
-    for (const table of tables) expect(table.options, table.table).toBe('{ internal: true }')
+    for (const table of tables)
+      expect(table.options, table.table).toBe('{ internal: true, global: true }')
   })
 
   test('cache:table: every table internal and global', () => {
@@ -350,7 +351,8 @@ describe('configured framework table names are internal too', () => {
     write(
       root,
       `${migrations}/2026_01_04_000000_create_queue_tables.ts`,
-      withoutInternalFlag(queueTablesMigration(queue)),
+      // Before 0.3.3 `queue:table` wrote no options at all (neither internal nor global).
+      queueTablesMigration(queue).replaceAll(', { internal: true, global: true })', ')'),
     )
     write(
       root,
@@ -381,6 +383,11 @@ export class ${name} extends Model('${table}', { fillable: [] }) {}
     expectOnlyAppResources(migrated, framework)
     for (const table of framework)
       expect(migrated.snapshot.tables[table]?.internal, table).toBe(true)
+    // The queue's tables are shared framework tables, so the snapshot marks them global too
+    // (hub RFC-0042 §3.4): the tenant guard lets the queue use them inside a tenant job.
+    for (const table of Object.values(queue))
+      expect(migrated.snapshot.tables[table]?.global, table).toBe(true)
+    expect(migrated.snapshot.tables['inbox_messages']?.global).toBeUndefined()
     const routes = readFileSync(join(root, 'routes', 'resources.gen.ts'), 'utf8')
     expect(routes).toContain("from '../app/models/post.ts'")
     for (const table of framework) expect(routes, table).not.toContain(table)
