@@ -469,8 +469,8 @@ describe('replaceEnvSecret: reading the file like the app does', () => {
     expect(out).toBe(`${value}TOKEN=NEW\n`)
     const before = parseEnv(text)
     const after = parseEnv(out)
-    expect(after.TOKEN).toBe('NEW')
-    expect({ ...after, TOKEN: before.TOKEN }).toEqual(before)
+    expect(after['TOKEN']).toBe('NEW')
+    expect({ ...after, TOKEN: before['TOKEN'] }).toEqual(before)
   })
 
   it('appends the key when its only "assignment" is inside another value', () => {
@@ -524,8 +524,8 @@ describe('replaceEnvSecret: reading the file like the app does', () => {
         const out = withSecret(text, 'TOKEN', 'S3CRET')
         const before = parseEnv(text)
         const after = parseEnv(out)
-        expect(after.TOKEN).toBe('S3CRET')
-        expect({ ...after, TOKEN: before.TOKEN }).toEqual(before)
+        expect(after['TOKEN']).toBe('S3CRET')
+        expect({ ...after, TOKEN: before['TOKEN'] }).toEqual(before)
       }),
     )
   })
