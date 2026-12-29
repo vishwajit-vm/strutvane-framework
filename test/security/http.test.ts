@@ -102,6 +102,17 @@ describe('real requests', () => {
     expect((await failure(guarded.get('http://169.254.169.254/'))).code).toBe('ssrf_blocked')
   })
 
+  it('a wildcard allow entry keeps the address checks, per request and client-wide', async () => {
+    const guarded = new HttpClient({ resolver: async () => ['127.0.0.1'] })
+    const perRequest = await failure(guarded.allow(['*.test']).get(`http://api.test:${port}/ok`))
+    expect(perRequest.code).toBe('ssrf_blocked')
+    const clientWide = new HttpClient({ resolver: async () => ['127.0.0.1'], allow: ['*.test'] })
+    expect((await failure(clientWide.get(`http://api.test:${port}/ok`))).code).toBe('ssrf_blocked')
+    // The wildcard plus the range the names point into is reached.
+    const withRange = await clientWide.allow(['127.0.0.1/32']).get(`http://api.test:${port}/ok`)
+    expect(withRange.status).toBe(200)
+  })
+
   it('refuses nonsense options at configuration time', () => {
     const http = new HttpClient()
     expect(() => http.timeout(0)).toThrow(BootError)
