@@ -150,6 +150,25 @@ export function assertSelectScoped(ast: SelectAst, bypass: ReadonlySet<string>):
 }
 
 /**
+ * Does a SELECT tree touch a tenant-scoped table anywhere: its own table, a join (a belongsToMany
+ * pivot), a `withCount` subquery or an `EXISTS` (`whereHas`)? The builder then tells the
+ * connection the active tenant even when its own table is global, because PostgreSQL's RLS on the
+ * scoped table reads the tenant from the transaction setting, not from the WHERE clause. Without
+ * it, a query on a global table joined to a tenant pivot saw no pivot rows at all (framework#130:
+ * `include=tags` from a product returned `[]`). Setting the tenant only narrows what RLS shows.
+ *
+ * @example
+ * touchesScopedTable(tagsJoinedToProjectTagAst) // true when project_tag carries tenant_id
+ */
+export function touchesScopedTable(ast: SelectAst): boolean {
+  if (tenantMode(ast.table) === 'scoped') return true
+  if (ast.joins.some((join) => tenantMode(join.table) === 'scoped')) return true
+  for (const item of ast.select)
+    if (item.kind === 'subquery' && touchesScopedTable(item.query)) return true
+  return nestedQueries(ast.where).some(touchesScopedTable)
+}
+
+/**
  * Raw conditions (`whereRaw`) inside a builder query get the same rule as hand-written statements:
  * in a tenant context, one that names a tenant table is refused unless it came from
  * {@link unsafeRaw}. Without this, the builder's own "checked" mark on the compiled statement

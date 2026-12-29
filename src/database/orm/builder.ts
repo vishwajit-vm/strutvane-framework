@@ -100,7 +100,7 @@ import {
   assertSelectScoped,
   markScoped,
   tenantCondition,
-  tenantMode,
+  touchesScopedTable,
 } from './tenant-scope.ts'
 import type {
   AggregatableColumnOf,
@@ -883,7 +883,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     if (column !== undefined)
       return safeCount(await this.#scalar('count', column), this.#model.table, column)
     const ast: SelectAst = { ...this.#ast([{ kind: 'count', as: 'aggregate' }]), orderBy: [] }
-    const { rows } = await this.#send(this.#compile(withoutPaging(ast)))
+    const { rows } = await this.#run(withoutPaging(ast))
     return Number(rows[0]?.['aggregate'] ?? 0)
   }
 
@@ -1136,7 +1136,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
 
   /** @internal Run the query and keep each raw row next to its model (for pivot keys). */
   async fetchWithRows(): Promise<{ readonly model: ModelBase; readonly row: Row }[]> {
-    const { rows } = await this.#send(this.#compile(this.#ast()))
+    const { rows } = await this.#run(this.#ast())
     // Models that arrive together are remembered as "from a list", for lazy-loading detection.
     const fromList = rows.length > 1
     const fetched = rows.map((row) => ({ model: this.#hydrate(row, fromList), row }))
@@ -1199,7 +1199,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     const ast: SelectAst = withoutPaging({ ...this.#ast(items), orderBy: [] })
     let rows: readonly Row[]
     try {
-      rows = (await this.#send(this.#compile(ast))).rows
+      rows = (await this.#run(ast)).rows
     } catch (error) {
       if (isAggregateOverflow(error, dialect))
         throw new AggregateOutOfRangeError(
@@ -1400,7 +1400,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
       : base
     let rows: readonly Row[]
     try {
-      rows = (await this.#send(this.#compile(ast))).rows
+      rows = (await this.#run(ast)).rows
     } catch (error) {
       if (isAggregateOverflow(error, dialect))
         throw new AggregateOutOfRangeError(
@@ -1421,7 +1421,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
 
   /** `selectRows()`: run the query and return frozen plain rows, read with the model's casts. */
   async #plainRows(columns: readonly string[]): Promise<Readonly<Record<string, unknown>>[]> {
-    const { rows } = await this.#send(this.#compile(this.#ast()))
+    const { rows } = await this.#run(this.#ast())
     const definitions = columns.map((name) => [name, this.#definition(name)] as const)
     return rows.map((row) =>
       Object.freeze(
@@ -1710,12 +1710,12 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * cancellation state becomes the statement's signal (RFC-0014 §4), checked here first (rule 1),
    * and an abort reported by the connection is re-thrown naming this query's table.
    */
-  async #send(fragment: SqlFragment): Promise<QueryResult> {
+  async #send(fragment: SqlFragment, touchesTenantTable: boolean): Promise<QueryResult> {
     const table = this.#model.table
     const { signal, timeoutMs } = statementSignal(effectiveAbort(this.#abort), table)
     const tenant = currentTenant()
     const options: RunOptions = {
-      ...(tenantMode(table) === 'scoped' && tenant !== undefined ? { tenantId: tenant } : {}),
+      ...(touchesTenantTable && tenant !== undefined ? { tenantId: tenant } : {}),
       ...(signal === undefined ? {} : { signal }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
     }
@@ -1726,6 +1726,15 @@ export class Builder<TClass extends AnyModelClass, TResult> {
         throw new QueryAbortedError(table, error.timedOut, error.cause)
       throw error
     }
+  }
+
+  /**
+   * Check, compile and send one SELECT tree. The tenant goes with it when ANY table in the tree is
+   * tenant-scoped, not only this builder's own: a global model's query that joins a tenant pivot
+   * or counts tenant rows needs it for PostgreSQL's RLS (framework#130, `touchesScopedTable`).
+   */
+  #run(ast: SelectAst): Promise<QueryResult> {
+    return this.#send(this.#compile(ast), touchesScopedTable(ast))
   }
 
   /** The single exit to SQL: check every tenant reference in the tree, then compile. */
