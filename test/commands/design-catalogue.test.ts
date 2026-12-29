@@ -8,10 +8,13 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  checkCatalogueManifest,
   checkDesignManifest,
   designIdOf,
   designPackage,
   isDesignId,
+  isKnownDesign,
+  KNOWN_DESIGNS,
 } from '../../src/console/commands/design-catalogue.ts'
 import { CLI_MESSAGES_EN } from '../../src/console/framework/messages.ts'
 import { cli, fakeSpawner } from '../console/helpers.ts'
@@ -99,6 +102,29 @@ describe('design ids and package manifests', () => {
     expect(checkDesignManifest('@strutvane/ui', { kind: 'design', id: 'ui' }).ok).toBe(false)
   })
 
+  it('the first-party fallback accepts a known design without a block, never against one', () => {
+    expect([...KNOWN_DESIGNS]).toEqual(['crisp', 'strata', 'vivid'])
+    expect(isKnownDesign('strata')).toBe(true)
+    expect(isKnownDesign('mono')).toBe(false)
+    expect(checkCatalogueManifest('@strutvane/design-vivid', undefined)).toEqual({
+      ok: true,
+      design: { id: 'vivid', package: '@strutvane/design-vivid' },
+    })
+    // An unknown design still has to declare itself.
+    expect(checkCatalogueManifest('@strutvane/design-mono', undefined)).toEqual({
+      ok: false,
+      code: 'design_not_declared',
+    })
+    // A block that contradicts the name is never overridden, even for a known design.
+    expect(checkCatalogueManifest('@strutvane/design-vivid', { kind: 'package' }).ok).toBe(false)
+    expect(checkCatalogueManifest('@strutvane/design-vivid', { kind: 'design', id: 'x' })).toEqual({
+      ok: false,
+      code: 'design_id_mismatch',
+      declared: 'x',
+    })
+    expect(checkCatalogueManifest('@evil/design-vivid', undefined).ok).toBe(false)
+  })
+
   it('every refusal has a catalog message and a hint that says how to fix it', () => {
     const codes = [
       'unknown_design',
@@ -181,7 +207,7 @@ describe('design:use reads the catalogue (#83)', () => {
     expectUnchanged(root, commandLines(spawn.calls))
   })
 
-  it('stops when the registry cannot be asked (design_catalogue_unavailable, exit 1)', async () => {
+  it('stops when the registry cannot be asked about a design it does not know (design_catalogue_unavailable, exit 1)', async () => {
     const outages = [
       { code: 1, stdout: JSON.stringify({ error: { code: 'ENOTFOUND' } }) },
       { code: 1, stdout: 'not json' },
@@ -190,7 +216,7 @@ describe('design:use reads the catalogue (#83)', () => {
     for (const outage of outages) {
       const root = crispApp()
       const spawn = fakeRegistry(root, { outage })
-      const run = await cli(['design:use', 'strata', '--json'], { cwd: root, env, spawn })
+      const run = await cli(['design:use', 'mono', '--json'], { cwd: root, env, spawn })
       expect(run.code).toBe(1)
       expect(run.json().error?.code).toBe('design_catalogue_unavailable')
       expectUnchanged(root, commandLines(spawn.calls))
@@ -199,9 +225,76 @@ describe('design:use reads the catalogue (#83)', () => {
     const throwing = fakeSpawner(() => {
       throw new Error('spawn npm ENOENT')
     })
-    const run = await cli(['design:use', 'strata'], { cwd: root, env, spawn: throwing })
+    const run = await cli(['design:use', 'mono'], { cwd: root, env, spawn: throwing })
     expect(run.code).toBe(1)
     expect(run.stderr).toContain('spawn npm ENOENT')
+  })
+
+  it('installs a first-party design (strata, vivid) when the registry cannot be asked, as before #83', async () => {
+    for (const id of ['strata', 'vivid']) {
+      const root = crispApp()
+      const spawn = fakeRegistry(root, {
+        outage: { code: 1, stdout: JSON.stringify({ error: { code: 'ENOTFOUND' } }) },
+      })
+      const run = await cli(['design:use', id], { cwd: root, env, spawn })
+      expect(run.code).toBe(0)
+      expect(commandLines(spawn.calls)).toEqual([
+        `npm view @strutvane/design-${id} strutvane --json`,
+        `npm install @strutvane/design-${id}`,
+        'npm uninstall @strutvane/design-crisp',
+      ])
+      expect(read(root, 'config/ui.ts')).toContain(`design: '${id}'`)
+      expect(read(root, 'resources/ui/main.tsx')).toContain(`designs['${id}']`)
+    }
+  })
+
+  it('installs vivid as published today, without a strutvane block (0.5.0)', async () => {
+    const root = crispApp()
+    const spawn = fakeRegistry(root, {
+      published: { ...STRUTVANE_BLOCKS, '@strutvane/design-vivid': undefined },
+    })
+    const run = await cli(['design:use', 'vivid'], { cwd: root, env, spawn })
+    expect(run.code).toBe(0)
+    expect(commandLines(spawn.calls)).toEqual([
+      'npm view @strutvane/design-vivid strutvane --json',
+      'npm install @strutvane/design-vivid',
+      'npm uninstall @strutvane/design-crisp',
+    ])
+    expect(read(root, 'config/ui.ts')).toContain("design: 'vivid'")
+  })
+
+  it('still refuses a first-party name whose package declares something else', async () => {
+    const root = crispApp()
+    const spawn = fakeRegistry(root, {
+      published: { ...STRUTVANE_BLOCKS, '@strutvane/design-strata': { kind: 'package' } },
+    })
+    const run = await cli(['design:use', 'strata', '--json'], { cwd: root, env, spawn })
+    expect(run.code).toBe(3)
+    expect(run.json().error?.code).toBe('design_not_declared')
+    expectUnchanged(root, commandLines(spawn.calls))
+  })
+
+  it('does nothing when the app already uses the design', async () => {
+    const root = crispApp()
+    const spawn = fakeRegistry(root)
+    const run = await cli(['design:use', 'crisp'], { cwd: root, env, spawn })
+    expect(run.code).toBe(0)
+    expect(run.stdout).toContain('already uses the crisp design')
+    expect(spawn.calls).toEqual([])
+    expectUnchanged(root, [])
+  })
+
+  it('--dry-run checks the catalogue but installs and writes nothing', async () => {
+    const root = crispApp()
+    const spawn = fakeRegistry(root)
+    const run = await cli(['design:use', 'strata', '--dry-run'], { cwd: root, env, spawn })
+    expect(run.code).toBe(0)
+    expect(run.stdout).toContain('would install @strutvane/design-strata')
+    expect(run.stdout).toContain('would update config/ui.ts')
+    expect(commandLines(spawn.calls)).toEqual([
+      'npm view @strutvane/design-strata strutvane --json',
+    ])
+    expectUnchanged(root, commandLines(spawn.calls))
   })
 
   it('points at the catalogue when its designs cannot be listed', async () => {
@@ -211,7 +304,10 @@ describe('design:use reads the catalogue (#83)', () => {
     })
     const run = await cli(['design:use', 'glass'], { cwd: root, env, spawn })
     expect(run.code).toBe(2)
-    expect(run.stderr).toContain('(https://www.npmjs.com/org/strutvane)')
+    // The first-party designs are still named, with the catalogue's address for the rest.
+    expect(run.stderr).toContain(
+      '(crisp, strata, vivid; all designs: https://www.npmjs.com/org/strutvane)',
+    )
   })
 
   it('checks an installed design from node_modules, so it works offline', async () => {
@@ -231,14 +327,16 @@ describe('design:use reads the catalogue (#83)', () => {
 
   it('refuses an installed package that does not declare itself a design, even when the registry copy declares one', async () => {
     const root = crispApp({
-      'node_modules/@strutvane/design-vivid/package.json': JSON.stringify({
-        name: '@strutvane/design-vivid',
+      'node_modules/@strutvane/design-mono/package.json': JSON.stringify({
+        name: '@strutvane/design-mono',
         version: '0.5.0',
       }),
     })
-    // The registry's vivid declares a design; the installed copy is what the app would use.
-    const spawn = fakeRegistry(root)
-    const run = await cli(['design:use', 'vivid'], { cwd: root, env, spawn })
+    // The registry's mono declares a design; the installed copy is what the app would use.
+    const spawn = fakeRegistry(root, {
+      published: { ...STRUTVANE_BLOCKS, '@strutvane/design-mono': { kind: 'design', id: 'mono' } },
+    })
+    const run = await cli(['design:use', 'mono'], { cwd: root, env, spawn })
     expect(run.code).toBe(3)
     expect(run.stderr).toContain('does not declare itself a design')
     expectUnchanged(root, commandLines(spawn.calls))

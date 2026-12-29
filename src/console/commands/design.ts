@@ -15,7 +15,10 @@
  * `@strutvane/design-<name>` whose package.json declares `"strutvane": { "kind": "design", "id":
  * "<name>" }`. There is no list of names in this package, so a new design needs no framework
  * release. The derived list is still an install allowlist: anything the catalogue does not
- * declare a design is refused, and so is every check the registry can't answer.
+ * declare a design is refused, and so is every check the registry can't answer. The first-party
+designs (crisp, strata, vivid: `KNOWN_DESIGNS`) are the fallback: they are used without a registry
+answer, and a release of theirs without the `strutvane` block is still accepted, so `design:use
+crisp` / `vivid` behave as they always did and `design:use strata` works too.
  *
  * Failure scenarios, named: an unknown or malformed name, a package that does not declare itself a
  * design, and an unreachable registry are refused before anything runs; an install that fails
@@ -118,7 +121,11 @@ export const designUseCommand: AnyCommand = defineCommand({
   args: {
     name: { required: true, description: 'the design id (the package @strutvane/design-<name>)' },
   },
-  examples: ['node strut design:use vivid', 'node strut design:use crisp --dry-run'],
+  examples: [
+    'node strut design:use strata',
+    'node strut design:use vivid',
+    'node strut design:use crisp --dry-run',
+  ],
   async run(ctx) {
     const project = ctx.requireProject()
     const root = project.root

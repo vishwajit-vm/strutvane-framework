@@ -22,6 +22,14 @@
  *   installed is checked from its own package.json in `node_modules`, so switching back to it
  *   works offline.
  *
+ * **The first-party fallback.** {@link KNOWN_DESIGNS} (crisp, strata, vivid: the designs RFC-0028
+ * and ADR-0024 ship) is the catalogue's fallback, not its source of truth. A known design is used
+ * when the registry can't be asked (the install itself then talks to the registry, exactly as
+ * `design:use crisp` / `vivid` always did) and when its package has no `strutvane` block at all
+ * (`@strutvane/design-vivid@0.5.0` was published before the block existed). A known design whose
+ * block says something else (another `kind` or `id`) is still refused: a declaration that
+ * contradicts the name is never overridden.
+ *
  * Text from the registry is untrusted: ids are checked against the pattern above, and anything
  * echoed in a message goes through {@link printable}.
  *
@@ -43,6 +51,18 @@ const DESIGN_ID = /^[a-z][a-z0-9-]{0,39}$/
 
 /** At most this many catalogue candidates are checked when listing designs for a hint. */
 const MAX_LISTED = 20
+
+/**
+ * The first-party designs (RFC-0028, ADR-0024): the catalogue's fallback for a design that is not
+ * installed yet when the registry can't be asked, or whose release predates the `strutvane`
+ * block. Any other design is found from its own package.json, so a new one needs no change here.
+ */
+export const KNOWN_DESIGNS: readonly string[] = ['crisp', 'strata', 'vivid']
+
+/** Whether `id` is one of the first-party {@link KNOWN_DESIGNS}. */
+export function isKnownDesign(id: string): boolean {
+  return KNOWN_DESIGNS.includes(id)
+}
 
 /** A design the catalogue declares. */
 export interface DesignEntry {
@@ -105,6 +125,30 @@ export function checkDesignManifest(packageName: string, strutvane: unknown): De
       declared: typeof declared === 'string' ? printable(declared, 40) : '',
     }
   return { ok: true, design: { id, package: packageName } }
+}
+
+/**
+ * {@link checkDesignManifest}, plus the first-party fallback: a known design with no `strutvane`
+ * block at all (a release from before the block) is accepted. A block that says something else is
+ * still refused.
+ *
+ * @example
+ * checkCatalogueManifest('@strutvane/design-vivid', undefined) // ok (vivid 0.5.0 has no block)
+ * checkCatalogueManifest('@strutvane/design-plain', undefined) // design_not_declared
+ */
+export function checkCatalogueManifest(packageName: string, strutvane: unknown): DesignCheck {
+  const check = checkDesignManifest(packageName, strutvane)
+  if (check.ok || strutvane !== undefined) return check
+  const id = designIdOf(packageName)
+  return id !== undefined && isKnownDesign(id)
+    ? { ok: true, design: { id, package: packageName } }
+    : check
+}
+
+/** The first-party fallback entry for `packageName`, or `undefined` when it is not known. */
+function knownEntry(packageName: string): DesignEntry | undefined {
+  const id = designIdOf(packageName)
+  return id !== undefined && isKnownDesign(id) ? { id, package: packageName } : undefined
 }
 
 /** What the registry said about one package's `strutvane` field. */
@@ -174,10 +218,14 @@ async function checkPublished(
   packageName: string,
 ): Promise<PackageCheck> {
   const answer = await registryField(ctx, project, installSpec(packageName, ctx.version))
-  if ('unavailable' in answer)
+  if ('unavailable' in answer) {
+    // A first-party design needs no registry answer to be allowed: the install asks the registry.
+    const known = knownEntry(packageName)
+    if (known !== undefined) return { ok: true, design: known }
     return { ok: false, code: 'design_catalogue_unavailable', detail: answer.unavailable }
+  }
   if (!answer.found) return { ok: false, code: 'unknown_design' }
-  return checkDesignManifest(packageName, answer.strutvane)
+  return checkCatalogueManifest(packageName, answer.strutvane)
 }
 
 /** Check one package: from `node_modules` when installed (works offline), else the registry. */
@@ -188,7 +236,7 @@ async function checkPackage(
 ): Promise<PackageCheck> {
   const installed = readInstalledPackage(project.root, packageName)
   if (installed !== undefined)
-    return checkDesignManifest(packageName, strutvaneField(installed.manifest))
+    return checkCatalogueManifest(packageName, strutvaneField(installed.manifest))
   return checkPublished(ctx, project, packageName)
 }
 
@@ -217,10 +265,18 @@ export async function listDesigns(
     .sort((a, b) => a.localeCompare(b))
 }
 
-/** The `designs` parameter of a hint: the catalogue's designs, or where to look for them. */
+/**
+ * The `designs` parameter of a hint: the catalogue's designs together with the first-party ones,
+ * and where to look for more when the registry can't list them.
+ */
 async function designsHint(ctx: CommandContext, project: Project): Promise<string> {
-  const designs = await listDesigns(ctx, project)
-  return designs === undefined || designs.length === 0 ? CATALOGUE_URL : designs.join(', ')
+  const listed = await listDesigns(ctx, project)
+  const designs = [...new Set([...(listed ?? []), ...KNOWN_DESIGNS])].sort((a, b) =>
+    a.localeCompare(b),
+  )
+  return listed === undefined
+    ? `${designs.join(', ')}; all designs: ${CATALOGUE_URL}`
+    : designs.join(', ')
 }
 
 /**
@@ -280,7 +336,7 @@ export async function verifyInstalledDesign(
 ): Promise<void> {
   const installed = readInstalledPackage(project.root, design.package)
   if (installed === undefined) return
-  const check = checkDesignManifest(design.package, strutvaneField(installed.manifest))
+  const check = checkCatalogueManifest(design.package, strutvaneField(installed.manifest))
   if (!check.ok) throw await refusal(ctx, project, design.package, design.id, check)
 }
 
