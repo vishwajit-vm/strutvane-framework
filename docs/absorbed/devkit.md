@@ -67,7 +67,7 @@ What the editors promise:
 
 - **`fs`**: writes never replace a different existing file unless you pass `{ overwrite: true }`. Writing identical content is a no-op. CRLF files stay CRLF.
 - **`env`**: existing keys are never overwritten. `secret: true` generates a 256-bit random value for `.env` only. **`.env.example` never receives a secret**: secret keys, any key whose name looks secret (`*_PASSWORD`, `*_PASS`, `*_PWD`, `*_TOKEN`, `*_KEY`, `*_DSN`, `*SALT*`, `*SIGNING*`, `*ACCESS_KEY*`, …) and any value that embeds credentials in a URL (`postgres://user:password@host`) get an empty value there.
-- **Token commands** (not installers) that must replace a secret on purpose call `replaceEnvSecret(root, key, { bytes, create })`: an atomic write of a fresh random value over the key in `.env`, refusing links and (unless `create: true`) a missing file; `.env.example` is untouched.
+- **Token commands** (not installers) that must replace a secret on purpose call `replaceEnvSecret(root, key, { bytes, create })`: an atomic write of a fresh random value over the key in `.env`, refusing links and (unless `create: true`) a missing file; `.env.example` is untouched. It keeps the file's owner and group on POSIX (or refuses), refuses a file that is not valid UTF-8, and checks with `parseEnv` that only the key changed.
 - **`deps`**: never replaces or moves a dependency the project already has, and refuses `link:`, `file:`, `workspace:` and path specs (ADR-0016).
 - **`config`**: edits only the `providers` array and one import line in `strutvane.config.ts`. Comments and formatting elsewhere are untouched, and unrecognised config shapes are refused rather than guessed at.
 

@@ -20,6 +20,13 @@ Worktree `packages/_work/fw07-k1`, cut from `origin/main` c9af499. One **minor**
   retry, secret never in messages, text-edit property), `test/security/encrypter-key-info.test.ts`,
   `test/core/secret-helpers.test-d.ts`; devkit export list updated.
 
+## Robustness pass (2026-12-30, after review)
+- Temporary file is `.env.<12 hex>.tmp` (covered by the skeleton's `.env*` ignore rule); a temp file that can't be removed after a failure is named in a `STRUTVANE_ENV_TEMP_LEFT` process warning (seams `remove`, `warn`).
+- `handle.sync()` before the rename; the folder is flushed after it on POSIX (best effort).
+- Owner and group kept on POSIX (`keepOwner`: chown when root, refuse with `unsafe_env_path` when it can't); Windows ACL behaviour documented.
+- Strict UTF-8 decode (`TextDecoder` fatal, BOM kept), else `invalid_env_value`; lines inside another key's quoted multi-line value are skipped with `parseEnv`'s rule, and the result is re-parsed with `parseEnv` (only the key may change, else `invalid_env_value`).
+- Tests: `test/devkit/env-secret.test.ts` (temp name vs ignore globs, warning, sync order, owner kept / keepOwner unit cases, multi-line values of other keys, escaped quote, lone-CR guard, invalid UTF-8, parseEnv property).
+
 ## Deviations from the RFC text (for review)
 - One extra error code, `env_write_failed`, for "a clear error naming the file" after the retry (RFC §9.3).
 - A hard-linked `.env` is refused (a rename would leave the old secret under the other name).
