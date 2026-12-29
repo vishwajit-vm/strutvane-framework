@@ -1,5 +1,64 @@
 # @strutvane/framework
 
+## 0.6.0
+
+### Minor Changes
+
+- 7c831d6: `detectMime` tells ISO-BMFF files apart by their `ftyp` brands (framework#90). HEIC/HEIF photos (`heic`, `heix`, `heim`, `heis`, `hevc`, …) are `image/heic`, generic HEIF (`mif1`, `msf1`) is `image/heif` unless a compatible brand names the codec, AVIF (`avif`, `avis`) is `image/avif`, MP4 brands (`isom`, `iso2`–`iso9`, `mp41`, `mp42`, `avc1`, `M4V `, `dash`, …) stay `video/mp4`, `M4A `/`M4B ` are `audio/mp4`, `3gp*` / `3g2*` are `video/3gpp` / `video/3gpp2`, and `qt  ` is `video/quicktime`. A box whose major brand is unknown is decided by its compatible brands, image brands first; one with no known brand, or a malformed or truncated box, is `application/octet-stream` instead of a guess. The parser reads only the bytes it is given and caps the compatible brands it reads at 64.
+  
+  **Behaviour change (part of framework 0.6.0, hence `minor`):** phone photos no longer match `video/*` or `video/mp4` upload rules (they match `image/*`), and an `ftyp` file with an unknown brand no longer matches video rules at all. HEIC/HEIF files are served as downloads (not in the inline list), as every unknown image type already was; AVIF is served inline. QuickTime, 3GP and M4A files now get their own types instead of `video/mp4`: an allow-list that named only `video/mp4` for them needs `video/quicktime`, `video/3gpp` or `audio/mp4` added (or `video/*` / `audio/*`).
+- 5f807e3: **BREAKING for models-first (v1) projects only (part of framework 0.6.0):** drizzle-kit is now an optional peer dependency (`>=0.31.11 <0.32`) instead of a runtime dependency (#55, acceptance D-20). drizzle-kit 0.31 pulls `@esbuild-kit/esm-loader` → `esbuild@~0.18`, which `npm audit` reports as GHSA-67mh-4wv8-2f99, so every new app listed it although apps never ran that code. Migrations-first apps (`database/migrations`, the default since v2) no longer download it and get a clean `npm audit --omit=dev`.
+  
+  Only the models-first (v1) migration planner (`planMigration`, the `app/models/*.model.ts` flow) and `createTestApp` from `@strutvane/framework/testing` use it, and they load it on demand. Without it they throw `MigrationError` with the code `drizzle_kit_missing` and the install command as its hint; a drizzle-kit that is installed but broken is reported with Node's own error.
+  
+  **Action needed** only for projects that use `defineModel` migrations (`planMigration`) or `createTestApp`: add drizzle-kit yourself,
+  
+  ```sh
+  npm install --save-dev drizzle-kit@0.31.11
+  ```
+  
+  Apps created with `npm create strutvane` (migrations-first) need no change.
+- 9e9d52a: **BREAKING (part of framework 0.6.0, decided by the project lead on 28 Dec 2026; framework#61): `node strut start` and `dev` refuse to start in production when `APP_URL` is not https.** 0.5.7 only logged an error line. With `APP_ENV=production` (an unset `APP_ENV` included) and an `APP_URL` that is not an https URL (http in any letter case, `ws://`, `wss://` or another scheme, no scheme, empty, or not set at all; loopback hosts such as `http://localhost`, `http://127.0.0.1`, `http://[::1]` and `*.localhost` included), the start stops after boot and before the port opens with the new code `app_url_not_https` (exit code 3). Its message and hint come from the CLI catalog (`cli.error.app_url_not_https`, `cli.hint.app_url_not_https`, RFC-0003): set `APP_URL` to the public https URL people open; behind a TLS-terminating proxy that is still the https URL, with `TRUST_PROXY` set. Only the URL's origin is printed.
+  
+  - **Opt-out:** `APP_REQUIRE_HTTPS=false` (or `0`, `no`, `off`), only for a proxy that rewrites the scheme and makes the cookies Secure itself. The app starts and logs one warning on every start. Unset, empty or any other value keeps the refusal on, so a typo fails closed.
+  - **Changed:** `APP_REQUIRE_HTTPS` is now on by default; with `APP_REQUIRE_HTTPS=true` (0.5.7's opt-in) the refusal's code is `app_url_not_https` instead of `insecure_configuration`.
+  - **Unchanged:** other environments are not checked; commands such as `migrate` still run; `security:check` and `doctor` (`app-url-https`) fail with the same text, also with the opt-out.
+  - **New:** `BootError` takes an optional `params` record (`new BootError(code, message, hint, { params })`) that the CLI renders its `cli.error.<code>` / `cli.hint.<code>` catalog entries with; exported type `BootErrorOptions`.
+  
+  **Upgrading:** run `node strut doctor` or `node strut security:check` on 0.5.7+ first: they fail on exactly the deployments that this version refuses. Fix `APP_URL` (see docs/security.md, "Production requires an https `APP_URL`"). All 0.6 upgrade steps, for apps and add-ons: docs/upgrading.md, "0.5 → 0.6".
+- e035a6f: **Behaviour change on MySQL and MariaDB (part of framework 0.6.0, hence `minor`):** list constraints compare text the same way as policy checks there (case- and accent-sensitive) (#85).
+  
+  - **What changed.** A list condition from a policy's `viewScope`, a controller's `indexConstraints` or the role-map list path (`generatedResources: 'role-map'`) now compares a text column under the binary collation that policy filters already use (`utf8mb4_0900_bin` on MySQL, `utf8mb4_nopad_bin` on MariaDB). The server's default collations fold case and accents, so `title = 'a'` also listed rows titled `A` or `á` that the policy's own `view` then refused. PostgreSQL and SQLite already compared text exactly and are unchanged, and so are number, boolean and UUID columns.
+  - **Upgrading.** If an app-written `viewScope` or `indexConstraints` on MySQL or MariaDB relied on case-insensitive matching (for example comparing a text column with a value in another case), it now gets exact matches only: compare with the stored value, or normalise both sides with a cast.
+  - Request filters (`?filter[...]`) and `Builder.where()` are unchanged: the column's collation still decides there.
+  - Tested by a new property suite comparing the role-map list conditions with the in-memory evaluator on MySQL 8.4, MariaDB 11.4, PostgreSQL 18, PGlite and SQLite.
+- 3b10b03: Model events are documented and tested as the seam add-ons use to clean up when a record is deleted (framework#91). The payload gets `keyText`: the primary key in canonical text form (integers in base 10 without leading zeros or sign, from a `number`, `bigint` or numeric string of up to 40 digits alike; UUIDs in lower case; other keys, and longer digit strings, unchanged). Add-ons that keep a record's key in a text column (media, tags, comments, activity entries) match on it, so each driver's spelling of a row is one key. The same rule is exported as `canonicalKeyText(value, kind)` from `@strutvane/framework/database`, for add-ons to store keys the same way. `key` is unchanged.
+  
+  The guarantees add-ons rely on are now pinned on every engine: `delete()` (soft or hard) and `forceDelete()` announce one `<model>.deleted` each, with `soft`; a tenant row's event carries its tenant; nothing is announced before the commit, or at all for a rolled-back delete, including one in a rolled-back savepoint whose outer transaction commits. The v2 query builder has no mass delete, and pivot rows removed by `detach()` are not model deletes. Delivery stays in-process and at-most-once until the RFC-0006 outbox.
+- 715bb7d: Framework extension points for add-ons (RFC-0029, accepted as decision #153): shared answers that replace code several add-ons had copied. Part of **framework 0.6.0** (decided by the project lead on 28 Dec 2026, with the https `APP_URL` requirement of framework#61). Mostly additive; the small breaks are listed at the end, and add-ons widen their `@strutvane/framework` peer range to accept 0.6 (see docs/upgrading.md, "0.5 → 0.6").
+  
+  - **Tenancy, read the way the ORM reads it** (`/database`): `tenantColumn()` and `tenantMode(table)`. They throw `tenancy_unknown` until the app has set tenancy, so a provider's `register()` can never read "single-tenant" in a teams app.
+  - **Tenancy at install time** (`/devkit`): `readAppTenancy(fs)` and `tenancyFromSources()` read `config/tenancy.ts` as text, never running it, and see staged dry-run edits. They throw `tenancy_unreadable` when the answer is computed in code, or when the file uses any other shape than `export default { enabled: …, column: … }` with plain names. `config/index.ts` must keep the skeleton's `export default { … }` object (with `tenancy: defineConfig(() => settings)` over `import settings from './tenancy.ts'` when it has the key); any other default export is `tenancy_unreadable` too.
+  - **`db:seed` and `migrate --seed` read tenancy like the booted app:** the config tree's `tenancy` key first, then `config/tenancy.ts`.
+  - **One `TenantRequiredError`:** the root entry now exports the ORM's class (the one `/database` exports), and the v1 repository throws it with the table name. A hook handler that throws it answers 403 `tenant_required`, not 500; other errors from a hook handler stay 500.
+  - **Redaction profiles** (`/log`): `redactString(text, { profile })` and `createSanitizer({ profile })`. `'strict'` is the default and unchanged; `'records'` keeps the words `Basic …` and `Token …` in stored business data. The `bearer` rule is split into `bearer`, `basicAuth` and `tokenAuth`, and a new `authorizationHeader` rule hides the value after `Authorization:` / `Proxy-Authorization:` under every profile. An unknown profile throws `invalid_redaction_profile`. Logs always use `'strict'`.
+  - **`app.databaseEnv()`:** the whole env the default connection was built from (`config/database.ts` over the `DB_*` keys, the test database under `APP_ENV=testing`). It holds secrets: never log it.
+  - **`killProcessTree(child, { graceMs })`** (root entry): the scheduler's process-tree kill, now public. After the grace, the whole POSIX process group gets SIGKILL, so a grandchild that ignored SIGTERM is ended too. A child that already exited is sent no signal.
+  - **`StorageDisk.exposure` and `StorageManager.isPrivate(name)`** (also `Storage.isPrivate`): set from `config/filesystems.ts`. A disk is `'public'` when it has a `url` or `visibility: 'public'`, is named `public`, or its folder is reachable by a web server (a `storage:link` target or the app's `public/` folder); `'private'` otherwise.
+  - **`packageModel(table, options)`** (`/database`): the ORM's model class for a package's own table, with untyped columns. The public `AnyModelClass` type describes it.
+  - **`ModelCatalogToken`:** the app's model class by table (the class its API serves, or one the app registers), with the policy the API serves it under (`{ model, policy }`, frozen). Ambiguous tables and tables served to admins only answer `undefined`.
+  - **`TenantDirectory`** (`/contracts`), **`TenantDirectoryToken`** (`/core`) and **`tenantDirectoryContract()`** (`/testing`): list every tenant id for maintenance work. Auth provides the directory.
+  - **Faster listing:** the local disk lists a prefix without walking the whole disk.
+  
+  Breaks (RFC-0029 §12; the reason this ships as 0.6.0):
+  
+  - The root `TenantRequiredError` is no longer a `StrutvaneError`. It has no `.status`, and its constructor needs the table.
+  - `SanitizeOptions.disable` and `SanitizeOptions.redact` are no longer public, and `PatternRule` gained three members (`basicAuth`, `tokenAuth`, `authorizationHeader`).
+  - `createEmitter()` (`/log`) takes sanitize options (`{ extraKeys, extraPatterns, … }`) instead of a sanitiser function, and `createPipelineLogger()`'s `sanitize` no longer takes a `profile`: logs are always `'strict'`.
+  - `StorageManager` gained `isPrivate()`, which breaks anyone who implements that interface themselves.
+  - The `make:*` generators stop with `tenancy_unreadable` (exit 3) on a computed `enabled` in `config/tenancy.ts`, or on any other shape they can't read as text, where they used to treat it as off.
+  - `db:seed` and `migrate --seed` now follow the config tree's `tenancy` key, and `enabled: false` turns tenancy off for the seeders.
+
 ## 0.5.9
 
 ### Patch Changes

@@ -6,12 +6,20 @@ Before 1.0 a minor version (`0.5` → `0.6`) may change public APIs, so each one
 
 ## 0.5 → 0.6
 
-0.6.0 ships two changes, decided by the project lead on 28 Dec 2026: production refuses an `APP_URL` that is not https (framework#61), and the framework extension points for add-ons (hub RFC-0029, decision #153). 0.5.9 is the last 0.5 release.
+0.6.0 ships six changes. The first two were decided by the project lead on 28 Dec 2026; the other four change behaviour, so they wait for a minor version too. 0.5.9 is the last 0.5 release.
+
+1. [Production requires an https `APP_URL`](#production-requires-an-https-app_url) (framework#61).
+2. [Extension points for add-ons](#extension-points-for-add-ons-rfc-0029) (hub RFC-0029, decision #153), with a few [breaking changes](#breaking-changes-in-the-extension-points).
+3. [drizzle-kit is an optional peer](#drizzle-kit-is-an-optional-peer) (framework#55): only models-first (v1) projects install it themselves.
+4. [List constraints compare text exactly on MySQL and MariaDB](#list-constraints-compare-text-exactly-on-mysql-and-mariadb) (framework#85).
+5. [`detectMime` tells ISO-BMFF files apart](#detectmime-tells-iso-bmff-files-apart) (framework#90): phone photos are images, not `video/mp4`.
+6. [Model events carry `keyText`](#model-events-carry-keytext) (framework#91): additive.
 
 ### Before you upgrade
 
 1. On 0.5.7 or later, run `node strut doctor` (check `app-url-https`) or `node strut security:check` (check `https`) against the production `.env`. They fail on exactly the deployments that 0.6 refuses to start.
-2. Check that every add-on you use accepts 0.6 (its `@strutvane/framework` peer range and its `strutvane.compat`, see [For add-on authors](#for-add-on-authors)). The CLI refuses a package whose `strutvane.compat` does not accept its version (`incompatible_package`, exit code 7), so that package's commands and installer are not available until it is updated.
+2. If the project plans migrations from `app/models/*.model.ts` (`planMigration`, the models-first v1 flow) or uses `createTestApp`, add drizzle-kit: `npm install --save-dev drizzle-kit@0.31.11`. Apps created with `npm create strutvane` need nothing.
+3. Check that every add-on you use accepts 0.6 (its `@strutvane/framework` peer range and its `strutvane.compat`, see [For add-on authors](#for-add-on-authors)). The CLI refuses a package whose `strutvane.compat` does not accept its version (`incompatible_package`, exit code 7), so that package's commands and installer are not available until it is updated.
 
 ### Production requires an https `APP_URL`
 
@@ -63,8 +71,53 @@ Nothing was renamed or deprecated. These existing APIs changed:
 - **`SanitizeOptions.disable` and `SanitizeOptions.redact`** are no longer public. `PatternRule` has three new members (`basicAuth`, `tokenAuth`, `authorizationHeader`; the old `bearer` rule is split), so an exhaustive `switch` over it needs the new cases.
 - **`createEmitter()`** (`/log`) takes sanitize options (`{ extraKeys, extraPatterns, … }`) instead of a sanitiser function, and `createPipelineLogger()`'s `sanitize` no longer takes a `profile`: logs are always `'strict'`.
 - **`StorageManager` gained `isPrivate()`**: a class that implements the interface itself must add it.
-- **`make:*` generators** stop with `tenancy_unreadable` (exit code 3) when `config/tenancy.ts` computes `enabled`, or has any shape other than `export default { enabled: …, column: … }` with plain values. 0.5 treated those files as "tenancy off". Write the values literally.
+- **`make:*` generators** (and `readAppTenancy()` / `tenancyFromSources()`) stop with `tenancy_unreadable` (exit code 3) when `config/tenancy.ts` computes `enabled`, or has any shape other than `export default { enabled: …, column: … }` with plain values. 0.5 treated those files as "tenancy off". Write the values literally. The same holds for `config/index.ts`: its default export must stay the skeleton's `export default { … }` object (with `tenancy: defineConfig(() => settings)` over `import settings from './tenancy.ts'` when it has the key); any other default export, such as one built by a helper or re-exported from another module, is `tenancy_unreadable` whether or not its text says `tenancy`.
+- **`killProcessTree()`** also sends SIGKILL after the grace to a child that leads no process group (one not spawned `detached` on POSIX); it used to get SIGTERM only. Spawn it `detached` so its own children are ended too.
 - **`db:seed` and `migrate --seed`** read tenancy like the booted app: the config tree's `tenancy` key first, then `config/tenancy.ts`. `enabled: false` there now turns tenancy off for the seeders too.
+
+### drizzle-kit is an optional peer
+
+drizzle-kit moved from `dependencies` to an optional `peerDependency` (`>=0.31.11 <0.32`). drizzle-kit 0.31 pulls `esbuild@~0.18`, which `npm audit` reports (GHSA-67mh-4wv8-2f99), into every app, although migrations-first apps never run it. They now get a clean `npm audit --omit=dev`.
+
+| | 0.5 | 0.6 |
+|---|---|---|
+| migrations-first app (`database/migrations`, the default) | drizzle-kit installed, never used | not installed, nothing to do |
+| `planMigration` (models-first, v1) or `createTestApp` without drizzle-kit | works | throws `MigrationError` `drizzle_kit_missing`, with the install command as its hint |
+
+**What to do:** only projects that use `defineModel` migrations or `createTestApp` run `npm install --save-dev drizzle-kit@0.31.11`. A drizzle-kit that is installed but broken is reported with Node's own error.
+
+### List constraints compare text exactly on MySQL and MariaDB
+
+A list condition from a policy's `viewScope`, a controller's `indexConstraints` or the role-map list path (`generatedResources: 'role-map'`) now compares a text column under the binary collation that policy filters already use (`utf8mb4_0900_bin` on MySQL, `utf8mb4_nopad_bin` on MariaDB). The servers' default collations fold case and accents, so `title = 'a'` also listed rows titled `A` or `á`, which the policy's own `view` then refused, so lists came back short. See [crud-api.md](crud-api.md).
+
+- **Unchanged:** PostgreSQL and SQLite (they already compared exactly); number, boolean and UUID columns; request filters (`?filter[...]`) and `Builder.where()`, where the column's collation still decides.
+- **What to do:** if an app-written `viewScope` or `indexConstraints` on MySQL or MariaDB relied on case-insensitive matching, compare with the stored value, or normalise both sides (for example store the value in lower case).
+
+### `detectMime` tells ISO-BMFF files apart
+
+`detectMime` (and so every upload rule and stored `contentType` that comes from sniffing) reads the `ftyp` brands of MP4-family files instead of answering `video/mp4` for all of them.
+
+| File | 0.5 | 0.6 |
+|---|---|---|
+| HEIC / HEIF photo (`heic`, `heix`, `mif1`, …) | `video/mp4` | `image/heic` / `image/heif` |
+| AVIF (`avif`, `avis`) | `video/mp4` | `image/avif` |
+| MP4 video (`isom`, `mp41`, `mp42`, `avc1`, `dash`, …) | `video/mp4` | `video/mp4` |
+| QuickTime (`qt  `) | `video/mp4` | `video/quicktime` |
+| 3GP / 3G2 | `video/mp4` | `video/3gpp` / `video/3gpp2` |
+| M4A / M4B audio | `video/mp4` | `audio/mp4` |
+| unknown brands, or a malformed or truncated `ftyp` box | `video/mp4` | `application/octet-stream` |
+
+**What to do:**
+
+- Upload rules such as `video/*` no longer accept phone photos; rules such as `image/*` now do, so image handling (metadata stripping, dimension checks) runs on them.
+- An allow-list that named only `video/mp4` for QuickTime, 3GP or M4A files adds `video/quicktime`, `video/3gpp` or `audio/mp4` (or `video/*` / `audio/*`).
+- HEIC/HEIF files are served as downloads (not inline), like every image type outside the inline list; AVIF is served inline.
+
+### Model events carry `keyText`
+
+Additive. Every model event payload (`<model>.created`, `.updated`, `.deleted`, `.restored`) gets `keyText`: the primary key in one canonical text form. Integer keys are written in base 10 without leading zeros or a `+` sign, from a `number`, a `bigint` or a numeric string of up to 40 digits alike (a longer digit string is kept as it is); UUID keys are lower case; other keys are unchanged. The same rule is exported as `canonicalKeyText(value, kind)` from `@strutvane/framework/database`.
+
+**What to do:** nothing for apps. Add-ons that keep a record's key in a text column (media, tags, comments, activity entries) store `canonicalKeyText(...)` and match deletes on `payload.keyText`, so each driver's spelling of a row is one key. See [package-authors.md](package-authors.md).
 
 ### For add-on authors
 
