@@ -104,6 +104,7 @@ import { migrationLockTimeoutMs, migrationReplayTimeoutMs } from './migrations.t
 import {
   fillModelStubs,
   type GeneratedModel,
+  generatedModel,
   unsettableRequiredColumns,
 } from './model-generation.ts'
 import { importDefault, loadDotEnv } from './project.ts'
@@ -111,8 +112,10 @@ import {
   apiPrefixOf,
   generateResourceRoutes,
   hasAdminUi,
+  knownResourceTables,
   RESOURCE_ROUTES_FILE,
   registeredLine,
+  withoutModelNotice,
 } from './resource-generation.ts'
 import { isSeeder, type Seeder } from './seeders.ts'
 import { assertTenancyCovered } from './tenancy-check.ts'
@@ -834,9 +837,11 @@ async function afterChange(
   replay: Replay,
 ): Promise<void> {
   fillModels(ctx, root, replay)
+  // Before resources.json is rewritten: which tables migrate already knew (acceptance #129).
+  const known = knownResourceTables(root)
   for (const file of syncArtifacts(root, replay, (message) => ctx.out.warn(message)))
     ctx.out.info(`Updated ${file}`)
-  await announceResources(ctx, root, replay)
+  await announceResources(ctx, root, replay, known)
   const applied = appliedState(
     replay,
     new Set((await migrationStatus(connection, replay)).ran.map((row) => row.migration)),
@@ -874,9 +879,19 @@ async function announceResources(
   ctx: CommandContextLike,
   root: string,
   replay: Replay,
+  known: ReadonlySet<string> | undefined,
 ): Promise<void> {
-  const generation = generateResourceRoutes(root, replay.state, readAppModels(root))
+  const models = readAppModels(root)
+  const generation = generateResourceRoutes(root, replay.state, models)
   for (const warning of generation.warnings) ctx.out.warn(warning)
+  // A table without a model is silently unserved otherwise (acceptance #129): said once, when the
+  // table first appears, with the model to create.
+  for (const missing of generation.withoutModel) {
+    if (known?.has(missing.table) === true) continue
+    const table = replay.state.tables.find((candidate) => candidate.name === missing.table)
+    if (table === undefined) continue
+    ctx.out.warn(withoutModelNotice(missing, generatedModel(root, table, models).content))
+  }
   // A pure pivot stores each link once; only a unique index settles two requests at once (the
   // controller's own check can't). Said on every migrate until the index exists.
   for (const resource of generation.resources) {

@@ -573,3 +573,98 @@ describe('an API-only app is told about its API only (acceptance B-18)', () => {
     )
   })
 })
+
+describe('a table without a model is named by migrate, with the model to create (#129)', () => {
+  /** tags and product_tag from one migration: only tags gets a model from make:migration. */
+  const TAGS_AND_LINKS = (pivotColumns: string): string =>
+    migration(`    schema.create('products', (t) => {
+      t.id()
+      t.string('name', 100)
+    })
+    schema.create('tags', (t) => {
+      t.id()
+      t.string('name', 40)
+    })
+    schema.create('product_tag', (t) => {
+      t.id()
+      t.foreignId('product_id').constrained()
+      t.foreignId('tag_id').constrained()
+${pivotColumns}
+      t.timestamps()
+      t.unique(['product_id', 'tag_id'])
+    })`)
+  const shop = (pivotColumns: string): string => {
+    const root = appFolder()
+    write(
+      root,
+      'database/migrations/2026_01_03_000000_create_tags_table.ts',
+      TAGS_AND_LINKS(pivotColumns),
+    )
+    write(
+      root,
+      'app/models/product.ts',
+      `import { Model } from '${SRC}/database/index.ts'
+
+export class Product extends Model('products', { fillable: ['name'] }) {}
+`,
+    )
+    write(
+      root,
+      'app/models/tag.ts',
+      `import { Model } from '${SRC}/database/index.ts'
+
+export class Tag extends Model('tags', { fillable: ['name'] }) {}
+`,
+    )
+    return root
+  }
+  const notices = (output: Output): string[] =>
+    output.warn.filter((line) => line.startsWith('product_tag has no model'))
+
+  test('a pivot with columns of its own: why it has no API, and the model to create, once', async () => {
+    const root = shop("      t.string('note').nullable()\n      t.integer('weight').default(0)")
+    const first = await migrate(root)
+    const [notice, ...more] = notices(first)
+    expect(more).toEqual([])
+    expect(notice).toContain('product_tag has no model, so it gets no API, screen or menu entry.')
+    expect(notice).toContain(
+      'It links products and tags and has columns of its own (note, weight), so it is a resource of its own rather than a hidden pivot',
+    )
+    expect(notice).toContain('Create app/models/product-tag.ts with:')
+    expect(notice).toContain("export class ProductTag extends Model('product_tag', {")
+    expect(notice).toContain("fillable: ['product_id', 'tag_id', 'note', 'weight']")
+    expect(notice).toContain("return this.belongsTo(Product, 'product_id')")
+    expect(notice).toContain('then run node strut migrate.')
+    // Nothing serves it, and nothing pretends to.
+    expect(read(root, 'routes/resources.gen.ts')).not.toContain('product-tag')
+
+    // Said once: the next migrate knows the table (a table only your code reads needs no model).
+    expect(notices(await migrate(root))).toEqual([])
+
+    // The printed model, copied into place, is served as a resource of its own with a screen.
+    const source = (notice ?? '')
+      .split('\n')
+      .filter((line) => line.startsWith('    ') || line === '')
+      .map((line) => line.slice(4))
+      .join('\n')
+      .replace('@strutvane/framework/database', `${SRC}/database/index.ts`)
+    write(root, 'app/models/product-tag.ts', `${source.trim()}\n`)
+    const third = await migrate(root)
+    expect(third.success).toContain(
+      'registered: API /api/product-tag · UI /product-tag · menu "Product tag"',
+    )
+    expect(read(root, 'routes/resources.gen.ts')).toContain(
+      "Route.apiResource('product-tag', ProductTagController, { parameter: 'product_tag' })",
+    )
+    expect(third.warn.filter((line) => line.includes('product_tag'))).toEqual([])
+  })
+
+  test('a pure pivot without a model: its links cannot be edited, and migrate says so', async () => {
+    const root = shop('')
+    const [notice] = notices(await migrate(root))
+    expect(notice).toContain(
+      'It is the pivot between products and tags: links are added and removed through its API, so without a model they can',
+    )
+    expect(notice).toContain("fillable: ['product_id', 'tag_id']")
+  })
+})

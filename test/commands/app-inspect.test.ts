@@ -73,6 +73,10 @@ const RESOURCES = {
   ],
 }
 
+/** A model file as migrate reads it (text only: the import never has to resolve). */
+const MODEL = (name: string, table: string): string =>
+  `import { Model } from '@strutvane/framework/database'\n\nexport class ${name} extends Model('${table}', { fillable: [] }) {}\n`
+
 /** A real app: an ability used by a route, a Customer policy, and resources.json. */
 function inspectableApp(extra: Record<string, string> = {}): string {
   const root = appFolder()
@@ -104,7 +108,9 @@ export default Application.configure({ basePath: dirname(import.meta.dirname) })
   .withMiddleware((m) => m.defineAbility('manage-customers', () => true))
   .create()
 `,
-    'app/models/customer.ts': 'export {}\n',
+    // Read as text (never run): a model maps its table, which is what gives it an API (#129).
+    'app/models/customer.ts': MODEL('Customer', 'customers'),
+    'app/models/order.ts': MODEL('Order', 'orders'),
     'app/policies/customer.policy.ts': `export default class CustomerPolicy {
   viewAny() { return true }
   update() { return false }
@@ -133,7 +139,8 @@ describe('models on an application (FW-11)', () => {
       },
       {
         name: 'Order',
-        file: null,
+        file: 'app/models/order.ts',
+        served: true,
         policy: null,
         fallback: 'admins',
         softDeletes: true,
@@ -183,6 +190,58 @@ describe('models on an application (FW-11)', () => {
     const run = await cli(['models'], { cwd: root, env })
     expect(run.code).toBe(3)
     expect(run.stderr).toContain('node strut migrate')
+  })
+})
+
+describe('a table without a model is reported as unserved, not as admins only (#129)', () => {
+  /** resources.json lists product_tag (migrate lists every table), but no model maps to it. */
+  const withPivot = (): string =>
+    inspectableApp({
+      '.strutvane/resources.json': JSON.stringify({
+        ...RESOURCES,
+        resources: [
+          ...RESOURCES.resources,
+          {
+            ...RESOURCES.resources[0],
+            table: 'product_tag',
+            model: 'ProductTag',
+            route: 'product-tag',
+            label: { singular: 'Product tag', plural: 'Product tags' },
+            titleField: 'id',
+          },
+        ],
+      }),
+    })
+
+  it('models: no file, not served, no fallback, and the model to create', async () => {
+    const root = withPivot()
+    expect(appModels(root).find((model) => model.name === 'ProductTag')).toMatchObject({
+      file: null,
+      served: false,
+      policy: null,
+      fallback: null,
+    })
+    const text = await cli(['models', '--model', 'ProductTag'], { cwd: root, env })
+    expect(text.stdout).toContain('no API serves product_tag: it has no model.')
+    expect(text.stdout).toContain('app/models/product-tag.ts')
+    expect(text.stdout).not.toContain('admins only')
+  })
+
+  it('permissions: denied with the reason, never "admins only (generated controller)"', async () => {
+    const run = await cli(['permissions', '--json'], { cwd: withPivot(), env })
+    expect(run.code).toBe(0)
+    const rows = (
+      run.json().data as { rows: { permission: string; kind: string; source: string }[] }
+    ).rows
+    expect(rows.find((row) => row.permission === 'ProductTag.*')).toEqual({
+      permission: 'ProductTag.*',
+      kind: 'denied',
+      source:
+        'no API: product_tag has no model (create app/models/product-tag.ts; node strut migrate printed its content when the table appeared)',
+      routes: [],
+    })
+    // Served tables are unchanged.
+    expect(rows.find((row) => row.permission === 'Order.*')?.kind).toBe('fallback')
   })
 })
 
