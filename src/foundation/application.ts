@@ -148,6 +148,7 @@ import {
   NotificationChannelRegistryToken,
 } from '../notifications/channels.ts'
 import { bindQueue, QueueManagerToken } from '../queue/config.ts'
+import { warnJobTimeouts } from '../queue/manager.ts'
 import {
   defineRoutes,
   Route,
@@ -1243,6 +1244,10 @@ export class Application implements CoreApplication<object> {
       signIn: this.container.has(PermissionProviderToken),
     })
     await this.#checkScreens()
+    // Every provider booted, so every package job is registered: one whose timeout its
+    // connection's retryAfter can't hold would be refused at each dispatch (media-library#14).
+    if (this.container.has(QueueManagerToken))
+      warnJobTimeouts(this.make(QueueManagerToken), this.make(LoggerToken))
     if (this.cacheStatus.routes === 'used') return
     await this.#checkRoutes()
   }
