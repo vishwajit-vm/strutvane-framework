@@ -1,11 +1,11 @@
 /**
- * `Model(table, { … })` reports option keys it doesn't have (acceptance D-19 class). They used to
- * be ignored silently, so `fillabel: ['title']` or Eloquent's `guarded: []` left a model with no
- * fillable columns and nothing said why. TypeScript can't catch them: the options are an inferred
- * generic, and excess properties are allowed there.
+ * `Model(table, { … })` refuses option keys it doesn't have (acceptance D-19 class; RFC-0027
+ * §10 Q3). They used to be ignored silently, so `fillabel: ['title']` or Eloquent's `guarded: []`
+ * left a model with no fillable columns and nothing said why. TypeScript can't catch them: the
+ * options are an inferred generic, and excess properties are allowed there.
  *
- * In 0.5.x an unknown key is a Node warning (an app that booted before a patch update must keep
- * booting); it becomes `invalid_model_options` in 0.6. Non-object options are an error now.
+ * 0.5.x emitted a Node warning; from 0.6 an unknown key is `invalid_model_options`, thrown when the
+ * model file is imported, so it stops the boot. Non-object options were already an error.
  */
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { Model } from '../../../src/database/index.ts'
@@ -15,18 +15,16 @@ import { OrmUsageError } from '../../../src/database/orm/errors.ts'
 const untypedModel = Model as unknown as (table: string, options?: unknown) => unknown
 
 let tables = 0
-/** A fresh table name per call: each model and key is warned about once per process. */
 const table = (): string => `posts_${++tables}`
 
-function warningFor(options: unknown): { message: string; code: unknown } {
-  const emit = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined)
-  expect(() => untypedModel(table(), options)).not.toThrow()
-  expect(emit).toHaveBeenCalledTimes(1)
-  const [message, extra] = emit.mock.calls[0] ?? []
-  return {
-    message: String(message),
-    code: typeof extra === 'object' && extra !== null ? (extra as { code?: unknown }).code : extra,
+function refusal(options: unknown): OrmUsageError {
+  try {
+    untypedModel(table(), options)
+  } catch (error) {
+    if (error instanceof OrmUsageError) return error
+    throw error
   }
+  throw new Error('Model() accepted an unknown option')
 }
 
 afterEach(() => {
@@ -34,17 +32,16 @@ afterEach(() => {
 })
 
 describe('Model() options', () => {
-  test('a typo gets a did-you-mean, the list of options, and the 0.6 notice', () => {
-    const warning = warningFor({ fillabel: ['title'] })
-    expect(warning.code).toBe('STRUTVANE_UNKNOWN_MODEL_OPTION')
-    expect(warning.message).toMatch(
-      /^Model\('posts_\d+', \{ fillabel: … \}\) is not a model option and is ignored\./,
+  test('a typo is refused with a did-you-mean and the list of options', () => {
+    const error = refusal({ fillabel: ['title'] })
+    expect(error.code).toBe('invalid_model_options')
+    expect(error.message).toMatch(
+      /^Model\('posts_\d+', \{ fillabel: … \}\) is not a model option\./,
     )
-    expect(warning.message).toContain('Did you mean fillable?')
-    expect(warning.message).toContain(
+    expect(error.message).toContain('Did you mean fillable?')
+    expect(error.message).toContain(
       'The options are fillable, allowSensitive, hidden, casts, perPage, connection.',
     )
-    expect(warning.message).toContain('becomes an error (invalid_model_options) in 0.6')
   })
 
   test.each([
@@ -52,16 +49,28 @@ describe('Model() options', () => {
     ['timestamps', 't.timestamps()'],
     ['primaryKey', "t.uuid('id').primary()"],
     ['table', "Model('posts', { … })"],
-  ])('Eloquent’s %s says where that setting lives', (key, hint) => {
-    expect(warningFor({ [key]: [] }).message).toContain(hint)
+  ])('Eloquent’s %s is refused and says where that setting lives', (key, hint) => {
+    const error = refusal({ [key]: [] })
+    expect(error.code).toBe('invalid_model_options')
+    expect(error.message).toContain(hint)
   })
 
-  test('each model and key is reported once', () => {
-    const emit = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined)
+  test('an unknown key next to real ones is still refused (no partial model)', () => {
+    expect(refusal({ fillable: ['title'], hiden: ['secret'] }).message).toContain(
+      'Did you mean hidden?',
+    )
+  })
+
+  test('every refusal throws again: nothing is remembered between calls', () => {
     const name = table()
-    untypedModel(name, { guarded: [] })
-    untypedModel(name, { guarded: [] })
-    expect(emit).toHaveBeenCalledTimes(1)
+    expect(() => untypedModel(name, { guarded: [] })).toThrow(OrmUsageError)
+    expect(() => untypedModel(name, { guarded: [] })).toThrow(OrmUsageError)
+  })
+
+  test('no Node warning is emitted any more', () => {
+    const emit = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined)
+    expect(() => untypedModel(table(), { guarded: [] })).toThrow(OrmUsageError)
+    expect(emit).not.toHaveBeenCalled()
   })
 
   test('options that are not an object are refused (null means none, like undefined)', () => {
@@ -69,8 +78,7 @@ describe('Model() options', () => {
     expect(() => untypedModel(table(), 'fillable')).toThrow(/must be an object/)
   })
 
-  test('every real option is still accepted, without a warning', () => {
-    const emit = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined)
+  test('every real option is still accepted', () => {
     expect(() =>
       untypedModel(table(), {
         fillable: ['title'],
@@ -83,6 +91,5 @@ describe('Model() options', () => {
     ).not.toThrow()
     expect(() => untypedModel(table())).not.toThrow()
     expect(() => untypedModel(table(), null)).not.toThrow()
-    expect(emit).not.toHaveBeenCalled()
   })
 })

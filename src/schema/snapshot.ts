@@ -26,7 +26,12 @@ import type {
 } from './columns.ts'
 import { COLUMN_LIMITS } from './columns.ts'
 import { assertIdentifier, SchemaError } from './errors.ts'
-import type { CreateTableOptions, SchemaOperation, TableAction } from './operations.ts'
+import type {
+  AlterTableOptions,
+  CreateTableOptions,
+  SchemaOperation,
+  TableAction,
+} from './operations.ts'
 
 /**
  * The snapshot of a replayed schema: tables by name, in creation order.
@@ -142,12 +147,21 @@ function readOperation(value: unknown, where: string): SchemaOperation {
         ...(clean === undefined ? {} : { options: clean }),
       }
     }
-    case 'alterTable':
+    case 'alterTable': {
+      const options =
+        raw['options'] === undefined ? undefined : record(raw['options'], `${where}.options`)
+      // Only `global` exists here (RFC-0027 Q4): anything else from the sandbox is refused.
+      for (const key of Object.keys(options ?? {}))
+        if (key !== 'global') fail(`${where}.options.${key}`, 'is not a schema.table option')
+      const clean: AlterTableOptions | undefined =
+        options === undefined ? undefined : flag(options, 'global', `${where}.options`)
       return {
         type: 'alterTable',
         table: identifier(raw['table'], `${where}.table`),
         actions: readActions(raw['actions'], `${where}.actions`),
+        ...(clean?.global === true ? { options: clean } : {}),
       }
+    }
     case 'dropTable': {
       const ifExists = raw['ifExists']
       if (typeof ifExists !== 'boolean') fail(`${where}.ifExists`, 'must be true or false')

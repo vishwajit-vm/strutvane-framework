@@ -41,6 +41,26 @@ export interface CreateTableOptions {
 }
 
 /**
+ * The third argument of `schema.table(name, define, options)` (RFC-0027 §10 Q4, 0.6).
+ *
+ * - `global`: mark an existing table as shared reference data every tenant may see, without
+ *   rolling back its create migration. The table must not have a tenant column (the same rule as
+ *   `schema.create`). Only `true` exists: a table can't be unmarked in place, because a tenant
+ *   scope that appears on upgrade would hide rows other code relies on; create a new table instead.
+ *
+ * Why it is allowed: marking a table global widens who may read it, but it is an explicit line in
+ * a reviewed migration, and the only other way (a rollback of the create migration) pushes people
+ * towards hand-written SQL. `node strut permissions` and `node strut doctor` list every global
+ * table, so the widening stays visible.
+ *
+ * @example
+ * schema.table('countries', () => {}, { global: true })
+ */
+export interface AlterTableOptions {
+  readonly global?: true
+}
+
+/**
  * One schema-level operation, in the order the migration called it.
  *
  * @example
@@ -58,6 +78,8 @@ export type SchemaOperation =
       readonly type: 'alterTable'
       readonly table: string
       readonly actions: readonly TableAction[]
+      /** Present only when `schema.table` got options (0.6). */
+      readonly options?: AlterTableOptions
     }
   | { readonly type: 'dropTable'; readonly table: string; readonly ifExists: boolean }
   | { readonly type: 'renameTable'; readonly from: string; readonly to: string }

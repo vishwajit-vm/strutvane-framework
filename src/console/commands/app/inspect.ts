@@ -23,6 +23,7 @@ import { hasAdminRole } from '../../../auth/gate.ts'
 import { PolicyRegistryToken, policyFile } from '../../../auth/policies.ts'
 import type { Actor } from '../../../contracts/actor.ts'
 import { PermissionProviderToken } from '../../../core/tokens.ts'
+import { registeredSchema } from '../../../database/schema/registry.ts'
 import type { Application } from '../../../foundation/application.ts'
 import { isBootError } from '../../../foundation/boot-error.ts'
 import { ConfigRepositoryToken } from '../../../foundation/config.ts'
@@ -356,6 +357,22 @@ async function roleNames(app: Application): Promise<string[]> {
     .sort()
 }
 
+/**
+ * Every table marked `{ global: true }` in the booted app's schema (created so, or marked later
+ * with `schema.table(name, fn, { global: true })`), sorted. Tenancy never scopes these: every
+ * team reads all of their rows. `node strut permissions` and `node strut doctor` list them, so a
+ * table that was widened stays visible (RFC-0027 §10 Q4).
+ *
+ * @example
+ * globalTables() // ['countries', 'currencies']
+ */
+export function globalTables(): string[] {
+  return Object.values(registeredSchema()?.tables ?? {})
+    .filter((table) => table.global === true)
+    .map((table) => table.name)
+    .sort()
+}
+
 /** `node strut permissions` for a booted application. */
 export async function runAppPermissions(
   ctx: Pick<CommandContext, 'out'>,
@@ -371,6 +388,8 @@ export async function runAppPermissions(
     readonly access: GeneratedResourcesAccess
     /** Roles other than admin were found in the auth config (else the exposure report is empty for that reason). */
     readonly rolesFound: boolean
+    /** Tables marked `{ global: true }`: every team reads all of their rows (0.6, RFC-0027 Q4). */
+    readonly globalTables: readonly string[]
   }
 }> {
   const rows = (await appPermissions(app)).filter(
@@ -431,6 +450,14 @@ export async function runAppPermissions(
       ),
     )
   }
+  // Global tables widen access (every team reads every row): always listed (RFC-0027 Q4).
+  const shared = globalTables()
+  if (shared.length > 0) {
+    out.line()
+    out.line(
+      `Global tables (no tenant scope: every team reads all of their rows): ${shared.join(', ')}`,
+    )
+  }
   return {
     data: {
       permissions: rows.map((row) => row.permission),
@@ -439,6 +466,7 @@ export async function runAppPermissions(
       columns,
       access,
       rolesFound,
+      globalTables: shared,
     },
   }
 }
@@ -517,6 +545,25 @@ export function appUrlCheck(app: Application): AppDoctorCheck | undefined {
   return { id: 'app-url-https', status: 'fail', message: finding.message, hint: finding.hint }
 }
 
+/**
+ * Informational: the tables every team reads in full (`{ global: true }`), so marking one global
+ * in a migration never goes unnoticed (RFC-0027 §10 Q4). `ok`, because a global table is a
+ * deliberate choice; `undefined` when there is none.
+ *
+ * @example
+ * globalTablesCheck() // { id: 'global-tables', status: 'ok', message: 'Global tables …: countries' }
+ */
+export function globalTablesCheck(): AppDoctorCheck | undefined {
+  const shared = globalTables()
+  if (shared.length === 0) return undefined
+  return {
+    id: 'global-tables',
+    status: 'ok',
+    message: `Global tables (no tenant scope: every team reads all of their rows): ${shared.join(', ')}`,
+    hint: 'Check each one is meant to be shared. A table can only be marked global (schema.create or schema.table with { global: true }), never unmarked in place.',
+  }
+}
+
 /** `@strutvane/social-login` → `socialLogin` (the import name the hint suggests). */
 /** How many relative imports deep {@link providerSources} follows from `bootstrap/providers.ts`. */
 const PROVIDER_IMPORT_DEPTH = 3
@@ -591,6 +638,8 @@ export async function appDoctorChecks(
     if (appUrl !== undefined) checks.push(appUrl)
     const proxy = httpsProxyCheck(app)
     if (proxy !== undefined) checks.push(proxy)
+    const shared = globalTablesCheck()
+    if (shared !== undefined) checks.push(shared)
   } catch (error) {
     checks.push(
       isBootError(error)

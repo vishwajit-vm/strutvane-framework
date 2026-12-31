@@ -10,7 +10,7 @@
  * other migrations; a table without a model is a warning only; global and tenant tables pass; an
  * app without teams is never checked.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -227,6 +227,43 @@ describe('migrate in a teams app refuses tables tenancy cannot serve (B-01)', ()
     expect(out.join('\n')).toContain('Migrated 2026_01_02_000000_create_countries_table')
     // Running again: nothing pending, still only a warning.
     await run(root, 'migrate')
+  })
+
+  test('RFC-0027 Q4: an already migrated table marked global in a new migration passes, without a rollback', async () => {
+    const root = app({
+      migrations: { [PROJECTS]: create('projects', "      t.string('name', 100)\n") },
+    })
+    await run(root, 'migrate')
+    write(root, 'app/models/project.ts', model('Project', 'projects'))
+    expect((await run(root, 'migrate')).join('\n')).toContain(
+      "schema.table('projects', () => {}, { global: true })",
+    )
+    const MARK = '2026_01_02_000000_mark_projects_global'
+    const MARK_FILE = `database/migrations/${MARK}.ts`
+    const mark = `import { migration } from '@strutvane/framework/schema'
+export default migration({
+  up(schema) { schema.table('projects', () => {}, { global: true }) },
+  down() {},
+})
+`
+    write(root, MARK_FILE, mark)
+    const out = await lines(root, 'migrate')
+    expect(out.join('\n')).toContain(`Migrated ${MARK}`)
+    expect(out.filter((line) => line.includes('not marked global'))).toEqual([])
+    const snapshot = JSON.parse(readFileSync(join(root, '.strutvane', 'schema.json'), 'utf8')) as {
+      tables: Record<string, { global?: boolean }>
+    }
+    expect(snapshot.tables['projects']?.global).toBe(true)
+    // The mark runs no SQL, so rolling it back always works; without the file the table is as it
+    // was before it (unscopable again: a warning).
+    await run(root, 'migrate:rollback')
+    rmSync(join(root, ...MARK_FILE.split('/')))
+    expect((await run(root, 'migrate')).join('\n')).toContain('not marked global')
+    // fresh runs every migration again: the create, then the mark, so it passes.
+    write(root, MARK_FILE, mark)
+    expect(
+      (await run(root, 'migrate:fresh')).filter((line) => line.includes('not marked global')),
+    ).toEqual([])
   })
 
   test('a new table in the same run as an existing one: only the new one is refused', async () => {

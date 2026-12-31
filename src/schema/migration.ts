@@ -19,7 +19,12 @@ import { Blueprint } from './blueprint.ts'
 import { type ColumnDef, findTable, type IndexDef, type SchemaState } from './columns.ts'
 import { assertIdentifier, SchemaError } from './errors.ts'
 import { guardMethods } from './method-guard.ts'
-import type { CreateTableOptions, SchemaOperation, TableAction } from './operations.ts'
+import type {
+  AlterTableOptions,
+  CreateTableOptions,
+  SchemaOperation,
+  TableAction,
+} from './operations.ts'
 
 /**
  * What a migration's `up` and `down` receive: Laravel's `Schema` facade, as a parameter.
@@ -38,8 +43,12 @@ export interface SchemaBuilder {
    * every tenant may see; `{ internal: true }` marks framework bookkeeping with no API or UI.
    */
   create(table: string, define: (t: Blueprint) => void, options?: CreateTableOptions): void
-  /** Change an existing table: add, rename or drop columns and indexes. Laravel's `Schema::table`. */
-  table(table: string, define: (t: Blueprint) => void): void
+  /**
+   * Change an existing table: add, rename or drop columns and indexes. Laravel's `Schema::table`.
+   * `{ global: true }` (0.6) marks an existing table as shared reference data every tenant may
+   * see, without rolling back its create migration; it must have no tenant column.
+   */
+  table(table: string, define: (t: Blueprint) => void, options?: AlterTableOptions): void
   /** Drop a table that must exist. */
   drop(table: string): void
   /** Drop a table if it exists; the usual choice in `down()`. */
@@ -225,8 +234,9 @@ class SchemaRecorder implements SchemaBuilder {
     this.#tables.set(table, tracked)
   }
 
-  table(table: string, define: (t: Blueprint) => void): void {
+  table(table: string, define: (t: Blueprint) => void, options?: AlterTableOptions): void {
     this.#assertOpen()
+    const clean = cleanAlterOptions(table, options)
     const existing = this.#get(table)
     const tracked = existing ?? {
       columns: new Set<string>(),
@@ -235,8 +245,15 @@ class SchemaRecorder implements SchemaBuilder {
       indexes: new Map<string, readonly string[]>(),
       global: false,
     }
+    // Marked before the blueprint runs, so a tenant column (existing or added here) is refused.
+    if (clean !== undefined) tracked.global = true
     const actions = this.#withTenancy(table, tracked, runBlueprint(table, define))
-    this.#operations.push({ type: 'alterTable', table, actions })
+    this.#operations.push({
+      type: 'alterTable',
+      table,
+      actions,
+      ...(clean === undefined ? {} : { options: clean }),
+    })
     if (existing !== undefined) this.#tables.set(table, tracked)
   }
 
@@ -414,6 +431,44 @@ function cleanOptions(
   const internal = options.internal === true
   if (!global && !internal) return undefined
   return { ...(global ? { global: true } : {}), ...(internal ? { internal: true } : {}) }
+}
+
+/**
+ * Check the third argument of `schema.table`: only `{ global: true }` (RFC-0027 Q4). `global:
+ * false` is refused rather than ignored, because a migration that means "unmark" must not pass
+ * silently: a table can't be unmarked in place.
+ */
+function cleanAlterOptions(
+  table: string,
+  options: AlterTableOptions | undefined,
+): AlterTableOptions | undefined {
+  if (options === undefined) return undefined
+  if (typeof options !== 'object' || options === null) {
+    throw new SchemaError(
+      'invalid_migration',
+      `The options for schema.table('${table}') must be an object.`,
+      'Pass { global: true }, or leave the argument out.',
+    )
+  }
+  for (const key of Object.keys(options)) {
+    if (key !== 'global') {
+      throw new SchemaError(
+        'invalid_migration',
+        `schema.table('${table}') got an unknown option "${key}".`,
+        key === 'internal'
+          ? 'The only option is { global: true }. { internal: true } is given when the table is created (schema.create).'
+          : 'The only option is { global: true }.',
+      )
+    }
+  }
+  if (options.global !== true) {
+    throw new SchemaError(
+      'invalid_migration',
+      `schema.table('${table}') got { global: ${String(options.global)} }: a table can only be marked global, never unmarked in place.`,
+      `Pass { global: true } to share it with every tenant. To make it tenant data again, create a new table with t.tenant() and copy the rows.`,
+    )
+  }
+  return { global: true }
 }
 
 function runBlueprint(table: string, define: (t: Blueprint) => void): TableAction[] {

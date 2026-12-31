@@ -17,6 +17,8 @@ export class Post extends Model('posts', { fillable: ['title'] }) {
 const page = await Post.query().with('author').orderBy('created_at', 'desc').paginate(25)
 ```
 
+**Model options are checked (0.6, RFC-0027 §10 Q3).** The options of `Model(table, { … })` are `fillable`, `allowSensitive`, `hidden`, `casts`, `perPage` and `connection`. Any other key (a typo such as `fillabel`, or an Eloquent property such as `guarded`, `timestamps` or `primaryKey`) stops the model with `invalid_model_options` when its file is imported, so the app does not boot and `node strut` commands exit 3. The message names the key, a did-you-mean or where that Eloquent setting lives, and the list of options. In 0.5.x it was a Node warning (`STRUTVANE_UNKNOWN_MODEL_OPTION`) and the key was ignored, which silently left a model without its fillable or hidden columns.
+
 ## Aggregates, buckets and plain rows
 
 - **Aggregates, buckets and plain rows** (RFC-0014). Next to `count()`, the builder has `sum`, `avg`, `min`, `max` and `count(column)`, a grouped `aggregate()`, and `selectRows()`.
