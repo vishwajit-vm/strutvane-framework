@@ -23,6 +23,15 @@ export {
   PROVIDERS_FILE,
 } from './app-patcher.ts'
 export {
+  type AppTenancy,
+  DEFAULT_TENANT_COLUMN,
+  type ReadableAppFs,
+  readAppTenancy,
+  TENANCY_FILE,
+  type TenancySources,
+  tenancyFromSources,
+} from './app-tenancy.ts'
+export {
   type ConfigPatcher,
   type ConfigPatcherFs,
   createConfigPatcher,

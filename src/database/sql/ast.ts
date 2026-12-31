@@ -6,7 +6,7 @@
  * related query into `EXISTS (…)` for `whereHas`, or into `(SELECT COUNT(*) …)` for `withCount`.
  * Every node holds column *references* (alias + column), never SQL text.
  */
-import type { BoundFilter } from '../../query/bind.ts'
+import type { BoundField, BoundFilter } from '../../query/bind.ts'
 import type { SqlFragment } from './fragment.ts'
 
 /**
@@ -39,6 +39,12 @@ export type WhereNode =
       readonly column: ColumnRef
       readonly operator: CompareOperator
       readonly value: unknown
+      /**
+       * Compare `=` the way policies do (ADR-0008): set to the column's field kind, text is
+       * compared byte for byte on every engine (a binary collation on MySQL and MariaDB, whose
+       * default collations fold case and accents). Unset: the column's own collation decides.
+       */
+      readonly exactKind?: BoundField['kind']
     }
   | {
       readonly kind: 'null'

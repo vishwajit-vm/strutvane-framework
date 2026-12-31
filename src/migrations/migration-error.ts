@@ -17,6 +17,7 @@ export type MigrationErrorCode =
   | 'migration_not_portable'
   | 'not_null_without_default'
   | 'reserved_table'
+  | 'drizzle_kit_missing'
 
 /**
  * A migration command could not do its job. `message` says what happened in plain words, `hint`

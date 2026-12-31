@@ -71,18 +71,47 @@ export interface StrutvaneLogger extends Logger, LevelMethods {
   stats(): LoggerStats
 }
 
-/** What a logger front end shares with its children. */
+/**
+ * What a logger may tune about redaction: extra keys and patterns, and the safety limits. Never
+ * the profile: logs always use `'strict'` (RFC-0029 §4.5), and there is no off switch.
+ *
+ * @example
+ * const sanitize: LogSanitizeOptions = { extraKeys: ['iban'] }
+ */
+export type LogSanitizeOptions = Partial<Omit<SanitizeOptions, 'profile'>>
+
+/**
+ * What {@link createEmitter} takes. Redaction is built in from `sanitize` (always the `'strict'`
+ * profile): a caller can add to it, never replace or weaken it.
+ */
 export interface EmitterOptions {
   /** The channels (sinks) records fan out to. Empty: the logger discards everything. */
   readonly sinks: readonly Sink[]
-  /** The one sanitiser every record passes through. */
-  readonly sanitize: Sanitizer
+  /** Extra keys and patterns, and safety limits, for the strict sanitiser every record passes. */
+  readonly sanitize?: LogSanitizeOptions
   /** Where request context comes from. Default: this package's AsyncLocalStorage store. */
   readonly context?: ContextGetter
   /** Context shared by every channel (lowest precedence), read at each call. */
   readonly base?: () => LogFields | undefined
   /** Injectable clock (epoch ms), for tests. */
   readonly now?: () => number
+}
+
+/**
+ * The framework's own form of {@link EmitterOptions}: a ready sanitiser (the log manager builds
+ * one strict sanitiser for all its channels). Internal: not exported from any entry point, so no
+ * caller can hand the pipeline a sanitiser that hides nothing.
+ */
+export interface InternalEmitterOptions extends Omit<EmitterOptions, 'sanitize'> {
+  readonly sanitize: Sanitizer
+}
+
+/**
+ * The strict sanitiser for logs from {@link LogSanitizeOptions}. A `profile` smuggled in by
+ * untyped code is overridden: logs are always `'strict'`.
+ */
+function logSanitizer(options: LogSanitizeOptions | undefined): Sanitizer {
+  return createSanitizer({ ...options, profile: 'strict' })
 }
 
 interface Emitter {
@@ -100,12 +129,24 @@ const NO_BASE = (): undefined => undefined
 
 /**
  * Create a logger that fans out to `sinks`. Most code uses the `Log` facade or
- * `createLogManager`; this is the building block they share.
+ * `createLogManager`; this is the building block for custom setups. Every record passes the
+ * strict sanitiser (extra keys and patterns from `sanitize`); redaction can't be turned off.
  *
  * @example
- * const logger = createEmitter({ sinks: [daily, slack], sanitize: createSanitizer() })
+ * const logger = createEmitter({ sinks: [daily, slack], sanitize: { extraKeys: ['iban'] } })
  */
 export function createEmitter(options: EmitterOptions, bindings: LogFields = {}): StrutvaneLogger {
+  return emitterWith({ ...options, sanitize: logSanitizer(options.sanitize) }, bindings)
+}
+
+/**
+ * {@link createEmitter} over a ready sanitiser: the log manager and the no-op logger (which writes
+ * nowhere) share one. Internal; see {@link InternalEmitterOptions}.
+ */
+export function emitterWith(
+  options: InternalEmitterOptions,
+  bindings: LogFields = {},
+): StrutvaneLogger {
   let minPriority = Number.POSITIVE_INFINITY
   let level: Level = 'emergency'
   for (const sink of options.sinks) {
@@ -259,10 +300,11 @@ export interface PipelineOptions {
   /** `APP_ENV` shown in `line` headers. Default: `production`. */
   readonly env?: string
   /**
-   * Redaction and safety settings. `{ redact: false }` keeps only the safety transformations; the
-   * channel configuration (`config/logging`) offers no such switch (ADR-0022).
+   * Extra keys and patterns, and safety limits. Redaction is always on with the `'strict'`
+   * profile: there is no off switch and no weaker profile here or in the channel configuration
+   * (ADR-0022, RFC-0029 §4.5).
    */
-  readonly sanitize?: Partial<SanitizeOptions>
+  readonly sanitize?: LogSanitizeOptions
   /** Maximum size of one record. Larger records become a truncation marker. Default: 32 KB. */
   readonly maxRecordBytes?: number
   /** Queue limits. Default: 10,000 records / 16 MB. */
@@ -307,10 +349,10 @@ export function createPipelineLogger(options: PipelineOptions): StrutvaneLogger 
     ...(options.retryPrimaryMs === undefined ? {} : { retryPrimaryMs: options.retryPrimaryMs }),
     ...(options.now ? { now: options.now } : {}),
   })
-  return createEmitter(
+  return emitterWith(
     {
       sinks: [sink],
-      sanitize: createSanitizer(options.sanitize),
+      sanitize: logSanitizer(options.sanitize),
       ...(options.context ? { context: options.context } : {}),
       ...(options.now ? { now: options.now } : {}),
     },

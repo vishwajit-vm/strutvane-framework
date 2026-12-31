@@ -11,6 +11,8 @@
 
 </div>
 
+**npm:** [`@strutvane/framework`](https://www.npmjs.com/package/@strutvane/framework) · **Changelog:** [CHANGELOG.md](CHANGELOG.md) · **Docs:** [strutvane-docs.vercel.app](https://strutvane-docs.vercel.app/)
+
 > [!NOTE]
 > **Status: released on npm as plain `0.x`** (see the badge for the current version). Before 1.0 a minor version can still change public APIs; each change is listed in the [CHANGELOG](CHANGELOG.md). It follows the [package spec](https://github.com/vishwajit-vm/strutvane/blob/main/docs/06-package-framework.md) and the accepted ADRs and RFCs in the [hub](https://github.com/vishwajit-vm/strutvane/tree/main/docs). Items not implemented yet are listed under [What's deferred](#whats-deferred).
 
@@ -300,7 +302,7 @@ app.addSchedule((schedule) => schedule.command('billing:sync').hourly().onOneSer
 
 ### The model DSL (`defineModel`) and testing helpers
 
-Apps built on the original model DSL keep working: `defineModel()` + `field.*`, `createHttpApp()` with the list protocol and OpenAPI, and `@strutvane/framework/testing`:
+Apps built on the original model DSL keep working: `defineModel()` + `field.*`, `createHttpApp()` with the list protocol and OpenAPI, and `@strutvane/framework/testing`. Its migration planner (and so `createTestApp`) needs drizzle-kit, an optional peer dependency since 0.6, so that migrations-first apps never download it (drizzle-kit 0.31 pulls an `esbuild@0.18` that `npm audit` flags as GHSA-67mh-4wv8-2f99). Install it in such a project: `npm install --save-dev drizzle-kit@0.31.11`.
 
 ```ts
 import { createTestApp } from '@strutvane/framework/testing'
@@ -336,6 +338,7 @@ Not implemented yet: queued mailables (`Mail.queue()`), mail views and API mail 
 | Logging | [docs/logging.md](docs/logging.md) | [Logging](https://strutvane-docs.vercel.app/docs/latest/logging/) |
 | Extension points and admin screens | [docs/package-authors.md](docs/package-authors.md) | [Providers](https://strutvane-docs.vercel.app/docs/latest/providers/) |
 | The model DSL (`defineModel`) and its runtime | [docs/model-dsl.md](docs/model-dsl.md) | — |
+| Upgrading between minor versions (0.5 → 0.6) | [docs/upgrading.md](docs/upgrading.md) | — |
 | What's deferred | [docs/deferred.md](docs/deferred.md) | — |
 | Developing the framework | [docs/development.md](docs/development.md) | — |
 | The absorbed packages (core, contracts, devkit, cli) | [docs/absorbed/](docs/absorbed/) | [Framework package](https://strutvane-docs.vercel.app/docs/latest/packages/framework/) |

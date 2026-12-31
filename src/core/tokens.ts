@@ -10,6 +10,7 @@ import type {
   PermissionProvider,
   ResourceCatalog,
   ScreenRegistry,
+  TenantDirectory,
 } from '../contracts/index.ts'
 import type { Clock } from './clock.ts'
 import { type Token, token } from './container.ts'
@@ -56,3 +57,17 @@ export const ResourceCatalogToken: Token<ResourceCatalog> =
  * app.make(ScreenRegistryToken).for('@strutvane/inspector').add(registration)
  */
 export const ScreenRegistryToken: Token<ScreenRegistry> = token<ScreenRegistry>('strutvane.screens')
+/**
+ * Lists every tenant id, for console and queue maintenance that visits each tenant in turn
+ * (RFC-0029 §8). Provided by `@strutvane/auth` (over its teams) or bound by the app; absent
+ * otherwise, and then a command that needs every tenant requires `--tenant`. Never serve it over
+ * HTTP: tenant ids are cross-tenant metadata.
+ *
+ * @example
+ * if (app.container.has(TenantDirectoryToken)) {
+ *   const { ids } = await app.make(TenantDirectoryToken).list({ limit: 100 })
+ * }
+ */
+export const TenantDirectoryToken: Token<TenantDirectory> = token<TenantDirectory>(
+  'strutvane.tenantDirectory',
+)

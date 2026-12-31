@@ -487,6 +487,35 @@ describe('errors', () => {
     })
   })
 
+  test('every new RFC-0029 developer-error code has a catalog message and a fix (RFC-0029 §12)', () => {
+    for (const code of [
+      'tenancy_unreadable',
+      'tenancy_unknown',
+      'model_catalog_frozen',
+      'invalid_model_class',
+      'invalid_redaction_profile',
+    ]) {
+      const rendered = renderMessages({
+        code,
+        exitCode: EXIT.FAILURE,
+        params: { detail: `the ${code} detail` },
+        issues: [],
+        error: new Error(code),
+        unexpected: false,
+      })
+      expect(rendered.message, code).toBe(`the ${code} detail`)
+      expect(rendered.hint, code).toMatch(/\S.{20,}/)
+      // Rendered as written: no `{…}` placeholder swallowed part of the fix.
+      expect(rendered.hint, code).not.toMatch(/[{}]/)
+    }
+    // tenancy_unknown reaches the CLI as an OrmUsageError: its message, then the catalog's fix.
+    const failure = toFailure(new OrmUsageError('tenancy_unknown', 'Tenancy is not known yet.'))
+    expect(renderMessages(failure)).toEqual({
+      message: 'Tenancy is not known yet.',
+      hint: expect.stringContaining('configureOrm() with the tenancy setting'),
+    })
+  })
+
   test('an OrmUsageError is the app code to fix: its own code and message, exit 3 (framework#62)', () => {
     const error = new OrmUsageError(
       'invalid_model_options',

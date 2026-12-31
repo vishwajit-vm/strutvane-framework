@@ -50,6 +50,24 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.file_exists': '{detail}',
   'cli.hint.file_exists':
     'Pass --force to overwrite generated files, or --dry-run --diff to compare.',
+  // RFC-0029 §2.3: devkit's readAppTenancy never guesses "off" (the detail says which file and why).
+  'cli.error.tenancy_unreadable': '{detail}',
+  'cli.hint.tenancy_unreadable':
+    'Generators read config/tenancy.ts as text and never run it. Write enabled: true or enabled: false there as a literal (and a quoted column), then run the command again.',
+  // RFC-0029 §12: the other new developer-error codes. The message is the error's own (it names
+  // what went wrong); the hint is the fix, kept here so every code has one catalog entry.
+  'cli.error.tenancy_unknown': '{detail}',
+  'cli.hint.tenancy_unknown':
+    "Read tenantColumn() and tenantMode() once the app has booted (a provider's boot(), a request, a job or a command), or call configureOrm() with the tenancy setting first in a standalone script.",
+  'cli.error.model_catalog_frozen': '{detail}',
+  'cli.hint.model_catalog_frozen':
+    "Register models in a provider's register(): app.make(ModelCatalogToken).register(Model). Every lookup then sees the same classes.",
+  'cli.error.invalid_model_class': '{detail}',
+  'cli.hint.invalid_model_class':
+    "Register a class built with Model('table') or packageModel('table'): the class itself, not an instance.",
+  'cli.error.invalid_redaction_profile': '{detail}',
+  'cli.hint.invalid_redaction_profile':
+    "Use the profile 'strict' (the default, for logs and anything leaving the machine) or 'records' (business data stored as records).",
   'cli.error.registry_errors':
     'The registry has {count, plural, one {# error} other {# errors}}; nothing was written.',
   'cli.hint.registry_errors':
@@ -142,6 +160,14 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.boot_failed': '{detail}',
   'cli.hint.boot_failed':
     'A service the app needs at startup failed. Check that it is running and that its settings in .env and config/ are right.',
+  // framework#61: start/dev refuse a production APP_URL that is not https. Worded exactly as the
+  // BootError the framework throws (src/security/boot-guards.ts); a test keeps the two identical.
+  // `origin` is only the URL's origin, `not set`, `empty`, `not a URL` or `a <scheme> URL`: never a
+  // credential, path or query.
+  'cli.error.app_url_not_https':
+    "The app refuses to start: APP_ENV=production with an APP_URL that is not https ({origin}): session and CSRF cookies can't be Secure.",
+  'cli.hint.app_url_not_https':
+    'Set APP_URL to the public https URL people open. Behind a TLS-terminating proxy that is still the https URL (and set TRUST_PROXY to the number of proxies). Only if a proxy in front rewrites the scheme and makes the cookies Secure itself, set APP_REQUIRE_HTTPS=false to start anyway.',
   'cli.error.boot_timeout': '{detail}',
   'cli.hint.boot_timeout':
     'Check that the database and other services in .env are reachable from this machine.',

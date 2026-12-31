@@ -4,6 +4,7 @@
  * `OrmError` was a 500 that flooded the error log and could name real columns).
  */
 import { afterEach, describe, expect, test } from 'vitest'
+import { HookError } from '../../src/core/hooks.ts'
 import {
   ReferenceViolationError,
   registerSchema,
@@ -90,6 +91,28 @@ const CASES: readonly {
   {
     name: 'tenant-required',
     error: () => new TenantRequiredError('tasks'),
+    status: 403,
+    code: 'tenant_required',
+  },
+  // RFC-0029 §3: a hook handler whose query meets the ORM's error gives the client that problem,
+  // not a 500 (unwrapHookError used to unwrap Strutvane errors only).
+  {
+    name: 'tenant-required-in-hook',
+    error: () =>
+      new HookError('resource.onWrite', 'audit', 'Hook failed', {
+        cause: new TenantRequiredError('tasks'),
+      }),
+    status: 403,
+    code: 'tenant_required',
+  },
+  {
+    name: 'tenant-required-in-nested-hook',
+    error: () =>
+      new HookError('http.onRequest', 'outer', 'Hook failed', {
+        cause: new HookError('resource.onWrite', 'inner', 'Hook failed', {
+          cause: new TenantRequiredError('customers'),
+        }),
+      }),
     status: 403,
     code: 'tenant_required',
   },
@@ -227,6 +250,31 @@ describe('ORM errors as problems', () => {
     expect(response.text).not.toMatch(/UNIQUE constraint|pasword|password|Did you mean|not-a-uuid/)
     const thrown = item.error()
     if (thrown instanceof Error) expect(response.text).not.toContain(thrown.message)
+  })
+
+  test("other ORM errors inside a hook stay wrapped: the handler's bug, a 500", async () => {
+    // Only TenantRequiredError is unwrapped from a HookError (RFC-0029 §3); every other ORM error
+    // a handler meets is a fault of the handler, so the request is not told about it.
+    const inHook = (cause: Error) =>
+      new HookError('resource.onWrite', 'audit', 'Hook failed', { cause })
+    const causes: readonly Error[] = [
+      new UniqueViolationError('users', ['email'], { cause: driver }),
+      new ModelNotFoundError('customers', 7),
+      new MassAssignmentError('users', 'is_admin', 'not-fillable'),
+      new OrmUsageError('invalid_page', 'Page numbers start at 1; got 0.'),
+    ]
+    for (const cause of causes) {
+      const wrapped = inHook(cause)
+      expect(normalizeError(wrapped), cause.name).toBe(wrapped)
+    }
+    const routes = defineRoutes([
+      Route.get('/unique-in-hook', () => {
+        throw inHook(new UniqueViolationError('users', ['email'], { cause: driver }))
+      }),
+    ])
+    const res = await testClient(appWith(routes)).getJson('/api/unique-in-hook')
+    res.assertProblem(500, 'internal_error')
+    expect(res.text).not.toMatch(/UNIQUE constraint|email/)
   })
 
   test('an ORM error that only a bug can cause stays a 500', async () => {

@@ -22,7 +22,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { modelNameForTable, pascalCase, singularize } from '../../core/inflection.ts'
 import { defineGenerator, type GeneratedFile, type Generator } from '../../devkit/index.ts'
-import { withoutComments } from './app-tenancy.ts'
+import { withoutComments } from '../../support/source-text.ts'
 import {
   inferMigrationIntent,
   migrationFileName,

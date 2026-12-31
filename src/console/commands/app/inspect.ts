@@ -36,7 +36,7 @@ import { readAppMetadata } from '../../../http/app/manifest.ts'
 import { describeTable, resourceTypeOf } from '../../../http/app/resource-catalog.ts'
 import type { AppMetadata } from '../../../schema/generate/metadata.ts'
 import { isHttpsAppUrl } from '../../../security/app-url.ts'
-import { insecureAppUrl } from '../../../security/boot-guards.ts'
+import { configuredAppUrl, insecureAppUrl } from '../../../security/boot-guards.ts'
 import { kebabCase } from '../../../support/str.ts'
 import type { CommandContext } from '../../framework/command.ts'
 import { EXIT } from '../../framework/exit-codes.ts'
@@ -505,13 +505,16 @@ export function httpsProxyCheck(app: Application): AppDoctorCheck | undefined {
 
 /**
  * A production app whose `APP_URL` is not https (acceptance B-11): a failure, with the text
- * `node strut start` logs and `security:check` reports (`insecureAppUrl`).
+ * `node strut start` refuses with (framework#61) and `security:check` reports (`insecureAppUrl`).
+ * It stays a failure with `APP_REQUIRE_HTTPS=false`: the opt-out lets the server start, but the
+ * cookies are still not `Secure`.
  *
  * @example
  * appUrlCheck(app) // { id: 'app-url-https', status: 'fail', … } or undefined
  */
 export function appUrlCheck(app: Application): AppDoctorCheck | undefined {
-  const url = app.configRepository.string('app.url', 'http://localhost')
+  // The value `start` checks: `undefined` when the app configures no URL ("not set").
+  const url = configuredAppUrl(app.configRepository)
   const finding = insecureAppUrl(app.environment, url)
   if (finding === undefined) return undefined
   return { id: 'app-url-https', status: 'fail', message: finding.message, hint: finding.hint }
