@@ -63,6 +63,26 @@ export interface Grammar {
 }
 
 /**
+ * A column's text, folded to lower case, for case-insensitive search and the `contains` /
+ * `startsWith` filters.
+ *
+ * Why the cast: PostgreSQL defines `lower()` for `text` only, and a `uuid` column (or a
+ * hand-written `citext`, enum or numeric one) has no implicit cast to it, so `lower("public_id")`
+ * failed with 42883 and every `?search=` on a table with a uuid column answered 500 (acceptance
+ * 2026-12-29, A-03). `CAST(… AS text)` is a no-op for `text`/`varchar` and gives every other type
+ * its canonical text form. MySQL, MariaDB and SQLite convert to text inside `LOWER()` on their own.
+ *
+ * @example
+ * foldedText(postgresGrammar, columnSql(ref)) // lower(CAST("posts"."public_id" AS text))
+ * foldedText(sqliteGrammar, columnSql(ref))   // sv_lower("posts"."public_id")
+ */
+export function foldedText(grammar: Grammar, column: SqlFragment): SqlFragment {
+  const operand =
+    grammar.dialect === 'postgres' ? concat(text('CAST('), column, text(' AS text)')) : column
+  return concat(text(`${grammar.lowerFunction}(`), operand, text(')'))
+}
+
+/**
  * SQL ready for a driver.
  *
  * @example
