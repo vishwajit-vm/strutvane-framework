@@ -27,7 +27,8 @@
  * - the class already has a member with that name, a column has it, or the ORM's model base does;
  * - the related class name is already bound in the file to something else (another import, a
  *   type-only import, a local declaration);
- * - the file can't be parsed, or doesn't hold exactly one `class … extends Model('<table>', …)`;
+ * - the file can't be parsed, or doesn't hold exactly one `class … extends Model('<table>', …)` (a mixin around
+ *   the call, `extends Searchable(Model('<table>', …))`, counts);
  * - the table has two models, a pivot links a table to itself, or a key doesn't point at `id`
  *   (`belongsToMany` always pairs the pivot with the parents' `id`);
  * - the parent is one of the framework's own tables (`users`, anything flagged `internal`): it
@@ -63,8 +64,8 @@ import {
   type AstNode,
   identifierName,
   isAstNode,
+  modelCallOfSuperClass,
   stringLiteral,
-  unwrapAst,
 } from '../schema/generate/relation-ast.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
 import { writeFailureReason, writeFileAtomic } from '../support/atomic-write.ts'
@@ -513,7 +514,7 @@ interface Edit {
   readonly text: string
 }
 
-/** A `class X extends Model('<table>', …)` in the file. */
+/** A `class X extends Model('<table>', …)` in the file (directly or through a mixin call). */
 interface ModelClass {
   readonly name: string
   readonly body: AstNode
@@ -527,13 +528,13 @@ function modelClasses(program: AstNode, table: string): ModelClass[] {
       isAstNode(node['superClass']) &&
       isAstNode(node['body'])
     ) {
-      const superClass = unwrapAst(node['superClass'])
-      const args = Array.isArray(superClass['arguments']) ? superClass['arguments'] : []
+      // Directly or through a mixin: `extends Searchable(Model('products', …), { … })`.
+      const call = modelCallOfSuperClass(node['superClass'])
+      const args = Array.isArray(call?.['arguments']) ? call['arguments'] : []
       const first = args[0]
       const name = identifierName(node['id'])
       if (
-        superClass.type === 'CallExpression' &&
-        identifierName(superClass['callee']) === 'Model' &&
+        call !== undefined &&
         isAstNode(first) &&
         stringLiteral(first) === table &&
         name !== undefined

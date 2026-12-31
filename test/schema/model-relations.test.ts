@@ -16,6 +16,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import fc from 'fast-check'
+import { parseSync } from 'oxc-parser'
 import { afterAll, describe, expect, test } from 'vitest'
 import {
   type DeclaredRelation,
@@ -36,6 +37,11 @@ import {
   pivotUniqueLinkHint,
 } from '../../src/schema/generate/metadata.ts'
 import { type ModelOptions, readAppModels } from '../../src/schema/generate/model-options.ts'
+import {
+  type AstNode,
+  isAstNode,
+  modelCallOfSuperClass,
+} from '../../src/schema/generate/relation-ast.ts'
 import { recordOperations } from '../../src/schema/migration.ts'
 
 const folders: string[] = []
@@ -328,6 +334,98 @@ export class Category extends Model('categories', {}) {
       relatedKey: 'product_id',
     })
     expect(tables.get('order_items')?.relations).toEqual([])
+  })
+
+  test('a model wrapped in a mixin keeps its relations (strutvane-search#14)', () => {
+    const root = project({
+      'app/models/product.ts': `${IMPORT}import { Searchable } from '@strutvane/search'
+import { Category } from './category.ts'
+import { Review } from './review.ts'
+import { Label } from './label.ts'
+export class Product extends Searchable(Model('products', { fillable: ['name'] }), {
+  searchable: ['name'],
+  filterable: ['category_id'],
+}) {
+  category() { return this.belongsTo(Category) }
+  reviews() { return this.hasMany(Review) }
+  labels() { return this.belongsToMany(Label) }
+}
+`,
+      // Nested and curried wrappers, and the type-only casts the tree strips.
+      'app/models/category.ts': `${IMPORT}import { Product } from './product.ts'
+export class Category extends Audited(withTags({ max: 5 })(Model('categories', {}) as never)) {
+  products() { return this.hasMany(Product) }
+}
+`,
+      'app/models/review.ts': `${IMPORT}export class Review extends Model('reviews', {}) {}\n`,
+      'app/models/label.ts': `${IMPORT}export class Label extends Model('labels', {}) {}\n`,
+    })
+    const { tables, problems } = readAppModels(root)
+    expect(problems).toEqual([])
+    expect(tables.get('products')?.fillable).toEqual(['name'])
+    expect(tables.get('products')?.model).toBe('Product')
+    expect(
+      tables.get('products')?.relations?.map((relation) => [relation.name, relation.table]),
+    ).toEqual([
+      ['category', 'categories'],
+      ['reviews', 'reviews'],
+      ['labels', 'labels'],
+    ])
+    expect(tables.get('categories')?.relations).toEqual([
+      {
+        name: 'products',
+        kind: 'hasMany',
+        table: 'products',
+        foreignKey: 'category_id',
+        ownerKey: 'id',
+      },
+    ])
+  })
+
+  test('a wrapper holding two Model calls, or none, attaches the methods to no table (fail closed)', () => {
+    const root = project({
+      'app/models/odd.ts': `${IMPORT}import { Order } from './order.ts'
+export class Odd extends Merge(Model('odds', {}), Model('evens', {})) {
+  order() { return this.belongsTo(Order) }
+}
+const Base = Model('bases', {})
+export class FromBase extends Searchable(Base) {
+  order() { return this.belongsTo(Order) }
+}
+// A Model call in the wrapper's options is not the base class.
+export class Opts extends Searchable(Thing, { base: Model('opts', {}) }) {
+  order() { return this.belongsTo(Order) }
+}
+`,
+      'app/models/order.ts': `${IMPORT}export class Order extends Model('orders', {}) {}\n`,
+    })
+    const { tables } = readAppModels(root)
+    for (const table of ['odds', 'evens', 'bases', 'opts'])
+      expect(tables.get(table)?.relations, table).toEqual([])
+  })
+
+  test('wrappers are followed to a bounded depth, never throwing (property)', () => {
+    const parse = (source: string): AstNode => {
+      const parsed = parseSync('m.ts', source, { sourceType: 'module', lang: 'ts' })
+      const statement = (parsed.program as unknown as { body: AstNode[] }).body[0]
+      if (statement === undefined || !isAstNode(statement['superClass'])) throw new Error(source)
+      return statement['superClass']
+    }
+    fc.assert(
+      fc.property(
+        fc.array(fc.constantFrom('Searchable', 'withTags({})', 'Audited', 'x.y'), {
+          maxLength: 10,
+        }),
+        fc.boolean(),
+        (wrappers, extra) => {
+          const inner = `Model('t', {})${extra ? ', { a: [1] }' : ''}`
+          const clause = wrappers.reduce((base, wrapper) => `${wrapper}(${base})`, inner)
+          const call = modelCallOfSuperClass(parse(`class A extends ${clause} {}`))
+          // Each wrapper is one step (the curried `withTags({})(…)` too): found within the limit.
+          expect(call !== undefined).toBe(wrappers.length <= 8)
+        },
+      ),
+    )
   })
 
   test('a relation that cannot be read is reported and left out (fail closed)', () => {

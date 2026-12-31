@@ -74,6 +74,50 @@ export function identifierName(value: unknown): string | undefined {
   return typeof name === 'string' ? name : undefined
 }
 
+/** How many wrapper calls deep {@link modelCallOfSuperClass} looks for the `Model(…)` call. */
+const MAX_WRAPPERS = 8
+
+/**
+ * The `Model('<table>', …)` call a class's `extends` clause is built on, or `undefined`.
+ *
+ * Directly: `class Order extends Model('orders', …)`. Through wrapper calls (mixins), too:
+ * `class Product extends Searchable(Model('products', …), { … })`, `withTags(Model(…))`,
+ * `Auditable(Searchable(Model(…)))` and the curried `withX(options)(Model(…))`. The wrapper's
+ * own options (an object literal) are never searched, so a `Model(…)` call can only be found
+ * where it is the base class being wrapped.
+ *
+ * **Why:** add-ons ship model mixins (`@strutvane/search`'s `Searchable`), and a class written
+ * that way still declares its relations as its own methods. Reading only the direct form lost
+ * them all, so every `?include=` on such a model was refused (strutvane-search#14).
+ *
+ * **Static and fail closed:** nothing is run; only call expressions (and their callees, for the
+ * curried form) are followed, at most {@link MAX_WRAPPERS} deep. When the clause holds no
+ * `Model(…)` call, or more than one, the answer is `undefined`, so no class's methods are ever
+ * attached to the wrong table.
+ *
+ * @example
+ * // for `class Product extends Searchable(Model('products', {}), { searchable: ['name'] })`
+ * modelCallOfSuperClass(classNode.superClass) // the Model('products', {}) call node
+ */
+export function modelCallOfSuperClass(superClass: AstNode): AstNode | undefined {
+  const found: AstNode[] = []
+  const visit = (node: AstNode, depth: number): void => {
+    const expression = unwrapAst(node)
+    if (expression.type !== 'CallExpression') return
+    if (identifierName(expression['callee']) === 'Model') {
+      found.push(expression)
+      return
+    }
+    if (depth >= MAX_WRAPPERS) return
+    const callee = expression['callee']
+    if (isAstNode(callee)) visit(callee, depth + 1)
+    const args = expression['arguments']
+    for (const arg of Array.isArray(args) ? args : []) if (isAstNode(arg)) visit(arg, depth + 1)
+  }
+  visit(superClass, 0)
+  return found.length === 1 ? found[0] : undefined
+}
+
 /** A string literal, or a template literal without `${…}`. */
 export function stringLiteral(node: AstNode): string | undefined {
   const inner = unwrapAst(node)
