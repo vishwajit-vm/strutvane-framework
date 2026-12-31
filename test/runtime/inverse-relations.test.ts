@@ -239,6 +239,25 @@ export class Order extends Model('orders', { fillable: ['total'] }) {
     expect('nameTaken' in edited && edited.nameTaken).toBe(reason.includes('already has a member'))
   })
 
+  test('a model wrapped in a mixin gains the method in its own class body (strutvane-search#14)', () => {
+    const source = `import { Model } from 'x'\nimport { Searchable } from '@strutvane/search'\nexport class Order extends Searchable(Model('orders', {}), { searchable: ['number'] }) {\n  total2() { return 2 }\n}\n`
+    const edited = insertRelationMethod(source, 'app/models/order.ts', PLAN)
+    if (!('content' in edited)) throw new Error(edited.reason)
+    expect(edited.content).toContain("import { OrderItem } from './order-item.ts'")
+    expect(edited.content).toContain(
+      "  total2() { return 2 }\n\n  /** The order_items rows that point at this one. */\n  orderItems() {\n    return this.hasMany(OrderItem, 'order_id')\n  }\n}\n",
+    )
+  })
+
+  test('a mixin around a Model call for another table is still not this table', () => {
+    const source = `import { Model } from 'x'\nexport class Order extends Searchable(Model('purchases', {})) {}\n`
+    expect(insertRelationMethod(source, 'app/models/order.ts', PLAN)).toMatchObject({
+      reason: expect.stringContaining(
+        "does not hold exactly one class extending Model('orders', …)",
+      ),
+    })
+  })
+
   test('a self-reference needs no import', () => {
     const source =
       "import { Model } from 'x'\nexport class Category extends Model('categories', {}) {}\n"
