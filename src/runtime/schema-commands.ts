@@ -97,6 +97,7 @@ import { isInternalTable, withInternalTables } from '../schema/internal-tables.t
 import type { Replay } from '../schema/replay.ts'
 import { schemaSnapshot } from '../schema/snapshot.ts'
 import { realRoot } from '../support/real-path.ts'
+import { adminOnlyNotice } from './admin-only-notice.ts'
 import { firstAppEnv } from './app-env.ts'
 import { fillNewFactories } from './factory-generation.ts'
 import { addInverseRelations } from './inverse-relations.ts'
@@ -108,7 +109,6 @@ import {
 } from './model-generation.ts'
 import { importDefault, loadDotEnv } from './project.ts'
 import {
-  adminOnlyNotice,
   apiPrefixOf,
   generateResourceRoutes,
   hasAdminUi,
