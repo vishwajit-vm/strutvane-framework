@@ -55,6 +55,7 @@ export {
   looksSecret,
   sectionHeader,
 } from './env-editor.ts'
+export { type ReplaceEnvSecretOptions, replaceEnvSecret } from './env-secret.ts'
 export {
   DevkitError,
   type DevkitErrorCode,
