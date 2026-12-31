@@ -267,9 +267,10 @@ describe('isolation and swapping', () => {
         () => Http.maxBytes(1024).get(base),
         () => Http.maxRedirects(1).get(base),
         () => Http.allow(['10.0.0.0/8']).get(base),
+        () => Http.untrusted().get(base),
       ])
         expect((await call()).status).toBe(200)
-      Http.assertSentCount(13)
+      Http.assertSentCount(14)
       Http.assertNotSent((request) => request.url.includes('evil'))
     })
   })

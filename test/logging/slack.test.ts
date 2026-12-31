@@ -290,11 +290,19 @@ describe('SSRF-safe HTTP (postWebhook over the framework client)', () => {
     await refuse('https://127.0.0.1/x', 'ssrf_blocked', /loopback/)
     await refuse('https://[::1]:8443/x', 'ssrf_blocked', /loopback/)
     await refuse('https://169.254.169.254/latest/meta-data', 'ssrf_blocked', /metadata/)
-    // A public-looking name whose DNS answer points inside (rebinding): refused.
-    await refuse('https://hooks.example.com/x', 'ssrf_blocked', /10\.0\.0\.5/, async () => [
-      '52.1.2.3',
-      '10.0.0.5',
-    ])
+    // A public-looking name whose DNS answer points inside (rebinding): refused. Since RFC-0042 N1
+    // the message names the host and the reason only; the address is in `cause`.
+    await refuse(
+      'https://hooks.example.com/x',
+      'ssrf_blocked',
+      /hooks\.example\.com .*private/,
+      async () => ['52.1.2.3', '10.0.0.5'],
+    )
+    const rebinding = await postWebhook('https://hooks.example.com/x', '{}', {
+      resolver: async () => ['52.1.2.3', '10.0.0.5'],
+    }).catch((e: unknown) => e)
+    expect((rebinding as Error).message).not.toContain('10.0.0.5')
+    expect(String((rebinding as Error).cause)).toContain('10.0.0.5')
     await refuse('https://nowhere.example/x', 'dns_failed', /did not resolve/, async () => [])
     await refuse('https://localhost/x', 'ssrf_blocked', /loopback/)
     expect(checkWebhookUrl(URL_OK).hostname).toBe('hooks.slack.com')

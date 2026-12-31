@@ -685,8 +685,27 @@ export {
 } from './schema/compile.ts'
 export { DecryptError } from './security/aead.ts'
 export { decrypt, Encrypter, EncrypterToken, encrypt } from './security/encrypter.ts'
-export { HttpClient, HttpClientToken } from './security/http.ts'
-export { HttpClientError, safeFetch } from './security/http-client.ts'
+export {
+  HttpClient,
+  type HttpClientOptions,
+  HttpClientToken,
+  type HttpResponse,
+  type PendingRequest,
+} from './security/http.ts'
+// RFC-0042 N1: the guarded client's option, resolver and response types, for add-ons that send to
+// user-supplied URLs (webhooks, notification channels) and must not restate them.
+export {
+  type DnsResolver,
+  HttpClientError,
+  type HttpClientErrorCode,
+  type HttpClientErrorOptions,
+  type PortSetting,
+  type Resolver,
+  type ResolverSetting,
+  type SafeFetchOptions,
+  type SafeResponse,
+  safeFetch,
+} from './security/http-client.ts'
 export { Keyring, KeyringToken, keyProblem } from './security/keyring.ts'
 export { Redirector, safeRedirectTarget } from './security/redirect.ts'
 // The JSON reader the request pipeline uses for untrusted bodies: depth and key limits checked

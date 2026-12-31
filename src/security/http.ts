@@ -28,20 +28,32 @@ import {
   type AllowList,
   boundedOption,
   bufferedResponse,
+  checkFetchTarget,
   checkLiteralTarget,
+  checkTargetPort,
+  DEFAULT_PORTS,
   HttpClientError,
   MAX_REDIRECTS,
   MAX_RESPONSE_BYTES,
   MAX_TIMEOUT_MS,
+  type PortSetting,
   parseAllowList,
   parseFetchTarget,
-  type Resolver,
+  parsePorts,
+  type ResolverSetting,
   type SafeResponse,
   safeFetch,
 } from './http-client.ts'
 import { parseJsonSafely } from './safe-json.ts'
 
-export { HttpClientError, type HttpClientErrorCode, type Resolver } from './http-client.ts'
+export {
+  type DnsResolver,
+  HttpClientError,
+  type HttpClientErrorCode,
+  type PortSetting,
+  type Resolver,
+  type ResolverSetting,
+} from './http-client.ts'
 
 /**
  * A response from the client (already read, size-capped).
@@ -106,14 +118,22 @@ export type HttpFakes = HttpFakeHandler | Readonly<Record<string, HttpFakeStub |
  * const options: HttpClientOptions = { timeoutMs: 5_000, allow: ['billing.internal'] }
  */
 export interface HttpClientOptions {
-  /** DNS resolver (tests inject one). Default: the OS resolver. */
-  readonly resolver?: Resolver
+  /**
+   * How host names are resolved: `'system'` (default, the OS resolver raced against the
+   * deadline), `'dns'` (DNS servers only, recommended for URLs users supply) or a function.
+   */
+  readonly resolver?: ResolverSetting
   /**
    * Internal ranges and hosts every request may reach. Default none. `*.domain` entries keep the
    * address checks; exact hosts and ranges skip them (see {@link AllowList}).
    */
   readonly allow?: readonly string[]
-  /** Default 10 s for the whole exchange. */
+  /**
+   * Ports a request may reach. Default `[80, 443]`; `'any'` turns the check off. Targets named by
+   * an exact allow-list host or a range keep every port; wildcard entries don't.
+   */
+  readonly ports?: PortSetting
+  /** Default 10 s for the whole exchange: resolution, every connect attempt, every redirect. */
   readonly timeoutMs?: number
   /** Default 5 MiB. */
   readonly maxBytes?: number
@@ -136,7 +156,10 @@ export interface PendingRequestSettings {
   readonly maxBytes: number
   readonly maxRedirects: number
   readonly allow: AllowList
+  readonly ports: PortSetting
   readonly form: boolean
+  /** This request's own resolver (set by `untrusted()`); otherwise the client's. */
+  readonly resolver?: ResolverSetting
 }
 
 /**
@@ -147,7 +170,7 @@ export interface PendingRequestSettings {
  * // internal: new PendingRequest(state, settings)
  */
 export interface HttpClientState {
-  readonly resolver: Resolver | undefined
+  readonly resolver: ResolverSetting | undefined
   fakes: HttpFakes | undefined
   faking: boolean
   preventStray: boolean
@@ -266,6 +289,75 @@ export class PendingRequest {
   }
 
   /**
+   * Narrow (or widen, with `'any'`) the ports this request may reach. Replaces the client's list
+   * for this request. Targets named by an exact allow-list host or a range keep every port.
+   *
+   * @example
+   * http.ports([443, 8443]).post(endpoint, payload)
+   */
+  ports(ports: PortSetting): PendingRequest {
+    return this.#with({ ports: parsePorts(ports) })
+  }
+
+  /**
+   * Treat this request's URL as untrusted (one a user typed or saved: a webhook, an avatar or
+   * import URL). It drops the client's allow list, which in an app includes `config/http.ts`
+   * `allow`, goes back to the default ports (80 and 443), and resolves names with `'dns'`, which
+   * is cancelled at the deadline instead of holding a thread of the OS resolver. Without it, a
+   * user URL naming a host or range the app allows for its own services would be let through,
+   * on any port.
+   *
+   * Call it first: `allow()` and `ports()` called after it add only what this request names
+   * (keep that to your own package's needs). A function resolver given to the client (tests,
+   * custom resolvers) is kept, since it already receives the deadline's signal.
+   *
+   * @example
+   * await http.untrusted().check(form.webhookUrl) // when the URL is saved
+   * await http.untrusted().timeout(5_000).post(hook.url, payload)
+   */
+  untrusted(): PendingRequest {
+    const clientResolver = this.#state.resolver
+    return this.#with({
+      allow: ALLOW_NOTHING,
+      ports: DEFAULT_PORTS,
+      resolver: typeof clientResolver === 'function' ? clientResolver : 'dns',
+    })
+  }
+
+  /**
+   * Check a URL with this request's allow list, ports, resolver and timeout, without sending
+   * anything: it throws exactly when a request would be refused before sending (`invalid_url`,
+   * `ssrf_blocked`, `port_not_allowed`, `dns_failed`, `timeout`). While faking, names are not
+   * resolved, as for faked requests.
+   *
+   * Advisory: DNS can change before the request, which checks again. Use it to refuse a URL when
+   * it is saved.
+   *
+   * @example
+   * await http.check(form.webhookUrl)
+   */
+  async check(url: string | URL): Promise<void> {
+    const target = parseFetchTarget(url)
+    const settings = this.#settings
+    if (this.#state.faking || this.#state.preventStray) {
+      const literal = checkLiteralTarget(target, settings.allow)
+      checkTargetPort(
+        target,
+        settings.allow,
+        settings.ports,
+        literal === undefined ? undefined : [literal],
+      )
+      return
+    }
+    await checkFetchTarget(target, {
+      allow: settings.allow,
+      ports: settings.ports,
+      timeoutMs: settings.timeoutMs,
+      ...resolverOption(settings, this.#state),
+    })
+  }
+
+  /**
    * GET, with optional query values appended to the URL.
    *
    * @example
@@ -337,7 +429,14 @@ export class PendingRequest {
     const { headers, body } = encodeBody(this.#settings, data)
     const state = this.#state
     if (state.faking || state.preventStray) {
-      checkLiteralTarget(target, this.#settings.allow)
+      // The same checks a real request runs before resolving, so tests and real requests agree.
+      const literal = checkLiteralTarget(target, this.#settings.allow)
+      checkTargetPort(
+        target,
+        this.#settings.allow,
+        this.#settings.ports,
+        literal === undefined ? undefined : [literal],
+      )
       const recorded = record(method.toUpperCase(), target.href, headers, body)
       const fake = state.faking ? findFake(state.fakes, target) : undefined
       if (state.faking) state.recorded.push(recorded)
@@ -356,7 +455,8 @@ export class PendingRequest {
       maxBytes: this.#settings.maxBytes,
       maxRedirects: this.#settings.maxRedirects,
       allow: this.#settings.allow,
-      ...(state.resolver !== undefined ? { resolver: state.resolver } : {}),
+      ports: this.#settings.ports,
+      ...resolverOption(this.#settings, state),
     })
   }
 
@@ -396,8 +496,28 @@ export class HttpClient {
       ),
       maxRedirects: boundedOption('maxRedirects', options.maxRedirects ?? 3, 0, MAX_REDIRECTS),
       allow: options.allow === undefined ? ALLOW_NOTHING : parseAllowList(options.allow),
+      ports: options.ports === undefined ? DEFAULT_PORTS : parsePorts(options.ports),
       form: false,
     })
+  }
+
+  /**
+   * Check a URL the way a request would (scheme, host, port, every resolved address), without
+   * sending anything. Resolves, or throws {@link HttpClientError}: `invalid_url`,
+   * `ssrf_blocked`, `port_not_allowed`, `dns_failed` or `timeout`.
+   *
+   * **Advisory:** DNS can change between saving a URL and sending to it, so every request checks
+   * again. Use it to refuse a webhook endpoint when it is saved, never instead of the request's
+   * own checks.
+   *
+   * @example
+   * await http.check(input.url, { timeoutMs: 3_000 }) // throws for http://169.254.169.254/ or :22
+   */
+  check(url: string | URL, options: { readonly timeoutMs?: number } = {}): Promise<void> {
+    const pending = this.#pending()
+    return (options.timeoutMs === undefined ? pending : pending.timeout(options.timeoutMs)).check(
+      url,
+    )
   }
 
   /**
@@ -560,6 +680,16 @@ export class HttpClient {
   }
 
   /**
+   * Start a request with its own port list. See {@link PendingRequest.ports}.
+   *
+   * @example
+   * http.ports([443, 8443]).get(url)
+   */
+  ports(ports: PortSetting): PendingRequest {
+    return this.#pending().ports(ports)
+  }
+
+  /**
    * Start a request with a redirect limit. See {@link PendingRequest.maxRedirects}.
    *
    * @example
@@ -567,6 +697,17 @@ export class HttpClient {
    */
   maxRedirects(count: number): PendingRequest {
     return this.#pending().maxRedirects(count)
+  }
+
+  /**
+   * Start a request to an untrusted (user-supplied) URL: no allow list, default ports, the `'dns'`
+   * resolver. See {@link PendingRequest.untrusted}.
+   *
+   * @example
+   * await http.untrusted().post(hook.url, payload)
+   */
+  untrusted(): PendingRequest {
+    return this.#pending().untrusted()
   }
 
   /**
@@ -656,6 +797,15 @@ export class HttpClient {
  * app.make(HttpClientToken).fake()
  */
 export const HttpClientToken: Token<HttpClient> = token<HttpClient>('strutvane.http-client')
+
+/** The resolver option for one request: its own (from `untrusted()`), else the client's. */
+function resolverOption(
+  settings: PendingRequestSettings,
+  state: HttpClientState,
+): { readonly resolver?: ResolverSetting } {
+  const resolver = settings.resolver ?? state.resolver
+  return resolver === undefined ? {} : { resolver }
+}
 
 function withQuery(url: string, query: QueryValues | undefined): string {
   if (query === undefined) return url
