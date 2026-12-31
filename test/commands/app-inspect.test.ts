@@ -152,7 +152,7 @@ describe('models on an application (FW-11)', () => {
     // Not "every action is denied": admins get full CRUD through the generated controller's
     // fallback until the policy exists (acceptance G-08).
     expect(text.stdout).toContain(
-      "none: admins only (the generated controller's fallback), or the role map of config/auth.ts with generatedResources: 'role-map' there; node strut make:policy Order for rules of your own",
+      "none: admins only (the generated controller's fallback), or the role map with generatedResources: 'role-map' in config/api.ts; node strut make:policy Order for rules of your own",
     )
     expect(text.stdout).not.toContain('every action is denied')
     expect(text.stdout).not.toContain('Customer')
@@ -206,7 +206,7 @@ describe('permissions on an application (FW-11)', () => {
     expect(data.rows[3]).toMatchObject({
       kind: 'fallback',
       source:
-        "admins only (generated controller); others denied until app/policies/order.policy.ts, or generatedResources: 'role-map' in config/auth.ts",
+        "admins only (generated controller); others denied until app/policies/order.policy.ts, or generatedResources: 'role-map' in config/api.ts",
     })
     expect(run.json().data).toMatchObject({ access: 'admin-only', exposure: [] })
     // A new folder: each node strut command is its own process, and an app imported once is
@@ -305,7 +305,7 @@ describe('permissions: what the generatedResources opt-in would open (0.5.6)', (
       env,
     })
     expect(text.stdout).toContain(
-      "With generatedResources: 'role-map' in config/auth.ts, these roles would reach",
+      "With generatedResources: 'role-map' in config/api.ts, these roles would reach",
     )
   })
 
@@ -344,7 +344,8 @@ describe('permissions: what the generatedResources opt-in would open (0.5.6)', (
     const on = await cli(['permissions', '--json'], {
       cwd: inspectableApp({
         'bootstrap/app.ts': WITH_PROVIDER,
-        'config/auth.ts': `export default { generatedResources: 'role-map', ${roles} }\n`,
+        'config/api.ts': "export default { generatedResources: 'role-map' }\n",
+        'config/auth.ts': `export default { ${roles} }\n`,
       }),
       env,
     })
@@ -360,11 +361,72 @@ describe('permissions: what the generatedResources opt-in would open (0.5.6)', (
       "generatedResources: 'role-map'",
     )
     const typo = await cli(['permissions'], {
-      cwd: inspectableApp({ 'config/auth.ts': "export default { generatedResources: 'yes' }\n" }),
+      cwd: inspectableApp({ 'config/api.ts': "export default { generatedResources: 'yes' }\n" }),
       env,
     })
     expect(typo.code).not.toBe(0)
-    expect(`${typo.stdout}${typo.stderr}`).toContain('generatedResources')
+    expect(`${typo.stdout}${typo.stderr}`).toContain('config/api.ts sets generatedResources')
+  })
+
+  it('0.5.x apps: the old config/auth.ts key still opts in (deprecated, gone in 0.7)', async () => {
+    const run = await cli(['permissions', '--json'], {
+      cwd: inspectableApp({
+        'bootstrap/app.ts': WITH_PROVIDER,
+        'config/auth.ts': `export default { generatedResources: 'role-map', ${roles} }\n`,
+      }),
+      env,
+    })
+    expect(run.code).toBe(0)
+    expect((run.json().data as { access: string }).access).toBe('role-map')
+  })
+
+  it('config/api.ts and config/auth.ts disagreeing stops the boot', async () => {
+    const run = await cli(['permissions'], {
+      cwd: inspectableApp({
+        'config/api.ts': "export default { generatedResources: 'admin-only' }\n",
+        'config/auth.ts': "export default { generatedResources: 'role-map' }\n",
+      }),
+      env,
+    })
+    expect(run.code).not.toBe(0)
+    expect(`${run.stdout}${run.stderr}`).toContain("but config/auth.ts sets it to 'role-map'")
+  })
+
+  it("takes the role names from the provider's roleNames(), not config/auth.ts (0.6)", async () => {
+    // The provider names member and owner (plus an admin role, a duplicate and junk the report
+    // must drop); config/auth.ts names only guest, which must no longer be asked about.
+    const named = WITH_PROVIDER.replace(
+      'const provider = {',
+      "const provider = {\n  async roleNames() { return ['owner', 'admin', 'member', 'member', '', 42] },",
+    )
+    expect(named).not.toBe(WITH_PROVIDER)
+    const run = await cli(['permissions', '--json'], {
+      cwd: inspectableApp({
+        'bootstrap/app.ts': named,
+        'config/auth.ts': "export default { roles: { guest: { permissions: ['*'] } } }\n",
+      }),
+      env,
+    })
+    expect(run.code).toBe(0)
+    const data = run.json().data as { exposure: { role: string }[]; rolesFound: boolean }
+    expect(data.rolesFound).toBe(true)
+    expect(data.exposure.map((row) => row.role)).toEqual(['member', 'member', 'owner'])
+  })
+
+  it('a provider whose roleNames() names only admins: roles not found', async () => {
+    const adminsOnly = WITH_PROVIDER.replace(
+      'const provider = {',
+      "const provider = {\n  async roleNames() { return ['admin'] },",
+    )
+    const run = await cli(['permissions', '--json'], {
+      cwd: inspectableApp({
+        'bootstrap/app.ts': adminsOnly,
+        'config/auth.ts': `export default { ${roles} }\n`,
+      }),
+      env,
+    })
+    expect(run.code).toBe(0)
+    expect(run.json().data).toMatchObject({ exposure: [], rolesFound: false })
   })
 })
 

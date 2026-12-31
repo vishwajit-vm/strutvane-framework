@@ -1047,8 +1047,15 @@ export class Application implements CoreApplication<object> {
     // RFC-0009: the relations `migrate` allow-listed; skipped ones are logged once, here.
     loadRelationAllowList(this.basePath, logger)
     this.#tenantColumn = await configureTenancy(this.basePath, config)
-    // Who may use a policy-less generated resource (config/auth.ts generatedResources; 0.5.6).
-    container.value(GeneratedResourcesToken, await readGeneratedResources(this.basePath, config))
+    // Who may use a policy-less generated resource (config/api.ts generatedResources; 0.5.6,
+    // moved from config/auth.ts in 0.6 by RFC-0027 §10 Q2: the old key still works, with a warning).
+    container.value(
+      GeneratedResourcesToken,
+      await readGeneratedResources(this.basePath, config, {
+        env: boot.env,
+        warn: (message) => logger.warn(message),
+      }),
+    )
     for (const { type, tables } of ambiguousResourceTypes())
       logger.warn(
         `The tables ${tables.join(' and ')} share the resource name "${type}", so the role map of config/auth.ts applies to neither (admins only) and a PermissionProvider is never asked about them. Rename one of the tables, or give each model a policy file (node strut make:policy).`,

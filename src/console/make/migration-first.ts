@@ -204,7 +204,7 @@ import type { ${model} } from '../models/${file}.ts'
 /**
  * Who may do what with \`${tableName} in a teams app. While this file exists it decides alone:
  * without it, ${model} serves admins only (or follows the role map of config/auth.ts with
- * generatedResources: 'role-map' there).
+ * generatedResources: 'role-map' in config/api.ts).
  *
  * Rows are already limited to the current team by the tenant scope (t.tenant() in the migration).
  * These rules check the row's ${column} against the current team as well, so they stay safe if
@@ -311,7 +311,7 @@ export default class ${model}Policy {
  * default: a method that is missing (create, update, delete) refuses everyone else. Add them as
  * your rules become clear. While this file exists it decides alone: without it, ${model} serves
  * admins only (or follows the role map of config/auth.ts with generatedResources: 'role-map'
- * there, admins always).`
+ * in config/api.ts, admins always).`
   const before = readonly
     ? ''
     : `  before(user: AuthUser | null): boolean | undefined {

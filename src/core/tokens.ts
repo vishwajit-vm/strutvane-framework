@@ -49,6 +49,29 @@ export const PermissionProviderToken: Token<PermissionProvider> =
 export const ResourceCatalogToken: Token<ResourceCatalog> =
   token<ResourceCatalog>('strutvane.resources')
 /**
+ * Who may use a generated CRUD resource that has no policy file: `'admin-only'` (the default,
+ * admins only) or `'role-map'` (the bound {@link PermissionProvider}'s role map decides, admins
+ * always). The app sets it as `generatedResources` in `config/api.ts`.
+ *
+ * @example
+ * const access: GeneratedResourcesAccess = 'role-map'
+ */
+export type GeneratedResourcesAccess = 'admin-only' | 'role-map'
+/**
+ * The app's `generatedResources` setting, bound by the v2 application at boot (RFC-0027 §10 Q2).
+ *
+ * Why a token: a `PermissionProvider` package (`@strutvane/auth`) needs to know whether the app
+ * opted in to the role map, so it wires the {@link ResourceCatalogToken} catalog only then. Reading
+ * the framework's own config file itself would be a connection docs/17 does not allow; resolving
+ * a token is one it does. Unbound (the v1 runtime, or before boot) means `'admin-only'`: check
+ * `container.has(GeneratedResourcesToken)` first and fail closed.
+ *
+ * @example
+ * const access = app.container.has(GeneratedResourcesToken) ? app.make(GeneratedResourcesToken) : 'admin-only'
+ */
+export const GeneratedResourcesToken: Token<GeneratedResourcesAccess> =
+  token<GeneratedResourcesAccess>('strutvane.generatedResources')
+/**
  * The admin screen registry (RFC-0016). The v2 application binds it before any provider registers;
  * the v1 runtime doesn't, so an add-on checks `container.has(ScreenRegistryToken)` first.
  *

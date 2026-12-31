@@ -238,7 +238,7 @@ function appFolder(): string {
     readFileSync(join(FIXTURES, 'app', 'models', 'customer.ts'), 'utf8'),
   )
   // The opt-in: policy-less generated resources follow the role map.
-  write(root, 'config/auth.ts', "export default { generatedResources: 'role-map' }\n")
+  write(root, 'config/api.ts', "export default { generatedResources: 'role-map' }\n")
   return root
 }
 

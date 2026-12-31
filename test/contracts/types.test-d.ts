@@ -117,6 +117,32 @@ describe('Actor and PermissionProvider', () => {
     expectTypeOf<Fn>().parameter(0).toEqualTypeOf<Actor | null>()
   })
 
+  test('roleNames is optional, async and read-only (RFC-0027 §10 Q2, for reports only)', () => {
+    type Fn = NonNullable<PermissionProvider['roleNames']>
+    expectTypeOf<Awaited<ReturnType<Fn>>>().toEqualTypeOf<readonly string[]>()
+    expectTypeOf<Parameters<Fn>>().toEqualTypeOf<[]>()
+    const named: PermissionProvider = {
+      can: async () => ({ allowed: false, reason: 'default-deny' }),
+      filterFor: async () => ({ op: 'false' }),
+      roleNames: async () => ['member', 'owner'],
+    }
+    void named
+    const sync: PermissionProvider = {
+      can: async () => ({ allowed: false, reason: 'default-deny' }),
+      filterFor: async () => ({ op: 'false' }),
+      // @ts-expect-error roleNames returns a promise (providers may look roles up remotely)
+      roleNames: () => ['member'],
+    }
+    void sync
+    const wrong: PermissionProvider = {
+      can: async () => ({ allowed: false, reason: 'default-deny' }),
+      filterFor: async () => ({ op: 'false' }),
+      // @ts-expect-error role names are strings, not role objects
+      roleNames: async () => [{ name: 'member' }],
+    }
+    void wrong
+  })
+
   test('actor collections are readonly (no accidental mutation of the current actor)', () => {
     expectTypeOf<Actor['roles']>().toEqualTypeOf<readonly string[]>()
   })

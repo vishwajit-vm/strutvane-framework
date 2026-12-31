@@ -1,6 +1,6 @@
 /**
- * Acceptance B-02 (2026-12-15): with `generatedResources: 'role-map'` in `config/auth.ts` (opt in,
- * 0.5.6), a generated CRUD resource without `app/policies/<model>.policy.ts` is governed by the
+ * Acceptance B-02 (2026-12-15): with `generatedResources: 'role-map'` in `config/api.ts` (opt in,
+ * 0.5.6; `config/auth.ts` until 0.6, still read with a warning until 0.7), a generated CRUD resource without `app/policies/<model>.policy.ts` is governed by the
  * role map (the bound `PermissionProvider`), admins always. Without the opt-in it stays admins
  * only, as before. With teams on, the team owner got 403 on every request and the platform admin
  * `tenant_required`, so a new resource was usable by nobody.
@@ -177,8 +177,11 @@ function write(root: string, path: string, content: string): void {
   writeFileSync(file, content)
 }
 
-/** `generatedResources` in config/auth.ts: the opt-in, the default (no key), or a typo. */
-type Access = 'role-map' | 'default' | 'rolemap'
+/**
+ * `generatedResources`: the opt-in in config/api.ts, the default (no key), a typo, or the 0.5.x
+ * opt-in in config/auth.ts (deprecated in 0.6, gone in 0.7).
+ */
+type Access = 'role-map' | 'default' | 'rolemap' | 'legacy-role-map'
 
 function appFolder(access: Access): string {
   const root = mkdtempSync(join(tmpdir(), 'sv-rolemap-'))
@@ -190,10 +193,12 @@ function appFolder(access: Access): string {
   write(
     root,
     'config/auth.ts',
-    access === 'default'
-      ? 'export default { defaultRoles: [] }\n'
-      : `export default { generatedResources: '${access}' }\n`,
+    access === 'legacy-role-map'
+      ? "export default { defaultRoles: [], generatedResources: 'role-map' }\n"
+      : 'export default { defaultRoles: [] }\n',
   )
+  if (access === 'role-map' || access === 'rolemap')
+    write(root, 'config/api.ts', `export default { generatedResources: '${access}' }\n`)
   return root
 }
 
@@ -457,6 +462,21 @@ describe.each(ENGINES)('the role map governs generated resources ($name)', (engi
           ;(await as(app, ADMIN).getJson('/api/countries')).assertStatus(200)
         },
         'default',
+      ),
+  )
+
+  test.skipIf(engine.skipped !== undefined)(
+    title('0.5.x apps: the opt-in in config/auth.ts still works in 0.6 (deprecated)'),
+    () =>
+      withApp(
+        'role-map',
+        async (app, { a1, a2 }) => {
+          const member = as(app, MEMBER_A)
+          expect(titles((await member.getJson('/api/tickets')).json)).toEqual(['a1', 'a2'])
+          ;(await member.patchJson(`/api/tickets/${a1}`, { title: 'not mine' })).assertStatus(403)
+          ;(await member.patchJson(`/api/tickets/${a2}`, { title: 'mine' })).assertStatus(200)
+        },
+        'legacy-role-map',
       ),
   )
 
