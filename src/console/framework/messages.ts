@@ -138,6 +138,27 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
     '`node strut {command}` is destructive and APP_ENV is {env}; it runs without confirmation only in local, test, testing or development.',
   'cli.hint.production_guard':
     'Set APP_ENV for this project, or pass --force --i-understand if you really mean it.',
+  // framework#83: `design:use` installs only what the catalogue declares a design (fail closed).
+  // {designs} is the catalogue's design ids, or the catalogue's address when they can't be listed.
+  'cli.error.unknown_design': 'There is no design called "{name}" in the catalogue.',
+  'cli.hint.unknown_design':
+    'Choose a design from the catalogue ({designs}). A design is a package @strutvane/design-<name> whose package.json declares "strutvane": { "kind": "design", "id": "<name>" }.',
+  'cli.error.design_not_declared':
+    '{package} does not declare itself a design, so design:use will not install it.',
+  'cli.hint.design_not_declared':
+    'Its package.json needs "strutvane": { "kind": "design", "id": "{id}" }. Ask the package author to add it (or update the package if a newer version has it), or choose a design from the catalogue ({designs}).',
+  'cli.error.design_id_mismatch':
+    '{package} declares the design id "{declared}", not "{id}", so design:use will not install it.',
+  'cli.hint.design_id_mismatch':
+    'The package @strutvane/design-<name> must declare the same name in "strutvane": { "id": "<name>" }. Ask the package author to fix it, or choose a design from the catalogue ({designs}).',
+  'cli.error.design_subpath_missing':
+    '{file} line {line} imports {subpath} from the design, but {package} does not export {subpath}, so design:use stops before changing any file.',
+  'cli.hint.design_subpath_missing':
+    'Remove that import or change it to a file {package} provides (see "exports" in its package.json), then run design:use again.',
+  'cli.error.design_catalogue_unavailable':
+    'Could not check {package} in the npm registry ({detail}), so design:use stops here.',
+  'cli.hint.design_catalogue_unavailable':
+    'design:use installs only packages the catalogue declares as designs. Check the network and the registry settings (.npmrc), then run it again. A design that is already installed is checked from node_modules, without the registry.',
   'cli.error.command_failed': '`{command}` failed with exit code {code}.',
   'cli.error.command_not_found': 'Could not find `{command}` on PATH.',
   'cli.hint.command_not_found':

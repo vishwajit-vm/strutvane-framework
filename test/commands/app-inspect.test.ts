@@ -15,6 +15,7 @@ import { appModels } from '../../src/console/commands/app/inspect.ts'
 import { configureOrm } from '../../src/database/orm/config.ts'
 import { registerSchema } from '../../src/database/schema/registry.ts'
 import { cli, fakeSpawner } from '../console/helpers.ts'
+import { commandLines, fakeRegistry } from './design-registry.ts'
 import { appFolder, cleanupFolders, sourceUrl, testEnv, writeFiles } from './helpers.ts'
 
 afterEach(cleanupFolders)
@@ -656,10 +657,12 @@ const read = (root: string, file: string): string => readFileSync(join(root, fil
 describe('design:use (FW-14)', () => {
   it('installs the design, points config/ui.ts and main.tsx at it, and removes the old one', async () => {
     const root = uiApp()
-    const spawn = fakeSpawner()
+    const spawn = fakeRegistry(root)
     const run = await cli(['design:use', 'vivid'], { cwd: root, env, spawn })
     expect(run.code).toBe(0)
-    expect(spawn.calls.map((call) => [call.command, ...call.args].join(' '))).toEqual([
+    expect(commandLines(spawn.calls)).toEqual([
+      // #83: the catalogue says it is a design before anything is installed.
+      'npm view @strutvane/design-vivid strutvane --json',
       expect.stringMatching(/^npm (install|add|i) @strutvane\/design-vivid/),
       expect.stringMatching(/^npm (uninstall|remove|rm) @strutvane\/design-crisp$/),
     ])
@@ -677,29 +680,35 @@ describe('design:use (FW-14)', () => {
 
   it('changes nothing when the install fails, or on a dry run', async () => {
     const root = uiApp()
-    const failing = fakeSpawner(() => ({ code: 1 }))
+    const failing = fakeRegistry(root, {
+      respond: (call) => (call.args[0] === 'install' ? { code: 1 } : undefined),
+    })
     expect((await cli(['design:use', 'vivid'], { cwd: root, env, spawn: failing })).code).not.toBe(
       0,
     )
     expect(read(root, 'config/ui.ts')).toContain("design: 'crisp'")
-    const spawn = fakeSpawner()
+    const spawn = fakeRegistry(root)
     const dry = await cli(['design:use', 'vivid', '--dry-run'], { cwd: root, env, spawn })
     expect(dry.code).toBe(0)
     expect(dry.stdout).toContain('would update config/ui.ts')
-    expect(spawn.calls).toEqual([])
+    // A dry run asks the registry (read-only) but installs nothing.
+    expect(commandLines(spawn.calls)).toEqual(['npm view @strutvane/design-vivid strutvane --json'])
     expect(read(root, 'resources/ui/main.tsx')).toContain('design-crisp')
   })
 
   it('refuses an unknown design, does nothing when already in use, and needs a UI', async () => {
     const root = uiApp()
-    const spawn = fakeSpawner()
+    const spawn = fakeRegistry(root)
     const unknown = await cli(['design:use', '../../evil'], { cwd: root, env, spawn })
     expect(unknown.code).toBe(2)
-    expect(unknown.stderr).toContain('crisp, vivid')
-    const same = await cli(['design:use', 'crisp'], { cwd: root, env, spawn })
+    // The hint lists the designs the catalogue declares; the malformed name never reaches npm.
+    expect(unknown.stderr).toContain('crisp, strata, vivid')
+    expect(commandLines(spawn.calls).some((line) => line.includes('evil'))).toBe(false)
+    const quiet = fakeSpawner()
+    const same = await cli(['design:use', 'crisp'], { cwd: root, env, spawn: quiet })
     expect(same.code).toBe(0)
     expect(same.stdout).toContain('already uses the crisp design')
-    expect(spawn.calls).toEqual([])
+    expect(quiet.calls).toEqual([])
     const apiOnly = await cli(['design:use', 'vivid'], { cwd: inspectableApp(), env, spawn })
     expect(apiOnly.code).toBe(3)
     expect(apiOnly.stderr).toContain('config/ui.ts')

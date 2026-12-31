@@ -24,7 +24,7 @@ import { CLI_PACKAGE } from '../version.ts'
 const SCOPE = '@strutvane/'
 
 /** Where to look when the registry can't be asked. */
-const CATALOGUE_URL = 'https://www.npmjs.com/org/strutvane'
+export const CATALOGUE_URL: string = 'https://www.npmjs.com/org/strutvane'
 
 /** One package `node strut add` can install. */
 export interface CatalogueEntry {
@@ -72,6 +72,37 @@ export function catalogueFromSearch(
 }
 
 /**
+ * Ask the npm registry for the catalogue (`npm search @strutvane`). Never throws for a registry
+ * problem: offline, a proxy, a registry error, npm missing or an unreadable answer all give
+ * `undefined`, so every caller decides what "could not ask" means for it (`node strut add` prints
+ * where to look; `design:use` refuses, fail closed).
+ *
+ * @example
+ * const entries = await searchCatalogue(ctx, project) // undefined when the registry can't be asked
+ */
+export async function searchCatalogue(
+  ctx: CommandContext,
+  project: Project,
+): Promise<CatalogueEntry[] | undefined> {
+  try {
+    const result = await ctx.services.spawn(
+      'npm',
+      ['search', SCOPE.slice(0, -1), '--json', '--searchlimit=250'],
+      { cwd: project.root, stdio: 'pipe' },
+    )
+    return result.code === 0
+      ? catalogueFromSearch(
+          result.stdout,
+          (name) => readInstalledPackage(project.root, name) !== undefined,
+        )
+      : undefined
+  } catch {
+    // npm missing or not runnable: the same answer as a registry error.
+    return undefined
+  }
+}
+
+/**
  * Print the catalogue for `node strut add` without a name. Never throws for a registry problem.
  *
  * @example
@@ -81,24 +112,7 @@ export async function listCatalogue(
   ctx: CommandContext,
   project: Project,
 ): Promise<{ data: { packages: readonly CatalogueEntry[] } }> {
-  let entries: CatalogueEntry[] | undefined
-  try {
-    const result = await ctx.services.spawn(
-      'npm',
-      ['search', SCOPE.slice(0, -1), '--json', '--searchlimit=250'],
-      { cwd: project.root, stdio: 'pipe' },
-    )
-    entries =
-      result.code === 0
-        ? catalogueFromSearch(
-            result.stdout,
-            (name) => readInstalledPackage(project.root, name) !== undefined,
-          )
-        : undefined
-  } catch {
-    // npm missing or not runnable: the same answer as a registry error.
-    entries = undefined
-  }
+  const entries = await searchCatalogue(ctx, project)
   if (entries === undefined || entries.length === 0) {
     ctx.out.warn(
       `Could not list the catalogue from the npm registry. See ${CATALOGUE_URL}, then run node strut add <id>.`,
