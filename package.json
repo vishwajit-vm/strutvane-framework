@@ -134,7 +134,7 @@
     "busboy": "1.6.0",
     "diff": "9.0.0",
     "drizzle-orm": "0.45.4",
-    "hono": "4.13.28",
+    "hono": "5.0.6",
     "magicast": "0.5.5",
     "node-diff3": "3.2.1",
     "oxc-parser": "0.158.0",
