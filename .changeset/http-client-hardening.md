@@ -1,0 +1,5 @@
+---
+'@strutvane/framework': patch
+---
+
+Outgoing request hardening in `safeFetch` and the `HttpClient`. Redirects to another origin now carry only an allow-list of request headers (`accept`, `accept-language`, `cache-control`, `content-type`, `pragma`, `user-agent`); credentials, API keys, signatures and other custom headers stay with the origin the caller named. A 307/308 redirect to another origin of a request with a body is returned to the caller instead of being followed, so the body is not resent elsewhere without a decision. Connection-level and framing headers (`host`, `connection`, `content-length`, `transfer-encoding`, `te`, `trailer`, `upgrade`, `expect`, `keep-alive`, `proxy-connection`) are refused with `invalid_header`: the client sets them from the URL and the body. `safeFetch` validates its numeric options like `HttpClient` (`timeoutMs` 1 ms to 10 minutes, `maxBytes` 1 byte to 1 GiB, `maxRedirects` 0 to 20, whole numbers), throwing `invalid_http_option` instead of treating a value such as `NaN` as no limit.
