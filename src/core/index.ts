@@ -131,6 +131,7 @@ export {
 export { type FormatResult, formatMessage, type MessageParam } from './messages/format.ts'
 export { baseLanguage, canonicalLocale, localeChain, negotiateLocale } from './messages/locale.ts'
 export { detectPackageManager, installCommand, type PackageManager } from './package-manager.ts'
+export { resourceTypeOf } from './resource-type.ts'
 export {
   ClockToken,
   ErrorRegistryToken,

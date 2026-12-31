@@ -22,7 +22,7 @@ import type {
   ResourceColumnType,
   ResourceDescription,
 } from '../../contracts/resource-catalog.ts'
-import { camelCase, singularize } from '../../core/inflection.ts'
+import { resourceTypeOf } from '../../core/resource-type.ts'
 import { tenantColumn } from '../../database/orm/tenant-scope.ts'
 import {
   allTables,
@@ -33,6 +33,9 @@ import {
 import type { ColumnDef, ColumnKind } from '../../schema/columns.ts'
 import { isInternalTable } from '../../schema/internal-tables.ts'
 import { ownerColumnOf } from './actor-owner.ts'
+
+/** Re-exported for the modules that read it from the catalog; defined in `core/resource-type.ts`. */
+export { resourceTypeOf }
 
 const TYPES: Partial<Readonly<Record<ColumnKind, ResourceColumnType>>> = {
   id: 'integer',
@@ -46,16 +49,6 @@ const TYPES: Partial<Readonly<Record<ColumnKind, ResourceColumnType>>> = {
   uuid: 'uuid',
   double: 'float',
   boolean: 'boolean',
-}
-
-/**
- * The permission resource name of a table.
- *
- * @example
- * resourceTypeOf('order_items') // 'orderItem'
- */
-export function resourceTypeOf(table: string): string {
-  return camelCase(singularize(table))
 }
 
 /** Whether a table is one the catalog may describe: in the schema, and not internal. */
