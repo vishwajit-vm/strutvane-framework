@@ -98,6 +98,7 @@ import { isInternalTable, withInternalTables } from '../schema/internal-tables.t
 import type { Replay } from '../schema/replay.ts'
 import { schemaSnapshot } from '../schema/snapshot.ts'
 import { realRoot } from '../support/real-path.ts'
+import { adminOnlyNotice } from './admin-only-notice.ts'
 import { firstAppEnv } from './app-env.ts'
 import { fillNewFactories } from './factory-generation.ts'
 import { addInverseRelations } from './inverse-relations.ts'
@@ -919,6 +920,9 @@ async function announceResources(
   // An API-only app (no @strutvane/ui) gets no screens or menu entries, so none are announced.
   const ui = hasAdminUi(root)
   for (const resource of generation.added) ctx.out.success(registeredLine(resource, prefix, { ui }))
+  // Who can use them: admins only until a policy or the role map says otherwise (#126).
+  const adminOnly = adminOnlyNotice(root, generation.added)
+  if (adminOnly !== undefined) ctx.out.info(adminOnly)
 }
 
 async function seedWith(
