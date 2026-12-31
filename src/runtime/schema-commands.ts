@@ -385,6 +385,7 @@ async function withMigrationConnection<T>(
   try {
     connection = await openDatabase(settings, {
       forMigrations: { lockTimeoutMs: migrationLockTimeoutMs(env) },
+      name: name ?? DEFAULT_CONNECTION,
     })
   } catch (error) {
     throw translate(error)
@@ -1212,7 +1213,7 @@ export async function seedV2(
   const translate = accessTranslator(settings, migrationRole, runtime)
   let connection: Connection
   try {
-    connection = await openDatabase(settings)
+    connection = await openDatabase(settings, { name: name ?? DEFAULT_CONNECTION })
   } catch (error) {
     throw translate(error)
   }
