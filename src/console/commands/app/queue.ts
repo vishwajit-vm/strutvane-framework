@@ -19,11 +19,12 @@
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { CacheManagerToken } from '../../../cache/contract.ts'
+import { LoggerToken } from '../../../core/tokens.ts'
 import type { Application } from '../../../foundation/application.ts'
 import { QueueManagerToken } from '../../../queue/config.ts'
 import { discoverJobs } from '../../../queue/discover.ts'
 import { isMissingTableError, isQueueError, missingQueueTables } from '../../../queue/errors.ts'
-import type { QueueManager } from '../../../queue/manager.ts'
+import { type QueueManager, warnJobTimeouts } from '../../../queue/manager.ts'
 import { queueTablesMigration } from '../../../queue/tables.ts'
 import { WORKER_EXIT, Worker, type WorkerOptions } from '../../../queue/worker.ts'
 import type { AnyCommand } from '../../framework/command.ts'
@@ -219,6 +220,8 @@ export function queueCommands(deps: QueueCommandDeps): readonly AnyCommand[] {
           friendly(async () => {
             const manager = managerOf(app)
             const files = await discoverJobs(app.basePath, manager.jobs)
+            // The app's own jobs are known only now: say which ones dispatch would refuse.
+            warnJobTimeouts(manager, app.make(LoggerToken))
             // Laravel's --once: one job if one is waiting, then exit (never waits for one).
             const once = ctx.flags.once === true
             if (once && ctx.flags['max-jobs'] !== undefined)
