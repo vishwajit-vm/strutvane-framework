@@ -21,6 +21,7 @@ import { join } from 'node:path'
 import type { Logger } from '../contracts/logger.ts'
 import { LoggerToken } from '../core/index.ts'
 import { detectPackageManager, installCommand } from '../core/package-manager.ts'
+import { isLoopbackHost } from '../database/loopback.ts'
 import type { Application } from '../foundation/application.ts'
 import { BootError } from '../foundation/boot-error.ts'
 import { hasBootstrapApp } from '../foundation/load.ts'
@@ -130,6 +131,7 @@ export async function startServer(options: StartServerOptions): Promise<StartedS
     env: project.env,
     ...(viteReady ? { ui: 'vite', vite: viteReady.entry } : web ? { ui: web } : {}),
   })
+  warnAppUrlMismatch(logger, server, process.env['APP_URL'])
   let stopping: Promise<void> | undefined
   return {
     project,
@@ -267,6 +269,7 @@ export async function startApplication(
     env: app.environment,
     ...(viteReady ? { ui: 'vite', vite: viteReady.entry } : web ? { ui: web } : {}),
   })
+  warnAppUrlMismatch(logger, server, app.env('APP_URL'))
   let stopping: Promise<void> | undefined
   return {
     app,
@@ -429,34 +432,105 @@ export function isApplicationProject(root: string): boolean {
 }
 
 /**
- * The URL to show people when the server starts: the listening URL, except when the server binds
- * a wildcard address (`0.0.0.0` or `::`, as `APP_HOST=0.0.0.0` does inside a Docker container).
- * Nobody can open `http://0.0.0.0:3002` from Windows, so then it is `APP_URL` when that is an
- * absolute http(s) URL (the address the app is published at, port included), else
- * `http://localhost:<port>`. Only the origin and path of `APP_URL` are shown: user info, query
- * and fragment are dropped, so a credential pasted into it is never printed. One rule for
- * `node strut dev` and `node strut start` (D-14).
+ * The URL to show people when the server starts: the address that works in a browser, sign-in
+ * included. One rule for `node strut dev` and `node strut start` (D-14, framework#127):
+ *
+ * - **A wildcard bind** (`0.0.0.0` or `::`, as `APP_HOST=0.0.0.0` does inside a Docker container):
+ *   nobody can open `http://0.0.0.0:3002` from Windows, so it is `APP_URL` when that is an absolute
+ *   http(s) URL (the address the app is published at, port included), else
+ *   `http://localhost:<port>`.
+ * - **A loopback bind** (`127.0.0.1`, `[::1]`, `localhost`) when `APP_URL` is a plain-http loopback
+ *   URL on the same port: `APP_URL`. Both spellings reach the same server, but sign-in and every
+ *   other cookie-carrying write accept only `APP_URL`'s origin (auth compares `Origin` with it), so
+ *   printing `http://127.0.0.1:3000` for an app whose `APP_URL` is `http://localhost:3000` handed
+ *   people a link whose sign-in failed with 403 (acceptance A-05).
+ * - **Anything else** (another port, another host, https): the listening URL, unchanged;
+ *   {@link appUrlMismatch} says why sign-in will be refused there.
+ *
+ * Only the origin and path of `APP_URL` are shown: user info, query and fragment are dropped, so
+ * a credential pasted into it is never printed.
  *
  * @example
- * browsableUrl({ url: 'http://0.0.0.0:3002', port: 3002 }, 'http://localhost:8080') // 'http://localhost:8080'
- * browsableUrl({ url: 'http://[::]:3002', port: 3002 }, undefined)              // 'http://localhost:3002'
- * browsableUrl({ url: 'http://127.0.0.1:3000', port: 3000 }, 'https://app.test')  // 'http://127.0.0.1:3000'
+ * browsableUrl({ url: 'http://0.0.0.0:3002', port: 3002 }, 'http://localhost:8080')   // 'http://localhost:8080'
+ * browsableUrl({ url: 'http://[::]:3002', port: 3002 }, undefined)                 // 'http://localhost:3002'
+ * browsableUrl({ url: 'http://127.0.0.1:3000', port: 3000 }, 'http://localhost:3000') // 'http://localhost:3000'
+ * browsableUrl({ url: 'http://127.0.0.1:3000', port: 3000 }, 'https://app.test')     // 'http://127.0.0.1:3000'
  */
 export function browsableUrl(
   server: Pick<RunningServer, 'url' | 'port'>,
   appUrl: string | undefined,
 ): string {
-  if (!URL.canParse(server.url) || !isWildcardAddress(new URL(server.url).hostname))
-    return server.url
+  if (!URL.canParse(server.url)) return server.url
+  const bound = new URL(server.url)
+  const configured = httpAppUrl(appUrl)
+  if (isWildcardAddress(bound.hostname))
+    return configured === undefined ? `http://localhost:${server.port}` : shownUrl(configured)
+  if (configured !== undefined && sameLoopbackServer(bound, configured, server.port))
+    return shownUrl(configured)
+  return server.url
+}
+
+/**
+ * A warning for the "Server started" log when this is a local setup (`APP_URL` a plain-http
+ * loopback URL) and the printed URL is not `APP_URL`'s origin, else `undefined`. Why: auth
+ * accepts a sign-in only from a page at `APP_URL`'s origin or the address it posts to, so after
+ * `--port 3100` with `APP_URL` still on 3000 the UI's sign-in is refused with 403; this names the
+ * fix before anyone tries. Never for an https or non-loopback `APP_URL`: that is a proxy in front
+ * (production behind nginx binds `127.0.0.1` on purpose), and advice to point `APP_URL` at a
+ * plain-http loopback address there would make the session cookie lose `Secure`. Never for a
+ * wildcard bind either: inside a container the published port legitimately differs.
+ *
+ * @example
+ * appUrlMismatch({ url: 'http://127.0.0.1:3100', port: 3100 }, 'http://localhost:3000')
+ * // 'APP_URL is http://localhost:3000, but this server listens on http://127.0.0.1:3100: …'
+ */
+export function appUrlMismatch(
+  server: Pick<RunningServer, 'url' | 'port'>,
+  appUrl: string | undefined,
+): string | undefined {
+  if (!URL.canParse(server.url)) return undefined
+  const bound = new URL(server.url)
+  if (isWildcardAddress(bound.hostname)) return undefined
+  const configured = httpAppUrl(appUrl)
+  if (
+    configured === undefined ||
+    configured.protocol !== 'http:' ||
+    !isLoopbackHost(configured.hostname)
+  )
+    return undefined
+  if (sameLoopbackServer(bound, configured, server.port)) return undefined
+  // `localhost` names a loopback bind of any spelling (sameLoopbackServer); `[::1]` only itself.
+  const suggested = bound.hostname === '[::1]' ? bound.origin : `http://localhost:${server.port}`
+  return `APP_URL is ${configured.origin}, but this server listens on ${bound.origin}: sign-in from the page you open is refused (403) unless it is at APP_URL. Set APP_URL=${suggested} in .env, or start the server on APP_URL's port.`
+}
+
+/** `APP_URL` as a URL when it is an absolute http(s) URL, else `undefined`. */
+function httpAppUrl(appUrl: string | undefined): URL | undefined {
   const configured = appUrl?.trim() ?? ''
-  if (URL.canParse(configured)) {
-    const parsed = new URL(configured)
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      const path = parsed.pathname.replace(/\/+$/, '')
-      return `${parsed.origin}${path}`
-    }
-  }
-  return `http://localhost:${server.port}`
+  if (!URL.canParse(configured)) return undefined
+  const parsed = new URL(configured)
+  return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : undefined
+}
+
+/** Origin and path only: never user info, a query or a fragment someone put in `APP_URL`. */
+function shownUrl(url: URL): string {
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`
+}
+
+/**
+ * `true` when a loopback bind and a plain-http loopback `APP_URL` name the same server: same
+ * port, and the same host, or `APP_URL` says `localhost` (the name the skeleton writes, which the
+ * browser resolves to this machine's loopback). Two different addresses (`127.0.0.1` and `[::1]`)
+ * are never the same: another local process can listen on the other family's port. https is
+ * excluded: this server speaks plain http, so an https `APP_URL` is a proxy in front.
+ */
+function sameLoopbackServer(bound: URL, configured: URL, port: number): boolean {
+  if (configured.protocol !== 'http:') return false
+  if (!isLoopbackHost(bound.hostname) || !isLoopbackHost(configured.hostname)) return false
+  const host = configured.hostname.toLowerCase()
+  if (host !== 'localhost' && host !== bound.hostname.toLowerCase()) return false
+  const configuredPort = configured.port === '' ? 80 : Number(configured.port)
+  return configuredPort === port
 }
 
 /** The "Server started" log fields: the URL to open, plus the bind address when it differs. */
@@ -466,6 +540,16 @@ function serverStartedUrls(
 ): { url: string; listen?: string } {
   const url = browsableUrl(server, appUrl)
   return url === server.url ? { url } : { url, listen: server.url }
+}
+
+/** Log {@link appUrlMismatch}'s warning, when there is one, right after "Server started". */
+function warnAppUrlMismatch(
+  logger: Logger,
+  server: RunningServer,
+  appUrl: string | undefined,
+): void {
+  const warning = appUrlMismatch(server, appUrl)
+  if (warning !== undefined) logger.warn(warning)
 }
 
 /**

@@ -20,7 +20,8 @@ try {
     ...(hostname ? { hostname } : {}),
     ...(force === '--force-debug' ? { forceDebug: true } : {}),
   })
-  // A wildcard bind (APP_HOST=0.0.0.0 in Docker) is shown as APP_URL or localhost (D-14).
+  // APP_URL when it names this server (a wildcard bind in Docker, D-14; a loopback bind on the
+  // same port, #127), so the printed link can sign in; else the listening URL, and a warning.
   process.stdout.write(`Strutvane dev server: ${startedUrl(started)}\n`)
   await stopOnSignals(started)
 } catch (error) {
