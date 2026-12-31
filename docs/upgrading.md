@@ -4,6 +4,82 @@
 
 Before 1.0 a minor version (`0.5` → `0.6`) may change public APIs, so each one gets a section here: what changes, what an app does, and what an add-on does. Patch versions (`0.5.8` → `0.5.9`) need no steps.
 
+## 0.6 → 0.7
+
+0.7.0 ships the first add-on seams of hub RFC-0042 (decision #174) and three public APIs that came out of the 0.6.x acceptance work. Most of it is additive. Three changes can break an app or an add-on, and each says what to do: the [port default for outgoing requests](#outgoing-requests-the-vetted-fetch-rfc-0042-n1), the [new required `QueryEvent` fields](#query-events-carry-startedat-and-connection-rfc-0042-o1) (test fakes only) and the [hook payload `type`](#resourcetypeof-and-the-resourcebeforewrite-type) (renamed tables only). 0.6.1 is the last 0.6 release.
+
+1. [Outgoing requests: the vetted fetch](#outgoing-requests-the-vetted-fetch-rfc-0042-n1) (RFC-0042 N1): ports 80 and 443 by default, one deadline that includes DNS, `check()`, `untrusted()` and `config/http.ts`.
+2. [Query events carry `startedAt` and `connection`](#query-events-carry-startedat-and-connection-rfc-0042-o1) (RFC-0042 O1).
+3. [ORM timestamps come from the app clock](#orm-timestamps-come-from-the-app-clock-rfc-0042-e2) (RFC-0042 E2): a behaviour change in tests only.
+4. [`resourceTypeOf()` and the `resource.beforeWrite` type](#resourcetypeof-and-the-resourcebeforewrite-type).
+5. [New, additive](#new-additive-in-07): secret helpers (K1), shared helpers (X1), `ResourceDescription.global`.
+
+### Before you upgrade
+
+1. Search your app for outgoing requests to a port other than 80 or 443 (`safeFetch`, `HttpClientToken`, the `Http` facade, a webhook or Slack log channel pointed at `:8080`, `:8443`…). Each needs an allowed host, an allowed range or a `ports` option, see below.
+2. If your tests build `QueryEvent` objects by hand, add the two new fields.
+3. Check that every add-on you use accepts 0.7 (its `@strutvane/framework` peer range and its `strutvane.compat`, see [For add-on authors](#for-add-on-authors-07)). The CLI refuses a package whose `strutvane.compat` does not accept its version (`incompatible_package`, exit code 7).
+
+### Outgoing requests: the vetted fetch (RFC-0042 N1)
+
+`safeFetch` and the `HttpClient` (and so `HttpClientToken`, the `Http` facade, and the webhook and Slack log channels) become the vetted fetch for URLs users type. Full rules: [security.md](security.md).
+
+| | 0.6 | 0.7 |
+|---|---|---|
+| A URL on a port other than 80 or 443 | sent, if the host passed the address checks | refused with `port_not_allowed` before any socket opens, on every redirect hop too, unless the host is exactly allowed, the address is in an allowed range, every resolved address is in an allowed range, or `ports` allows it |
+| Name resolution time | not counted against `timeoutMs` | counted: one deadline covers DNS, connecting, redirects and the body |
+| `ssrf_blocked` and similar messages | named the address | name the host and the reason; the address is in `error.cause` |
+| Webhook and Slack log channels | the system resolver | `resolver: 'dns'` (DNS servers directly, cancelled at the deadline) |
+
+**What to do:**
+
+- For an internal service on another port, add `ports: [80, 443, 8443]` (or `'any'`) to that client or request (`PendingRequest.ports()`), or allow its host exactly. Wildcard entries do not keep every port.
+- If a slow resolver sometimes takes most of your `timeoutMs`, raise `timeoutMs` or use `resolver: 'dns'`.
+- Code that matched the address in a message reads `error.cause` instead.
+- New and optional: `config/http.ts` (`allow`, `ports`, `resolver`, `timeoutMs`, `maxBytes`) for the bound client, checked at boot (`invalid_http_config` names the key). Once it has an `allow` list, send user-supplied URLs through `Http.untrusted()` (or `client.untrusted()`), never through the bound client as it is.
+- New: `check(url)` on the client and on a pending request, to refuse a URL when it is saved; `HttpClientError.status` on `response_too_large`; the root entry exports `DnsResolver`, `ResolverSetting`, `PortSetting`, `HttpClientOptions` and `HttpClientErrorCode`. `Resolver` stays as a deprecated alias of `DnsResolver`.
+
+### Query events carry `startedAt` and `connection` (RFC-0042 O1)
+
+`QueryEvent` (`Connection.onQuery`) gains `startedAt` (epoch milliseconds; `startedAt + durationMs` is the end) and `connection` (the configured name: `default` for `DB_*`, the declared name for extra connections, `unnamed` for a hand-built `new Connection(driver)` without a `name`). New: `Connection.name`, the `ConnectionOptions` type, `UNNAMED_CONNECTION`, and a `name` option on `openDatabase` / `openDatabaseLazily`. Reference: [database.md](database.md#query-events-onquery).
+
+**What to do:** nothing, unless your code builds `QueryEvent` objects by hand (test fakes): both fields are required, so add them.
+
+### ORM timestamps come from the app clock (RFC-0042 E2)
+
+`created_at`, `updated_at` and `deleted_at` now come from the bound `ClockToken`, which the `Application` hands to the ORM at kernel boot (after every provider's `register()`). Production is unchanged: the default clock is the system clock. Reference: [orm.md](orm.md#timestamps-and-the-app-clock).
+
+**What to do:** nothing for production. A test that binds a fake `ClockToken` now sees the fake time in rows, so an assertion that expected the real time there needs updating. The setting is process-wide: two apps booted in one test worker share the clock of the one booted last. Scripts without an `Application` call `configureOrm({ clock })` themselves. A clock whose `now()` returns anything but a finite number is refused before a row is written.
+
+### `resourceTypeOf()` and the `resource.beforeWrite` type
+
+`resourceTypeOf(table)` (`@strutvane/framework/core`) is the permission resource name of a table (`invoice_lines` → `invoiceLine`). The resource catalog, the role-map policy and the CRUD controller now all use it.
+
+**What to do:** only if a model's `table` option does not match its class name (class `Staff`, table `employees`): the `type` in the `resource.beforeWrite` hook payload is now `employee` (as in the catalog and role maps), where 0.6 gave `staff`. Update hook handlers that compare `type` for such a model. Add-ons that derived resource names themselves call `resourceTypeOf()` instead.
+
+### New, additive in 0.7
+
+- **Secret helpers (RFC-0042 K1):** `compareSecret(presented, expected)` (`/core`), `replaceEnvSecret(root, key, options)` (`/devkit`, new error codes `unsafe_env_path` and `env_write_failed`) and `Encrypter.decryptStringWithKeyInfo()` (`{ value, stale }`). See [package-authors.md](package-authors.md).
+- **Shared helpers (RFC-0042 X1):** `parseJsonSafely` with `JsonLimitError` (root), `ipBucket` (root) and `relationSingular` (`/database`), the very functions the framework runs. The framework's own HTML escapers now delegate to the public `escapeHtml`; output is unchanged.
+- **`ResourceDescription.global`** (`/contracts`): set by the resource catalog for a table created or marked `{ global: true }` that has no tenant column, so a `PermissionProvider` can tell data shared with every team from a platform-wide table. A provider that ignores it behaves as before.
+
+### For add-on authors (0.7)
+
+1. **Widen the framework range** in both places, so the package installs next to 0.7 and the 0.7 CLI loads it:
+
+   ```json
+   {
+     "peerDependencies": { "@strutvane/framework": "^0.6.0 || ^0.7.0" },
+     "strutvane": { "compat": "^0.6.0 || ^0.7.0" }
+   }
+   ```
+
+   Keep the lower bound your package really needs. Drop `^0.6…` only when you start using an API that is new in 0.7, and say so in your changeset.
+2. **Run your gate against 0.7** (`npm install -D @strutvane/framework@^0.7.0`, then `npm run ci`), and against the lowest version you still accept.
+3. **Replace the copies** that RFC-0042 lists for 0.7 (JSON limits, rate-limit buckets, relation names, token comparison, `.env` secret rotation, outgoing requests to user-supplied URLs) with the shared versions above, each with a parity test on your own cases before you delete your copy.
+4. **If you send user-supplied URLs** (webhooks, notification channels, health targets), use `untrusted()` or `safeFetch`, `resolver: 'dns'`, and `check(url)` when the URL is saved; set `ports` if a target may sit on another port.
+5. **If your tests fake `QueryEvent`** or bind a fake `ClockToken`, apply the two changes above.
+
 ## 0.5 → 0.6
 
 0.6.0 ships six changes. The first two were decided by the project lead on 28 Dec 2026; the other four change behaviour, so they wait for a minor version too. 0.5.9 is the last 0.5 release.
