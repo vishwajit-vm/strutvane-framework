@@ -88,7 +88,11 @@ interface FormatOption {
 /** `single` (one file) or `daily` (one file per UTC day). */
 export interface FileChannelConfig extends LevelOption, FormatOption {
   readonly driver: 'single' | 'daily'
-  /** Directory, relative to the project root. Default: `LOG_PATH`. */
+  /**
+   * Directory, relative to the project root. Default: `LOG_PATH`. A path to a `.log` file
+   * (`storage/logs/strutvane.log`, Laravel's form) means its folder, with the file's stem as the
+   * default `name`.
+   */
   readonly path?: string
   /** File base name (letters, digits, `_`): `payments` → `payments-2026-11-15.log`. Default: `strutvane`. */
   readonly name?: string
@@ -540,6 +544,24 @@ function formatOf(
   return isLogFormat(value) ? value : fallback
 }
 
+/**
+ * A file channel `path` that names a `.log` file (`storage/logs/strutvane.log`), split into its
+ * directory and base name; `undefined` for a directory path. A stem that is not a valid base
+ * name is left for the usual `name` check to report.
+ *
+ * @example
+ * logFilePath('storage/logs/strutvane.log') // { dir: 'storage/logs', base: 'strutvane' }
+ * logFilePath('storage/logs') // undefined
+ */
+export function logFilePath(
+  path: string,
+): { readonly dir: string; readonly base: string } | undefined {
+  const match = /^(.*?)[\\/]*([^\\/]+)\.log[\\/]*$/i.exec(path.trim())
+  if (match === null) return undefined
+  const [, dir = '', base = ''] = match
+  return { dir: dir === '' ? '.' : dir, base }
+}
+
 function resolveFile(
   problems: Problems,
   where: string,
@@ -548,16 +570,22 @@ function resolveFile(
   root: string,
 ): ResolvedFileChannel {
   let dir = d.path
-  if (c.path !== undefined) {
-    if (typeof c.path !== 'string' || c.path.trim() === '')
+  // Laravel's file channels take the file (`storage/logs/laravel.log`) as `path`. Read such a path
+  // the same way: the folder is the directory and the file's stem the base name, unless `name`
+  // says otherwise. Before, `storage/logs/strutvane.log` became a *folder* holding
+  // `strutvane-<date>.log` (acceptance 2026-12-29, A-17; the skeleton's config wrote it, skeleton#26).
+  const fileLike = typeof c.path === 'string' ? logFilePath(c.path) : undefined
+  const path = fileLike?.dir ?? c.path
+  if (path !== undefined) {
+    if (typeof path !== 'string' || path.trim() === '')
       problems.push(`${where}.path: must be a directory such as "storage/logs"`)
     else {
-      const checked = logDirectory(c.path, root)
+      const checked = logDirectory(path, root)
       if (checked.problem === undefined) dir = checked.dir
-      else problems.push(`${where}.path: "${c.path.slice(0, 200)}" ${checked.problem}`)
+      else problems.push(`${where}.path: "${path.slice(0, 200)}" ${checked.problem}`)
     }
   }
-  const base = c.name ?? DEFAULT_LOG_BASE
+  const base = c.name ?? fileLike?.base ?? DEFAULT_LOG_BASE
   if (typeof base !== 'string' || !isLogBaseName(base))
     problems.push(
       `${where}.name: "${String(base)}" can't be a file name; use letters, digits and _ (e.g. "payments")`,

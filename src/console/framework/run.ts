@@ -453,11 +453,35 @@ export function renderMessages(failure: CliFailure): { message: string; hint?: s
     return variant !== undefined && messages.has(variant) ? variant : plain
   }
   const key = pick('error')
-  const message = messages.has(key)
-    ? messages.format(key, params)
-    : String(params['detail'] ?? failure.code)
   const hintKey = pick('hint')
-  return messages.has(hintKey) ? { message, hint: messages.format(hintKey, params) } : { message }
+  // A command's own text (`detail`) wins over a catalog entry it can't fill: an app command that
+  // reuses a code (`model_not_found`) with only a detail printed `Model "{model}" does not exist
+  // ({path} is missing)` with the braces raw (A-13). Never show an unfilled placeholder.
+  const detail = params['detail']
+  if (detail !== undefined && !fillable(messages.resolve(key), params))
+    return { message: String(detail) }
+  const message = messages.has(key) ? messages.format(key, params) : String(detail ?? failure.code)
+  return messages.has(hintKey) && fillable(messages.resolve(hintKey), params)
+    ? { message, hint: messages.format(hintKey, params) }
+    : { message }
+}
+
+/** A catalog argument: `{name}`, or the name of `{count, plural, …}`. */
+const MESSAGE_ARGUMENT = /\{\s*([A-Za-z_][\w]*)\s*[,}]/g
+
+/**
+ * `true` when every argument of `template` has a value in `params` (or there is no template).
+ *
+ * @example
+ * fillable('Model "{model}" does not exist.', { detail: 'x' }) // false
+ */
+export function fillable(template: string | undefined, params: ErrorParams): boolean {
+  if (template === undefined) return true
+  for (const match of template.matchAll(MESSAGE_ARGUMENT)) {
+    const name = match[1]
+    if (name !== undefined && params[name] === undefined) return false
+  }
+  return true
 }
 
 function issueText(issue: CliIssue): string {

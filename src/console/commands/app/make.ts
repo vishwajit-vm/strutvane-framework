@@ -96,7 +96,7 @@ function controllerModel(root: string, model: Names): ControllerModel {
     throw commandError(
       'model_not_found',
       `No model ${model.pascal} at app/models/${model.kebab}.ts.`,
-      `Create it first (node strut make:migration create_${model.snakePlural}_table, then node strut migrate), or name another with --model=<Model>.`,
+      `Create it first (node strut make:migration create_${model.snakePlural}_table, then node strut migrate), name another with --model=<Model>, or leave out --resource for a plain controller.`,
       EXIT.VALIDATION,
     )
   const source = readFileSync(join(root, 'app', 'models', file), 'utf8')

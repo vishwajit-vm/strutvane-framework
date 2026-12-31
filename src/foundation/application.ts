@@ -1906,7 +1906,15 @@ export class Application implements CoreApplication<object> {
     >()
     for (const route of booted.routes) {
       const action = route.action
-      if (route.resourceAction === undefined || action.kind !== 'controller') continue
+      if (action.kind !== 'controller') continue
+      // The restore route is a plain `Route.post('/posts/{post}/restore', [PostController,
+      // 'restore'])` (what resources.gen.ts writes for a soft-deleting table), not part of
+      // apiResource: count it as the controller's `restore` action, so the manifest can offer the
+      // button (A-16: it always said restore: false).
+      const resourceAction =
+        route.resourceAction ??
+        (action.method === 'restore' && route.uri.endsWith('}/restore') ? 'restore' : undefined)
+      if (resourceAction === undefined) continue
       if (!route.uri.startsWith(prefix)) continue
       let entry = found.get(action.controller)
       if (entry === undefined) {
@@ -1917,8 +1925,8 @@ export class Application implements CoreApplication<object> {
         entry = { controller, actions: new Set(), path: undefined }
         found.set(action.controller, entry)
       }
-      entry.actions.add(route.resourceAction)
-      if (route.resourceAction === 'index' || route.resourceAction === 'store')
+      entry.actions.add(resourceAction)
+      if (resourceAction === 'index' || resourceAction === 'store')
         entry.path = route.uri.slice(prefix.length)
     }
     const registry = this.make(PolicyRegistryToken)

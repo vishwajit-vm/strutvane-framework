@@ -122,6 +122,10 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.hint.incompatible_plugins': 'Run `node strut doctor` for details.',
   'cli.error.framework_required': '`node strut {command}` is provided by @strutvane/framework.',
   'cli.hint.framework_required': 'Install it with: node strut add framework',
+  'cli.error.framework_command_planned':
+    '`node strut {command}` is planned but not available in any @strutvane/framework release yet.',
+  'cli.hint.framework_command_planned':
+    'Run `node strut list` to see the commands this project has. Track the plans in the framework changelog.',
   'cli.error.framework_command_missing':
     'The installed @strutvane/framework does not provide `node strut {command}`.',
   'cli.hint.framework_command_missing':
