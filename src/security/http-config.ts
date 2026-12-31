@@ -30,11 +30,9 @@
  */
 import { BootError } from '../foundation/boot-error.ts'
 import type { HttpClientOptions } from './http.ts'
-import { parseAllowList, parsePorts } from './http-client.ts'
+import { MAX_RESPONSE_BYTES, MAX_TIMEOUT_MS, parseAllowList, parsePorts } from './http-client.ts'
 
 const KEYS: ReadonlySet<string> = new Set(['allow', 'ports', 'resolver', 'timeoutMs', 'maxBytes'])
-const MAX_TIMEOUT_MS = 10 * 60 * 1000
-const MAX_BYTES = 1024 * 1024 * 1024
 
 /**
  * Turn the `http` config tree (or `undefined` without `config/http.ts`) into `HttpClient`
@@ -70,7 +68,7 @@ export function httpClientOptionsFromConfig(raw: unknown): HttpClientOptions {
   if (timeoutMs !== undefined)
     options = { ...options, timeoutMs: wholeNumber('timeoutMs', timeoutMs, MAX_TIMEOUT_MS) }
   if (maxBytes !== undefined)
-    options = { ...options, maxBytes: wholeNumber('maxBytes', maxBytes, MAX_BYTES) }
+    options = { ...options, maxBytes: wholeNumber('maxBytes', maxBytes, MAX_RESPONSE_BYTES) }
   return Object.freeze(options)
 }
 

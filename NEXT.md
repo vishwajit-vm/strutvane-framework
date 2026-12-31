@@ -40,6 +40,8 @@ The per-branch notes are in git history: `git show <branch head>:NEXT.md`.
   and `MAX_*` limits kept everywhere; #147's `systemResolver`, ports, resolver option and `resolverOption()` kept;
   #147's local `bounded()` dropped. #147's new `checkFetchTarget()` checks `timeoutMs` with `boundedOption()` too.
 - `docs/package-authors.md` (#147 on #121): both 0.7 bullets kept.
+- Integration fix (no conflict marker): #147's `src/security/http-config.ts` kept its own copies of the timeout and
+  size limits; it now imports #156's `MAX_TIMEOUT_MS` / `MAX_RESPONSE_BYTES` (same values, one source).
 
 ## Version commit
 - `npx changeset version`: 0.6.1 → **0.7.0**; seven changesets consumed, all `minor`.
