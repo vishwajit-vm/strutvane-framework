@@ -11,6 +11,7 @@ import { type AnyCommand, defineCommand } from '../framework/command.ts'
 import { CliError } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
 import type { Output } from '../framework/output.ts'
+import { markV1Only } from '../framework/scope.ts'
 import { isApplicationRoot } from '../project/project.ts'
 import type { CompileResult, WriteResult } from '../registry/compiler.ts'
 import { RegistryCompiler } from '../registry/compiler.ts'
@@ -120,6 +121,8 @@ export const registryBuildCommand: AnyCommand = defineCommand({
     return { data: { ...summary, written } }
   },
 })
+// Only `strutvane.config.ts` projects can use it, so applications do not list it (#133).
+markV1Only(registryBuildCommand)
 
 export const registryWatchCommand: AnyCommand = defineCommand({
   name: 'registry:watch',
@@ -173,3 +176,5 @@ export const registryWatchCommand: AnyCommand = defineCommand({
     return { data: { builds } }
   },
 })
+// Only `strutvane.config.ts` projects can use it, so applications do not list it (#133).
+markV1Only(registryWatchCommand)
