@@ -135,6 +135,19 @@ export interface NewProjectLabel {
   label_id: number
 }
 
+/** A row of the `project_tag` pivot: tenant-scoped, linking a tenant project to a global tag (framework#130). */
+export interface ProjectTag {
+  tenant_id: string
+  project_id: string
+  tag_id: number
+}
+
+/** What creating a project_tag row needs. */
+export interface NewProjectTag {
+  project_id: string
+  tag_id: number
+}
+
 /** A row of the `tasks` table: a child of projects, carrying the tenant column itself. */
 export interface Task {
   id: number
@@ -396,6 +409,12 @@ export interface Tables {
     row: ProjectLabel
     insert: NewProjectLabel
     update: Partial<NewProjectLabel>
+    json: object
+  }
+  project_tag: {
+    row: ProjectTag
+    insert: NewProjectTag
+    update: Partial<NewProjectTag>
     json: object
   }
   tasks: { row: Task; insert: NewTask; update: Partial<NewTask>; json: object }
