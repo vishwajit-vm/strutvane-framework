@@ -6,6 +6,9 @@
  * - **Type:** `camelCase(singular(table))`: `projects` → `project`, `order_items` → `orderItem`,
  *   the names `config/auth.ts` role maps and `wildcardExclude` use.
  * - **Tenant column:** the ORM's tenant column, when tenancy is on and the table has it.
+ * - **Global:** `global: true` when the table is marked `{ global: true }` (shared with every
+ *   team, RFC-0027 §A3.2) and no tenant column is described; never on any other table, so a
+ *   table that only lacks a tenant column stays platform-wide for the provider (fail closed).
  * - **Owner column:** `owner_id`, else `user_id`, when it references `users`: the same columns
  *   the generated API fills from the signed-in user (`actor-owner.ts`).
  * - **Columns:** those whose values memory and SQL compare alike (text, uuid, integers, doubles,
@@ -131,14 +134,16 @@ function describe(table: string): ResourceDescription | undefined {
     if (type !== undefined) columns.push(Object.freeze({ name: column.name, type }))
   }
   const tenant = tenantColumn()
+  const scoped = tenant !== undefined && state.columns.some((column) => column.name === tenant)
   const owner = ownerColumnOf(state.columns)
   return Object.freeze({
     type: resourceTypeOf(table),
     table,
     columns: Object.freeze(columns),
-    ...(tenant !== undefined && state.columns.some((column) => column.name === tenant)
-      ? { tenantColumn: tenant }
-      : {}),
+    ...(scoped ? { tenantColumn: tenant } : {}),
+    // The mark and a tenant column never go together: schema refuses that pair, and should a
+    // snapshot hold it anyway, the tenant column wins (narrower for every provider).
+    ...(state.global === true && !scoped ? { global: true as const } : {}),
     ...(owner === undefined ? {} : { ownerColumn: owner }),
   })
 }
