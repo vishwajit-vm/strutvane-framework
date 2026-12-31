@@ -60,6 +60,7 @@ import type { FormRequest } from '../../validation/form-request.ts'
 import { MetadataRequest } from '../../validation/from-metadata.ts'
 import { uniqueCombinationIssue } from '../errors.ts'
 import { actorOwnedColumns, ownerValue } from './actor-owner.ts'
+import { adminOnlyWithHint } from './admin-only-hint.ts'
 import type { HttpContext } from './context.ts'
 import { generatedResourcesAccess } from './generated-resources.ts'
 import type {
@@ -114,9 +115,13 @@ export const ADMIN_ONLY: Policy<unknown> = Object.freeze({
 /** One role-map policy per table, so the same model always resolves to the same object. */
 const roleMapPolicies = new Map<string, Policy<unknown>>()
 
+/** One admins-only policy per table (with its once-per-app log hint, #126), cached the same way. */
+const adminOnlyPolicies = new Map<string, Policy<unknown>>()
+
 /**
- * The policy of a generated resource without `app/policies/<model>.policy.ts`. By default
- * {@link ADMIN_ONLY}, as in every release before 0.5.6. With `generatedResources: 'role-map'` in
+ * The policy of a generated resource without `app/policies/<model>.policy.ts`. By default it
+ * decides exactly like {@link ADMIN_ONLY}, as in every release before 0.5.6, and logs once per
+ * app why a signed-in non-admin was refused and how to let them in (#126, `admin-only-hint.ts`). With `generatedResources: 'role-map'` in
  * `config/auth.ts` (opt in; `generated-resources.ts`), the role map of the bound
  * PermissionProvider decides, admins always (acceptance B-02; `role-map-policy.ts`); without a
  * provider that is admins only again. Read from the current app on every call.
@@ -125,8 +130,17 @@ const roleMapPolicies = new Map<string, Policy<unknown>>()
  * await allows(generatedPolicy(Project), 'create', teamOwner) // true only with the opt-in and owner: ['*']
  */
 export function generatedPolicy(model: ResourceModel<ResourceRecord>): Policy<unknown> {
-  if (generatedResourcesAccess() !== 'role-map') return ADMIN_ONLY
   const table = model.metadata().table
+  if (generatedResourcesAccess() !== 'role-map') {
+    // Decides exactly like ADMIN_ONLY; it also logs, once per app, why a signed-in non-admin
+    // (a team owner, say) was refused and how to let them in (acceptance #126).
+    let policy = adminOnlyPolicies.get(table)
+    if (policy === undefined) {
+      policy = adminOnlyWithHint({ name: model.name, table })
+      adminOnlyPolicies.set(table, policy)
+    }
+    return policy
+  }
   let policy = roleMapPolicies.get(table)
   if (policy === undefined) {
     policy = roleMapPolicy(table)

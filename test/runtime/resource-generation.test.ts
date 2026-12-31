@@ -16,17 +16,19 @@ import { pathToFileURL } from 'node:url'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
 import { type CommandContextLike, commands } from '../../src/commands.ts'
 import { policyStub } from '../../src/console/make/migration-first.ts'
+import { LoggerToken } from '../../src/core/tokens.ts'
 import { configureOrm, registerSchema } from '../../src/database/index.ts'
 import { Application } from '../../src/foundation/application.ts'
 import type { AuthUser } from '../../src/foundation/registry.ts'
 import { defineRoutes, type RouteEntry } from '../../src/routing/route.ts'
 import {
+  adminOnlyNotice,
   hasAdminUi,
   importsGeneratedRoutes,
   registeredLine,
 } from '../../src/runtime/resource-generation.ts'
 import { testClient } from '../../src/testing/app-client.ts'
-import { APP_KEY } from '../app/helpers.ts'
+import { APP_KEY, MemoryLogger } from '../app/helpers.ts'
 import { strut } from '../commands/helpers.ts'
 
 const SRC = pathToFileURL(join(import.meta.dirname, '..', '..', 'src')).href
@@ -571,5 +573,104 @@ describe('an API-only app is told about its API only (acceptance B-18)', () => {
     expect(registeredLine(pivot, '/api')).toBe(
       'registered: API /api/product-tag (pivot table: no screen or menu entry)',
     )
+  })
+})
+
+describe('a resource only admins can use says so (acceptance #126)', () => {
+  const AUTH_CONFIG = "export default { roles: { owner: ['*'], member: ['*.viewAny'] } }\n"
+  const notes = (output: Output): string[] =>
+    output.info.filter((line) => line.startsWith('Only admins can use'))
+  const customers = {
+    table: 'customers',
+    model: 'Customer',
+    route: 'customers',
+    menu: 'Customers',
+    ownController: false,
+  } as const
+
+  test('migrate names the new admin-only resources and the two ways to open them, once', async () => {
+    const root = appFolder()
+    write(root, 'config/auth.ts', AUTH_CONFIG)
+    const first = await migrate(root)
+    expect(notes(first)).toEqual([
+      "Only admins can use Customer yet: it has no policy file, so other signed-in users get 403 (forbidden) on them. Write the rules in a policy (node strut make:policy Customer), or let the roles of config/auth.ts decide with generatedResources: 'role-map' there (node strut permissions lists what that would open first).",
+    ])
+    // Only with new resources, like the registered: line.
+    expect(notes(await migrate(root))).toEqual([])
+  })
+
+  test('a teams app is told why owners and members get 403', async () => {
+    const root = appFolder()
+    write(root, 'config/auth.ts', AUTH_CONFIG)
+    write(root, 'config/tenancy.ts', "export default { column: 'tenant_id' }\n")
+    expect(adminOnlyNotice(root, [customers])).toContain(
+      'it has no policy file, so team owners and members get 403 (forbidden) on them.',
+    )
+  })
+
+  test('nothing to say: opted in, a policy, an own controller, or no sign-in at all', () => {
+    const root = appFolder()
+    // No config/auth.ts: nobody but the app itself signs in.
+    expect(adminOnlyNotice(root, [customers])).toBeUndefined()
+    write(root, 'config/auth.ts', AUTH_CONFIG)
+    expect(adminOnlyNotice(root, [customers])).toBeDefined()
+    expect(adminOnlyNotice(root, [{ ...customers, ownController: true }])).toBeUndefined()
+    // The opt-in in either file (0.6 moves it to config/api.ts); a commented-out one doesn't count.
+    write(root, 'config/api.ts', "export default {\n  // generatedResources: 'role-map',\n}\n")
+    expect(adminOnlyNotice(root, [customers])).toBeDefined()
+    write(root, 'config/api.ts', "export default { generatedResources: 'role-map' }\n")
+    expect(adminOnlyNotice(root, [customers])).toBeUndefined()
+    write(root, 'config/api.ts', 'export default {}\n')
+    write(root, 'config/auth.ts', `export default { generatedResources: "role-map" }\n`)
+    expect(adminOnlyNotice(root, [customers])).toBeUndefined()
+    write(root, 'config/auth.ts', AUTH_CONFIG)
+    write(root, 'app/policies/customer.policy.ts', 'export default class CustomerPolicy {}\n')
+    expect(adminOnlyNotice(root, [customers])).toBeUndefined()
+  })
+
+  test('the API logs why it refused a signed-in non-admin, once per resource; clients see only 403', async () => {
+    const root = appFolder()
+    await migrate(root)
+    const source = read(root, 'routes/resources.gen.ts').replace(
+      "from '@strutvane/framework'",
+      `from '${SRC}/index.ts'`,
+    )
+    write(root, 'routes/resources.loaded.ts', source)
+    const loaded = (await import(
+      pathToFileURL(join(root, 'routes', 'resources.loaded.ts')).href
+    )) as { default: readonly RouteEntry[] }
+    const app = Application.configure({
+      basePath: root,
+      env: { APP_ENV: 'testing', APP_KEY, ...ENV },
+    })
+      .withRouting({ api: defineRoutes([...loaded.default]) })
+      .create()
+    apps.push(app)
+    const logger = new MemoryLogger()
+    app.container.value(LoggerToken, logger)
+    await app.boot()
+    const client = testClient(app).withoutCsrf()
+    const hints = (): string[] =>
+      logger.messages('info').filter((line) => line.startsWith('Customer (customers) refused'))
+
+    // A guest and an admin never trigger it.
+    expect((await client.getJson('/api/customers')).status).toBe(401)
+    ;(await client.actingAs(ADMIN).getJson('/api/customers')).assertStatus(200)
+    expect(hints()).toEqual([])
+
+    const refused = await client.actingAs(MEMBER).getJson('/api/customers')
+    expect(refused.status).toBe(403)
+    // The client gets the standard problem, nothing about files or settings.
+    expect(JSON.stringify(refused.json)).not.toContain('policy')
+    expect(JSON.stringify(refused.json)).not.toContain('generatedResources')
+    expect(hints()).toEqual([
+      "Customer (customers) refused a signed-in user who is not an admin: it is served by the generated controller and has no policy file, so only admins may use it (generatedResources: 'admin-only', the default). In a teams app this is why team owners and members get 403. To let other roles in, add app/policies/customer.policy.ts (node strut make:policy Customer), or set generatedResources: 'role-map' in config/auth.ts so the role map decides (node strut permissions lists what that would open first). Clients only see 403 \"forbidden\"; this hint is logged once per resource.",
+    ])
+    // Bounded: more refusals (and the manifest's capability checks) log nothing more.
+    expect((await client.actingAs(MEMBER).postJson('/api/customers', { name: 'x' })).status).toBe(
+      403,
+    )
+    ;(await client.actingAs(MEMBER).getJson('/.well-known/strutvane.json')).assertStatus(200)
+    expect(hints()).toHaveLength(1)
   })
 })
