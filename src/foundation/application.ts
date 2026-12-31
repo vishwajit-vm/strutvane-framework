@@ -49,6 +49,7 @@ import {
   ProviderError,
   type ShutdownReport,
 } from '../core/application.ts'
+import { type Clock, systemClock } from '../core/clock.ts'
 import type { DeepReadonly } from '../core/config.ts'
 import type { Container, Token } from '../core/container.ts'
 import { currentContext, runWithContext } from '../core/context.ts'
@@ -69,6 +70,7 @@ import {
 } from '../core/tokens.ts'
 import type { Connection } from '../database/db/connection.ts'
 import { runWithConnections } from '../database/db/manager.ts'
+import { configureOrm, ormConfig } from '../database/orm/config.ts'
 import { OrmUsageError } from '../database/orm/errors.ts'
 import { type ModelEventDispatcher, runWithModelEvents } from '../database/orm/events.ts'
 import { maxListPageSize } from '../database/orm/resource.ts'
@@ -513,6 +515,8 @@ export class Application implements CoreApplication<object> {
   #appMetadata: { readonly value: AppMetadata | undefined } | undefined
   /** The ORM's tenant column once boot read the tenancy switch; `undefined` = single-tenant. */
   #tenantColumn: string | undefined
+  /** The clock this app gave the ORM for timestamps at boot (RFC-0042 E2), put back at shutdown. */
+  #ormClock: Clock | undefined
   /** The merged environment (process env, `.env`, the `env` option), read once at boot. */
   #env: EnvSource | undefined
   /** The env the default connection is built from (set when the kernel boots; see databaseEnv()). */
@@ -562,6 +566,10 @@ export class Application implements CoreApplication<object> {
             this.container.value(ScreenRegistryToken, this.#screensFacade)
           },
           boot: () => this.#bootKernel(),
+          // The kernel shuts down last (providers stop in reverse).
+          shutdown: () => {
+            this.#releaseOrmClock()
+          },
         },
         ...blueprint.providers.map((provider) => this.#adapt(provider)),
         { name: KERNEL_CHECKS, register: () => undefined, boot: () => this.#bootChecks() },
@@ -983,6 +991,16 @@ export class Application implements CoreApplication<object> {
     return this.#core.shutdown(options)
   }
 
+  /**
+   * Give the ORM the system clock back, unless another app booted since and set its own (two
+   * test apps in one worker): a later app's clock must not be undone by an earlier one's shutdown.
+   */
+  #releaseOrmClock(): void {
+    if (this.#ormClock !== undefined && ormConfig().clock === this.#ormClock)
+      configureOrm({ clock: systemClock })
+    this.#ormClock = undefined
+  }
+
   // -------------------------------------------------------------------------------------------
   // Boot.
 
@@ -1091,6 +1109,10 @@ export class Application implements CoreApplication<object> {
       this.#tenantColumn,
       (message, fields) => logger.warn(message, fields),
     )
+    // RFC-0042 E2: ORM timestamps come from the app's clock, read after every register(), so a
+    // provider (or a test) that rebinds ClockToken is honoured. Process-wide, see OrmConfig.clock.
+    configureOrm({ clock })
+    this.#ormClock = clock
     // Who may use a policy-less generated resource (config/auth.ts generatedResources; 0.5.6).
     container.value(GeneratedResourcesToken, await readGeneratedResources(this.basePath, config))
     for (const { type, tables } of ambiguousResourceTypes())
