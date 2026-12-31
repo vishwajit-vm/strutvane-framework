@@ -12,6 +12,7 @@
  *
  * @module
  */
+import { escapeHtml } from '../support/html.ts'
 import type { CodeFrame } from './code-frame.ts'
 import type { ErrorReport } from './error-report.ts'
 
@@ -46,20 +47,9 @@ export interface DebugMember {
 
 const NONCE = /^[A-Za-z0-9+/_-]+={0,2}$/
 
-/**
- * Escape text for HTML element content and quoted attribute values.
- *
- * @example
- * escapeHtml('<script>') // '&lt;script&gt;'
- */
-export function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-}
+// The framework's one HTML escaper (src/support/html.ts); kept exported here for the error page
+// and the exceptions entry (RFC-0042 §12.1).
+export { escapeHtml }
 
 /**
  * The CSP the page is sent with: nothing loads, inline styles only, and one nonce'd script.

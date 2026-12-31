@@ -107,7 +107,7 @@ export {
   packageModel,
 } from './orm/package-model.ts'
 export type { CursorPage, Page } from './orm/pagination.ts'
-export type { RelationKind } from './orm/relation-methods.ts'
+export { type RelationKind, relationSingular } from './orm/relation-methods.ts'
 export type { BelongsTo, BelongsToMany, HasMany } from './orm/relations.ts'
 export {
   MAX_PAGE_DEPTH,

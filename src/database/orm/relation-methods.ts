@@ -292,8 +292,14 @@ export function relationShapeOf(source: string, name: string): RelationKind | un
  * The ORM's singular of a table name for default key names (`posts` → `post`, `categories` →
  * `category`, `addresses` → `address`).
  *
+ * Public (`@strutvane/framework/database`, RFC-0042 X1) so an add-on that names relations or
+ * foreign keys for an app's tables (tags, translations) uses the exact rule the ORM uses for
+ * `belongsTo()` / `hasMany()` defaults, instead of a copy that drifts. It is a naming rule, not an
+ * English inflector: `people` stays `people`, `status` becomes `statu`, as in the ORM.
+ *
  * @example
  * relationSingular('order_items') // 'order_item'
+ * relationSingular('categories')  // 'category'
  */
 export function relationSingular(table: string): string {
   if (table.endsWith('ies')) return `${table.slice(0, -3)}y`
