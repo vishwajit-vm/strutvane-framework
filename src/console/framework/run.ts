@@ -37,6 +37,7 @@ import {
 import { findProjectRoot, isAppRoot, loadProject } from '../project/project.ts'
 import { CLI_PACKAGE, CLI_VERSION } from '../version.ts'
 import type { AnyCommand, CommandContext, Project } from './command.ts'
+import { guardDryRun } from './dry-run.ts'
 import { CliError, type CliFailure, type CliIssue, toFailure, usageError } from './errors.ts'
 import { EXIT } from './exit-codes.ts'
 import { scanCommandLine } from './globals.ts'
@@ -286,6 +287,8 @@ async function execute(
 
   const parsed = parseCommandLine(command, rest)
   const { globals } = parsed
+  // Before anything else the command could trigger (A-02): a preview must never run for real.
+  guardDryRun(command, globals)
   if (command.requiresProject !== false && project === undefined) {
     throw usageError('project_not_found', { cwd })
   }
@@ -361,6 +364,7 @@ function describe(command: AnyCommand, source: string | undefined): unknown {
     args: command.args ?? {},
     flags: command.flags ?? {},
     examples: command.examples ?? [],
+    supportsDryRun: command.supportsDryRun === true,
     source: source ?? CLI_PACKAGE,
   }
 }

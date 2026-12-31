@@ -87,6 +87,7 @@ export function generateAppKey(): string {
 
 export const keyGenerateCommand: AnyCommand = defineCommand({
   name: 'key:generate',
+  supportsDryRun: true,
   description: 'Generate APP_KEY into .env (and document it in .env.example)',
   details: [
     'The key encrypts cookies, sessions and encrypted fields. It is written only to .env, which is',

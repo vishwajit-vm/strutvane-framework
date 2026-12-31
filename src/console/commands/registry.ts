@@ -62,6 +62,7 @@ function errorCount(result: CompileResult): number {
 
 export const registryBuildCommand: AnyCommand = defineCommand({
   name: 'registry:build',
+  supportsDryRun: true,
   description: 'Compile app conventions into the typed .strutvane/registry.gen.ts',
   details: [
     'Reads app/models, app/resources, app/policies, app/http/routes, app/jobs, app/listeners,',

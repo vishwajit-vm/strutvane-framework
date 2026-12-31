@@ -4,7 +4,8 @@
  * A command is a plain object (name, description, args, flags, `run`). The runner owns parsing,
  * validation, prompting rules, output mode and error rendering, so a command only implements its
  * behaviour and returns data. The same shape is used by contributed commands (docs/09 §11), which
- * means a plugin command gets `--json`, `--dry-run`, exit codes and help for free.
+ * means a plugin command gets `--json`, exit codes and help for free. `--dry-run` reaches a command
+ * only when it declares `supportsDryRun: true` (the runner refuses it otherwise).
  *
  * Flag and argument types are inferred from the declaration, so `ctx.flags['soft-deletes']` is a
  * `boolean` and a misspelled flag fails to compile.
@@ -187,6 +188,15 @@ export interface CommandDefinition<F extends FlagMap = FlagMap, A extends ArgMap
   readonly exactOnly?: boolean
   /** Hidden from `node strut help` listings (still runnable, still in `node strut help <name>`). */
   readonly hidden?: boolean
+  /**
+   * The command honours the global `--dry-run` flag: with it, it reports what it would do and
+   * changes nothing (no file, no database row, no process). Default `false`, and then the runner
+   * refuses `--dry-run` with `dry_run_unsupported` (exit 2) before `run` is called, so a command
+   * that never reads {@link GlobalOptions.dryRun} can't do the real thing when asked for a preview
+   * (A-02: `migrate:fresh --dry-run` once dropped every table). Set it only when every code path
+   * of `run` checks `ctx.globals.dryRun` before writing; see `console/framework/dry-run.ts`.
+   */
+  readonly supportsDryRun?: boolean
   run(ctx: CommandContext<F, A>): CommandOutcome | undefined | Promise<CommandOutcome | undefined>
 }
 
@@ -251,6 +261,9 @@ export function commandProblems(value: unknown): string[] {
         }
       }
     }
+  }
+  if (c['supportsDryRun'] !== undefined && typeof c['supportsDryRun'] !== 'boolean') {
+    problems.push('supportsDryRun must be a boolean')
   }
   const args = c['args']
   if (args !== undefined) {
