@@ -6,6 +6,11 @@ test('runtime exports', () => {
   expect(Object.keys(devkit).sort()).toEqual(
     [
       'CONFIG_INDEX_FILE',
+      'DEFAULT_TENANT_COLUMN',
+      'TENANCY_CONFIG_FILE',
+      'installTenancy',
+      'readAppTenancy',
+      'tenancyFromSource',
       'DevkitError',
       'GeneratorInputError',
       'LOCK_PATH',
