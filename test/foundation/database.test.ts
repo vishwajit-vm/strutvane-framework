@@ -3,7 +3,15 @@
  * loading `.strutvane/schema.json`, the tenancy switch, and the model connection outside an app.
  * The end-to-end proof (rows over HTTP on every engine) is test/database/orm/app-database.test.ts.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
@@ -21,7 +29,7 @@ import {
   registerRelationAllowList,
   relationAllowListVersion,
 } from '../../src/database/orm/relation-allow-list.ts'
-import { allTables, registerSchema } from '../../src/database/schema/registry.ts'
+import { allTables, registeredSchema, registerSchema } from '../../src/database/schema/registry.ts'
 import { sql } from '../../src/database/sql/fragment.ts'
 import { Application } from '../../src/foundation/application.ts'
 import { loadConfig } from '../../src/foundation/config.ts'
@@ -35,6 +43,7 @@ import {
   loadSchemaSnapshot,
 } from '../../src/foundation/database.ts'
 import { defineConfig } from '../../src/index.ts'
+import { QUEUE_TABLE_COLUMNS } from '../../src/queue/tables.ts'
 import { APP_KEY } from '../app/helpers.ts'
 
 const folders: string[] = []
@@ -404,5 +413,73 @@ describe('app.databaseEnv() (RFC-0029 §5.1)', () => {
     expect(existsSync(join(root, 'database', 'app_test.sqlite'))).toBe(true)
     expect(existsSync(join(root, 'database', 'app.sqlite'))).toBe(false)
     await booted.shutdown()
+  })
+})
+
+describe('boot marks the queue tables global under tenancy (hub RFC-0042 §3.4)', () => {
+  /**
+   * A snapshot as `migrate` wrote it before 0.6.1: the queue tables internal, not global, with
+   * their real columns ({@link QUEUE_TABLE_COLUMNS}); `jobsExtra` adds columns to the jobs table.
+   */
+  function snapshot(jobsExtra: readonly string[] = []): string {
+    const table = (name: string, columns: readonly string[]) => ({
+      name,
+      internal: true,
+      columns: columns.map((column) => ({ name: column, kind: 'string', nullable: false })),
+      indexes: [],
+    })
+    return JSON.stringify({
+      version: 1,
+      tables: {
+        jobs: table('jobs', [...QUEUE_TABLE_COLUMNS.jobs, ...jobsExtra]),
+        failed_jobs: table('failed_jobs', QUEUE_TABLE_COLUMNS.failed),
+        work_done: table('work_done', QUEUE_TABLE_COLUMNS.completed),
+      },
+    })
+  }
+
+  async function boot(root: string, queue?: Readonly<Record<string, unknown>>): Promise<void> {
+    const app = Application.configure({
+      basePath: root,
+      env: { APP_ENV: 'testing', APP_KEY },
+    })
+      .withConfig(queue === undefined ? {} : { queue: defineConfig(() => queue) })
+      .create()
+    await app.boot()
+    await app.shutdown()
+  }
+
+  /** Every line the app logged to storage/logs. */
+  function logged(root: string): string {
+    const dir = join(root, 'storage', 'logs')
+    if (!existsSync(dir)) return ''
+    return readdirSync(dir)
+      .map((file) => readFileSync(join(dir, file), 'utf8'))
+      .join('\n')
+  }
+
+  test('an app migrated before the flag boots with its queue tables global, renamed ones included', async () => {
+    const root = folder({
+      '.strutvane/schema.json': snapshot(),
+      'config/tenancy.ts': 'export default { enabled: true }\n',
+    })
+    await boot(root, { completed: { table: 'work_done' } })
+    expect(registeredSchema()?.tables['jobs']?.global).toBe(true)
+    expect(registeredSchema()?.tables['failed_jobs']?.global).toBe(true)
+    expect(registeredSchema()?.tables['work_done']?.global).toBe(true)
+    expect(logged(root)).not.toContain('queue_table_has_tenant_column')
+  })
+
+  test('a queue table with the tenant column stays scoped, and boot warns naming it and the fix', async () => {
+    const root = folder({
+      '.strutvane/schema.json': snapshot(['tenant_id']),
+      'config/tenancy.ts': 'export default { enabled: true }\n',
+    })
+    await boot(root)
+    expect(registeredSchema()?.tables['jobs']?.global).toBeUndefined()
+    expect(registeredSchema()?.tables['failed_jobs']?.global).toBe(true)
+    const log = logged(root)
+    expect(log).toContain('queue_table_has_tenant_column')
+    expect(log).toContain('The queue table "jobs" has a tenant column (tenant_id)')
   })
 })

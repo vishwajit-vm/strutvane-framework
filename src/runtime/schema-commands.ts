@@ -62,7 +62,7 @@ import { runSeeders, seederNameForFile, seedPending } from '../database/seeding/
 import type { SeederLike } from '../database/seeding/seeder.ts'
 import { assertTenantId } from '../database/types.ts'
 import { isBootError } from '../foundation/boot-error.ts'
-import { configureTenancyFromFiles } from '../foundation/database.ts'
+import { configureTenancyFromFiles, tenancyColumnFromFiles } from '../foundation/database.ts'
 import {
   connectionEnvPrefix,
   declaredConnections,
@@ -71,7 +71,11 @@ import {
   readDatabaseConfig,
 } from '../foundation/database-connections.ts'
 import type { EnvSource } from '../foundation/env.ts'
-import { readConfiguredFrameworkTables } from '../foundation/framework-tables.ts'
+import {
+  configuredFrameworkTables,
+  queueFrameworkTables,
+  readFrameworkModuleConfig,
+} from '../foundation/framework-tables.ts'
 import {
   assertSeparateTestDatabase,
   TESTING_APP_ENV,
@@ -94,7 +98,11 @@ import { EMPTY_SCHEMA, type SchemaState } from '../schema/columns.ts'
 import { buildArtifacts, writeArtifacts } from '../schema/generate/artifacts.ts'
 import { pivotUniqueLinkHint } from '../schema/generate/metadata.ts'
 import { type ModelOptions, readAppModels } from '../schema/generate/model-options.ts'
-import { isInternalTable, withInternalTables } from '../schema/internal-tables.ts'
+import {
+  isInternalTable,
+  withGlobalFrameworkTables,
+  withInternalTables,
+} from '../schema/internal-tables.ts'
 import type { Replay } from '../schema/replay.ts'
 import { schemaSnapshot } from '../schema/snapshot.ts'
 import { realRoot } from '../support/real-path.ts'
@@ -230,12 +238,23 @@ export async function replayProject(root: string, timeoutMs?: number): Promise<R
  * {@link replayProject} for the commands that regenerate from the replay (`migrate`, `migrate:*`,
  * `sync`): the table names the app configured for the framework's modules (`config/queue.ts`,
  * `config/cache.ts`, `config/notifications.ts`) are flagged internal, so a migration generated
- * before the `{ internal: true }` flag existed still yields no resource, model or factory.
+ * before the `{ internal: true }` flag existed still yields no resource, model or factory. The
+ * queue's tables (default names included; matched by name and columns) are flagged global unless
+ * they hold a tenant column (`t.tenant()`, or the tenant column the app's tenancy setting names,
+ * read like the booted app reads it), so a
+ * `queue:table` migration written before 0.6.1 still yields shared framework tables that the
+ * tenant guard lets the queue use inside a tenant job (hub RFC-0042 §3.4).
  */
 async function replayForGeneration(ctx: CommandContextLike, root: string): Promise<Replay> {
   const replay = await replayProject(root, replayTimeout(ctx))
-  const configured = await readConfiguredFrameworkTables(root, commandEnv(ctx))
-  return { ...replay, state: withInternalTables(replay.state, configured) }
+  const config = await readFrameworkModuleConfig(root, commandEnv(ctx))
+  const internal = withInternalTables(replay.state, configuredFrameworkTables(config))
+  const global = withGlobalFrameworkTables(
+    internal,
+    queueFrameworkTables(config.queue),
+    await tenancyColumnFromFiles(root, commandEnv(ctx)),
+  )
+  return { ...replay, state: global }
 }
 
 /** The replay timeout a command runs with: `--replay-timeout`, `DB_MIGRATION_REPLAY_TIMEOUT` or 10 s. */
