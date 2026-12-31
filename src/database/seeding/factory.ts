@@ -28,9 +28,16 @@ import { OrmUsageError } from '../orm/errors.ts'
 import type { ModelBase } from '../orm/model.ts'
 import type { AnyModel, AnyModelClass, InstanceOf, TableOf } from '../orm/types.ts'
 import type { InsertOf } from '../schema/registry.ts'
+import { noteFactory } from './errors.ts'
 import { createFaker, type Faker } from './faker.ts'
 
-/** What a definition receives: the fake-data generator and this row's 1-based sequence number. */
+/**
+ * What a definition receives: the fake-data generator and this row's 1-based sequence number.
+ *
+ * The sequence counts per definition for the whole process, not per `create()` call, and its
+ * first number in a process is above the rows already in the table. So a second seeder, a nested
+ * factory and a second `db:seed` never hand out a number again (#135).
+ */
 export interface FactoryContext {
   readonly faker: Faker
   readonly sequence: number
@@ -64,7 +71,10 @@ export interface AnyFactory {
 export interface FactoryRun {
   readonly faker: Faker
   readonly recycled: ReadonlyMap<AnyModelClass, readonly ModelBase[]>
-  /** Rows built so far per definition in this run (each definition's `sequence` starts at 1). */
+  /**
+   * The last `sequence` per definition in this run. A definition's first entry is the number of
+   * rows already in its table, so the run's numbers start above them.
+   */
   readonly sequences: Map<unknown, number>
 }
 
@@ -95,6 +105,13 @@ function singular(table: string): string {
   if (table.endsWith('ses') || table.endsWith('xes')) return table.slice(0, -2)
   return table.endsWith('s') ? table.slice(0, -1) : table
 }
+
+/**
+ * The last `sequence` handed out per definition in this process (#135). Per `create()` call, the
+ * numbers started at 1 again, so the generated factories (which make slugs, e-mails and other
+ * unique text from the sequence) collided on a second seeder or a nested factory.
+ */
+const issued = new WeakMap<object, number>()
 
 function isFactory(value: unknown): value is AnyFactory {
   return typeof value === 'object' && value !== null && '~strutvane.factory' in value
@@ -217,7 +234,7 @@ export class Factory<TClass extends AnyModelClass, TMany extends boolean = false
       sequences: new Map(),
     }
     return Array.from({ length: this.#settings.count }, () => {
-      const attributes = this.#attributes(run)
+      const attributes = this.#attributes(run, false)
       for (const [key, value] of Object.entries(attributes))
         if (isFactory(value)) attributes[key] = undefined
       return attributes
@@ -252,7 +269,27 @@ export class Factory<TClass extends AnyModelClass, TMany extends boolean = false
 
   /** Create one model (used by parent and child factories). */
   async createOne(run: FactoryRun): Promise<ModelBase> {
-    const attributes = this.#attributes(run)
+    try {
+      return await this.#createOne(run)
+    } catch (error) {
+      // A seeder's failure then names the factory chain, outermost first (#135).
+      throw noteFactory(error, this.#name())
+    }
+  }
+
+  /** `PostFactory`: how a seeder failure names this factory. */
+  #name(): string {
+    const model = this.#settings.model as unknown as {
+      readonly name?: unknown
+      readonly table: string
+    }
+    return `${typeof model.name === 'string' && model.name !== '' ? model.name : model.table}Factory`
+  }
+
+  async #createOne(run: FactoryRun): Promise<ModelBase> {
+    const define = this.#settings.define
+    if (!run.sequences.has(define)) run.sequences.set(define, await this.#rowCount())
+    const attributes = this.#attributes(run, true)
     for (const parent of this.#settings.parents)
       attributes[parent.foreignKey ?? `${singular(tableOfModel(parent.model))}_id`] = keyOf(
         parent.model,
@@ -281,11 +318,25 @@ export class Factory<TClass extends AnyModelClass, TMany extends boolean = false
     return model
   }
 
-  #attributes(run: FactoryRun): Record<string, unknown> {
-    const sequence = (run.sequences.get(this.#settings.define) ?? 0) + 1
-    run.sequences.set(this.#settings.define, sequence)
+  /**
+   * The rows already in this factory's table (soft-deleted ones too, as a unique index sees
+   * them), so a new process's sequence starts above what an earlier run wrote.
+   */
+  async #rowCount(): Promise<number> {
+    const model = this.#settings.model as unknown as {
+      withTrashed(): { count(): Promise<number> }
+    }
+    return await model.withTrashed().count()
+  }
+
+  /** The next row's attributes. `use: false` (raw()) previews the sequence without using it up. */
+  #attributes(run: FactoryRun, use: boolean): Record<string, unknown> {
+    const define = this.#settings.define
+    const sequence = Math.max(issued.get(define) ?? 0, run.sequences.get(define) ?? 0) + 1
+    run.sequences.set(define, sequence)
+    if (use) issued.set(define, sequence)
     const context: FactoryContext = { faker: run.faker, sequence }
-    let attributes: Record<string, unknown> = { ...this.#settings.define(context) }
+    let attributes: Record<string, unknown> = { ...define(context) }
     for (const state of this.#settings.states) {
       const next = typeof state === 'function' ? state(attributes, context) : state
       attributes = { ...attributes, ...next }
