@@ -3,8 +3,10 @@
  * search/filter/sort, raw SQL, injection attempts and pagination, on every engine.
  */
 import { describe, expect, test } from 'vitest'
-import { configureOrm, OrmUsageError, sql } from '../../../src/database/index.ts'
+import { configureOrm, OrmUsageError, runWithTenant, sql } from '../../../src/database/index.ts'
 import { Post, PublishedPost } from './fixtures/app/models/post.ts'
+import { Project } from './fixtures/app/models/project.ts'
+import { Task } from './fixtures/app/models/task.ts'
 import { User } from './fixtures/app/models/user.ts'
 import { type Engine, engines, engineTitle, useEngine } from './support/engines.ts'
 import { makePost, makeUser } from './support/seed.ts'
@@ -188,6 +190,27 @@ function suite(engine: Engine): void {
     expect(await User.query().filter('name', 'contains', 'ÖBERG').count()).toBe(1)
     expect(await User.query().filter('name', 'startsWith', 'жан').count()).toBe(1)
     expect(await User.query().filter('name', 'startsWith', 'ÉMI').count()).toBe(1)
+  })
+
+  test('search, contains and startsWith work on uuid columns on every engine (A-03)', async () => {
+    // PostgreSQL has lower(text) only: lower("project_id") on a UUID column failed with 42883,
+    // so ?search= answered 500 for every table with a uuid column. The column is cast to text.
+    const tenant = '0193a0b2-0000-7000-8000-00000000000a'
+    await runWithTenant(tenant, async () => {
+      const project = await Project.create({ name: 'Apollo', budget: '1.00' })
+      await Task.create({ project_id: project.id, title: 'Laptop stand' })
+      const id = String(project.id)
+      const middle = id.slice(9, 18).toUpperCase()
+      expect(await Task.query().search('LAP', ['title', 'project_id']).count()).toBe(1)
+      expect(await Task.query().search('nothing', ['title', 'project_id']).count()).toBe(0)
+      expect(await Task.query().search(middle, ['project_id']).count()).toBe(1)
+      expect(await Task.query().filter('project_id', 'contains', middle).count()).toBe(1)
+      expect(
+        await Task.query().filter('project_id', 'startsWith', id.slice(0, 8).toUpperCase()).count(),
+      ).toBe(1)
+      expect(await Task.query().filter('project_id', 'startsWith', 'ffffffff').count()).toBe(0)
+      expect(await Task.query().whereContains('project_id', id).count()).toBe(1)
+    })
   })
 
   test('hidden columns are never filterable, sortable or searchable, and never named in hints', async () => {

@@ -122,7 +122,10 @@ export function renderCommandHelp(command: AnyCommand, style: Style, source?: st
   lines.push(
     '',
     style.dim(
-      'Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)',
+      // Only commands that honour --dry-run list it (A-02); the others refuse it.
+      command.supportsDryRun === true
+        ? 'Global flags: --json --dry-run --diff --yes --force --cwd <path> --no-color (node strut help)'
+        : 'Global flags: --json --diff --yes --force --cwd <path> --no-color (node strut help). --dry-run is refused: this command cannot preview.',
     ),
   )
   if (command.examples !== undefined && command.examples.length > 0) {

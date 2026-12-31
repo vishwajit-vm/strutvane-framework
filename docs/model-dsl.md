@@ -169,7 +169,7 @@ route.post('/notes/:id/attachments', {
 })
 ```
 
-`c.params` is typed from the path (`/invoices/:id` → `c.params.id: string`). `c.where(Model, filter)` binds a server-written `QueryFilter` for repository calls (`repo.count(c.where(Task, { op: 'eq', field: 'status', value: 'done' }), c.scope)`). `c.scope` is `{ tenantId }` (tenant-scoped models refuse to run without it), `c.authorize(permission, record?)` throws 401/403, `c.storage` is the StorageManager and `c.app` the booted application.
+`c.params` is typed from the path (`/invoices/:id` → `c.params.id: string`). `c.where(Model, filter)` binds a server-written `QueryFilter` for repository calls (`repo.count(c.where(Task, { op: 'eq', field: 'status', value: 'done' }), c.scope)`). `c.scope` is `{ tenantId }` (tenant-scoped models refuse to run without it), `c.authorize(permission, record?)` throws 401/403, `c.storage` is the StorageManager and `c.app` the booted application. `c.multipart()` lists files in the order the client sent them: `form.files` and `form.filesIn(name)` keep request order (a large file sent first stays first), and `form.file(name)` is the first file sent in that field.
 
 Other packages join the request pipeline through core hooks, never imports. `http.onRequest`
 handlers may set `actor`/`tenant`, add response `headers` (a refreshed session cookie), or answer

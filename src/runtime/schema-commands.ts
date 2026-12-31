@@ -62,7 +62,7 @@ import { runSeeders, seederNameForFile, seedPending } from '../database/seeding/
 import type { SeederLike } from '../database/seeding/seeder.ts'
 import { assertTenantId } from '../database/types.ts'
 import { isBootError } from '../foundation/boot-error.ts'
-import { configureTenancyFromFiles } from '../foundation/database.ts'
+import { configureTenancyFromFiles, tenancyColumnFromFiles } from '../foundation/database.ts'
 import {
   connectionEnvPrefix,
   declaredConnections,
@@ -71,7 +71,11 @@ import {
   readDatabaseConfig,
 } from '../foundation/database-connections.ts'
 import type { EnvSource } from '../foundation/env.ts'
-import { readConfiguredFrameworkTables } from '../foundation/framework-tables.ts'
+import {
+  configuredFrameworkTables,
+  queueFrameworkTables,
+  readFrameworkModuleConfig,
+} from '../foundation/framework-tables.ts'
 import {
   assertSeparateTestDatabase,
   TESTING_APP_ENV,
@@ -94,10 +98,15 @@ import { EMPTY_SCHEMA, type SchemaState } from '../schema/columns.ts'
 import { buildArtifacts, writeArtifacts } from '../schema/generate/artifacts.ts'
 import { pivotUniqueLinkHint } from '../schema/generate/metadata.ts'
 import { type ModelOptions, readAppModels } from '../schema/generate/model-options.ts'
-import { isInternalTable, withInternalTables } from '../schema/internal-tables.ts'
+import {
+  isInternalTable,
+  withGlobalFrameworkTables,
+  withInternalTables,
+} from '../schema/internal-tables.ts'
 import type { Replay } from '../schema/replay.ts'
 import { schemaSnapshot } from '../schema/snapshot.ts'
 import { realRoot } from '../support/real-path.ts'
+import { adminOnlyNotice } from './admin-only-notice.ts'
 import { firstAppEnv } from './app-env.ts'
 import { fillNewFactories } from './factory-generation.ts'
 import { addInverseRelations } from './inverse-relations.ts'
@@ -105,6 +114,7 @@ import { migrationLockTimeoutMs, migrationReplayTimeoutMs } from './migrations.t
 import {
   fillModelStubs,
   type GeneratedModel,
+  generatedModel,
   unsettableRequiredColumns,
 } from './model-generation.ts'
 import { importDefault, loadDotEnv } from './project.ts'
@@ -112,8 +122,10 @@ import {
   apiPrefixOf,
   generateResourceRoutes,
   hasAdminUi,
+  knownResourceTables,
   RESOURCE_ROUTES_FILE,
   registeredLine,
+  withoutModelNotice,
 } from './resource-generation.ts'
 import { isSeeder, type Seeder } from './seeders.ts'
 import { assertTenancyCovered } from './tenancy-check.ts'
@@ -226,12 +238,23 @@ export async function replayProject(root: string, timeoutMs?: number): Promise<R
  * {@link replayProject} for the commands that regenerate from the replay (`migrate`, `migrate:*`,
  * `sync`): the table names the app configured for the framework's modules (`config/queue.ts`,
  * `config/cache.ts`, `config/notifications.ts`) are flagged internal, so a migration generated
- * before the `{ internal: true }` flag existed still yields no resource, model or factory.
+ * before the `{ internal: true }` flag existed still yields no resource, model or factory. The
+ * queue's tables (default names included; matched by name and columns) are flagged global unless
+ * they hold a tenant column (`t.tenant()`, or the tenant column the app's tenancy setting names,
+ * read like the booted app reads it), so a
+ * `queue:table` migration written before 0.6.1 still yields shared framework tables that the
+ * tenant guard lets the queue use inside a tenant job (hub RFC-0042 §3.4).
  */
 async function replayForGeneration(ctx: CommandContextLike, root: string): Promise<Replay> {
   const replay = await replayProject(root, replayTimeout(ctx))
-  const configured = await readConfiguredFrameworkTables(root, commandEnv(ctx))
-  return { ...replay, state: withInternalTables(replay.state, configured) }
+  const config = await readFrameworkModuleConfig(root, commandEnv(ctx))
+  const internal = withInternalTables(replay.state, configuredFrameworkTables(config))
+  const global = withGlobalFrameworkTables(
+    internal,
+    queueFrameworkTables(config.queue),
+    await tenancyColumnFromFiles(root, commandEnv(ctx)),
+  )
+  return { ...replay, state: global }
 }
 
 /** The replay timeout a command runs with: `--replay-timeout`, `DB_MIGRATION_REPLAY_TIMEOUT` or 10 s. */
@@ -833,9 +856,11 @@ async function afterChange(
   replay: Replay,
 ): Promise<void> {
   fillModels(ctx, root, replay)
+  // Before resources.json is rewritten: which tables migrate already knew (acceptance #129).
+  const known = knownResourceTables(root)
   for (const file of syncArtifacts(root, replay, (message) => ctx.out.warn(message)))
     ctx.out.info(`Updated ${file}`)
-  await announceResources(ctx, root, replay)
+  await announceResources(ctx, root, replay, known)
   const applied = appliedState(
     replay,
     new Set((await migrationStatus(connection, replay)).ran.map((row) => row.migration)),
@@ -873,9 +898,19 @@ async function announceResources(
   ctx: CommandContextLike,
   root: string,
   replay: Replay,
+  known: ReadonlySet<string> | undefined,
 ): Promise<void> {
-  const generation = generateResourceRoutes(root, replay.state, readAppModels(root))
+  const models = readAppModels(root)
+  const generation = generateResourceRoutes(root, replay.state, models)
   for (const warning of generation.warnings) ctx.out.warn(warning)
+  // A table without a model is silently unserved otherwise (acceptance #129): said once, when the
+  // table first appears, with the model to create.
+  for (const missing of generation.withoutModel) {
+    if (known?.has(missing.table) === true) continue
+    const table = replay.state.tables.find((candidate) => candidate.name === missing.table)
+    if (table === undefined) continue
+    ctx.out.warn(withoutModelNotice(missing, generatedModel(root, table, models).content))
+  }
   // A pure pivot stores each link once; only a unique index settles two requests at once (the
   // controller's own check can't). Said on every migrate until the index exists.
   for (const resource of generation.resources) {
@@ -904,6 +939,9 @@ async function announceResources(
   // An API-only app (no @strutvane/ui) gets no screens or menu entries, so none are announced.
   const ui = hasAdminUi(root)
   for (const resource of generation.added) ctx.out.success(registeredLine(resource, prefix, { ui }))
+  // Who can use them: admins only until a policy or the role map says otherwise (#126).
+  const adminOnly = adminOnlyNotice(root, generation.added)
+  if (adminOnly !== undefined) ctx.out.info(adminOnly)
 }
 
 async function seedWith(

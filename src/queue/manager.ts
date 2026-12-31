@@ -1763,8 +1763,72 @@ export function checkTimeoutFits(
   throw new QueueError(
     'queue_timeout_not_below_retry_after',
     `${what} (${timeout}s) does not stay ${RESERVATION_MARGIN_SECONDS}s below the "${connection}" connection's retryAfter (${retryAfter}s).`,
-    `Keep timeouts at most retryAfter - ${RESERVATION_MARGIN_SECONDS}: lower the timeout or raise retryAfter in config/queue.ts, or a slow job could be handed to a second worker while it still runs.`,
+    `Keep timeouts at most retryAfter - ${RESERVATION_MARGIN_SECONDS}: lower the timeout, or raise retryAfter on the "${connection}" connection in config/queue.ts (create that file if the app has none), or a slow job could be handed to a second worker while it still runs.`,
   )
+}
+
+/** Jobs already reported by {@link warnJobTimeouts}, per manager: each is logged once per process. */
+const reportedTimeouts = new WeakMap<QueueManager, Set<string>>()
+
+/**
+ * Log one warning for every registered job whose timeout does not stay
+ * {@link RESERVATION_MARGIN_SECONDS} below its connection's `retryAfter`, the rule
+ * {@link checkTimeoutFits} enforces at dispatch. Returns the job names warned about by this call.
+ *
+ * **Why:** dispatch refuses such a job (`queue_timeout_not_below_retry_after`), but an add-on that
+ * dispatches in the background (a thumbnail after an upload) catches the refusal, so the work
+ * silently never happens: media-library 0.1.0's 300 s conversion job on the default 90 s
+ * `retryAfter` (strutvane-media-library#14). Checking when the jobs are known (after every
+ * provider booted, and after `queue:work` discovered `app/jobs`) makes the mismatch visible
+ * before the first dispatch.
+ *
+ * **A warning, not a refusal:** the app works without the job, and stopping its boot over one
+ * add-on's job would take everything down; dispatch still refuses the job (fail closed), and
+ * the warning says how to fix it. The connection checked is the one dispatch uses when the call
+ * names none: the job's own `connection`, else the default. Jobs on a connection without a
+ * driver (`sync`, which runs inline and reserves nothing) and on a connection this app doesn't
+ * have (dispatch reports that with its own code) are skipped.
+ *
+ * @example
+ * warnJobTimeouts(app.make(QueueManagerToken), app.make(LoggerToken)) // ['media.convert']
+ */
+export function warnJobTimeouts(manager: QueueManager, logger: Logger): readonly string[] {
+  const reported = reportedTimeouts.get(manager) ?? new Set<string>()
+  reportedTimeouts.set(manager, reported)
+  const warned: string[] = []
+  for (const name of manager.jobs.names()) {
+    const job = manager.jobs.get(name)
+    if (job === undefined || reported.has(name)) continue
+    let connection: QueueConnection
+    try {
+      connection = manager.connection(job.options.connection ?? manager.defaultConnection)
+    } catch (error) {
+      if (error instanceof QueueError) continue
+      throw error
+    }
+    if (connection.driver === undefined) continue
+    try {
+      checkTimeoutFits(
+        job.options.timeout,
+        connection.retryAfter,
+        connection.name,
+        `The "${name}" job's timeout`,
+      )
+    } catch (error) {
+      if (!(error instanceof QueueError)) throw error
+      reported.add(name)
+      warned.push(name)
+      logger.warn(`${error.message} Dispatching it is refused until this is fixed.`, {
+        code: error.code,
+        job: name,
+        connection: connection.name,
+        timeout: job.options.timeout,
+        retryAfter: connection.retryAfter,
+        hint: error.hint,
+      })
+    }
+  }
+  return warned
 }
 
 /** One batch member, built and checked before anything is stored or pushed. */

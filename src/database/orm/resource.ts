@@ -89,7 +89,11 @@ const MAX_INCLUDES = 5
 const MAX_IN_VALUES = 100
 const MAX_SEARCH = 200
 const MAX_SEARCH_WORDS = 5
-const FILTER_KEY = /^filter\[([^\][]*)\]\[([^\][]*)\]$/
+/**
+ * `filter[status][in]=draft`, and `filter[status][in][]=draft` (the array form PHP and qs write):
+ * the trailing `[]` only marks a list, so both keys mean the same filter (A-11).
+ */
+const FILTER_KEY = /^filter\[([^\][]*)\]\[([^\][]*)\](?:\[\])?$/
 /** `filter[status]=draft`: the same as `filter[status][eq]=draft`. */
 const FILTER_SHORTHAND = /^filter\[([^\][]*)\]$/
 const SINGLE_KEYS: ReadonlySet<string> = new Set([
@@ -473,13 +477,51 @@ function filterOperand(
       ? raw[0] === 'true'
       : INVALID
   if (operator === 'in') {
-    if (raw.length < 1 || raw.length > MAX_IN_VALUES) return INVALID
-    const values = raw.map((value) => typedValue(field, value))
+    const list = inValues(field, raw)
+    if (list.length < 1 || list.length > MAX_IN_VALUES) return INVALID
+    const values = list.map((value) => typedValue(field, value))
     return values.includes(INVALID) ? INVALID : values
   }
   const [value] = raw
   if (raw.length !== 1 || value === undefined || value === '') return INVALID
   return operator === 'contains' || operator === 'startsWith' ? value : typedValue(field, value)
+}
+
+/** Column kinds whose values never contain a comma, so `a,b` can only mean two values. */
+const COMMA_FREE_KINDS: ReadonlySet<string> = new Set([
+  'id',
+  'integer',
+  'bigInteger',
+  'foreignId',
+  'double',
+  'decimal',
+  'uuid',
+  'boolean',
+])
+
+/**
+ * The values of an `in` filter. Repeating the parameter always works
+ * (`filter[status][in]=draft&filter[status][in]=sent`, the documented form, safe for values with
+ * commas). A single comma-separated value (`filter[status][in]=draft,sent`, what people type and
+ * what other frameworks accept) is split too, but only for a field whose values can never hold a
+ * comma: numbers, ids, uuids, booleans, and enums none of whose options has one (A-11). On a free
+ * text column `a,b` stays one value, so a title with a comma still matches exactly.
+ *
+ * @example
+ * inValues(statusField, ['draft,sent']) // ['draft', 'sent']
+ * inValues(titleField, ['Hello, world']) // ['Hello, world']
+ */
+function inValues(field: FieldMetadata, raw: readonly string[]): readonly string[] {
+  const [only] = raw
+  if (raw.length !== 1 || only === undefined || !only.includes(',')) return raw
+  const commaFree =
+    COMMA_FREE_KINDS.has(field.kind) ||
+    (field.kind === 'enum' &&
+      field.options !== undefined &&
+      field.options.every((option) => !option.includes(',')))
+  if (!commaFree) return raw
+  // An empty item (`draft,,sent`, a trailing comma) is refused, never read as "".
+  return only.split(',').map((item) => item.trim())
 }
 
 /** Text from a URL → the type the column's cast expects (booleans and doubles need conversion). */

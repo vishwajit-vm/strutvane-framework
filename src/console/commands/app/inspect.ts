@@ -22,6 +22,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { hasAdminRole } from '../../../auth/gate.ts'
 import { PolicyRegistryToken, policyFile } from '../../../auth/policies.ts'
 import type { Actor } from '../../../contracts/actor.ts'
+import { singularize } from '../../../core/inflection.ts'
 import { PermissionProviderToken } from '../../../core/tokens.ts'
 import type { Application } from '../../../foundation/application.ts'
 import { isBootError } from '../../../foundation/boot-error.ts'
@@ -35,6 +36,7 @@ import {
 import { readAppMetadata } from '../../../http/app/manifest.ts'
 import { describeTable, resourceTypeOf } from '../../../http/app/resource-catalog.ts'
 import type { AppMetadata } from '../../../schema/generate/metadata.ts'
+import { readAppModels } from '../../../schema/generate/model-options.ts'
 import { isHttpsAppUrl } from '../../../security/app-url.ts'
 import { configuredAppUrl, insecureAppUrl } from '../../../security/boot-guards.ts'
 import { kebabCase } from '../../../support/str.ts'
@@ -46,14 +48,19 @@ import { type AppCommandDeps, commandError, releaseApp } from './support.ts'
 export interface AppModelRow {
   readonly name: string
   readonly table: string
-  /** `app/models/<name>.ts` when it exists, else `null`. */
+  /** The model's file (`app/models/<name>.ts`), or `null` when no model maps to the table. */
   readonly file: string | null
+  /**
+   * `false` when no model maps to the table, so no API, screen or link editing serves it
+   * (`node strut migrate` names the model to create; acceptance #129).
+   */
+  readonly served: boolean
   /** `app/policies/<name>.policy.ts` when it exists, else `null`. */
   readonly policy: string | null
   /**
    * Who may use the model's API without a policy file: `admins` (the generated controller's
    * fallback, `ADMIN_ONLY`) or `controller` (its own controller's `fallbackPolicy()`). `null`
-   * when a policy file exists.
+   * when a policy file exists, or when nothing serves the table ({@link served} `false`).
    */
   readonly fallback: 'admins' | 'controller' | null
   readonly fields: readonly {
@@ -80,15 +87,18 @@ export function appModels(root: string): AppModelRow[] {
   const realRoot = realpathSync(root)
   const fromRoot = (path: string | undefined): string | null =>
     path === undefined ? null : relative(realRoot, path).replace(/\\/g, '/')
+  // The same reader migrate generates routes from, so "no model" here means "no API" there.
+  const models = readAppModels(root)
   return metadata.resources.map((resource) => {
-    const model = join('app', 'models', `${kebabCase(resource.model)}.ts`)
+    const file = models.tables.get(resource.table)?.file ?? null
     const policy = fromRoot(policyFile(root, resource.model))
     return {
       name: resource.model,
       table: resource.table,
-      file: existsSync(join(root, model)) ? model.replace(/\\/g, '/') : null,
+      file,
+      served: file !== null,
       policy,
-      fallback: policy === null ? fallbackOf(root, resource.model) : null,
+      fallback: policy === null && file !== null ? fallbackOf(root, resource.model) : null,
       fields: resource.fields
         .filter((field) => !field.hidden)
         .map((field) => ({
@@ -119,7 +129,12 @@ export function runAppModels(
       `${out.style.bold(model.name)} ${out.style.dim(model.file ?? `(table ${model.table}, no model file)`)}${flags === '' ? '' : ` (${flags})`}`,
     )
     out.line(
-      `  policy: ${model.policy ?? out.style.yellow(noPolicyText(model.name, model.fallback))}`,
+      `  policy: ${
+        model.policy ??
+        out.style.yellow(
+          model.served ? noPolicyText(model.name, model.fallback) : unservedText(model.table),
+        )
+      }`,
     )
     out.table(
       ['  Field', 'Type', 'Related'],
@@ -138,9 +153,27 @@ export function runAppModels(
  * --resource` stub answers `ADMIN_ONLY` too; a controller without one fails the boot with
  * `missing_policy`, so it never serves unguarded).
  */
+/**
+ * The tables some model maps to: the only ones `routes/resources.gen.ts` can serve. A table in
+ * `resources.json` without one gets no API (acceptance #129), so no role reaches it.
+ */
+function servedTables(root: string): ReadonlySet<string> {
+  return new Set(readAppModels(root).tables.keys())
+}
+
 function fallbackOf(root: string, model: string): 'admins' | 'controller' {
   const own = join(root, 'app', 'http', 'controllers', `${kebabCase(model)}.controller.ts`)
   return existsSync(own) ? 'controller' : 'admins'
+}
+
+/** The policy line of a table no model maps to: there is nothing to guard yet. */
+function unservedText(table: string): string {
+  return `no API serves ${table}: it has no model. node strut migrate printed the model to create when the table appeared (${modelFileHint(table)})`
+}
+
+/** The model file `make:migration create_<table>_table` would have written. */
+function modelFileHint(table: string): string {
+  return `app/models/${singularize(table).replace(/_/g, '-')}.ts`
 }
 
 function noPolicyText(model: string, fallback: 'admins' | 'controller' | null): string {
@@ -209,7 +242,18 @@ export async function appPermissions(app: Application): Promise<AppPermissionRow
   const access = app.container.has(GeneratedResourcesToken)
     ? app.make(GeneratedResourcesToken)
     : 'admin-only'
+  const served = servedTables(app.basePath)
   for (const resource of readAppMetadata(app.basePath)?.resources ?? []) {
+    if (!served.has(resource.table)) {
+      // No model, so no controller serves it: nothing reaches it, whoever asks (acceptance #129).
+      rows.push({
+        permission: `${resource.model}.*`,
+        kind: 'denied',
+        source: `no API: ${resource.table} has no model (create ${modelFileHint(resource.table)}; node strut migrate printed its content when the table appeared)`,
+        routes: [],
+      })
+      continue
+    }
     const target = { name: resource.model }
     const policy = await registry.discover(target)
     if (policy === undefined) {
@@ -269,7 +313,9 @@ export async function roleMapExposure(app: Application): Promise<RoleMapExposure
   const roles = await roleNames(app)
   const registry = app.make(PolicyRegistryToken)
   const rows: RoleMapExposureRow[] = []
+  const served = servedTables(app.basePath)
   for (const resource of readAppMetadata(app.basePath)?.resources ?? []) {
+    if (!served.has(resource.table)) continue
     if (fallbackOf(app.basePath, resource.model) !== 'admins') continue
     if ((await registry.discover({ name: resource.model })) !== undefined) continue
     const type = resourceTypeOf(resource.table)
@@ -327,7 +373,9 @@ export interface ResourceColumnsRow {
 export async function resourceColumns(app: Application): Promise<ResourceColumnsRow[]> {
   const registry = app.make(PolicyRegistryToken)
   const rows: ResourceColumnsRow[] = []
+  const served = servedTables(app.basePath)
   for (const resource of readAppMetadata(app.basePath)?.resources ?? []) {
+    if (!served.has(resource.table)) continue
     if (fallbackOf(app.basePath, resource.model) !== 'admins') continue
     if ((await registry.discover({ name: resource.model })) !== undefined) continue
     const description = describeTable(resource.table)

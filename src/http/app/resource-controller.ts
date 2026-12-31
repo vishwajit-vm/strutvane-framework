@@ -61,6 +61,7 @@ import type { FormRequest } from '../../validation/form-request.ts'
 import { MetadataRequest } from '../../validation/from-metadata.ts'
 import { uniqueCombinationIssue } from '../errors.ts'
 import { actorOwnedColumns, ownerValue } from './actor-owner.ts'
+import { adminOnlyWithHint } from './admin-only-hint.ts'
 import type { HttpContext } from './context.ts'
 import { generatedResourcesAccess } from './generated-resources.ts'
 import type {
@@ -126,8 +127,18 @@ const roleMapPolicies = new Map<string, Policy<unknown>>()
  * await allows(generatedPolicy(Project), 'create', teamOwner) // true only with the opt-in and owner: ['*']
  */
 export function generatedPolicy(model: ResourceModel<ResourceRecord>): Policy<unknown> {
-  if (generatedResourcesAccess() !== 'role-map') return ADMIN_ONLY
   const table = model.metadata().table
+  if (generatedResourcesAccess() !== 'role-map') {
+    // Decides exactly like ADMIN_ONLY, and also logs once per app why a signed-in non-admin
+    // (a team owner, say) was refused and how to let them in (acceptance #126,
+    // `admin-only-hint.ts`). One object per table, like the role-map policies.
+    let policy = adminOnlyPolicies.get(table)
+    if (policy === undefined) {
+      policy = adminOnlyWithHint({ name: model.name, table })
+      adminOnlyPolicies.set(table, policy)
+    }
+    return policy
+  }
   let policy = roleMapPolicies.get(table)
   if (policy === undefined) {
     policy = roleMapPolicy(table)
@@ -135,6 +146,9 @@ export function generatedPolicy(model: ResourceModel<ResourceRecord>): Policy<un
   }
   return policy
 }
+
+/** One admins-only policy per table, with its once-per-app log hint (#126). */
+const adminOnlyPolicies = new Map<string, Policy<unknown>>()
 
 /**
  * The policy that guards a *related* model (an include, a referenced row, a pivot's parent):

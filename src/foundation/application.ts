@@ -148,6 +148,7 @@ import {
   NotificationChannelRegistryToken,
 } from '../notifications/channels.ts'
 import { bindQueue, QueueManagerToken } from '../queue/config.ts'
+import { warnJobTimeouts } from '../queue/manager.ts'
 import {
   defineRoutes,
   Route,
@@ -213,11 +214,12 @@ import {
   databaseEnv,
   loadRelationAllowList,
   loadSchemaSnapshot,
+  registerGlobalFrameworkTables,
 } from './database.ts'
 import { DatabaseManagerToken } from './database-connections.ts'
 import { defaultDatabaseSettings } from './database-safety.ts'
 import { type EnvSource, loadEnvSource } from './env.ts'
-import { configuredFrameworkTables } from './framework-tables.ts'
+import { configuredFrameworkTables, queueFrameworkTables } from './framework-tables.ts'
 import { buildUnchecked } from './inject.ts'
 import { ListenerRegistry } from './listeners.ts'
 import { bindMail } from './mail.ts'
@@ -1082,6 +1084,13 @@ export class Application implements CoreApplication<object> {
     // RFC-0009: the relations `migrate` allow-listed; skipped ones are logged once, here.
     loadRelationAllowList(this.basePath, logger)
     this.#tenantColumn = await configureTenancy(this.basePath, config)
+    // The queue's tables are shared framework tables under tenancy (hub RFC-0042 §3.4): marked
+    // global here, so a `queue:table` migration written before the flag still works.
+    registerGlobalFrameworkTables(
+      queueFrameworkTables(config.has('queue') ? config.get('queue') : undefined),
+      this.#tenantColumn,
+      (message, fields) => logger.warn(message, fields),
+    )
     // Who may use a policy-less generated resource (config/auth.ts generatedResources; 0.5.6).
     container.value(GeneratedResourcesToken, await readGeneratedResources(this.basePath, config))
     for (const { type, tables } of ambiguousResourceTypes())
@@ -1243,6 +1252,10 @@ export class Application implements CoreApplication<object> {
       signIn: this.container.has(PermissionProviderToken),
     })
     await this.#checkScreens()
+    // Every provider booted, so every package job is registered: one whose timeout its
+    // connection's retryAfter can't hold would be refused at each dispatch (media-library#14).
+    if (this.container.has(QueueManagerToken))
+      warnJobTimeouts(this.make(QueueManagerToken), this.make(LoggerToken))
     if (this.cacheStatus.routes === 'used') return
     await this.#checkRoutes()
   }
@@ -1906,7 +1919,15 @@ export class Application implements CoreApplication<object> {
     >()
     for (const route of booted.routes) {
       const action = route.action
-      if (route.resourceAction === undefined || action.kind !== 'controller') continue
+      if (action.kind !== 'controller') continue
+      // The restore route is a plain `Route.post('/posts/{post}/restore', [PostController,
+      // 'restore'])` (what resources.gen.ts writes for a soft-deleting table), not part of
+      // apiResource: count it as the controller's `restore` action, so the manifest can offer the
+      // button (A-16: it always said restore: false).
+      const resourceAction =
+        route.resourceAction ??
+        (action.method === 'restore' && route.uri.endsWith('}/restore') ? 'restore' : undefined)
+      if (resourceAction === undefined) continue
       if (!route.uri.startsWith(prefix)) continue
       let entry = found.get(action.controller)
       if (entry === undefined) {
@@ -1917,8 +1938,8 @@ export class Application implements CoreApplication<object> {
         entry = { controller, actions: new Set(), path: undefined }
         found.set(action.controller, entry)
       }
-      entry.actions.add(route.resourceAction)
-      if (route.resourceAction === 'index' || route.resourceAction === 'store')
+      entry.actions.add(resourceAction)
+      if (resourceAction === 'index' || resourceAction === 'store')
         entry.path = route.uri.slice(prefix.length)
     }
     const registry = this.make(PolicyRegistryToken)

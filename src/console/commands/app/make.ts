@@ -96,7 +96,7 @@ function controllerModel(root: string, model: Names): ControllerModel {
     throw commandError(
       'model_not_found',
       `No model ${model.pascal} at app/models/${model.kebab}.ts.`,
-      `Create it first (node strut make:migration create_${model.snakePlural}_table, then node strut migrate), or name another with --model=<Model>.`,
+      `Create it first (node strut make:migration create_${model.snakePlural}_table, then node strut migrate), name another with --model=<Model>, or leave out --resource for a plain controller.`,
       EXIT.VALIDATION,
     )
   const source = readFileSync(join(root, 'app', 'models', file), 'utf8')
@@ -132,6 +132,7 @@ export function appMakeCommands(): readonly AnyCommand[] {
   return [
     defineAppCommand({
       name: 'make:command',
+      supportsDryRun: true,
       description: 'Create a console command in app/console/commands',
       requiresProject: false,
       args: { name: { required: true, description: 'The command class name, e.g. SendReports' } },
@@ -168,6 +169,7 @@ export function appMakeCommands(): readonly AnyCommand[] {
     }),
     defineAppCommand({
       name: 'make:rule',
+      supportsDryRun: true,
       description: 'Create a validation rule in app/rules',
       requiresProject: false,
       args: { name: { required: true, description: 'The rule name, e.g. Uppercase' } },
@@ -186,6 +188,7 @@ export function appMakeCommands(): readonly AnyCommand[] {
     }),
     defineAppCommand({
       name: 'make:observer',
+      supportsDryRun: true,
       description: 'Create a model observer in app/observers',
       requiresProject: false,
       args: { name: { required: true, description: 'The observer name, e.g. PostObserver' } },
@@ -217,6 +220,7 @@ export function appMakeCommands(): readonly AnyCommand[] {
     }),
     defineAppCommand({
       name: 'make:controller',
+      supportsDryRun: true,
       description: 'Create a controller in app/http/controllers',
       requiresProject: false,
       args: {
