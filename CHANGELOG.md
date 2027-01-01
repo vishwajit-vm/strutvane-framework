@@ -1,5 +1,23 @@
 # @strutvane/framework
 
+## 0.6.2
+
+### Patch Changes
+
+- 8278b76: A writable foreign key is satisfied by a `belongsTo` on that column whatever the method is called (#136). `author() { return this.belongsTo(User, 'user_id') }` used to make `migrate` warn that the API would not boot, and the boot then did stop with `unresolved_reference`, because both only looked for a method named like the column (`user()`). Both now use one rule: the method named like the column if there is one, else the only `belongsTo` whose key is the column. `migrate` reads the relations from the model file's syntax tree, so a comment mentioning `user(` no longer silences the warning, and a `hasMany` or a `belongsTo` on another key doesn't count. Two `belongsTo` on one key, neither named like it, are reported as ambiguous by both.
+- 87a535a: Fix (framework#128): without Docker, `node strut dev --port 3100` in a local app moved only the listening port; `APP_URL` stayed on the old port, so signing in from the new address was refused with 403 (sign-in accepts only `APP_URL`'s origin). With `APP_ENV=local`, a plain-http loopback `APP_URL` on another port now follows `--port` for that run only (same host form and path, `.env` unchanged), and `dev` prints one line saying so. An https or custom-host `APP_URL`, a wildcard bind (a container) and every other environment are unchanged. The `port_in_use` hint now also says to set `APP_URL` to the same port when you change `APP_PORT`.
+- 178e46e: Factories no longer repeat their `sequence` numbers (#135). A definition's sequence now counts for the whole process instead of restarting on every `create()`, and its first number is above the rows already in the table, so a second seeder, a nested factory chain (ProductDetail → Product → Category) and a second `db:seed` no longer collide on the slugs, e-mails and other unique values the generated factories make from it. `raw()` previews the next numbers without using them up.
+  
+  Generated factories leave out a slug made `.from()` another column (the ORM already makes it unique, `smart-home-2`), and a `name` column outside person tables (`users`, `customers`, …) gets two words instead of a person's name. Factories `migrate` generated earlier are left as they are; the sequence fix alone stops their collisions.
+  
+  A seeder that stops inside a factory now names the chain that was running: `ProductDetailSeeder → ProductDetailFactory → CategoryFactory stopped: …`.
+- 60582c6: `node strut` only shows commands a project can use (#133, the rest of A-12).
+  
+  - **`node strut help <planned>` and `node strut <planned> --help`** (`db:wipe`, `db:shell`, `db:backup`, `db:restore`, `db:pull`, `db:studio`, `migrate:squash`) now answer `framework_command_planned` and exit 1, as running the command does. Before, they printed full help and exited 0, as if the command existed.
+  - **Applications no longer list `make:resource`, `registry:build` or `registry:watch`.** They work only in `strutvane.config.ts` projects. `node strut list`, `node strut make` and `node strut list registry` leave them out of an application; `node strut help <name>` still explains them, and `strutvane.config.ts` projects list them as before.
+  - A guard test fails if a framework placeholder is neither planned nor implemented by the framework's own `strutvane.commands`, so a listed command can't again turn out to be missing.
+- 7292243: Signed links of private disks now work in an Application (#131). `temporaryUrl()` built a valid link, but only the old v1 runtime mounted the route that checks it, so every link answered 404. The Application now serves them at the path the link uses (the disk's `url` path, else `/storage/<disk>`), ahead of the public disk, and only for requests that carry a signature: a bad or expired signature answers 403, and the file goes out `private, no-store` with the same safe headers as before. A storage manager bound by a provider (`@strutvane/files`) still serves its own links.
+
 ## 0.6.1
 
 ### Patch Changes
