@@ -134,6 +134,8 @@ export function fakeDisk(manager: StorageManager, name: string = manager.default
     manager,
     createMemoryDiskObject({
       name,
+      // Like Laravel's fake: public files get a `/storage/<disk>/…` URL to assert on.
+      url: `/storage/${name}`,
       signingSecret: randomBytes(32).toString('base64url'),
       ...(exposure === undefined ? {} : { exposure }),
     }),
@@ -159,6 +161,7 @@ export function persistentFakeDisk(
     createLocalDiskObject({
       name,
       root: join(basePath, 'storage', 'framework', 'testing', 'disks', name),
+      url: `/storage/${name}`,
       signingSecret: randomBytes(32).toString('base64url'),
       ...(exposure === undefined ? {} : { exposure }),
     }),

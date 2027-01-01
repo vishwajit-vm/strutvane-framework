@@ -322,11 +322,12 @@ export function createOperations(disk: StorageDisk): FilesystemOperations {
       if (disk.path === undefined) throw storageUnsupportedError('path()')
       return disk.path(key)
     },
-    download(key: string, options?: FileResponseOptions): Promise<Response> {
+    // async: a bad key rejects the promise like every other operation, never throws synchronously.
+    async download(key: string, options?: FileResponseOptions): Promise<Response> {
       assertSafeKey(key)
       return fileResponse(disk, key, 'attachment', options)
     },
-    response(key: string, options?: FileResponseOptions): Promise<Response> {
+    async response(key: string, options?: FileResponseOptions): Promise<Response> {
       assertSafeKey(key)
       return fileResponse(disk, key, 'inline', options)
     },
