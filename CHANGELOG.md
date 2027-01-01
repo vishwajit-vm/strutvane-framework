@@ -1,5 +1,16 @@
 # @strutvane/framework
 
+## 0.7.1
+
+### Patch Changes
+
+- 2f40fde: First-CRUD polish and safer connection handling:
+  
+  - **Record titles (framework#190).** A resource's `titleField` is now guessed from the columns a client may see: `name`, `title`, `full_name`, `display_name`, `label`, then any `*_name` (`company_name`), then `reference` / `number` / `code`, then the first required short text column, then `email`, then a slug, and the key only when nothing fits. Hidden and secret columns, the tenant column, phone numbers and identity or payment numbers are never a title. Customers now show their company name in lists, pickers, relation cells and search instead of their id. No `@strutvane/ui` change is needed: it already reads `titleField` from the manifest.
+  - **Business dates are fillable (framework#198).** Only the framework's own timestamps and state-change stamps (`*_verified_at`, `approved_at`, `banned_at`, `locked_at`, `paid_at`, `accepted_at`, `expires_at`, `last_login_at`, …) and sanction stamps such as `banned_until` still count as privilege-like. `due_at`, `placed_at`, `scheduled_at` and other `*_at` columns go into new models' `fillable` and appear in forms. `*_by`, `is_*`, `role`, `plan`, `owner_id` and `user_id` are unchanged.
+  - **List columns and migration names (framework#200).** The primary key is no longer the first default list column (it stays when it is the title). Two `make:migration` calls in the same second no longer share a timestamp: the second takes the next free second, so migrations run in the order they were made. `make:policy` no longer ends with "Next: node strut migrate".
+  - **Harden safe writes.** A connection whose transaction could not be closed cleanly is never reused as it is: inside `db.session(…)` later statements fail with `session_unusable` and the connection is released as broken, and the SQLite and PGlite drivers roll such a connection back (or refuse new sessions when they can't). A `db.onQuery()` listener that rejects is handled like one that throws, and each failing listener is reported once, naming only the error's class.
+
 ## 0.7.0
 
 ### Minor Changes
