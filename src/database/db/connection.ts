@@ -58,7 +58,12 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { abortErrorFor, QueryAbortedError } from '../orm/abort.ts'
-import { OrmUsageError, TenantMismatchError, TransactionRolledBackError } from '../orm/errors.ts'
+import {
+  OrmError,
+  OrmUsageError,
+  TenantMismatchError,
+  TransactionRolledBackError,
+} from '../orm/errors.ts'
 import { type SqlFragment, sql } from '../sql/fragment.ts'
 import { type Grammar, grammarFor, type RenderedSql } from '../sql/grammar.ts'
 import { StatementCancelledError, StatementTimeLimitError } from './cancel.ts'
@@ -191,6 +196,15 @@ interface Cancelled {
 interface PinnedSession {
   readonly session: DriverSession
   cancelled: Cancelled | undefined
+  /**
+   * A transaction inside the session could not be closed cleanly (its ROLLBACK failed, or the
+   * SQLite busy timeout could not be put back), so the connection may still be inside it. Later
+   * statements and transactions in the same `session()` are refused, and `session()` releases the
+   * connection as broken (the driver destroys or resets it) instead of handing it to the next user.
+   */
+  broken: boolean
+  /** The error of the transaction that left it broken, kept as the `cause` of later refusals. */
+  brokenBy: unknown
 }
 
 /**
@@ -484,6 +498,7 @@ export class Connection {
     if (current !== undefined) return this.#savepoint(current, fn, options)
     // Inside session(): the transaction runs on the pinned connection, which session() releases.
     const pinned = this.#pinned.getStore()
+    if (pinned !== undefined) refuseUnusable(pinned)
     const session = pinned?.session ?? (await this.#acquire(options.signal))
     const state: TransactionState = {
       session,
@@ -552,7 +567,13 @@ export class Connection {
       // own error, which retry logic and the transient-error check recognise.
       failure = state.shared.rolledBack === undefined ? error : state.shared.rolledBack.error
     } finally {
+      // Inside session() the pinned connection is released by session(): hand the verdict over,
+      // or a connection still inside this transaction would serve the next statements.
       if (pinned === undefined) session.release(broken)
+      else if (broken) {
+        pinned.broken = true
+        pinned.brokenBy ??= failure
+      }
     }
     // After the connection went back to the pool: a callback that queries (the queue pushing a
     // job, or releasing its lock) must not wait for the connection this transaction held (SQLite
@@ -583,7 +604,12 @@ export class Connection {
     if (this.#transactions.getStore() !== undefined || this.#pinned.getStore() !== undefined)
       return fn()
     const session = await this.#driver.acquire()
-    const pinned: PinnedSession = { session, cancelled: undefined }
+    const pinned: PinnedSession = {
+      session,
+      cancelled: undefined,
+      broken: false,
+      brokenBy: undefined,
+    }
     let broken = false
     try {
       return await this.#pinned.run(pinned, fn)
@@ -591,8 +617,9 @@ export class Connection {
       broken = isConnectionFailure(error)
       throw error
     } finally {
-      // Rule 5: a session in which a statement was cancelled is destroyed, never reused.
-      session.release(broken || pinned.cancelled !== undefined)
+      // Rule 5: a session in which a statement was cancelled is destroyed, never reused; so is one
+      // a transaction inside could not close cleanly.
+      session.release(broken || pinned.broken || pinned.cancelled !== undefined)
     }
   }
 
@@ -845,6 +872,7 @@ export class Connection {
   ): Promise<QueryResult> {
     const cancelled = pinned.cancelled
     if (cancelled !== undefined) throw repeatAbort(cancelled)
+    refuseUnusable(pinned)
     return this.#execute(pinned.session, rendered, statement, (abort) => {
       pinned.cancelled ??= abort
     })
@@ -984,11 +1012,15 @@ export class Connection {
     // A listener (tracing, logging, a test) must never turn a statement that ran into a failure:
     // after a BEGIN or COMMIT that would leave the connection's transaction state unknown to the
     // caller (a BEGIN it never rolls back, a COMMIT it reports as failed).
+    // An async listener's rejection is observed too: left alone it would be an unhandled
+    // rejection, which ends the process under Node's default `--unhandled-rejections=throw`.
     for (const listener of this.#listeners) {
       try {
-        listener(event)
+        const returned: unknown = listener(event)
+        if (isThenable(returned))
+          returned.then(undefined, (error: unknown) => reportListenerError(listener, error))
       } catch (error) {
-        reportListenerError(error)
+        reportListenerError(listener, error)
       }
     }
     return result
@@ -1036,14 +1068,64 @@ async function runRollbackHooks(entries: readonly AfterCommitEntry[]): Promise<v
 /** The warning code a throwing query listener is reported with. */
 export const QUERY_LISTENER_WARNING = 'STRUTVANE_QUERY_LISTENER_FAILED'
 
-/** Report a query listener that threw, without failing the statement it listened to. */
-function reportListenerError(error: unknown): void {
+/** Listeners already reported: each failing listener is reported once, not once per statement. */
+const reportedListeners = new WeakSet<object>()
+
+/**
+ * Report a query listener that threw or rejected, without failing the statement it listened to.
+ *
+ * **Once per listener, and never its message:** the warning goes to stderr, outside the logger's
+ * redaction, and a listener's error message may quote the statement's bound values. So only the
+ * error's class name is named (`TypeError`), and a listener failing on every statement produces
+ * one warning, not a flood.
+ */
+function reportListenerError(listener: object, error: unknown): void {
+  if (reportedListeners.has(listener)) return
+  reportedListeners.add(listener)
   if (typeof process === 'undefined' || typeof process.emitWarning !== 'function') return
-  const why = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
   process.emitWarning(
-    `A db.onQuery() listener threw (${why}). The statement itself succeeded; fix the listener so it never throws.`,
+    `A db.onQuery() listener failed (${errorKind(error)}). The statement itself succeeded; fix the listener so it never throws or rejects. Later failures of the same listener are not reported again.`,
     { type: 'Warning', code: QUERY_LISTENER_WARNING },
   )
+}
+
+/**
+ * An error's class name, when it is a plain identifier (never free text from the error). Reading
+ * it must not throw either (a Proxy, a throwing `name` getter): the report would then fail the
+ * statement, or become an unhandled rejection, all over again.
+ */
+function errorKind(error: unknown): string {
+  try {
+    if (!(error instanceof Error)) return typeof error
+    const name: unknown = error.name
+    return typeof name === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(name) ? name : 'Error'
+  } catch {
+    return 'unknown'
+  }
+}
+
+/** Is `value` a promise-like (what an `async` listener returns)? */
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    typeof (value as { readonly then?: unknown }).then === 'function'
+  )
+}
+
+/**
+ * Refuse work on a `session()` whose connection a transaction left in an unknown state (see
+ * `PinnedSession.broken`): running it would join whatever that transaction left open.
+ */
+function refuseUnusable(pinned: PinnedSession): void {
+  if (!pinned.broken) return
+  const error = new OrmError(
+    'session_unusable',
+    'This statement was not run: an earlier transaction in this db.session(…) could not be closed cleanly, so its connection may still be inside that transaction. Let the error end the session(…) block; the connection is then discarded and the next session starts clean.',
+  )
+  // The transaction's own error, so whoever sees this refusal can still see what went wrong.
+  if (pinned.brokenBy !== undefined) error.cause = pinned.brokenBy
+  throw error
 }
 
 /** Wait for `promise` to settle, ignoring its outcome (its own awaiters handle a rejection). */

@@ -18,6 +18,8 @@ import { Mutex } from './mutex.ts'
 export function pgliteDriver(client: PGlite): Driver {
   const mutex = new Mutex()
   let closed = false
+  /** A broken session's reset failed: later sessions are refused (see release below). */
+  let stuck = false
 
   const run = async (sql: string, params: readonly unknown[]): Promise<QueryResult> => {
     const result = await client.query<Record<string, unknown>>(sql, [...params])
@@ -32,7 +34,36 @@ export function pgliteDriver(client: PGlite): Driver {
           'This PGlite database is closed. Create a new connection instead of reusing a closed one.',
         )
       const unlock = await mutex.lock()
-      return { run, release: () => unlock() }
+      if (stuck) {
+        unlock()
+        throw new Error(
+          'This PGlite connection is unusable: a transaction could not be rolled back, so later statements would run inside it. Close it and open a new one.',
+        )
+      }
+      // PGlite has one connection, so a broken session can't be destroyed and replaced like a
+      // pooled one. It is reset instead: a transaction it left open (a ROLLBACK that failed, a
+      // BEGIN whose outcome was lost) is rolled back, and its session state discarded, before the
+      // next session gets the lock. A ROLLBACK outside a transaction is only a notice. If even that fails, the driver refuses
+      // every later session (fail closed) rather than run them inside the old transaction.
+      const release = (broken = false): void => {
+        if (!broken || closed) {
+          unlock()
+          return
+        }
+        // DISCARD ALL then drops what the session may have changed outside the transaction
+        // (SET ROLE, session settings, session advisory locks); it can only run outside one.
+        void client
+          .query('ROLLBACK')
+          .then(() => client.query('DISCARD ALL'))
+          .then(
+            () => undefined,
+            () => {
+              stuck = true
+            },
+          )
+          .finally(unlock)
+      }
+      return { run, release }
     },
     async close() {
       if (closed) return

@@ -43,6 +43,12 @@ export function sqliteDriver(location: string): Driver {
   const statements = new Map<string, StatementSync>()
   const mutex = new Mutex()
   let closed = false
+  /**
+   * Set when a broken session's reset could not end the transaction it left open. node:sqlite has
+   * one connection for the whole file, so every later statement would silently run inside that
+   * transaction (autocommit writes that never commit): the driver refuses new sessions instead.
+   */
+  let stuck = false
 
   const prepare = (sql: string): StatementSync => {
     const cached = statements.get(sql)
@@ -77,12 +83,18 @@ export function sqliteDriver(location: string): Driver {
           'This SQLite database is closed. Create a new connection instead of reusing a closed one.',
         )
       const unlock = await mutex.lock()
+      if (stuck) {
+        unlock()
+        throw new Error(
+          'This SQLite connection is unusable: a transaction could not be rolled back, so later statements would run inside it. Close this connection and open a new one (restarting the process does that).',
+        )
+      }
       // node:sqlite has one connection for the whole file, so a broken session can't be
       // destroyed and replaced like a pooled one. It is reset instead: a transaction it left open
       // (a ROLLBACK that failed, a BEGIN whose outcome was lost) is rolled back, and the busy
       // timeout goes back to its value at open, so the next session starts clean.
       const release = (broken = false): void => {
-        if (broken && !closed) resetSession(database, openedBusyTimeout)
+        if (broken && !closed && !resetSession(database, openedBusyTimeout)) stuck = true
         unlock()
       }
       return { run, release }
@@ -102,17 +114,31 @@ function busyTimeoutOf(database: DatabaseSync): number {
   return Number.isSafeInteger(value) && value >= 0 ? value : 0
 }
 
-/** Roll back an open transaction and put the busy timeout back; best effort, never throws. */
-function resetSession(database: DatabaseSync, busyTimeout: number): void {
+/**
+ * Roll back an open transaction and put the busy timeout and foreign keys back as opened. Never
+ * throws; `false` when a transaction is still open or foreign keys stay off afterwards (the caller
+ * then refuses every later session: fail closed).
+ */
+function resetSession(database: DatabaseSync, busyTimeout: number): boolean {
   try {
     if (database.isTransaction) database.exec('ROLLBACK')
   } catch {
-    // Nothing more can be done here; the next BEGIN then fails loudly instead of nesting.
+    // Checked just below: a transaction still open makes the driver unusable.
   }
   try {
     database.exec(`PRAGMA busy_timeout = ${busyTimeout}`)
   } catch {
-    // Same: best effort. The value is a checked integer read from this connection at open.
+    // Best effort. The value is a checked integer read from this connection at open.
+  }
+  try {
+    // A session may have switched foreign keys off (the migrator does, around a table rebuild):
+    // the next session gets them back on, as opened, or none at all.
+    database.exec('PRAGMA foreign_keys = ON')
+    const row = database.prepare('PRAGMA foreign_keys').get()
+    return !database.isTransaction && Number(Object.values(row ?? {})[0]) === 1
+  } catch {
+    // The database can't even say: treat it as stuck.
+    return false
   }
 }
 
