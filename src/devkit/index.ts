@@ -25,6 +25,8 @@ export {
 export {
   type AppTenancy,
   DEFAULT_TENANT_COLUMN,
+  type InstallTenancyContext,
+  installTenancy,
   type ReadableAppFs,
   readAppTenancy,
   TENANCY_FILE,

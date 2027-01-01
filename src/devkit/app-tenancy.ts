@@ -117,6 +117,62 @@ export function tenancyFromSources(sources: TenancySources): AppTenancy | undefi
   return tenancyFromFile(withoutComments(sources.tenancy))
 }
 
+/**
+ * What {@link installTenancy} needs from an installer's context: an `InstallerContext` fits as it
+ * is (its `fs` sees files staged earlier in the same run, its `answers` hold the flags).
+ *
+ * @example
+ * const context: InstallTenancyContext = { fs: stagedFs, answers: { tenancy: true } }
+ */
+export interface InstallTenancyContext {
+  /** The app's files, read through the installer's staged file system. */
+  readonly fs: ReadableAppFs
+  /** The installer's answers; only a boolean `tenancy` (`--tenancy` / `--no-tenancy`) counts. */
+  readonly answers: Readonly<Record<string, unknown>>
+}
+
+/**
+ * The answer an add-on installer needs before it writes a table: `{ column }` when the table must
+ * carry a tenant column (`t.tenant(column)`), `undefined` when the app has no teams
+ * (framework#151).
+ *
+ * **Why:** eight add-on installers once parsed `config/tenancy.ts` with their own regular
+ * expressions, missed the JSON-style form the installer writes (`"enabled": true`) and built
+ * tables without the tenant column in teams apps, which the ORM then refused at runtime
+ * (`tenant_scope_missing`). This is {@link readAppTenancy} plus the flags, so every installer
+ * gives the same answer as the app and the framework's own generators.
+ *
+ * Precedence:
+ * 1. `--no-tenancy` (the answer `tenancy: false`): `undefined`, whatever the files say.
+ * 2. `--tenancy` (`tenancy: true`): teams are on. The column is the one `config/tenancy.ts` names
+ *    (even while it still says `enabled: false`), else `tenant_id`; a file it can't read for
+ *    certain also gives `tenant_id`, because the flag already answered the question that matters.
+ * 3. No boolean answer: {@link readAppTenancy} decides, and its `tenancy_unreadable` propagates so
+ *    the installer can ask for the flag instead of guessing.
+ *
+ * @example
+ * import { installTenancy } from '@strutvane/framework/devkit'
+ * const tenancy = await installTenancy(ctx) // inside defineInstaller({ install(ctx) { … } })
+ * // tenancy === undefined → no tenant column; otherwise t.tenant(tenancy.column)
+ */
+export async function installTenancy(
+  context: InstallTenancyContext,
+): Promise<AppTenancy | undefined> {
+  const answer = context.answers['tenancy']
+  if (answer === false) return undefined
+  if (answer !== true) return readAppTenancy(context.fs)
+  const text = await readIfExists(context.fs, TENANCY_FILE)
+  if (text === undefined) return { column: DEFAULT_TENANT_COLUMN }
+  try {
+    const entries = tenancyFileEntries(withoutComments(text))
+    return { column: entries === undefined ? DEFAULT_TENANT_COLUMN : columnOf(entries) }
+  } catch (error) {
+    if (error instanceof DevkitError && error.code === 'tenancy_unreadable')
+      return { column: DEFAULT_TENANT_COLUMN }
+    throw error
+  }
+}
+
 /** The `tenancy` key of `config/index.ts` must be the skeleton's import of `./tenancy.ts`. */
 function checkConfigIndex(code: string): void {
   const found = defaultExport(code)
@@ -186,6 +242,26 @@ const IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/
 
 /** Decide from `config/tenancy.ts` (comments already blanked). */
 function tenancyFromFile(code: string): AppTenancy | undefined {
+  const entries = tenancyFileEntries(code)
+  // No default export at all: the runtime reads `undefined`, which is "no setting" (off).
+  if (entries === undefined) return undefined
+  const enabled = single(entries, 'enabled')
+  if (enabled === undefined) return undefined
+  if (enabled !== 'true' && enabled !== 'false')
+    throw unreadable(
+      TENANCY_FILE,
+      `enabled is computed (\`${shorten(enabled)}\`), not the literal true or false`,
+    )
+  if (enabled === 'false') return undefined
+  return { column: columnOf(entries) }
+}
+
+/**
+ * The top-level members of `config/tenancy.ts`'s default export (comments already blanked), or
+ * `undefined` when the file has no default export. Throws `tenancy_unreadable` for every shape
+ * the text can't prove (an import, an export list, a spread, a computed key, …).
+ */
+function tenancyFileEntries(code: string): readonly Entry[] | undefined {
   // Plain data only: an import (other than `import type`) could bring code that changes the
   // exported object after the file is read (a module may even import itself).
   if (
@@ -195,7 +271,6 @@ function tenancyFromFile(code: string): AppTenancy | undefined {
   )
     throw unreadable(TENANCY_FILE, 'it imports code; keep it plain data (`import type` is fine)')
   const found = defaultExport(code)
-  // No default export at all: the runtime reads `undefined`, which is "no setting" (off).
   if (found.kind === 'none') return undefined
   if (found.kind === 'other')
     throw unreadable(
@@ -211,16 +286,13 @@ function tenancyFromFile(code: string): AppTenancy | undefined {
       TENANCY_FILE,
       `a member whose name can't be read as text (\`${shorten(opaque.value)}\`: a computed key, getter, method or escaped name) could set enabled or column`,
     )
-  const enabled = single(entries, 'enabled')
-  if (enabled === undefined) return undefined
-  if (enabled !== 'true' && enabled !== 'false')
-    throw unreadable(
-      TENANCY_FILE,
-      `enabled is computed (\`${shorten(enabled)}\`), not the literal true or false`,
-    )
-  if (enabled === 'false') return undefined
+  return entries
+}
+
+/** The quoted `column` of the file's members, or {@link DEFAULT_TENANT_COLUMN} when it names none. */
+function columnOf(entries: readonly Entry[]): string {
   const column = single(entries, 'column')
-  if (column === undefined) return { column: DEFAULT_TENANT_COLUMN }
+  if (column === undefined) return DEFAULT_TENANT_COLUMN
   const name = /^(['"`])([^'"`\\$]*)\1$/.exec(column)?.[2]
   if (name === undefined)
     throw unreadable(TENANCY_FILE, `column is computed (\`${shorten(column)}\`), not a quoted name`)
@@ -229,7 +301,7 @@ function tenancyFromFile(code: string): AppTenancy | undefined {
       TENANCY_FILE,
       `column "${shorten(name)}" is not a column name (lowercase letters, digits and _, starting with a letter or _)`,
     )
-  return { column: name }
+  return name
 }
 
 /** The value of `key` when it appears exactly once; throws when it appears more than once. */
