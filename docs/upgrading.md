@@ -6,13 +6,14 @@ Before 1.0 a minor version (`0.5` → `0.6`) may change public APIs, so each one
 
 ## 0.6 → 0.7
 
-0.7.0 ships the first add-on seams of hub RFC-0042 (decision #174) and three public APIs that came out of the 0.6.x acceptance work. Most of it is additive. Three changes can break an app or an add-on, and each says what to do: the [port default for outgoing requests](#outgoing-requests-the-vetted-fetch-rfc-0042-n1), the [new required `QueryEvent` fields](#query-events-carry-startedat-and-connection-rfc-0042-o1) (test fakes only) and the [hook payload `type`](#resourcetypeof-and-the-resourcebeforewrite-type) (renamed tables only). 0.6.1 is the last 0.6 release.
+0.7.0 ships the first add-on seams of hub RFC-0042 (decision #174) and three public APIs that came out of the 0.6.x acceptance work. Most of it is additive. Three changes can break an app or an add-on, and each says what to do: the [port default for outgoing requests](#outgoing-requests-the-vetted-fetch-rfc-0042-n1), the [new required `QueryEvent` fields](#query-events-carry-startedat-and-connection-rfc-0042-o1) (test fakes only) and the [hook payload `type`](#resourcetypeof-and-the-resourcebeforewrite-type) (renamed tables only). 0.6.2 is the last 0.6 release.
 
 1. [Outgoing requests: the vetted fetch](#outgoing-requests-the-vetted-fetch-rfc-0042-n1) (RFC-0042 N1): ports 80 and 443 by default, one deadline that includes DNS, `check()`, `untrusted()` and `config/http.ts`.
 2. [Query events carry `startedAt` and `connection`](#query-events-carry-startedat-and-connection-rfc-0042-o1) (RFC-0042 O1).
 3. [ORM timestamps come from the app clock](#orm-timestamps-come-from-the-app-clock-rfc-0042-e2) (RFC-0042 E2): a behaviour change in tests only.
 4. [`resourceTypeOf()` and the `resource.beforeWrite` type](#resourcetypeof-and-the-resourcebeforewrite-type).
-5. [New, additive](#new-additive-in-07): secret helpers (K1), shared helpers (X1), `ResourceDescription.global`.
+5. [Safe writes: `update()` and `lockForUpdate()`](#safe-writes-update-and-lockforupdate-rfc-0042-w1) (RFC-0042 W1), with two small behaviour changes for SQLite transactions and query listeners.
+6. [New, additive](#new-additive-in-07): secret helpers (K1), shared helpers (X1), `ResourceDescription.global`, `installTenancy()` for installers.
 
 ### Before you upgrade
 
@@ -57,11 +58,24 @@ Before 1.0 a minor version (`0.5` → `0.6`) may change public APIs, so each one
 
 **What to do:** only if a model's `table` option does not match its class name (class `Staff`, table `employees`): the `type` in the `resource.beforeWrite` hook payload is now `employee` (as in the catalog and role maps), where 0.6 gave `staff`. Update hook handlers that compare `type` for such a model. Add-ons that derived resource names themselves call `resourceTypeOf()` instead.
 
+### Safe writes: `update()` and `lockForUpdate()` (RFC-0042 W1)
+
+`Builder.update(values)` updates the rows a query selects and returns how many matched (a compare-and-set), scoped exactly like `get()`. `Builder.lockForUpdate()` locks the rows a read returns until the transaction ends. Both refuse unsafe shapes with `OrmUsageError` codes before any SQL runs. Reference: [orm.md](orm.md#safe-writes-update-and-lockforupdate).
+
+| | 0.6 | 0.7 |
+|---|---|---|
+| SQLite `BEGIN` | sent when `transaction()` starts | sent with the first statement (an empty transaction sends nothing); statements started together share it; a first statement that locks begins `BEGIN IMMEDIATE` |
+| A `db.onQuery()` listener that throws | failed the statement that had already run | the statement succeeds; the error is a process warning `STRUTVANE_QUERY_LISTENER_FAILED` (`QUERY_LISTENER_WARNING`, `/database`) |
+| MySQL/MariaDB affected rows | as configured | `CLIENT_FOUND_ROWS` always on: affected rows are matched rows |
+
+**What to do:** nothing for most apps. A test that counted statements inside a SQLite transaction sees `BEGIN` after the first statement's start, not at `transaction()`. A listener that relied on throwing to stop a statement should not: it never could undo one. On MySQL and MariaDB, lock by primary key or by an index that starts with the tenant column.
+
 ### New, additive in 0.7
 
 - **Secret helpers (RFC-0042 K1):** `compareSecret(presented, expected)` (`/core`), `replaceEnvSecret(root, key, options)` (`/devkit`, new error codes `unsafe_env_path` and `env_write_failed`) and `Encrypter.decryptStringWithKeyInfo()` (`{ value, stale }`). See [package-authors.md](package-authors.md).
 - **Shared helpers (RFC-0042 X1):** `parseJsonSafely` with `JsonLimitError` (root), `ipBucket` (root) and `relationSingular` (`/database`), the very functions the framework runs. The framework's own HTML escapers now delegate to the public `escapeHtml`; output is unchanged.
 - **`ResourceDescription.global`** (`/contracts`): set by the resource catalog for a table created or marked `{ global: true }` that has no tenant column, so a `PermissionProvider` can tell data shared with every team from a platform-wide table. A provider that ignores it behaves as before.
+- **`installTenancy(ctx)`** (`/devkit`, framework#151): the tenant column an installer gives a new table, or `undefined` for no teams. `--no-tenancy` / `--tenancy` win; otherwise it is `readAppTenancy(ctx.fs)`, including its `tenancy_unreadable` refusal. See [package-authors.md](package-authors.md).
 
 ### For add-on authors (0.7)
 
@@ -76,7 +90,7 @@ Before 1.0 a minor version (`0.5` → `0.6`) may change public APIs, so each one
 
    Keep the lower bound your package really needs. Drop `^0.6…` only when you start using an API that is new in 0.7, and say so in your changeset.
 2. **Run your gate against 0.7** (`npm install -D @strutvane/framework@^0.7.0`, then `npm run ci`), and against the lowest version you still accept.
-3. **Replace the copies** that RFC-0042 lists for 0.7 (JSON limits, rate-limit buckets, relation names, token comparison, `.env` secret rotation, outgoing requests to user-supplied URLs) with the shared versions above, each with a parity test on your own cases before you delete your copy.
+3. **Replace the copies** that RFC-0042 lists for 0.7 (JSON limits, rate-limit buckets, relation names, token comparison, `.env` secret rotation, outgoing requests to user-supplied URLs, and your own `config/tenancy.ts` parsing: use `installTenancy(ctx)`) with the shared versions above, each with a parity test on your own cases before you delete your copy.
 4. **If you send user-supplied URLs** (webhooks, notification channels, health targets), use `untrusted()` or `safeFetch`, `resolver: 'dns'`, and `check(url)` when the URL is saved; set `ports` if a target may sit on another port.
 5. **If your tests fake `QueryEvent`** or bind a fake `ClockToken`, apply the two changes above.
 
