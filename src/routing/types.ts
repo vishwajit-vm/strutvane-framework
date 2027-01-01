@@ -232,6 +232,77 @@ export type ResourceAction = 'index' | 'create' | 'store' | 'show' | 'edit' | 'u
 export type ApiResourceAction = Exclude<ResourceAction, 'create' | 'edit'>
 
 /**
+ * The groups of extra resource routes an API resource can opt in to (RFC-0046), named as the
+ * `extras` option and a model's `static readonly api = { extras: [...] }` name them:
+ *
+ * | Extra | Routes (controller action) |
+ * |---|---|
+ * | `options` | `GET /posts/options` (`options`): `{ id, title }` pages for pickers |
+ * | `count` | `GET /posts/count` (`count`) |
+ * | `export` | `GET /posts/export` (`export`): CSV or JSON, streamed |
+ * | `bulk` | `POST /posts/bulk` (`bulkStore`), `PATCH /posts/bulk` (`bulkUpdate`), `POST /posts/bulk/delete` (`bulkDestroy`) |
+ * | `trash` | `GET /posts/trashed` (`trashed`), `POST /posts/bulk/restore` (`bulkRestore`), `DELETE /posts/{post}/force` (`forceDestroy`) |
+ *
+ * @example
+ * const extras: readonly ResourceExtra[] = ['options', 'count']
+ */
+export type ResourceExtra = 'options' | 'count' | 'export' | 'bulk' | 'trash'
+
+/**
+ * The controller actions (and route-name suffixes) the {@link ResourceExtra} groups register.
+ * Kept apart from {@link ResourceAction} on purpose: widening that union would break exhaustive
+ * `switch`es in app code (RFC-0046 §11.2).
+ *
+ * @example
+ * const action: ResourceExtraAction = 'bulkStore' // route name posts.bulkStore
+ */
+export type ResourceExtraAction =
+  | 'options'
+  | 'count'
+  | 'export'
+  | 'trashed'
+  | 'bulkStore'
+  | 'bulkUpdate'
+  | 'bulkDestroy'
+  | 'bulkRestore'
+  | 'forceDestroy'
+
+/**
+ * The actions one extra group registers.
+ *
+ * @example
+ * type A = ExtraActionsOf<'bulk'> // 'bulkStore' | 'bulkUpdate' | 'bulkDestroy'
+ */
+export type ExtraActionsOf<TExtra extends ResourceExtra> = TExtra extends 'bulk'
+  ? 'bulkStore' | 'bulkUpdate' | 'bulkDestroy'
+  : TExtra extends 'trash'
+    ? 'trashed' | 'bulkRestore' | 'forceDestroy'
+    : TExtra
+
+/**
+ * The signature of one extra action: collection routes under the collection path, `force` under
+ * the member path.
+ *
+ * @example
+ * type S = ExtraSignature<'posts', 'posts', 'posts', 'post', 'count'> // RouteSignature<'posts.count', '/posts/count'>
+ */
+export type ExtraSignature<
+  TName extends string,
+  TCollection extends string,
+  TMember extends string,
+  TParam extends string,
+  TAction extends ResourceExtraAction,
+> = TAction extends 'forceDestroy'
+  ? RouteSignature<`${TName}.forceDestroy`, `/${TMember}/{${TParam}}/force`>
+  : TAction extends 'bulkStore' | 'bulkUpdate'
+    ? RouteSignature<`${TName}.${TAction}`, `/${TCollection}/bulk`>
+    : TAction extends 'bulkDestroy'
+      ? RouteSignature<`${TName}.bulkDestroy`, `/${TCollection}/bulk/delete`>
+      : TAction extends 'bulkRestore'
+        ? RouteSignature<`${TName}.bulkRestore`, `/${TCollection}/bulk/restore`>
+        : RouteSignature<`${TName}.${TAction}`, `/${TCollection}/${TAction}`>
+
+/**
  * The actions of a singleton resource (`Route.singleton('profile', …)`): one record, no id.
  *
  * @example

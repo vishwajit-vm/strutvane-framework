@@ -10,8 +10,8 @@
  *
  * | Ability | Asks the provider |
  * |---|---|
- * | `viewAny`, `create` | `can(actor, '<type>.<ability>')` |
- * | `view`, `update`, `delete`, `restore` | `can(actor, '<type>.<ability>', { type, id, record })` |
+ * | `viewAny`, `create`, `export` | `can(actor, '<type>.<ability>')` |
+ * | `view`, `update`, `delete`, `restore`, `forceDelete` | `can(actor, '<type>.<ability>', { type, id, record })` |
  * | list scope (`viewScope`) | `filterFor(actor, '<type>.view', type)`, as list conditions |
  *
  * `<type>` is the resource name of the table (`projects` → `project`, `resource-catalog.ts`).
@@ -327,6 +327,16 @@ export function roleMapPolicy(
 
     restore(user: AuthUser | null, record: unknown): Promise<boolean> {
       return ask(user, 'restore', record)
+    }
+
+    /** `GET /<path>/export` (RFC-0046 §7): a role map grants it with `<type>.export`. */
+    export(user: AuthUser | null): Promise<boolean> {
+      return ask(user, 'export')
+    }
+
+    /** `DELETE /<path>/{id}/force` (RFC-0046 §7): `<type>.forceDelete`, with the record. */
+    forceDelete(user: AuthUser | null, record: unknown): Promise<boolean> {
+      return ask(user, 'forceDelete', record)
     }
   }
   return new RoleMapPolicy()

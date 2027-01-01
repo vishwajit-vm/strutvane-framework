@@ -41,10 +41,12 @@ import {
   MANIFEST_VERSION,
   type ResourceCapabilities,
   type ResourceDescriptor,
+  type ResourceLimits,
   type ResourceManifest,
   type ResourceRelationDescriptor,
 } from '../../contracts/index.ts'
 import type { HookRegistry } from '../../core/hooks.ts'
+import { ormConfig } from '../../database/orm/config.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
 import type {
   AppMetadata,
@@ -278,8 +280,49 @@ async function capabilitiesFor(
     // for soft-deleting tables), on a table that soft-deletes, when the policy may allow it on
     // some row (A-16). Without the route the button's request would 404.
     restore: has('restore') && resource.metadata.softDeletes === true && onSomeRows('restore'),
-    // Export has no route yet; never offer a button whose request would 404.
-    export: false,
+    // RFC-0046: only with the route (never a button whose request would 404), and only when the
+    // policy may allow it. `export` is a collection ability, decided here like `create`.
+    export: has('export') && list && (await allows(policy, 'export', user)),
+    ...extraCapabilities(resource, has, list, onSomeRows, await allows(policy, 'create', user)),
+  }
+}
+
+/**
+ * The optional RFC-0046 capabilities, sent only for the extra routes the resource has, so an app
+ * without extras serves exactly the manifest it served before.
+ */
+function extraCapabilities(
+  resource: ManifestResource,
+  has: (action: string) => boolean,
+  list: boolean,
+  onSomeRows: (ability: string) => boolean,
+  create: boolean,
+): Partial<ResourceCapabilities> {
+  const trash = resource.metadata.softDeletes === true
+  const decided: [keyof ResourceCapabilities, string, () => boolean][] = [
+    ['options', 'options', () => list],
+    ['count', 'count', () => list],
+    ['bulkCreate', 'bulkStore', () => create],
+    ['bulkUpdate', 'bulkUpdate', () => onSomeRows('update')],
+    ['bulkDelete', 'bulkDestroy', () => onSomeRows('delete')],
+    ['trash', 'trashed', () => trash && (onSomeRows('restore') || onSomeRows('forceDelete'))],
+    ['bulkRestore', 'bulkRestore', () => trash && onSomeRows('restore')],
+    ['forceDelete', 'forceDestroy', () => trash && onSomeRows('forceDelete')],
+  ]
+  const capabilities: Partial<Record<keyof ResourceCapabilities, boolean>> = {}
+  for (const [name, action, allowed] of decided) if (has(action)) capabilities[name] = allowed()
+  return capabilities
+}
+
+/** The caps of the extra routes, when the resource has any (RFC-0046 §8). */
+function limitsOf(resource: ManifestResource): ResourceLimits | undefined {
+  const extras = ['options', 'export', 'bulkStore', 'bulkUpdate', 'bulkDestroy', 'bulkRestore']
+  if (!extras.some((action) => resource.actions.has(action))) return undefined
+  const config = ormConfig()
+  return {
+    maxBatch: config.maxBatchSize,
+    maxExportRows: config.maxExportRows,
+    maxOptionsPerPage: Math.min(config.maxOptionsPerPage, config.maxPerPage),
   }
 }
 
@@ -305,6 +348,7 @@ function describe(
   const names = new Set(fields.map((field) => field.name))
   const title = full?.titleField ?? meta.primaryKey
   const listed = full?.fields.filter((field) => field.listed && names.has(field.name)) ?? []
+  const limits = limitsOf(resource)
   return {
     name: meta.model,
     path: resource.path,
@@ -318,6 +362,7 @@ function describe(
     softDeletes: full?.softDeletes ?? false,
     tenantScoped: full?.tenant !== undefined,
     audited: false,
+    ...(limits === undefined ? {} : { limits }),
     ...(listed.length > 0 ? { ui: { listColumns: listed.map((field) => field.name) } } : {}),
   }
 }
