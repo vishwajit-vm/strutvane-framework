@@ -32,7 +32,7 @@
           "hidden": false,
           "searchable": "exact",
           "sortable": true,
-          "listed": true,
+          "listed": false,
           "input": "none",
           "filterOperators": [
             "eq",
@@ -401,7 +401,7 @@
           "hidden": false,
           "searchable": "exact",
           "sortable": true,
-          "listed": true,
+          "listed": false,
           "input": "none",
           "filterOperators": [
             "eq",
@@ -547,7 +547,7 @@
           "hidden": false,
           "searchable": "exact",
           "sortable": true,
-          "listed": true,
+          "listed": false,
           "input": "none",
           "filterOperators": [
             "eq",

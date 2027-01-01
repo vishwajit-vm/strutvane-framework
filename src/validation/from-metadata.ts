@@ -7,7 +7,8 @@
  * assignment only through `fillable`"):
  * 1. When the model lists `fillable`, exactly those (and never hidden ones or the id).
  * 2. Otherwise the metadata's fillable, non-hidden columns *minus* names that are almost always
- *    server-owned: `*_at` timestamps, `is_*` flags, and foreign keys to an owner table
+ *    server-owned (`isPrivilegeColumn`: `is_*` flags, `*_by`, state-change stamps such as
+ *    `approved_at`, `role`, `plan`…), and foreign keys to an owner table
  *    (`users` by default), which the controller sets from the signed-in user.
  *
  * Every other key the client sends is a 422 `unknown_field` (form requests refuse unknown keys).
@@ -20,7 +21,12 @@ import { LoggerToken } from '../core/tokens.ts'
 import { maybeCurrentApplication } from '../foundation/current.ts'
 import type { HttpContext } from '../http/app/context.ts'
 import type { ResourceField, ResourceMetadata } from '../http/app/resource-model.ts'
-import { DECIMAL_DEFAULTS, decimalIntegerDigits, INTEGER_RANGE } from '../schema/columns.ts'
+import {
+  DECIMAL_DEFAULTS,
+  decimalIntegerDigits,
+  INTEGER_RANGE,
+  isPrivilegeColumn,
+} from '../schema/columns.ts'
 import { FormRequest, type StandardSchema } from './form-request.ts'
 
 /**
@@ -67,7 +73,9 @@ export function isWritable(
   if (field.hidden || field.kind === 'id') return false
   if (fillable !== undefined) return fillable.includes(field.name)
   if (!field.fillable) return false
-  if (field.name.endsWith('_at') || field.name.startsWith('is_')) return false
+  // The same privilege-like names the metadata and the ORM refuse (framework#198: state-change
+  // stamps such as `approved_at`, not every `*_at`).
+  if (isPrivilegeColumn(field.name)) return false
   return field.references === undefined || !ownerTables.includes(field.references)
 }
 

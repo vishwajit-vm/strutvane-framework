@@ -514,6 +514,38 @@ export interface MigrationFirstPlan {
   readonly table: string | undefined
 }
 
+/** `YYYY_MM_DD_HHMMSS_` at the start of a migration file name. */
+const MIGRATION_TIME_PREFIX = /^(\d{4}_\d{2}_\d{2}_\d{6})_/
+
+/** At most this many seconds are tried past the clock (far more than any burst of commands). */
+const MAX_MIGRATION_TIME_BUMPS = 3_600
+
+/**
+ * The time to name a new migration with: `at`, or the first following second that no existing
+ * migration uses (framework#200). Two `make:migration` calls in the same second used to get the
+ * same prefix, so their order then came from the names alone: `create_orders_table` before
+ * `create_customers_table` ran the table with the foreign key before its target.
+ *
+ * @example
+ * freeMigrationTime('/srv/app', new Date('2027-01-01T11:03:14Z')) // 11:03:15 when 110314 is taken
+ */
+export function freeMigrationTime(root: string, at: Date): Date {
+  const dir = join(root, 'database', 'migrations')
+  if (!existsSync(dir)) return at
+  const taken = new Set<string>()
+  for (const file of readdirSync(dir)) {
+    const prefix = MIGRATION_TIME_PREFIX.exec(file)?.[1]
+    if (prefix !== undefined) taken.add(prefix)
+  }
+  let candidate = at
+  for (let bump = 0; bump < MAX_MIGRATION_TIME_BUMPS; bump += 1) {
+    const prefix = MIGRATION_TIME_PREFIX.exec(migrationFileName('x', candidate))?.[1]
+    if (prefix === undefined || !taken.has(prefix)) return candidate
+    candidate = new Date(candidate.getTime() + 1_000)
+  }
+  return candidate
+}
+
 /**
  * The files `make:migration <name>` writes in a migration-first project.
  *
@@ -546,7 +578,7 @@ export function migrationFirstFiles(
     existingMigration === undefined
       ? [
           {
-            path: `database/migrations/${migrationFileName(name, at)}`,
+            path: `database/migrations/${migrationFileName(name, freeMigrationTime(root, at))}`,
             content: migrationStub(name, stubOptions),
           },
         ]

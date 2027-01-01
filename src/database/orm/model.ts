@@ -1688,7 +1688,7 @@ function buildSettings(
     if (isPrivilegeColumn(column) && !acknowledged.has(column)) {
       throw new OrmUsageError(
         'sensitive_fillable',
-        `${modelName} lists "${column}" as fillable, and it looks privilege- or workflow-related (is_*, *_at, *_by, role, plan…). ` +
+        `${modelName} lists "${column}" as fillable, and it looks privilege- or workflow-related (is_*, *_by, approved_at and other state-change stamps, role, plan…). ` +
           `If users really may set it from a request, also list it in allowSensitive: ['${column}']; otherwise set it in your own code.`,
       )
     }

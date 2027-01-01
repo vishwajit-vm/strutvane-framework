@@ -9,6 +9,7 @@ import { afterAll, describe, expect, test } from 'vitest'
 import {
   databaseSeederStub,
   existingCreateMigration,
+  freeMigrationTime,
   isMigrationFirstProject,
   registerSeederV2,
   SEEDERS_END,
@@ -357,6 +358,38 @@ export default migration({
   })
 })
 
+describe('framework#200: migrations made in the same second', () => {
+  test('the second gets the next free second, so creation order is run order', async () => {
+    const root = v2Project()
+    for (const table of ['customers', 'orders', 'invoices']) {
+      const r = await cli(['make:migration', `create_${table}_table`], { cwd: root })
+      expect(r.code, r.stdout + r.stderr).toBe(0)
+    }
+    // A file that is not a migration takes no second.
+    write(root, 'database/migrations/README.md', 'notes\n')
+    await cli(['make:migration', 'add_notes_to_orders_table'], { cwd: root })
+    const files = readdirSync(join(root, 'database', 'migrations'))
+      .filter((file) => file.endsWith('.ts'))
+      .sort()
+    expect(files).toEqual([
+      '2026_11_14_093000_create_customers_table.ts',
+      '2026_11_14_093001_create_orders_table.ts',
+      '2026_11_14_093002_create_invoices_table.ts',
+      '2026_11_14_093003_add_notes_to_orders_table.ts',
+    ])
+  })
+
+  test('freeMigrationTime keeps the clock when the second is free', () => {
+    const root = v2Project({ 'database/migrations/2026_11_14_093000_create_a_table.ts': '' })
+    const at = new Date(Date.UTC(2026, 10, 14, 9, 30, 5))
+    expect(freeMigrationTime(root, at)).toBe(at)
+    expect(freeMigrationTime(v2Project(), at)).toBe(at)
+    expect(freeMigrationTime(root, new Date(Date.UTC(2026, 10, 14, 9, 30, 0))).toISOString()).toBe(
+      '2026-11-14T09:30:01.000Z',
+    )
+  })
+})
+
 describe('make:policy in migration-first apps (FW-5: class policies with a list scope)', () => {
   test('default and owner templates write class policies whose view() has a viewScope()', async () => {
     const root = v2Project({ 'app/models/invoice.ts': 'export class Invoice {}\n' })
@@ -370,6 +403,8 @@ describe('make:policy in migration-first apps (FW-5: class policies with a list 
     const owned = v2Project({ 'app/models/invoice.ts': 'export class Invoice {}\n' })
     const o = await cli(['make:policy', 'Invoice', '--template', 'owner'], { cwd: owned })
     expect(o.code, o.stdout + o.stderr).toBe(0)
+    // framework#200: a policy needs no migration, so no misleading "Next: node strut migrate".
+    expect(o.stdout).not.toContain('Next:')
     const owner = read(owned, 'app/policies/invoice.policy.ts')
     expect(owner).toContain("[{ column: 'owner_id', equals: Number(user.id) }]")
     expect(owner).toContain('invoice.owner_id === Number(user.id)')

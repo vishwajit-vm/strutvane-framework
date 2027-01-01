@@ -125,6 +125,38 @@ describe('fillable, fail closed', () => {
     expect(generated.content).not.toContain("'password'")
   })
 
+  test('framework#198: business dates are fillable; state-change stamps and *_by are not', () => {
+    const business = ['placed_at', 'due_at', 'scheduled_at', 'starts_at', 'ends_at', 'published_at']
+    const stamps = [
+      'email_verified_at',
+      'verified_at',
+      'manager_approved_at',
+      'rejected_at',
+      'banned_at',
+      'locked_at',
+      'paid_at',
+      'accepted_at',
+      'expires_at',
+      'last_login_at',
+      'trial_ends_at',
+    ]
+    const generated = generatedModel(
+      app(),
+      table('orders', [
+        col('id', 'id'),
+        col('reference', 'string'),
+        ...business.map((name) => col(name, 'timestamp', { nullable: true })),
+        ...stamps.map((name) => col(name, 'timestamp', { nullable: true })),
+        col('shipped_by', 'integer', { nullable: true }),
+        ...timestamps,
+        col('deleted_at', 'timestamp', { nullable: true }),
+      ]),
+      readAppModels(app()),
+    )
+    expect(generated.fillable).toEqual(['reference', ...business])
+    expect(generated.leftOut.map((entry) => entry.column)).toEqual([...stamps, 'shipped_by'])
+  })
+
   test('a uuid primary key is not fillable', () => {
     const generated = generatedModel(
       app(),

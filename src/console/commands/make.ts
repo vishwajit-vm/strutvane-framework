@@ -380,18 +380,24 @@ function projectReader(root: string): (path: string) => string | undefined {
   }
 }
 
-/** Write planned v2 files (never overwriting owned ones) and report kept files and manual steps. */
+/**
+ * Write planned v2 files (never overwriting owned ones) and report kept files and manual steps.
+ * `next` is the follow-up printed after the write: `node strut migrate` by default (it runs new
+ * migrations and fills untouched model and factory stubs), none (`null`) when it would do nothing for these
+ * files (a policy needs no migration, framework#200).
+ */
 async function writeV2Files(
   ctx: CommandContext,
   files: readonly GeneratedFile[],
   extra: readonly GeneratedFile[],
   plan: { readonly kept: readonly string[]; readonly manual: readonly string[] },
+  next: string | null = 'node strut migrate',
 ): Promise<Awaited<ReturnType<typeof applyGenerator>>> {
   const data = await applyGenerator(
     ctx,
     migrationFirstGenerator,
     { files: files.map((file) => ({ path: file.path, content: file.content })) },
-    'node strut migrate',
+    next ?? undefined,
     extra,
   )
   for (const path of plan.kept) ctx.out.info(`Kept ${path} (it already exists).`)
@@ -833,6 +839,9 @@ export const makePolicyCommand: AnyCommand = defineCommand({
         ],
         [],
         { kept: [], manual: [] },
+        // No "Next: node strut migrate": a policy needs no migration (migrate would only say
+        // "Nothing to migrate"); the app discovers it in app/policies.
+        null,
       )
       return { data }
     }
