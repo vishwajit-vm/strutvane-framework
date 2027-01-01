@@ -37,6 +37,60 @@ export function signedFilePrefix(options: SignedFileOptions): string {
   return (options.prefix ?? `/storage/${options.disk.name}`).replace(/\/+$/, '')
 }
 
+/**
+ * The signed-link routes an `Application` serves (#131): one per disk the framework signs for,
+ * at the path its `temporaryUrl()` links use (the path of the disk's `url`, else
+ * `/storage/<disk>`). Public disks are left out (the public-files stage serves them), and so is a
+ * disk whose `url` has no path of its own (a link at the site root can't be told apart from a
+ * route). Longest prefix first, so a disk nested under another disk's path is matched first.
+ *
+ * @example
+ * signedFileMounts(storage.signedFiles, { invoices: { url: 'https://app.test/files' } }, new Set(['public']))
+ */
+export function signedFileMounts(
+  signed: readonly SignedFileOptions[],
+  settings: Readonly<Record<string, { readonly url?: string | undefined }>>,
+  publicDisks: ReadonlySet<string>,
+): readonly SignedFileOptions[] {
+  const mounts: SignedFileOptions[] = []
+  for (const files of signed) {
+    const name = files.disk.name
+    if (publicDisks.has(name)) continue
+    const url = Object.hasOwn(settings, name) ? settings[name]?.url : undefined
+    if (url === undefined || url === '') {
+      mounts.push(files)
+      continue
+    }
+    let path: string
+    try {
+      path = new URL(url, 'http://localhost').pathname.replace(/\/+$/, '')
+    } catch {
+      continue
+    }
+    if (path !== '') mounts.push({ ...files, prefix: path })
+  }
+  return mounts.sort((a, b) => signedFilePrefix(b).length - signedFilePrefix(a).length)
+}
+
+/**
+ * Answer a signed link on one of `mounts`, or `undefined` when the request isn't one (another
+ * method, another path, or no `signature` parameter): the caller carries on, so an unsigned
+ * request under `/storage` still reaches the public disk or the router.
+ *
+ * @example
+ * const response = await serveSignedFileFrom(request, mounts)
+ */
+export async function serveSignedFileFrom(
+  request: Request,
+  mounts: readonly SignedFileOptions[],
+): Promise<Response | undefined> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return undefined
+  const url = new URL(request.url)
+  if (!url.searchParams.has('signature')) return undefined
+  const mount = mounts.find((files) => url.pathname.startsWith(`${signedFilePrefix(files)}/`))
+  return mount === undefined ? undefined : serveSignedFile(request, mount)
+}
+
 /** Verify a signed file URL and stream the file. Throws Strutvane errors (404/403/405). */
 export async function serveSignedFile(
   request: Request,
