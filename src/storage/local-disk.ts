@@ -77,15 +77,44 @@ export function localDiskSidecar(root: string): { readonly meta: string; readonl
 }
 
 /**
- * File and folder modes per visibility (Laravel's local `permissions`, RFC-0048 §7). Laravel's
- * defaults are `file: { public: 0o644, private: 0o600 }`, `dir: { public: 0o755, private: 0o700 }`.
+ * File and folder modes per visibility (Laravel's local `permissions`, RFC-0048 §7). Every mode
+ * left out keeps its default ({@link DEFAULT_LOCAL_PERMISSIONS}).
  *
  * @example
- * const permissions: LocalPermissions = { file: { public: 0o644, private: 0o600 } }
+ * const permissions: LocalPermissions = { file: { public: 0o664 } } // the other three stay default
  */
 export interface LocalPermissions {
   readonly file?: { readonly public?: number; readonly private?: number }
   readonly dir?: { readonly public?: number; readonly private?: number }
+}
+
+/**
+ * Laravel's default modes, applied to every local disk (decision #178, framework 0.8): private
+ * files `0o600` and folders `0o700` (only the app's account can read them), public files `0o644`
+ * and folders `0o755` (a web server running as another account can serve them).
+ *
+ * Why on by default: without it the process umask decides, and a common umask (`022`) leaves
+ * private files readable by every account on the machine.
+ *
+ * @example
+ * DEFAULT_LOCAL_PERMISSIONS.file.private // 0o600
+ */
+export const DEFAULT_LOCAL_PERMISSIONS: {
+  readonly file: { readonly public: number; readonly private: number }
+  readonly dir: { readonly public: number; readonly private: number }
+} = Object.freeze({
+  file: Object.freeze({ public: 0o644, private: 0o600 }),
+  dir: Object.freeze({ public: 0o755, private: 0o700 }),
+})
+
+/** The configured modes over the defaults, field by field. */
+function effectivePermissions(
+  permissions: LocalPermissions | undefined,
+): typeof DEFAULT_LOCAL_PERMISSIONS {
+  return {
+    file: { ...DEFAULT_LOCAL_PERMISSIONS.file, ...permissions?.file },
+    dir: { ...DEFAULT_LOCAL_PERMISSIONS.dir, ...permissions?.dir },
+  }
 }
 
 /**
@@ -140,7 +169,10 @@ export interface LocalDiskOptions {
    * `StorageManager.isPrivate()` treats as not private.
    */
   readonly exposure?: 'private' | 'public'
-  /** File and folder modes per visibility ({@link LocalPermissions}). Unset: the umask decides. */
+  /**
+   * File and folder modes per visibility ({@link LocalPermissions}); each mode left out keeps its
+   * default ({@link DEFAULT_LOCAL_PERMISSIONS}).
+   */
   readonly permissions?: LocalPermissions
   readonly now?: () => Date
 }
@@ -166,17 +198,16 @@ export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
   const now = options.now ?? (() => new Date())
   const sidecar = localDiskSidecar(root)
   assertLocalPermissions(options.permissions)
-  const permissions = options.permissions
+  const permissions = effectivePermissions(options.permissions)
   const defaultVisibility: FileVisibility = options.visibility ?? 'private'
-  /** The mode new folders get (the disk's default visibility), or none without `permissions`. */
-  const dirMode = permissions?.dir?.[defaultVisibility]
+  /** The mode new folders get (the disk's default visibility). */
+  const dirMode = permissions.dir[defaultVisibility]
   const makeDirs = async (path: string): Promise<void> => {
-    await mkdir(path, { recursive: true, ...(dirMode === undefined ? {} : { mode: dirMode }) })
+    await mkdir(path, { recursive: true, mode: dirMode })
   }
-  /** Apply the configured file mode for `visibility` (no-op without `permissions`). */
+  /** Apply the file mode for `visibility`. */
   const applyFileMode = async (path: string, visibility: FileVisibility): Promise<void> => {
-    const mode = permissions?.file?.[visibility]
-    if (mode !== undefined) await chmod(path, mode)
+    await chmod(path, permissions.file[visibility])
   }
   // Once per disk: move sidecars an older version kept inside the root out of it.
   let moved: Promise<void> | undefined
@@ -240,11 +271,10 @@ export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
     await mkdir(dirname(meta), { recursive: true })
     await mkdir(sidecar.tmp, { recursive: true })
     const metaTmp = join(sidecar.tmp, `${randomUUID()}.json`)
-    // Metadata names private files: with `permissions`, it gets the private file mode.
-    const metaMode = permissions?.file?.private
+    // Metadata names private files: it gets the private file mode.
     await writeFile(metaTmp, JSON.stringify(info), {
       encoding: 'utf8',
-      ...(metaMode === undefined ? {} : { mode: metaMode }),
+      mode: permissions.file.private,
     })
     await rename(metaTmp, meta)
   }
@@ -270,18 +300,18 @@ export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
       const meta = metaOf(key)
       const m = measuring()
       const visibility = put.visibility ?? defaultVisibility
-      const mode = permissions?.file?.[visibility]
+      const mode = permissions.file[visibility]
       // Open eagerly: a lazily-opened stream could create the file *after* a failed write was
       // cleaned up. Wait for 'close' before renaming or deleting (Windows locks open files).
-      // With `permissions`, the file is created with (at most) its final mode and set to exactly
+      // The file is created with (at most) its final mode and set to exactly
       // that before it is renamed into place: it is never readable at its path with a wider mode.
-      const handle = await open(tmp, 'wx', mode ?? 0o666)
+      const handle = await open(tmp, 'wx', mode)
       const out = handle.createWriteStream()
       const closed = new Promise<void>((r) => out.once('close', () => r()))
       try {
         await toStream(body).pipeThrough(m.stream).pipeTo(Writable.toWeb(out))
         await closed
-        if (mode !== undefined) await chmod(tmp, mode)
+        await chmod(tmp, mode)
         await makeDirs(dirname(target))
         // Overwrite: drop the old metadata first, so the new bytes are never served under the
         // old file's visibility or type (a public file replaced by a private one, for example).

@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   assertLocalPermissions,
   createLocalDisk,
+  DEFAULT_LOCAL_PERMISSIONS,
   localDiskSidecar,
 } from '../../../src/storage/local-disk.ts'
 import { cleanup, SECRET, tempFolder, text } from './helpers.ts'
@@ -128,6 +129,47 @@ describe('local permissions', () => {
       expect(statSync(join(root, 'a', 'p.txt')).mode & 0o777).toBe(0o600)
     },
   )
+
+  it.runIf(posix)(
+    'applies Laravel default modes when permissions is not set (decision #178)',
+    async () => {
+      const root = tempFolder()
+      const d = createLocalDisk({ root })
+      await d.put('a/private.txt', 'x')
+      await d.put('a/public.txt', 'x', { visibility: 'public' })
+      expect(statSync(join(root, 'a', 'private.txt')).mode & 0o777).toBe(0o600)
+      expect(statSync(join(root, 'a', 'public.txt')).mode & 0o777).toBe(0o644)
+      expect(statSync(join(root, 'a')).mode & 0o777).toBe(0o700)
+      const meta = join(localDiskSidecar(root).meta, 'a', 'private.txt.json')
+      expect(statSync(meta).mode & 0o077).toBe(0)
+      await d.setVisibility('a/private.txt', 'public')
+      expect(statSync(join(root, 'a', 'private.txt')).mode & 0o777).toBe(0o644)
+      await d.makeDirectory('made')
+      expect(statSync(join(root, 'made')).mode & 0o777).toBe(0o700)
+      const pub = tempFolder()
+      const publicDisk = createLocalDisk({ root: pub, visibility: 'public' })
+      await publicDisk.put('img/a.png', 'x')
+      expect(statSync(join(pub, 'img')).mode & 0o777).toBe(0o755)
+      expect(statSync(join(pub, 'img', 'a.png')).mode & 0o777).toBe(0o644)
+    },
+  )
+
+  it.runIf(posix)('a configured mode replaces only its own default', async () => {
+    const root = tempFolder()
+    const d = createLocalDisk({ root, permissions: { file: { public: 0o664 } } })
+    await d.put('p.txt', 'x', { visibility: 'public' })
+    await d.put('q.txt', 'x')
+    expect(statSync(join(root, 'p.txt')).mode & 0o777).toBe(0o664)
+    expect(statSync(join(root, 'q.txt')).mode & 0o777).toBe(0o600)
+  })
+
+  it("the defaults are Laravel's and frozen", () => {
+    expect(DEFAULT_LOCAL_PERMISSIONS).toEqual({
+      file: { public: 0o644, private: 0o600 },
+      dir: { public: 0o755, private: 0o700 },
+    })
+    expect(Object.isFrozen(DEFAULT_LOCAL_PERMISSIONS.file)).toBe(true)
+  })
 
   it('refuses modes that weaken the disk', () => {
     expect(() => assertLocalPermissions({ file: { public: 0o666 } })).toThrow(/every account write/)

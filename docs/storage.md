@@ -6,7 +6,7 @@
 
 Every disk with `visibility: 'public'` is **served by the app** under the path of its `url` (the skeleton's `public` disk: `APP_URL/storage`, so `GET /storage/avatars/7.png`); without a `url`, `public` is served at `/storage` and others at `/storage/<name>`. Only `GET`/`HEAD`, only files stored as public, keys validated like every storage key (no traversal, no hidden or metadata files, no directory listing), the stored content type with `nosniff` and a sandboxing CSP, active content (HTML, SVG, any `+xml`, scripts, however the type is spelled) as an `application/octet-stream` attachment, and an `ETag` with 304s. `node strut storage:link` links `public/storage` to the public disk for apps that serve `public/` with a web server or CDN (`links` in `config/filesystems.ts` overrides it); it never replaces a real folder and needs `--force` to re-point an existing link.
 
-**Signed links of private disks** (`disk.temporaryUrl(key)`, default 300 seconds) are served by the app too, at the path the link uses: the path of the disk's `url`, else `/storage/<disk>` (the skeleton's `local` disk: `GET /storage/local/reports/q1.pdf?expires=…&signature=…`). Only a request that carries a `signature` is taken; a bad or expired signature answers 403, a missing file 404, and the file goes out with `Cache-Control: private, no-store`, `nosniff`, a sandboxing CSP and active content as an attachment. When a provider binds its own `StorageManagerToken` (`@strutvane/files`), the framework mounts nothing and that package serves its own links.
+**Signed links of private disks** (`disk.temporaryUrl(key)`, default 300 seconds) are served by the app too, at the path the link uses: the path of the disk's `url`, else `/storage/<disk>` (the skeleton's `local` disk: `GET /storage/local/reports/q1.pdf?expires=…&signature=…`). Only a request that carries a `signature` is taken; a bad or expired signature answers 403, a missing file 404, and the file goes out with `Cache-Control: private, no-store`, `nosniff`, a sandboxing CSP and active content as an attachment. When a provider binds its own `StorageManagerToken` (`@strutvane/storage`), the framework mounts nothing and that package serves its own links.
 
 **Is a disk private?** Each disk built from `config/filesystems.ts` carries `exposure`: `'public'` when it has a `url` or `visibility: 'public'` (served under `/storage`), when it is the disk named `public`, or when its folder is, contains or sits inside a folder a web server may serve (a `storage:link` target from `links`, by default `storage/app/public`, or the app's `public/` folder; symbolic links resolved), otherwise `'private'` (its files leave only through the app, signed links included). `storage.isPrivate(name)` (and `Storage.isPrivate(name)`) is true only for a disk that declares `'private'`; a disk added with `extend()` declares its own, `forTenant()` keeps its parent's, and an undeclared disk is not private. An unknown name throws, as `disk()` does. Packages that keep private data (privacy exports, backups) check it instead of reading the config themselves.
 
@@ -51,11 +51,15 @@ Scoped and read-through disks are built when first used, so they may name a disk
 
 ### Local permissions
 
+Local disks set Laravel's file modes by default (from 0.8): private files `0o600` and folders `0o700` (only the app's account can read them), public files `0o644` and folders `0o755` (a web server running as another account can serve them). Change any of them per disk; each mode you leave out keeps its default:
+
 ```ts
-local: { driver: 'local', permissions: { file: { public: 0o644, private: 0o600 }, dir: { public: 0o755, private: 0o700 } } }
+local: { driver: 'local', permissions: { file: { private: 0o640 }, dir: { private: 0o750 } } }
 ```
 
-Opt-in; without it the process umask decides. Boot refuses world-writable modes and private modes that give anything to other accounts. A file's mode is tightened before it is recorded as private, and opened only after it is recorded as public.
+Boot refuses world-writable modes and private modes that give anything to other accounts. A new file is created with its final mode before it is renamed into place; on `setVisibility` the mode is tightened before the file is recorded as private, and opened only after it is recorded as public. On Windows, modes only affect the read-only flag.
+
+> **Upgrading to 0.8:** private files written from now on are `0o600` and new private folders `0o700`. If another OS account reads the storage folder (a backup agent, a second service), give it a group and set `permissions: { file: { private: 0o640 }, dir: { private: 0o750 } }`. Files already on disk keep their modes until they are written again or their visibility changes.
 
 ### Storage drivers from packages
 
