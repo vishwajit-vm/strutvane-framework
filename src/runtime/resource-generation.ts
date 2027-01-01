@@ -16,6 +16,13 @@
  * A model opts out with `static readonly api = false`. Internal tables (sessions, users, …) and
  * tables without a model never get a resource.
  *
+ * **Extra routes (RFC-0046), opt in:** with `resourceExtras: true` in `config/api.ts` every model
+ * served by `resourceController()` also gets `options`, `count`, `export`, `bulk` and (on a
+ * soft-deleting table) `trash`, written as `extras: [...]` on its `Route.apiResource`. A model
+ * chooses its own with `static readonly api = { extras: ['options', 'count'] }` (an own controller
+ * gets extras only this way, because its overridden actions are not what the extras call) or
+ * none with `{ extras: false }`. Without the config key nothing changes on upgrade.
+ *
  * The UI needs no file of its own: `@strutvane/ui` builds its screens and sidebar from the
  * manifest the API publishes, which lists these resources (from `.strutvane/resources.json`).
  * The `registered: API … · UI … · menu "…"` line says where each new resource appears.
@@ -29,6 +36,8 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { camelCase, humanize, modelNameForTable, singularize } from '../core/inflection.ts'
+import { RESOURCE_EXTRAS } from '../routing/resource-extras.ts'
+import type { ResourceExtra } from '../routing/types.ts'
 import type { SchemaState, TableState } from '../schema/columns.ts'
 import { isPurePivot } from '../schema/generate/metadata.ts'
 import type { AppModels, ModelOptions } from '../schema/generate/model-options.ts'
@@ -58,6 +67,8 @@ export interface GeneratedResource {
   readonly ownController: boolean
   /** A pure pivot table (RFC-0009): an API, but no screen or menu entry. */
   readonly pivot?: true
+  /** The extra routes written for it (RFC-0046); absent when none. */
+  readonly extras?: readonly ResourceExtra[]
 }
 
 /** What {@link generateResourceRoutes} did. */
@@ -131,6 +142,7 @@ export function generateResourceRoutes(
     readonly binding: string
   })[] = []
   const withoutModel: TableWithoutModel[] = []
+  const extrasOn = resourceExtrasEnabled(root)
   for (const table of state.tables) {
     if (!servable(table)) continue
     const options = models.tables.get(table.name)
@@ -159,6 +171,12 @@ export function generateResourceRoutes(
     const modelImport = importPath(options.file)
     const controller = ownController(root, options.model)
     const route = table.name.replace(/_/g, '-')
+    const extras = extrasFor(
+      modelExtras(source, options.file, warnings),
+      extrasOn,
+      controller !== undefined,
+      table.columns.some((column) => column.name === 'deleted_at'),
+    )
     resources.push({
       table: table.name,
       model: options.model,
@@ -166,6 +184,7 @@ export function generateResourceRoutes(
       menu: humanize(table.name),
       ownController: controller !== undefined,
       ...(isPurePivot(state, table) ? { pivot: true as const } : {}),
+      ...(extras.length === 0 ? {} : { extras }),
       importLine:
         controller ??
         (exported === 'default'
@@ -407,6 +426,77 @@ const MANUAL_LINES: readonly string[] = [
   'export default defineRoutes([...resources, /* your routes */])',
 ]
 
+/**
+ * `resourceExtras: true` in `config/api.ts` (read as text, comments ignored): every generated
+ * resource gets the RFC-0046 extras. Absent or anything else: none (the 0.7.x default).
+ *
+ * @example
+ * resourceExtrasEnabled('/srv/shop') // true when config/api.ts says resourceExtras: true
+ */
+export function resourceExtrasEnabled(root: string): boolean {
+  const file = join(root, 'config', 'api.ts')
+  if (!existsSync(file)) return false
+  return /\bresourceExtras\s*:\s*true\b/.test(withoutComments(readFileSync(file, 'utf8')))
+}
+
+/**
+ * What a model file says about its extras: a list, `false` (none), or `undefined` (nothing said:
+ * the app's default). An `api` value that can't be read as text (a variable, a spread) is a
+ * warning and means "nothing said", so a typo never opens more than the default.
+ */
+function modelExtras(
+  source: string,
+  file: string,
+  warnings: string[],
+): readonly ResourceExtra[] | false | undefined {
+  const code = withoutComments(source)
+  // The value up to the end of its line, or, for an object literal, up to its closing brace,
+  // however many lines it spans (`{⏎ extras: false ⏎}` must be read, not fall back to a default).
+  const api = /static\s+(?:readonly\s+)?api\s*=\s*(\{[^{}]*\}|[^\n;]*)/.exec(code)
+  if (api === null) return undefined
+  const value = api[1]?.trim() ?? ''
+  // `api = false` turns the whole API off; that is decided elsewhere and has no extras to read.
+  if (value === 'false' || value === 'true') return undefined
+  const object = /^\{([^{}]*)\}$/.exec(value)
+  if (object === null) {
+    // Fail closed: a value migrate can't read opens no extra, whatever config/api.ts says.
+    warnings.push(
+      `${file}: \`static api = ${value}\` can't be read without running the file, so no extra routes are written for it. Write a literal such as \`{ extras: ['options', 'count'] }\`.`,
+    )
+    return []
+  }
+  const extras = /\bextras\s*:\s*(false|\[([^\]]*)\])/.exec(object[1] ?? '')
+  if (extras === null) return undefined
+  if (extras[1] === 'false') return false
+  const names = [...(extras[2] ?? '').matchAll(/['"]([A-Za-z]+)['"]/g)].map(
+    (match) => match[1] ?? '',
+  )
+  const known = names.filter((name): name is ResourceExtra =>
+    (RESOURCE_EXTRAS as readonly string[]).includes(name),
+  )
+  for (const name of names)
+    if (!known.includes(name as ResourceExtra))
+      warnings.push(
+        `${file}: "${name}" is not an extra route, so it was left out. Use any of ${RESOURCE_EXTRAS.join(', ')}.`,
+      )
+  return known
+}
+
+/** The extras one resource gets: its model's own list, else the app's switch (factory only). */
+function extrasFor(
+  fromModel: readonly ResourceExtra[] | false | undefined,
+  appDefault: boolean,
+  ownController: boolean,
+  softDeletes: boolean,
+): readonly ResourceExtra[] {
+  const chosen =
+    fromModel === false ? [] : (fromModel ?? (appDefault && !ownController ? RESOURCE_EXTRAS : []))
+  // The trash only exists on a soft-deleting table.
+  return RESOURCE_EXTRAS.filter(
+    (name) => chosen.includes(name) && (name !== 'trash' || softDeletes),
+  )
+}
+
 /** A table that may get an auto API: has a model-style key and isn't internal. */
 function servable(table: TableState): boolean {
   if (table.internal === true || isInternalTable(table.name)) return false
@@ -479,7 +569,13 @@ function renderRoutesFile(
     const controller = `${resource.model}Controller`
     const parameter = resource.binding
     // The default parameter is the singular of the path; spell it out when the path has a dash.
-    const options = singular(resource.route) === parameter ? '' : `, { parameter: '${parameter}' }`
+    const settings = [
+      ...(singular(resource.route) === parameter ? [] : [`parameter: '${parameter}'`]),
+      ...(resource.extras === undefined
+        ? []
+        : [`extras: [${resource.extras.map((name) => `'${name}'`).join(', ')}]`]),
+    ]
+    const options = settings.length === 0 ? '' : `, { ${settings.join(', ')} }`
     lines.push(`  ${RESOURCE_MARKER} ${resource.table}`)
     lines.push(
       `  Route.apiResource('${resource.route}', ${controller}${options}).middleware('auth'),`,

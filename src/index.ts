@@ -188,6 +188,8 @@ export type {
 } from './foundation/registry.ts'
 export { AppScreenRegistry } from './foundation/screens.ts'
 export { defer, type HttpContext } from './http/app/context.ts'
+// RFC-0046: the CSV cell writer the export uses (formula-safe), for apps that write CSV themselves.
+export { csvCell, csvLine } from './http/app/csv.ts'
 export { ResponseError } from './http/app/errors.ts'
 export { MaintenanceCheckToken } from './http/app/kernel.ts'
 export { MemoryCacheStore, type MemoryCacheStoreOptions } from './http/app/memory-cache.ts'
@@ -611,6 +613,7 @@ export {
   queryFields,
 } from './query/fields.ts'
 export { CursorError, SortError } from './query/sort.ts'
+export { RESOURCE_EXTRAS } from './routing/resource-extras.ts'
 export {
   defineRoutes,
   Route,
@@ -622,7 +625,7 @@ export {
 } from './routing/route.ts'
 // The callable route() URL helper; it keeps the v1 route.get/post/… builders (deprecated).
 export { type RouteHelper, route } from './routing/route-helper.ts'
-export type { RoutesOf } from './routing/types.ts'
+export type { ResourceExtra, ResourceExtraAction, RoutesOf } from './routing/types.ts'
 export { UrlGenerator, UrlGeneratorToken, url } from './routing/url.ts'
 export { firstAppEnv, normaliseAppEnv } from './runtime/app-env.ts'
 export {

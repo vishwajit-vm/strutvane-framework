@@ -129,7 +129,39 @@ export interface ResourceCapabilities {
   readonly update: boolean
   readonly delete: boolean
   readonly restore: boolean
+  /** The export route (RFC-0046 §4.3) exists and `viewAny` and `export` allow it. */
   readonly export: boolean
+  // RFC-0046 §8: optional and additive. Older servers don't send them; treat a missing key as
+  // `false`. Each mirrors the API's own check, which still decides every request.
+  /** `GET /<path>/options` (picker lists) exists and `viewAny` allows it. */
+  readonly options?: boolean
+  /** `GET /<path>/count` exists and `viewAny` allows it. */
+  readonly count?: boolean
+  /** `POST /<path>/bulk` exists and `create` allows it. */
+  readonly bulkCreate?: boolean
+  /** `PATCH /<path>/bulk` exists and the policy may allow `update` on some listed row. */
+  readonly bulkUpdate?: boolean
+  /** `POST /<path>/bulk/delete` exists and the policy may allow `delete` on some listed row. */
+  readonly bulkDelete?: boolean
+  /** `GET /<path>/trashed` exists, the table soft-deletes, and `restore` or `forceDelete` may be allowed. */
+  readonly trash?: boolean
+  /** `POST /<path>/bulk/restore` exists, the table soft-deletes, and `restore` may be allowed. */
+  readonly bulkRestore?: boolean
+  /** `DELETE /<path>/{id}/force` exists, the table soft-deletes, and `forceDelete` may be allowed. */
+  readonly forceDelete?: boolean
+}
+
+/**
+ * The server's caps a client should respect so it never sends a request it knows will be refused
+ * (RFC-0046 §8): the largest batch, export and picker page.
+ *
+ * @example
+ * const limits: ResourceLimits = { maxBatch: 100, maxExportRows: 10_000, maxOptionsPerPage: 50 }
+ */
+export interface ResourceLimits {
+  readonly maxBatch: number
+  readonly maxExportRows: number
+  readonly maxOptionsPerPage: number
 }
 
 /**
@@ -234,6 +266,11 @@ export interface ResourceDescriptor {
    * additive: older servers don't send it, so treat a missing value as `[]`.
    */
   readonly relations?: readonly ResourceRelationDescriptor[]
+  /**
+   * The caps of the resource's extra routes (RFC-0046 §8). Optional and additive: sent only when
+   * the resource has a bulk, export or options route.
+   */
+  readonly limits?: ResourceLimits
   /** Optional UI hints (icon name, sidebar group, default columns). */
   readonly ui?: {
     readonly icon?: string
