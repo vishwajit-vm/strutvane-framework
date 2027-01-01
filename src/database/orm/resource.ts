@@ -161,10 +161,16 @@ export async function listForRequest(
   query: URLSearchParams,
   constraints: readonly Constraint[],
   access?: ResourceReadAccess,
+  options: ListOptions = {},
 ): Promise<ResourcePage<ModelBase>> {
   const meta = readableMeta(resourceMetadataOf(model), access?.readable)
   const issues: IssueInput[] = []
   const builder = new Builder<AnyModelClass, ModelBase>(model)
+  // RFC-0046 §4.5: the trash lists soft-deleted rows only; a table without `deleted_at` has none.
+  if (options.onlyTrashed === true) {
+    if (meta.softDeletes !== true) builder.filter(meta.primaryKey, 'null', true)
+    else builder.onlyTrashed()
+  }
   const keys = [...new Set(query.keys())]
   if (keys.length > MAX_PARAMETERS)
     throw new ValidationError([
@@ -219,6 +225,17 @@ export async function listForRequest(
       ...(truncated.size === 0 ? {} : { truncated: [...truncated].sort() }),
     },
   }
+}
+
+/**
+ * How {@link listForRequest} reads the table.
+ *
+ * @example
+ * const options: ListOptions = { onlyTrashed: true }
+ */
+export interface ListOptions {
+  /** Only soft-deleted rows (`GET /posts/trashed`, RFC-0046 §4.5); none on other tables. */
+  readonly onlyTrashed?: boolean
 }
 
 /**

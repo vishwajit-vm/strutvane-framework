@@ -10,8 +10,10 @@
  *
  * @module
  */
+
 import { BootError } from '../foundation/boot-error.ts'
 import { closestMatch } from '../support/str.ts'
+import { extraBase } from './resource-extras.ts'
 import { type FallbackRoute, type HttpMethod, type RouteEntry, RouteGroup } from './route.ts'
 import {
   type ActionHandler,
@@ -257,7 +259,14 @@ function flatten(
       fallbacks.push(entry)
     } else {
       for (const route of entry.routes) {
-        const own = [...entry.middlewareList, ...(entry.middlewareByAction[route.action] ?? [])]
+        // RFC-0046: an extra also gets the per-action middleware of the action it extends
+        // (`middlewareFor(['destroy'], …)` guards bulk and force delete too), before its own.
+        const base = extraBase(route.action)
+        const own = [
+          ...entry.middlewareList,
+          ...(base === undefined ? [] : (entry.middlewareByAction[base] ?? [])),
+          ...(entry.middlewareByAction[route.action] ?? []),
+        ]
         table.push(
           compileOne({
             methods: route.methods,
@@ -271,6 +280,7 @@ function flatten(
               ...entry.excludedMiddleware.map((alias) => ({ alias, source: 'route' as const })),
             ],
             resourceAction: route.action,
+            ...(route.withTrashed === true ? { withTrashed: true } : {}),
           }),
         )
       }

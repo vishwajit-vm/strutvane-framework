@@ -502,6 +502,22 @@ export class ModelBase {
   }
 
   /**
+   * One page of soft-deleted rows for a list request (`GET /posts/trashed`, RFC-0046 §4.5), with
+   * the same allow-lists, constraints and read access as {@link paginate}. A table without
+   * `deleted_at` has no trash: the page is empty.
+   *
+   * @example
+   * await Customer.paginateTrashed(new URLSearchParams('sort=-deleted_at'), [])
+   */
+  static paginateTrashed(
+    query: URLSearchParams,
+    constraints: readonly Constraint[],
+    access?: ResourceReadAccess,
+  ): Promise<ResourcePage<ModelBase>> {
+    return listForRequest(this, query, constraints, access, { onlyTrashed: true })
+  }
+
+  /**
    * Insert values a controller already validated and narrowed to `fillable` (plus what its own
    * code set in `prepareForStore`, such as an owner id). Never pass raw request data here.
    *

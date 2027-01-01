@@ -55,6 +55,18 @@ export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'validation.page_too_deep':
     'Page numbers can reach at most {max} records deep. Narrow the list with filters or a search, or reverse the sort order, to reach the records further down.',
   'validation.total_not_allowed': 'A total count is not available for this list.',
+  // RFC-0046: resource API extras (bulk writes, export, pickers, trash).
+  'validation.batch_empty': 'Send at least one item.',
+  'validation.batch_too_large':
+    'Send at most {max} items in one request. Split the batch into smaller requests.',
+  'validation.duplicate_item': 'This record appears more than once in the batch.',
+  'validation.invalid_export_format': 'The export format must be csv or json.',
+  'errors.export_too_large.title': 'Export too large',
+  'errors.export_too_large.detail':
+    'This export would hold more than {max} records. Narrow it with filters or a search.',
+  'errors.bulk_forbidden.title': 'Not allowed',
+  'errors.bulk_forbidden.detail':
+    'You may not do this to item {index} of the batch, so nothing was changed.',
   'errors.tenant_required.title': 'Workspace required',
   'errors.tenant_required.detail': 'Select a workspace (tenant) before doing this.',
   'errors.bad_request.title': 'Bad request',
@@ -104,6 +116,9 @@ export const FRAMEWORK_ERRORS: readonly ErrorDefinition[] = Object.freeze([
     [
       ['tenant_required', 403, 'Workspace required'],
       ['record_in_use', 409, 'Record in use'],
+      // RFC-0046: an export past maxExportRows (narrow it), a batch with a refused item.
+      ['export_too_large', 422, 'Export too large'],
+      ['bulk_forbidden', 403, 'Not allowed'],
       // ORM usage errors a request can cause (a name that isn't a column, a malformed tenant id).
       ['bad_request', 400, 'Bad request'],
       ['invalid_tenant_id', 400, 'Invalid workspace'],

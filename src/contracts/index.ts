@@ -52,6 +52,7 @@ export type {
   RelationDescriptor,
   ResourceCapabilities,
   ResourceDescriptor,
+  ResourceLimits,
   ResourceManifest,
   ResourceRelationDescriptor,
   ScreenBase,

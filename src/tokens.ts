@@ -17,7 +17,7 @@ export const DatabaseToken: Token<Database> = token<Database>('strutvane.databas
 /** The app's validated model registry. */
 export const ModelRegistryToken: Token<ModelRegistry> = token<ModelRegistry>('strutvane.models')
 
-/** Storage disks (`local`, `memory`; `@strutvane/files` adds cloud drivers). */
+/** Storage disks (`local`, `memory`; `@strutvane/storage` adds cloud drivers). */
 export const StorageManagerToken: Token<StorageManager> = token<StorageManager>('strutvane.storage')
 
 /**

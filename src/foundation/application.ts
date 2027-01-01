@@ -1417,7 +1417,7 @@ export class Application implements CoreApplication<object> {
 
   /**
    * The storage disks from `config/filesystems.ts` (a default private `local` disk without it),
-   * unless a provider bound its own manager (`@strutvane/files`), the public disks to serve, and
+   * unless a provider bound its own manager (`@strutvane/storage`), the public disks to serve, and
    * the private disks whose signed links to serve. A provider's own manager serves its own signed
    * links, so none are mounted then. A bad disk config stops the boot, naming the setting.
    */

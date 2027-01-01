@@ -2,7 +2,7 @@
  * The storage contract ([RFC-0002](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0002-file-storage-and-uploads.md)).
  *
  * A {@link StorageDisk} is a place files live: a local folder, an S3 bucket, an Azure Blob
- * container. `@strutvane/framework` ships `local` and `memory` disks; `@strutvane/files` adds the
+ * container. `@strutvane/framework` ships `local` and `memory` disks; `@strutvane/storage` adds the
  * cloud drivers. Code only ever talks to this interface, so switching disks needs no code change.
  *
  * @module
@@ -119,7 +119,7 @@ export interface StorageDisk {
   /**
    * A short-lived signed URL (default expiry: 300 seconds). For disks built from
    * `config/filesystems.ts` the app serves the link itself (the path of the disk's `url`, else
-   * `/storage/<disk>`); a storage manager a provider binds (`@strutvane/files`) serves its own.
+   * `/storage/<disk>`); a storage manager a provider binds (`@strutvane/storage`) serves its own.
    */
   temporaryUrl(key: string, options?: TemporaryUrlOptions): Promise<string>
   /**
