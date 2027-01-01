@@ -20,4 +20,4 @@ As a library it exports `defineCommand` (for package and plugin commands), `runC
 
 > Pre-release (`0.1.0-next.0`). Full documentation: https://github.com/vishwajit-vm/strutvane-cli#readme
 
-MIT © 2026 The Strutvane Authors
+MIT © 2026 Vishwajit Mall
