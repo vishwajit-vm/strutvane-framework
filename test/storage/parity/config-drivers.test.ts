@@ -3,8 +3,6 @@
  * permissions entries, package drivers through `StorageDriverRegistryToken`, `Storage.build()`,
  * and the manager's derived disks.
  */
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { StorageDisk } from '../../../src/contracts/index.ts'
@@ -98,6 +96,24 @@ describe('storageFromConfig', () => {
     expect(message).toContain('disk "media"')
     expect(message).toContain('gcs needs a bucket')
     expect(message).not.toContain('TOP-SECRET-VALUE')
+  })
+
+  it('redacts setting values a driver echoes in its error', () => {
+    const echo: StorageDriverFactory = (settings) => {
+      throw new Error(`cannot connect with ${String(settings['connection'])}`)
+    }
+    let message = ''
+    try {
+      storageFromConfig(
+        { disks: { media: { driver: 'echo-driver', connection: 'AccountKey=abc123SECRETxyz' } } }, // trufflehog:ignore
+        { root: root(), drivers: new Map([['echo-driver', echo]]) },
+      )
+    } catch (error) {
+      message = (error as Error).message
+    }
+    expect(message).toContain('cannot connect with [redacted]')
+    expect(message).toContain('driver "echo-driver"')
+    expect(message).not.toContain('abc123SECRETxyz')
   })
 
   it('refuses a driver disk that lies about its name or claims private when public', () => {
@@ -197,6 +213,26 @@ describe('storageFromConfig', () => {
     )
     expect(() => manager.build({ driver: 'local', root: 'storage/app/private' })).toThrow()
     expect(() => manager.build({ driver: 'nope' })).toThrow(/node strut add storage/)
+    for (const bad of [
+      'config',
+      'public',
+      'storage',
+      'storage/framework/x',
+      'storage/logs',
+      '../elsewhere',
+      'storage/app/.strutvane-disks/local',
+    ])
+      expect(() => manager.build({ driver: 'local', root: bad }), bad).toThrow(/Storage\.build\(\)/)
+    const linked = createStorageManager(
+      storageFromConfig(
+        { disks: { local: { driver: 'local' } }, links: { 'public/files': 'storage/shared' } },
+        { root: base, appKey: SECRET },
+      ),
+    )
+    expect(() => linked.build({ driver: 'local', root: 'storage/shared/uploads' })).toThrow(
+      /served/,
+    )
+    expect(() => linked.build({ driver: 'local', root: 'storage' })).toThrow(/inside storage/)
     const scoped = manager.build({ driver: 'scoped', disk: 'local', prefix: 'tmp' }, 'tmp')
     await scoped.put('x.txt', 'x')
     expect(await manager.disk('local').exists('tmp/x.txt')).toBe(true)
@@ -230,13 +266,8 @@ describe('storageFromConfig', () => {
 })
 
 describe('package drivers in a booted Application (framework#204)', () => {
-  const folders: string[] = []
-  afterEach(() => {
-    for (const f of folders.splice(0)) rmSync(f, { recursive: true, force: true, maxRetries: 5 })
-  })
   const app = (filesystems: ConfigFiles[string], drivers: boolean): Application => {
-    const basePath = mkdtempSync(join(tmpdir(), 'sv-storage-drivers-'))
-    folders.push(basePath)
+    const basePath = tempFolder()
     class GcsProvider extends ServiceProvider {
       override register(application: Application): void {
         application.make(StorageDriverRegistryToken).extend('gcs', gcsFactory)

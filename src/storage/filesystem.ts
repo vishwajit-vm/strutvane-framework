@@ -24,6 +24,7 @@ import type {
   StoredFile,
 } from '../contracts/index.ts'
 import type { FileResponseOptions } from './file-response.ts'
+import { registerView } from './location.ts'
 import { createOperations } from './operations.ts'
 import { inheritTenantScope } from './scope.ts'
 
@@ -180,6 +181,11 @@ export function filesystem(disk: StorageDisk): Filesystem {
       )
     },
     getPrototypeOf: () => Reflect.getPrototypeOf(disk),
+    // Never frozen or made non-extensible: the getPrototypeOf trap above would then break the
+    // proxy invariants and throw for instanceof (a library that deep-freezes values would do it).
+    preventExtensions: () => false,
+    isExtensible: () => true,
+    setPrototypeOf: () => false,
     set: () => false,
     defineProperty: () => false,
     deleteProperty: () => false,
@@ -188,6 +194,7 @@ export function filesystem(disk: StorageDisk): Filesystem {
   const view = new Proxy(Object.create(null) as Filesystem, handler)
   views.add(view)
   viewOf.set(disk, view)
+  registerView(view, disk)
   inheritTenantScope(view, disk)
   return view
 }

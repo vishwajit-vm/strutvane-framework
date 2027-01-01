@@ -16,6 +16,8 @@
 import type { StorageDisk } from '../contracts/index.ts'
 import { storageReadOnlyError } from './catalog.ts'
 import { type Filesystem, filesystem } from './filesystem.ts'
+import { registerPlacement, underlyingDisk } from './location.ts'
+import { nonPromotingTwin } from './read-through-disk.ts'
 import { inheritTenantScope } from './scope.ts'
 
 /**
@@ -29,7 +31,9 @@ export function readOnlyDisk(
   parent: StorageDisk,
   options: { readonly name?: string } = {},
 ): Filesystem {
-  const inner = filesystem(parent)
+  // A read-through parent would copy files to its primary on reads: a write. Read through a twin
+  // that never promotes instead (RFC-0048 §3.3).
+  const inner = filesystem(nonPromotingTwin(underlyingDisk(parent)) ?? parent)
   const refuse = async (): Promise<never> => {
     throw storageReadOnlyError()
   }
@@ -55,5 +59,6 @@ export function readOnlyDisk(
     deleteDirectory: refuse,
   }
   inheritTenantScope(disk, parent)
+  registerPlacement(disk, parent, '')
   return filesystem(disk)
 }

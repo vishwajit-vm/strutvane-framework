@@ -19,7 +19,19 @@ import type { StorageDisk, StoredFile } from '../contracts/index.ts'
 import { FileNotFoundError } from './body.ts'
 import { type Filesystem, filesystem } from './filesystem.ts'
 import { assertSafeKey } from './keys.ts'
+import { registerPlacement, underlyingDisk } from './location.ts'
 import { assertSameTenantScope, inheritTenantScope } from './scope.ts'
+
+/** Each read-through disk → the same disk without promotion (what a read-only wrapper reads). */
+const twins = new WeakMap<StorageDisk, () => StorageDisk>()
+
+/**
+ * The non-promoting twin of a read-through disk, or `undefined` for any other disk. Internal:
+ * `readOnlyDisk()` uses it so reads through a read-only read-through disk never write.
+ */
+export function nonPromotingTwin(disk: StorageDisk): StorageDisk | undefined {
+  return twins.get(disk)?.()
+}
 
 /**
  * Options for {@link readThroughDisk}.
@@ -36,6 +48,11 @@ export interface ReadThroughOptions {
   readonly throwOnPromotionFailure?: boolean
   /** Told about a promotion that failed while the read was still answered from the fallback. */
   readonly onPromotionFailure?: (error: unknown, key: string) => void
+  /**
+   * Copy fallback files to the primary on read (default true). False: serve them from the
+   * fallback and write nothing (what a `readOnly` read-through disk does).
+   */
+  readonly promote?: boolean
 }
 
 /**
@@ -46,6 +63,8 @@ export interface ReadThroughOptions {
  */
 export function readThroughDisk(options: ReadThroughOptions): Filesystem {
   assertSameTenantScope(options.primary, options.fallback)
+  // A read-only primary can't take promoted files; trying would only fail on every read.
+  const promote = options.promote !== false && options.primary.readOnly !== true
   const primary = filesystem(options.primary)
   const fallback = filesystem(options.fallback)
   const exposure =
@@ -59,6 +78,7 @@ export function readThroughDisk(options: ReadThroughOptions): Filesystem {
     assertSafeKey(key)
     if (await primary.exists(key)) return 'primary'
     if (!(await fallback.exists(key))) throw new FileNotFoundError(key)
+    if (!promote) return 'fallback'
     try {
       await fallback.copyTo(primary, key)
       return 'primary'
@@ -109,5 +129,14 @@ export function readThroughDisk(options: ReadThroughOptions): Filesystem {
     path: (key) => primary.path(key),
   }
   inheritTenantScope(disk, options.primary)
+  // Its files are the primary's (what moveTo/copyTo compare), the fallback being a source only.
+  registerPlacement(disk, options.primary, '')
+  if (promote) {
+    let twin: StorageDisk | undefined
+    twins.set(disk, () => {
+      twin ??= underlyingDisk(readThroughDisk({ ...options, promote: false }))
+      return twin
+    })
+  }
   return filesystem(disk)
 }

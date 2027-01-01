@@ -25,6 +25,7 @@ import {
   open,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   writeFile,
@@ -200,13 +201,51 @@ export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
   }
   const metaOf = (key: string): string => `${pathOf(key, sidecar.meta)}.json`
 
+  /**
+   * Refuse a path that leads out of the root through a symbolic link or junction somewhere inside
+   * it (placed there by hand, an unpacked archive, another tool). Used before the operations that
+   * change or remove what they reach (`chmod`, recursive delete, rename) and folder listings.
+   * The deepest part of the path that exists is resolved; the rest can't be a link yet.
+   */
+  const assertNoLinkOut = async (path: string, key: string): Promise<void> => {
+    let realRoot: string
+    try {
+      realRoot = await realpath(root)
+    } catch (error) {
+      // No root yet: nothing inside it can be a link.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    let probe = path
+    for (;;) {
+      let real: string
+      try {
+        real = await realpath(probe)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+        const parent = dirname(probe)
+        if (parent === probe) return
+        probe = parent
+        continue
+      }
+      if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`))
+        throw new UnsafeKeyError(`key leads out of the disk root through a link: ${key}`)
+      return
+    }
+  }
   /** Write metadata atomically, like the bytes: readers see the old, none, or the new. */
   const writeMeta = async (key: string, info: StoredFile): Promise<void> => {
     const meta = metaOf(key)
     await mkdir(dirname(meta), { recursive: true })
     await mkdir(sidecar.tmp, { recursive: true })
     const metaTmp = join(sidecar.tmp, `${randomUUID()}.json`)
-    await writeFile(metaTmp, JSON.stringify(info), 'utf8')
+    // Metadata names private files: with `permissions`, it gets the private file mode.
+    const metaMode = permissions?.file?.private
+    await writeFile(metaTmp, JSON.stringify(info), {
+      encoding: 'utf8',
+      ...(metaMode === undefined ? {} : { mode: metaMode }),
+    })
     await rename(metaTmp, meta)
   }
   const readMeta = async (key: string): Promise<StoredFile | undefined> => {
@@ -230,14 +269,19 @@ export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
       const tmp = join(sidecar.tmp, `${randomUUID()}.part`)
       const meta = metaOf(key)
       const m = measuring()
+      const visibility = put.visibility ?? defaultVisibility
+      const mode = permissions?.file?.[visibility]
       // Open eagerly: a lazily-opened stream could create the file *after* a failed write was
       // cleaned up. Wait for 'close' before renaming or deleting (Windows locks open files).
-      const handle = await open(tmp, 'wx')
+      // With `permissions`, the file is created with (at most) its final mode and set to exactly
+      // that before it is renamed into place: it is never readable at its path with a wider mode.
+      const handle = await open(tmp, 'wx', mode ?? 0o666)
       const out = handle.createWriteStream()
       const closed = new Promise<void>((r) => out.once('close', () => r()))
       try {
         await toStream(body).pipeThrough(m.stream).pipeTo(Writable.toWeb(out))
         await closed
+        if (mode !== undefined) await chmod(tmp, mode)
         await makeDirs(dirname(target))
         // Overwrite: drop the old metadata first, so the new bytes are never served under the
         // old file's visibility or type (a public file replaced by a private one, for example).
@@ -256,11 +300,9 @@ export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
         size,
         sha256,
         contentType: put.contentType ?? 'application/octet-stream',
-        visibility: put.visibility ?? defaultVisibility,
+        visibility,
         createdAt: now().toISOString(),
       }
-      // The mode before the metadata: a file is never served while its mode is still too open.
-      await applyFileMode(target, info.visibility)
       await writeMeta(key, info)
       return info
     },
@@ -339,6 +381,8 @@ export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
       const source = pathOf(from)
       const target = pathOf(to)
       await ready()
+      await assertNoLinkOut(source, from)
+      await assertNoLinkOut(target, to)
       try {
         if (!(await fsStat(source)).isFile()) throw new FileNotFoundError(from)
       } catch (error) {
@@ -383,6 +427,8 @@ export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
     },
     async setVisibility(key, visibility) {
       const path = pathOf(key)
+      // chmod follows links: never change the mode of a file outside the root.
+      await assertNoLinkOut(path, key)
       const info = await readMeta(key)
       if (info === undefined) throw new FileNotFoundError(key)
       // Making a file private: tighten the mode first, then record it. Making it public: record
@@ -417,6 +463,7 @@ export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
         }
       }
       await ready()
+      await assertNoLinkOut(base, dir)
       await walk(base, dir === '' ? '' : `${dir}/`)
       return found.sort()
     },
@@ -426,6 +473,8 @@ export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
     async deleteDirectory(dir) {
       const path = pathOf(dir)
       await ready()
+      // A recursive delete through a linked folder would delete what it points at.
+      await assertNoLinkOut(path, dir)
       // Metadata first, as delete() does: a file without metadata is never served publicly.
       await rm(pathOf(dir, sidecar.meta), { recursive: true, force: true })
       await rm(path, { recursive: true, force: true })

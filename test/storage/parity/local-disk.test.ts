@@ -80,6 +80,36 @@ describe('local disk natives', () => {
   })
 })
 
+describe('links inside a local root lead nowhere outside it', () => {
+  const linkOut = (root: string, name: string): string | undefined => {
+    const outside = tempFolder()
+    writeFileSync(join(outside, 'secret.txt'), 'outside')
+    mkdirSync(join(outside, 'sub'))
+    try {
+      symlinkSync(outside, join(root, name), 'junction')
+    } catch {
+      return undefined // no permission to make links here
+    }
+    return outside
+  }
+
+  it('deleteDirectory, setVisibility, directories and move refuse to follow a link out', async () => {
+    const root = tempFolder()
+    const d = createLocalDisk({ root, permissions: { file: { public: 0o644, private: 0o600 } } })
+    const outside = linkOut(root, 'link')
+    if (outside === undefined) return
+    await expect(d.deleteDirectory('link/sub')).rejects.toThrow(/link/)
+    await expect(d.deleteDirectory('link')).rejects.toThrow(/link/)
+    expect(existsSync(join(outside, 'secret.txt'))).toBe(true)
+    linkOut(root, 'again')
+    await expect(d.directories('again')).rejects.toThrow(/link/)
+    await expect(d.move('again/secret.txt', 'mine.txt')).rejects.toThrow(/link/)
+    await d.put('ok.txt', 'x')
+    await expect(d.move('ok.txt', 'again/ok.txt')).rejects.toThrow(/link/)
+    expect(existsSync(join(outside, 'secret.txt'))).toBe(true)
+  })
+})
+
 describe('local permissions', () => {
   it.runIf(posix)(
     'applies file and folder modes per visibility, tightening before recording private',

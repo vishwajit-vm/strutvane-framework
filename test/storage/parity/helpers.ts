@@ -1,25 +1,18 @@
 /** Shared helpers for the RFC-0048 storage parity tests. */
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import type { StorageDisk } from '../../../src/contracts/index.ts'
 import { createLocalDisk } from '../../../src/storage/local-disk.ts'
 import { createMemoryDisk } from '../../../src/storage/memory-disk.ts'
+import { makeTempDir } from '../../helpers/temp-dir.ts'
 
 export const SECRET: string = 's'.repeat(32) // trufflehog:ignore
 
-const folders: string[] = []
-
-/** A fresh temporary folder, removed by {@link cleanup}. */
+/** A fresh temporary folder, removed after the test file (pass or fail). */
 export function tempFolder(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'sv-storage-parity-'))
-  folders.push(dir)
-  return dir
+  return makeTempDir('sv-storage-parity-')
 }
 
-export function cleanup(): void {
-  for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
-}
+/** Kept for the files' `afterEach`: folders are removed by `makeTempDir`'s own hook. */
+export function cleanup(): void {}
 
 export async function text(stream: ReadableStream<Uint8Array>): Promise<string> {
   return new Response(stream).text()

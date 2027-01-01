@@ -2,8 +2,9 @@
  * The operations behind the `Filesystem` view (RFC-0048 §2.2): for one disk, every operation,
  * each calling the disk's native method when it has one and a streaming fallback otherwise.
  *
- * Every operation first validates its keys (`assertSafeKey`) and, for writes, refuses a
- * `readOnly` disk before touching anything, so a disk that forgets a check is still covered.
+ * Every operation, the contract's own members included (`put`, `get`, `list`, …), first validates
+ * its keys (`assertSafeKey` / `assertSafePrefix`) and, for writes, refuses a `readOnly` disk before
+ * touching anything, so a disk that forgets a check is still covered.
  *
  * Internal to the storage module: the public face is `filesystem()` (filesystem.ts).
  *
@@ -11,7 +12,10 @@
  */
 import type {
   DirectoryOptions,
+  FileBody,
+  FileListPage,
   FileVisibility,
+  PutOptions,
   StorageDisk,
   StoredFile,
   TemporaryUrlOptions,
@@ -29,10 +33,18 @@ import type {
   TemporaryUrlRequest,
 } from './filesystem.ts'
 import { assertSafeKey, assertSafePrefix } from './keys.ts'
+import { sameLocation } from './location.ts'
 import { assertSameTenantScope } from './scope.ts'
 
 /** The members the view adds on top of (or instead of) the disk's own. */
 export type FilesystemOperationName =
+  | 'put'
+  | 'get'
+  | 'exists'
+  | 'stat'
+  | 'delete'
+  | 'list'
+  | 'url'
   | 'copy'
   | 'move'
   | 'copyTo'
@@ -228,6 +240,41 @@ export function createOperations(disk: StorageDisk): FilesystemOperations {
   }
 
   return {
+    // The contract's members, checked here too (RFC-0048 §3.2): a disk that declares `readOnly`
+    // or forgets key validation is still covered when it is reached through the view.
+    async put(key: string, body: FileBody, options?: PutOptions): Promise<StoredFile> {
+      assertSafeKey(key)
+      assertWritable(disk)
+      return disk.put(key, body, options)
+    },
+    async get(key: string): Promise<ReadableStream<Uint8Array>> {
+      assertSafeKey(key)
+      return disk.get(key)
+    },
+    async exists(key: string): Promise<boolean> {
+      assertSafeKey(key)
+      return disk.exists(key)
+    },
+    async stat(key: string): Promise<StoredFile | undefined> {
+      assertSafeKey(key)
+      return disk.stat(key)
+    },
+    async delete(key: string): Promise<void> {
+      assertSafeKey(key)
+      assertWritable(disk)
+      return disk.delete(key)
+    },
+    async list(
+      prefix: string,
+      options?: { readonly cursor?: string; readonly limit?: number },
+    ): Promise<FileListPage> {
+      assertSafePrefix(prefix)
+      return disk.list(prefix, options)
+    },
+    async url(key: string): Promise<string> {
+      assertSafeKey(key)
+      return disk.url(key)
+    },
     copy,
     async move(from: string, to: string): Promise<StoredFile> {
       assertSafeKey(from)
@@ -245,6 +292,8 @@ export function createOperations(disk: StorageDisk): FilesystemOperations {
       assertSafeKey(targetKey)
       assertSameTenantScope(disk, target)
       if (target.readOnly === true) throw storageReadOnlyError()
+      // The same stored file (the same disk, or a scoped alias of it): nothing to copy.
+      if (sameLocation(disk, key, target, targetKey)) return mustStat(disk, key)
       return streamCopy(disk, key, target, targetKey)
     },
     async moveTo(target: StorageDisk, key: string, targetKey = key): Promise<StoredFile> {
@@ -254,6 +303,8 @@ export function createOperations(disk: StorageDisk): FilesystemOperations {
       // Both checks before the copy: a move that can't delete its source must not start.
       assertWritable(disk)
       if (target.readOnly === true) throw storageReadOnlyError()
+      // The same stored file: copy-then-delete would delete the only copy. A no-op instead.
+      if (sameLocation(disk, key, target, targetKey)) return mustStat(disk, key)
       const stored = await streamCopy(disk, key, target, targetKey)
       await disk.delete(key)
       return stored
@@ -275,6 +326,7 @@ export function createOperations(disk: StorageDisk): FilesystemOperations {
       return parseJsonSafely(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
     },
     async missing(key: string): Promise<boolean> {
+      assertSafeKey(key)
       return !(await disk.exists(key))
     },
     deleteMany,
@@ -305,6 +357,7 @@ export function createOperations(disk: StorageDisk): FilesystemOperations {
       }
     },
     async getVisibility(key: string): Promise<FileVisibility> {
+      assertSafeKey(key)
       return (await mustStat(disk, key)).visibility
     },
     async setVisibility(key: string, visibility: FileVisibility): Promise<void> {

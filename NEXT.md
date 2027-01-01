@@ -16,6 +16,14 @@ RFC: hub `rfc/storage-parity` (hub#137, draft), `docs/rfcs/0048-storage-parity.m
 - Manager: `set`, `build`, derived disks resolved lazily (cycle-checked), views.
 - `storage:unlink` command. Error codes in `storage/catalog.ts` (registered with FRAMEWORK_ERRORS).
 
+- Tests: `test/storage/parity/` (operations on memory, local and a no-natives disk; responses and signed
+  overrides with fuzzing; local natives, links and permissions; wrappers with prefix property tests and
+  tenant/read-only attacks; config, drivers, build, set; fakes and facade; type tests) and
+  `test/commands/storage-unlink.test.ts`. docs/storage.md, docs/http.md, changeset (minor).
+- Security review (pass 1): every finding fixed with regression tests (view-level key/readOnly checks,
+  same-location copy/move no-op, read-only read-through never promotes, proxy freeze traps, opaque
+  scoped cursors, local modes before rename, link containment for destructive local operations,
+  build() root confinement, driver error redaction).
+
 ## Next
-- Tests for every new behaviour (memory + local, property tests, attack tests, type tests), docs/storage.md,
-  changeset (minor), gate, security review, PR (Closes #204).
+- Full gate on the fixed head, then the framework PR (Closes #204), linking hub#137.

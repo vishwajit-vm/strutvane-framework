@@ -199,11 +199,56 @@ export function storageFromConfig(
   if (!disks.some((d) => d.name === defaultDisk) && !Object.hasOwn(derived, defaultDisk))
     throw new Error(`config/filesystems.ts: default disk "${defaultDisk}" is not configured`)
   const build: OnDemandDiskBuilder = (entry, name, resolveDisk) => {
+    assertOnDemandRoot(entry, name, options.root, context.served)
     // Compared with the configured local roots, never added to them: an on-demand disk is not kept.
     const built = buildConfiguredDisk(name, entry, { ...context, roots: [...context.roots] })
     return built.kind === 'derived' ? built.factory(resolveDisk) : built.disk
   }
   return { default: defaultDisk, disks, derived, signedFiles, build }
+}
+
+/**
+ * `Storage.build()` local roots stay inside `<project>/storage`, outside the framework's own
+ * folders (`storage/framework`, `storage/logs`), every disk's metadata folder (`.strutvane-disks`)
+ * and every web-served folder. Configured disks may live anywhere (the config is the operator's);
+ * an on-demand root is more likely to come from data, where `config/` or `public/` would mean
+ * code execution or stored XSS (RFC-0048 §4).
+ */
+function assertOnDemandRoot(
+  entry: AppDiskConfig,
+  name: string,
+  projectRoot: string,
+  served: readonly string[],
+): void {
+  if (entry?.driver !== 'local') return
+  const where = `Storage.build(): disk "${name}"`
+  const folder = entry.root ?? defaultLocalRoot(name)
+  if (typeof folder !== 'string' || folder === '') throw new Error(`${where} needs a root folder`)
+  // Resolved like the served folders (links, short names), compared as the file system would.
+  const real = (path: string): string => fold(canonicalPath(path))
+  const storage = real(resolve(projectRoot, 'storage'))
+  const root = real(resolve(projectRoot, folder))
+  const inside = (parent: string, child: string): boolean =>
+    child === parent || child.startsWith(`${parent}${sep}`)
+  if (root === storage || !inside(storage, root))
+    throw new Error(`${where}: root must be a folder inside storage/, such as "storage/imports"`)
+  for (const blocked of ['framework', 'logs'])
+    if (inside(join(storage, blocked), root))
+      throw new Error(`${where}: storage/${blocked} belongs to the framework; use another folder`)
+  if (root.split(sep).includes('.strutvane-disks'))
+    throw new Error(`${where}: a disk's metadata folder can't be a disk`)
+  for (const web of served)
+    if (inside(fold(web), root) || inside(root, fold(web)))
+      throw new Error(`${where}: root is served by the web server; use a private folder`)
+}
+
+/** Every string in a driver's settings worth hiding (8+ characters), a few levels deep. */
+function settingStrings(value: unknown, depth = 0, out: string[] = []): string[] {
+  if (typeof value === 'string') {
+    if (value.length >= 8) out.push(value)
+  } else if (depth < 4 && typeof value === 'object' && value !== null)
+    for (const item of Object.values(value)) settingStrings(item, depth + 1, out)
+  return out
 }
 
 /** One built entry: a disk (with its signed-link mount, if any) or a factory for a derived one. */
@@ -277,6 +322,8 @@ function buildConfiguredDisk(name: string, disk: AppDiskConfig, context: BuildCo
             primary: resolveDisk(primary),
             fallback: resolveDisk(fallback),
             throwOnPromotionFailure,
+            // A read-only read-through disk must not write to its primary on reads.
+            promote: disk.readOnly !== true,
           }),
         ),
     }
@@ -335,7 +382,13 @@ function driverDisk(name: string, disk: AppDiskConfig, context: BuildContext): S
     built = factory(disk, { name, root: context.root, exposure })
   } catch (error) {
     // The factory's message only: the settings (which may hold credentials) are never echoed.
-    const reason = error instanceof Error ? error.message.slice(0, 300) : 'it threw'
+    // A driver or SDK may echo its configuration in a message: hide every setting value in it.
+    let reason = error instanceof Error ? error.message : 'it threw'
+    for (const secret of settingStrings({ ...disk, driver: undefined }).sort(
+      (a, b) => b.length - a.length,
+    ))
+      reason = reason.split(secret).join('[redacted]')
+    reason = reason.slice(0, 300)
     throw new Error(`${where} (driver "${disk.driver}") could not be built: ${reason}`, {
       cause: error,
     })

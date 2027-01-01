@@ -3,10 +3,9 @@
  * assertions pass and fail as documented.
  */
 import { AssertionError } from 'node:assert'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { createContainer } from '../../../src/core/container.ts'
 import { Storage } from '../../../src/facades/storage.ts'
 import { runInApplication } from '../../../src/foundation/current.ts'
@@ -14,11 +13,7 @@ import { fakeDisk, persistentFakeDisk } from '../../../src/storage/fake.ts'
 import { createStorageManager } from '../../../src/storage/manager.ts'
 import { createMemoryDisk } from '../../../src/storage/memory-disk.ts'
 import { StorageManagerToken } from '../../../src/tokens.ts'
-
-const folders: string[] = []
-afterEach(() => {
-  for (const f of folders.splice(0)) rmSync(f, { recursive: true, force: true, maxRetries: 5 })
-})
+import { tempFolder } from './helpers.ts'
 
 const manager = () =>
   createStorageManager({
@@ -74,8 +69,7 @@ describe('fakeDisk', () => {
 
 describe('persistentFakeDisk', () => {
   it('stores under storage/framework/testing/disks/<name> and keeps files between fakes', async () => {
-    const base = mkdtempSync(join(tmpdir(), 'sv-fake-'))
-    folders.push(base)
+    const base = tempFolder()
     const first = persistentFakeDisk(manager(), 'reports', base)
     await first.put('kept.txt', 'x')
     expect(
@@ -92,8 +86,7 @@ describe('Storage facade', () => {
     const container = createContainer()
     const m = manager()
     container.value(StorageManagerToken, m)
-    const base = mkdtempSync(join(tmpdir(), 'sv-fake-facade-'))
-    folders.push(base)
+    const base = tempFolder()
     await runInApplication({ container, basePath: base }, async () => {
       const fake = Storage.fake()
       await Storage.put('a.txt', 'one', { contentType: 'text/plain' })

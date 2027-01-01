@@ -15,7 +15,15 @@
 import type { FileListPage, StorageDisk, StoredFile } from '../contracts/index.ts'
 import { type Filesystem, filesystem } from './filesystem.ts'
 import { assertSafeKey, assertSafePrefix } from './keys.ts'
+import { registerPlacement } from './location.ts'
 import { inheritTenantScope } from './scope.ts'
+
+/**
+ * Marks a cursor the parent made that is not a key under the prefix (an S3 continuation token):
+ * it is passed back to the parent unchanged. Key-like cursors (the memory and local disks') are
+ * shown without the prefix, as before. A safe key never contains `:`, so the two never collide.
+ */
+const OPAQUE = '~opaque:'
 
 /**
  * Options for {@link scopedDisk}.
@@ -91,15 +99,24 @@ export function createScopedDiskObject(
     delete: (key) => inner.delete(p(key)),
     async list(listPrefix, list = {}): Promise<FileListPage> {
       assertSafePrefix(listPrefix)
+      // A crafted cursor can only move where the parent starts listing: items outside the prefix
+      // are dropped below whatever cursor comes in.
+      const cursor =
+        list.cursor === undefined
+          ? undefined
+          : list.cursor.startsWith(OPAQUE)
+            ? list.cursor.slice(OPAQUE.length)
+            : `${base}${list.cursor}`
       const page = await inner.list(`${base}${listPrefix}`, {
         ...(list.limit !== undefined ? { limit: list.limit } : {}),
-        ...(list.cursor !== undefined ? { cursor: `${base}${list.cursor}` } : {}),
+        ...(cursor !== undefined ? { cursor } : {}),
       })
+      const next = page.nextCursor
       return {
         items: page.items.filter((f) => f.key.startsWith(base)).map(outer),
-        ...(page.nextCursor?.startsWith(base)
-          ? { nextCursor: page.nextCursor.slice(base.length) }
-          : {}),
+        ...(next === undefined
+          ? {}
+          : { nextCursor: next.startsWith(base) ? next.slice(base.length) : `${OPAQUE}${next}` }),
       }
     },
     url: (key) => inner.url(p(key)),
@@ -120,5 +137,6 @@ export function createScopedDiskObject(
     path: (key) => inner.path(p(key)),
   }
   inheritTenantScope(disk, parent)
+  registerPlacement(disk, parent, base)
   return disk
 }

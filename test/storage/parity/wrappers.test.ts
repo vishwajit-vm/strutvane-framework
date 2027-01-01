@@ -62,6 +62,40 @@ describe('scoped disks', () => {
     expect(await scoped.directories()).toEqual([])
   })
 
+  it('passes opaque parent cursors through, so listings on S3-style drivers do not stop after a page', async () => {
+    const inner = createMemoryDisk({ name: 'p' })
+    for (const k of ['jail/a.txt', 'jail/b.txt', 'jail/c.txt']) await inner.put(k, k)
+    // A parent whose cursors are tokens, not keys (like S3 continuation tokens).
+    const opaque = {
+      ...minimalDisk('p'),
+      put: inner.put,
+      list: async (
+        prefix: string,
+        o: { readonly cursor?: string; readonly limit?: number } = {},
+      ) => {
+        const page = await inner.list(prefix, {
+          ...(o.limit ? { limit: o.limit } : {}),
+          ...(o.cursor ? { cursor: Buffer.from(o.cursor, 'base64url').toString() } : {}),
+        })
+        return {
+          items: page.items,
+          ...(page.nextCursor
+            ? { nextCursor: Buffer.from(page.nextCursor).toString('base64url') }
+            : {}),
+        }
+      },
+    }
+    const scoped = scopedDisk(opaque, 'jail')
+    const keys: string[] = []
+    let cursor: string | undefined
+    do {
+      const page = await scoped.list('', { limit: 1, ...(cursor ? { cursor } : {}) })
+      keys.push(...page.items.map((i) => i.key))
+      cursor = page.nextCursor
+    } while (cursor !== undefined)
+    expect(keys).toEqual(['a.txt', 'b.txt', 'c.txt'])
+  })
+
   it('refuses unsafe prefixes', () => {
     for (const bad of ['', '/', '../x', '/abs', 'a\\b', 'a/../b', 'A/B'])
       expect(() => normalizePrefix(bad)).toThrow()
@@ -98,6 +132,36 @@ describe('scoped disks', () => {
       }),
       { numRuns: 300 },
     )
+  })
+})
+
+describe('moving or copying a file onto itself (the same stored file)', () => {
+  it('is a no-op through the same disk, a view, a scoped alias, a tenant alias and a read-only alias', async () => {
+    const raw = minimalDisk('local')
+    const local = filesystem(raw)
+    await local.put('videos/a.mp4', 'clip')
+    expect((await local.moveTo(local, 'videos/a.mp4')).key).toBe('videos/a.mp4')
+    expect((await local.moveTo(raw, 'videos/a.mp4')).key).toBe('videos/a.mp4')
+    const videos = scopedDisk(local, 'videos')
+    await local.moveTo(videos, 'videos/a.mp4', 'a.mp4')
+    await videos.moveTo(local, 'a.mp4', 'videos/a.mp4')
+    await videos.moveTo(scopedDisk(raw, 'videos'), 'a.mp4')
+    await local.copyTo(videos, 'videos/a.mp4', 'a.mp4')
+    expect(await text(await local.get('videos/a.mp4'))).toBe('clip')
+    const shared = createMemoryDisk({ name: 'shared' })
+    const tenant = tenantDisk(shared, T1)
+    await tenant.put('x.txt', 'mine')
+    await tenant.moveTo(tenantDisk(shared, T1), 'x.txt')
+    await tenant.moveTo(scopedDisk(tenant, 'sub'), 'x.txt', '../x.txt').catch(() => undefined)
+    expect(await text(await tenant.get('x.txt'))).toBe('mine')
+    const rt = readThroughDisk({
+      name: 'rt',
+      primary: shared,
+      fallback: createMemoryDisk({ name: 'f' }),
+    })
+    await shared.put('y.txt', 'y')
+    await rt.moveTo(shared, 'y.txt')
+    expect(await shared.exists('y.txt')).toBe(true)
   })
 })
 
@@ -239,7 +303,13 @@ describe('read-through disks', () => {
   it('a failed promotion serves the fallback and reports, or throws with throwOnPromotionFailure', async () => {
     const fallback = createMemoryDisk({ name: 'old' })
     await fallback.put('a.txt', 'from fallback')
-    const primary = readOnlyDisk(createMemoryDisk({ name: 'new' }), { name: 'new' })
+    const broken = minimalDisk('new')
+    const primary = {
+      ...broken,
+      put: async () => {
+        throw new Error('disk full')
+      },
+    }
     const reported: string[] = []
     const lenient = readThroughDisk({
       name: 'media',
@@ -256,7 +326,27 @@ describe('read-through disks', () => {
       fallback,
       throwOnPromotionFailure: true,
     })
-    await expect(strict.get('a.txt')).rejects.toMatchObject({ code: 'storage_read_only' })
+    await expect(strict.get('a.txt')).rejects.toThrow('disk full')
+  })
+
+  it('never writes to the primary when read-only (promote: false, readOnlyDisk, read-only primary)', async () => {
+    const fallback = createMemoryDisk({ name: 'old', url: '/old', signingSecret: SECRET })
+    await fallback.put('doc.txt', 'legacy', { visibility: 'public' })
+    const make = () => createMemoryDisk({ name: 'new', url: '/files', signingSecret: SECRET })
+    const viaOption = make()
+    const a = readThroughDisk({ name: 'rt', primary: viaOption, fallback, promote: false })
+    expect(await text(await a.get('doc.txt'))).toBe('legacy')
+    expect(await viaOption.exists('doc.txt')).toBe(false)
+    const viaWrapper = make()
+    const b = readOnlyDisk(readThroughDisk({ name: 'rt', primary: viaWrapper, fallback }))
+    expect(await text(await b.get('doc.txt'))).toBe('legacy')
+    await b.url('doc.txt')
+    await b.temporaryUrl('doc.txt')
+    expect(await viaWrapper.exists('doc.txt')).toBe(false)
+    const roPrimary = make()
+    const c = readThroughDisk({ name: 'rt', primary: readOnlyDisk(roPrimary), fallback })
+    expect(await text(await c.get('doc.txt'))).toBe('legacy')
+    expect(await roPrimary.exists('doc.txt')).toBe(false)
   })
 
   it('a read-only fallback makes deletes fail loudly rather than report a half erasure', async () => {

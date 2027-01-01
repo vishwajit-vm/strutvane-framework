@@ -25,6 +25,16 @@ describe.each(DISKS)('Filesystem operations on the %s disk', (_label, make) => {
     expect('copyTo' in view).toBe(true)
   })
 
+  it('survives Object.freeze / preventExtensions (instanceof keeps working)', () => {
+    const view = disk()
+    expect(Object.isFrozen(view)).toBe(false)
+    expect(() => Object.freeze(view)).toThrow(TypeError)
+    expect(Reflect.preventExtensions(view)).toBe(false)
+    expect(Object.isExtensible(view)).toBe(true)
+    expect(() => Object.getPrototypeOf(view)).not.toThrow()
+    expect(Reflect.setPrototypeOf(view, null)).toBe(false)
+  })
+
   it('copy keeps content, type and visibility; the source stays', async () => {
     const d = disk()
     await d.put('a/x.txt', 'hello', { contentType: 'text/plain', visibility: 'public' })
@@ -186,6 +196,44 @@ describe.each(DISKS)('Filesystem operations on the %s disk', (_label, make) => {
       await expect(d.download(bad)).rejects.toBeInstanceOf(UnsafeKeyError)
       await expect(d.temporaryUrl(bad)).rejects.toBeInstanceOf(UnsafeKeyError)
       expect(() => d.path(bad)).toThrow()
+      await expect(d.put(bad, 'x')).rejects.toBeInstanceOf(UnsafeKeyError)
+      await expect(d.get(bad)).rejects.toBeInstanceOf(UnsafeKeyError)
+      await expect(d.exists(bad)).rejects.toBeInstanceOf(UnsafeKeyError)
+      await expect(d.stat(bad)).rejects.toBeInstanceOf(UnsafeKeyError)
+      await expect(d.delete(bad)).rejects.toBeInstanceOf(UnsafeKeyError)
+      await expect(d.url(bad)).rejects.toBeInstanceOf(UnsafeKeyError)
+      await expect(d.missing(bad)).rejects.toBeInstanceOf(UnsafeKeyError)
+      await expect(d.getVisibility(bad)).rejects.toBeInstanceOf(UnsafeKeyError)
     }
+    await expect(d.list('../')).rejects.toBeInstanceOf(UnsafeKeyError)
+  })
+})
+
+describe('a disk that declares readOnly but forgets to check it', () => {
+  it('is covered by the view for put, delete and every write operation', async () => {
+    const raw = { ...minimalDisk('sloppy'), readOnly: true }
+    const view = filesystem(raw)
+    for (const write of [
+      () => view.put('a.txt', 'x'),
+      () => view.delete('a.txt'),
+      () => view.copy('a.txt', 'b.txt'),
+      () => view.deleteMany(['a.txt']),
+    ])
+      await expect(write()).rejects.toMatchObject({ code: 'storage_read_only' })
+    expect(await raw.exists('a.txt')).toBe(false)
+  })
+
+  it('a disk without key validation still never sees an unsafe key through the view', async () => {
+    const seen: string[] = []
+    const inner = minimalDisk('naive')
+    const naive = {
+      ...inner,
+      get: async (k: string) => {
+        seen.push(k)
+        return inner.get(k)
+      },
+    }
+    await expect(filesystem(naive).get('../../etc/passwd')).rejects.toBeInstanceOf(UnsafeKeyError)
+    expect(seen).toEqual([])
   })
 })
