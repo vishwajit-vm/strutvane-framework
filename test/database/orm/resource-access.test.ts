@@ -41,7 +41,7 @@ import { testClient } from '../../../src/testing/app-client.ts'
 import { APP_KEY } from '../../app/helpers.ts'
 import { serverDatabase, skipReason } from '../../helpers/server-database.ts'
 import { Folder } from './fixtures/app/models/folder.ts'
-import { LooseNote, Note } from './fixtures/app/models/note.ts'
+import { FiledNote, LooseNote, Note, TwiceFiledNote } from './fixtures/app/models/note.ts'
 
 const FOLDERS = `import { migration } from '@strutvane/framework/schema'
 export default migration({
@@ -592,6 +592,38 @@ describe('boot checks for resource access, on SQLite', () => {
     }
     const app = application(root, env, defineRoutes([Route.apiResource('notes', LooseController)]))
     await expect(app.boot()).rejects.toMatchObject({ code: 'unresolved_reference' })
+  })
+
+  // #136: the write check finds the belongsTo by its key, whatever the method is called.
+  test('a belongsTo on the key under another name is the relation the write check uses', async () => {
+    const root = appFolder()
+    await migrate(root, env)
+    class FiledController extends ResourceController<typeof FiledNote> {
+      protected readonly model = FiledNote
+      protected override readonly policy: Policy<FiledNote> = { viewAny: () => true }
+    }
+    const app = application(root, env, defineRoutes([Route.apiResource('notes', FiledController)]))
+    await app.boot()
+    expect(FiledNote.reference('folder_id')).toEqual({ model: Folder, key: 'id' })
+    expect(FiledNote.reference('owner_id')).toBeUndefined()
+  })
+
+  test('two belongsTo on one key, neither named like it, stops the boot naming both', async () => {
+    const root = appFolder()
+    await migrate(root, env)
+    class TwiceController extends ResourceController<typeof TwiceFiledNote> {
+      protected readonly model = TwiceFiledNote
+      protected override readonly policy: Policy<TwiceFiledNote> = { viewAny: () => true }
+    }
+    const app = application(root, env, defineRoutes([Route.apiResource('notes', TwiceController)]))
+    const error: unknown = await app.boot().then(
+      () => undefined,
+      (caught: unknown) => caught,
+    )
+    expect(error).toMatchObject({ code: 'unresolved_reference' })
+    expect(String((error as Error).message)).toContain(
+      'binder() and shelf() both belong to folder_id',
+    )
   })
 })
 

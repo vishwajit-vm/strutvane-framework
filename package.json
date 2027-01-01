@@ -1,6 +1,6 @@
 {
   "name": "@strutvane/framework",
-  "version": "0.5.9",
+  "version": "0.7.0",
   "description": "The Strutvane backend and database core: model DSL, migrations, data access with tenant isolation, an automatic CRUD API with OpenAPI, storage and uploads, and testing helpers, plus the kernel (core), shared contracts, the CLI (console) and the installer/generator SDK (devkit).",
   "keywords": [
     "strutvane",
@@ -23,7 +23,11 @@
     "url": "git+https://github.com/vishwajit-vm/strutvane-framework.git"
   },
   "license": "MIT",
-  "author": "The Strutvane Authors",
+  "author": {
+    "name": "Vishwajit Mall",
+    "email": "vishwajitmall50@gmail.com",
+    "url": "https://github.com/vishwajitvm"
+  },
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -133,7 +137,6 @@
     "@hono/zod-openapi": "1.6.3",
     "busboy": "1.6.0",
     "diff": "9.0.0",
-    "drizzle-kit": "0.31.11",
     "drizzle-orm": "0.45.4",
     "hono": "4.13.28",
     "magicast": "0.5.5",
@@ -144,6 +147,7 @@
   "peerDependencies": {
     "@electric-sql/pglite": ">=0.5.16",
     "@libsql/client": ">=0.18.0",
+    "drizzle-kit": ">=0.31.11 <0.32",
     "mysql2": ">=3.27.0",
     "pg": ">=8.23.0"
   },
@@ -152,6 +156,9 @@
       "optional": true
     },
     "@libsql/client": {
+      "optional": true
+    },
+    "drizzle-kit": {
       "optional": true
     },
     "mysql2": {
@@ -171,6 +178,7 @@
     "@types/node": "24.19.2",
     "@types/pg": "8.23.1",
     "@vitest/coverage-v8": "5.1.0",
+    "drizzle-kit": "0.31.11",
     "fast-check": "4.10.2",
     "mysql2": "3.27.0",
     "pg": "8.23.1",
@@ -181,7 +189,7 @@
   },
   "strutvane": {
     "commands": "./dist/commands.mjs",
-    "compat": "^0.5.0"
+    "compat": "^0.7.0"
   },
   "allowScripts": {
     "esbuild@0.18.20": true,

@@ -34,6 +34,7 @@ import {
   classifyMember,
   identifierName,
   isAstNode,
+  modelCallOfSuperClass,
   type RelationMethod,
   stringLiteral,
   unwrapAst,
@@ -260,6 +261,7 @@ function modelsIn(label: string, source: string, problems: string[]): FoundModel
   const program = parsed.program as unknown as Node
   const imports = importsOf(program)
   // `class Order extends Model('orders', …) { items() { … } }`: the call node → the class's methods.
+  // Also through a mixin: `class Product extends Searchable(Model('products', …), { … }) { … }`.
   const methodsOfCall = new Map<Node, ClassRelations>()
   const found: FoundModel[] = []
   const visit = (node: Node, owner: string | undefined): void => {
@@ -267,8 +269,8 @@ function modelsIn(label: string, source: string, problems: string[]): FoundModel
     // `class User extends Model('users', …)`: remember the class name for messages.
     const className = isClass ? identifierName(node['id']) : undefined
     if (isClass && isNode(node['superClass'])) {
-      const superClass = unwrap(node['superClass'])
-      if (superClass.type === 'CallExpression') methodsOfCall.set(superClass, relationMethods(node))
+      const call = modelCallOfSuperClass(node['superClass'])
+      if (call !== undefined) methodsOfCall.set(call, relationMethods(node))
     }
     if (node.type === 'CallExpression' && identifierName(node['callee']) === 'Model') {
       const model = modelCall(label, node, owner ?? 'model', problems)

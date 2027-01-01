@@ -91,6 +91,15 @@ let config: OrmConfig = {
 }
 
 /**
+ * Whether the app's tenancy has been decided yet (RFC-0029 §2.3). Before the kernel reads the
+ * app's tenancy setting, the default `tenancy: false` is a placeholder, not an answer: the public
+ * `tenantColumn()` / `tenantMode()` refuse to read it (`tenancy_unknown`), so a provider's
+ * `register()` can never conclude "single-tenant" in a teams app. The statement guard's own
+ * reads stay unchecked.
+ */
+let tenancyKnown = false
+
+/**
  * Change some settings; the others keep their values.
  *
  * @example
@@ -121,6 +130,43 @@ export function configureOrm(changes: Partial<OrmConfig>): void {
       'configureOrm: clock must be a Clock ({ now(): number }), e.g. the bound ClockToken or createTestClock().',
     )
   config = { ...config, ...changes }
+  if (changes.tenancy !== undefined) tenancyKnown = true
+}
+
+/**
+ * Record that the app's tenancy is decided even though nothing changed: the app has no tenancy
+ * setting at all, so the default (off) is the real answer. `configureOrm({ tenancy })` records it
+ * by itself.
+ *
+ * @internal Called by the kernel boot and the schema commands; not exported from `/database`.
+ * @example
+ * markTenancyKnown()
+ */
+export function markTenancyKnown(): void {
+  tenancyKnown = true
+}
+
+/**
+ * Whether {@link markTenancyKnown} or `configureOrm({ tenancy })` ran in this process.
+ *
+ * @internal Read by the public tenancy readers (`tenancy-reads.ts`).
+ * @example
+ * isTenancyKnown() // false before the app boots
+ */
+export function isTenancyKnown(): boolean {
+  return tenancyKnown
+}
+
+/**
+ * Forget the tenancy decision and turn tenancy off again, as in a fresh process.
+ *
+ * @internal For tests that exercise the "before boot" state; never call it in app code.
+ * @example
+ * resetTenancyForTests()
+ */
+export function resetTenancyForTests(): void {
+  tenancyKnown = false
+  config = { ...config, tenancy: false }
 }
 
 /**

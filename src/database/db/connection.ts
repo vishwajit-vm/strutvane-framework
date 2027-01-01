@@ -60,13 +60,57 @@ import { abortsWholeTransaction } from './server-rollback.ts'
  * What a query listener receives. Parameters are included for debugging and tests; in the
  * product they pass through the logger's redaction (RFC-0004) before being written anywhere.
  *
+ * **Timing (RFC-0042 O1).** `startedAt` and `durationMs` come from the same monotonic clock
+ * (`performance.now()`), so `startedAt + durationMs` is when the statement finished. Tracing and
+ * the inspector used to work the start out as "now minus duration", which drifts when the event
+ * loop is busy. Neither field uses the app's `ClockToken`: a fake test clock would otherwise give
+ * a fake start next to a real duration.
+ *
  * @example
- * connection.onQuery((event) => console.log(event.sql, event.durationMs))
+ * connection.onQuery((event) => {
+ *   spans.record({ name: event.connection, start: event.startedAt, end: event.startedAt + event.durationMs })
+ * })
  */
 export interface QueryEvent {
   readonly sql: string
   readonly params: readonly unknown[]
   readonly durationMs: number
+  /**
+   * When the statement was sent, in epoch milliseconds: `performance.timeOrigin` plus the
+   * monotonic start mark (fractional). Never the app clock (`ClockToken`), see above.
+   */
+  readonly startedAt: number
+  /**
+   * The connection's name: the configured name for the framework's connections (`default` for
+   * the `DB_*` one, `reports` for `DB_REPORTS_*`, RFC-0007), the `name` given to a hand-built
+   * {@link Connection}, else {@link UNNAMED_CONNECTION}. A name is configuration, not a secret.
+   */
+  readonly connection: string
+}
+
+/**
+ * The name of a {@link Connection} built without a `name` option (a hand-built one in a script
+ * or a test). Deliberately not `default`: that name means the app's `DB_*` connection, and an
+ * inspector must not show a script's connection as the app's.
+ *
+ * @example
+ * new Connection(sqliteDriver(':memory:')).name // 'unnamed'
+ */
+export const UNNAMED_CONNECTION = 'unnamed'
+
+/**
+ * Options for a {@link Connection}.
+ *
+ * @example
+ * new Connection(pgDriver({ connectionString }), { name: 'reports' })
+ */
+export interface ConnectionOptions {
+  /**
+   * The name query events report (`QueryEvent.connection`). The framework passes the configured
+   * connection name; a hand-built connection may pass its own. Defaults to
+   * {@link UNNAMED_CONNECTION}.
+   */
+  readonly name?: string
 }
 
 /**
@@ -221,7 +265,7 @@ function levelWithin(level: TransactionLevel, ancestor: TransactionLevel): boole
  * A database connection the ORM uses.
  *
  * @example
- * const db = new Connection(sqliteDriver(':memory:'))
+ * const db = new Connection(sqliteDriver(':memory:'), { name: 'reports' })
  * await db.transaction(async () => { await Post.create({ title: 'Hi' }) })
  */
 export class Connection {
@@ -232,8 +276,23 @@ export class Connection {
   readonly #listeners = new Set<(event: QueryEvent) => void>()
   /** The dialect's grammar, used by the compiler. */
   readonly grammar: Grammar
+  /**
+   * The name every query event of this connection reports (see {@link ConnectionOptions}).
+   *
+   * @example
+   * new Connection(sqliteDriver(':memory:'), { name: 'reports' }).name // 'reports'
+   */
+  readonly name: string
 
-  constructor(driver: Driver) {
+  constructor(driver: Driver, options: ConnectionOptions = {}) {
+    const name = options.name ?? UNNAMED_CONNECTION
+    // Fail at construction, not in a listener far away: an empty or padded name would make two
+    // connections look alike (or unnamed) in every trace and inspector entry.
+    if (typeof name !== 'string' || name === '' || name.trim() !== name)
+      throw new TypeError(
+        `A connection name must be a non-empty string without surrounding spaces; got ${JSON.stringify(name)}. Pass the configured connection name, e.g. { name: 'reports' }, or leave it out.`,
+      )
+    this.name = name
     this.#driver = driver
     this.grammar = grammarFor(
       driver.dialect,
@@ -766,6 +825,9 @@ export class Connection {
       sql: rendered.sql,
       params: rendered.params,
       durationMs: performance.now() - started,
+      // RFC-0042 O1: the start on the same monotonic clock as the duration, as epoch ms.
+      startedAt: performance.timeOrigin + started,
+      connection: this.name,
     }
     for (const listener of this.#listeners) listener(event)
     return result

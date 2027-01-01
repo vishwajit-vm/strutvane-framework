@@ -59,6 +59,13 @@ export interface FileListPage {
 export interface StorageDisk {
   /** Disk name as configured, e.g. `"local"`. */
   readonly name: string
+  /**
+   * `'private'` only when no file is reachable without the app (its signed links included);
+   * `'public'` when a URL, a web server or `/storage` serves them. Absent: unknown, which callers
+   * treat as not private (RFC-0029 §5.3). Set by whoever builds the disk: the framework from
+   * `config/filesystems.ts`, a driver package for the disks it adds with `extend()`.
+   */
+  readonly exposure?: 'private' | 'public'
   put(key: string, body: FileBody, options?: PutOptions): Promise<StoredFile>
   /** Read a file as a stream. Rejects with a not-found error if it doesn't exist. */
   get(key: string): Promise<ReadableStream<Uint8Array>>
@@ -72,6 +79,10 @@ export interface StorageDisk {
   ): Promise<FileListPage>
   /** A permanent URL for a `public` file. Rejects for private files. */
   url(key: string): Promise<string>
-  /** A short-lived signed URL (default expiry: 300 seconds). */
+  /**
+   * A short-lived signed URL (default expiry: 300 seconds). For disks built from
+   * `config/filesystems.ts` the app serves the link itself (the path of the disk's `url`, else
+   * `/storage/<disk>`); a storage manager a provider binds (`@strutvane/files`) serves its own.
+   */
   temporaryUrl(key: string, options?: { readonly expiresInSeconds?: number }): Promise<string>
 }

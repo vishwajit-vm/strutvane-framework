@@ -8,6 +8,7 @@ import { describe, expect, test } from 'vitest'
 import {
   defineLoggingConfig,
   LoggingConfigError,
+  logFilePath,
   parseSize,
   resolveChannelConfig,
   resolveLoggingConfig,
@@ -396,5 +397,54 @@ describe('console transports', () => {
       },
     })
     await expect(t.write(batch('x'))).resolves.toBeUndefined()
+  })
+})
+
+describe('a file channel path that names a .log file (A-17, skeleton#26)', () => {
+  test('means its folder, with the file stem as the base name, like Laravel', () => {
+    const { config, issues } = cfg(
+      {},
+      {
+        channels: {
+          daily: { driver: 'daily', path: 'storage/logs/strutvane.log' },
+          audit: { driver: 'single', path: 'storage/logs/audit.log', name: 'audit_trail' },
+          plain: { driver: 'daily', path: 'storage/logs' },
+        },
+      },
+    )
+    expect(issues).toEqual([])
+    expect(config.channels['daily']).toMatchObject({
+      dir: join(ROOT, 'storage/logs'),
+      base: 'strutvane',
+    })
+    // An explicit name still wins over the file's stem.
+    expect(config.channels['audit']).toMatchObject({
+      dir: join(ROOT, 'storage/logs'),
+      base: 'audit_trail',
+    })
+    expect(config.channels['plain']).toMatchObject({
+      dir: join(ROOT, 'storage/logs'),
+      base: 'strutvane',
+    })
+  })
+
+  test('logFilePath splits only .log file paths, on either separator', () => {
+    expect(logFilePath('storage/logs/strutvane.log')).toEqual({
+      dir: 'storage/logs',
+      base: 'strutvane',
+    })
+    expect(logFilePath('storage\\logs\\app.LOG')).toEqual({ dir: 'storage\\logs', base: 'app' })
+    expect(logFilePath('app.log')).toEqual({ dir: '.', base: 'app' })
+    expect(logFilePath('storage/logs')).toBeUndefined()
+    expect(logFilePath('storage/logs.d/app')).toBeUndefined()
+  })
+
+  test('a stem that is not a valid base name is still refused, naming the field', () => {
+    expect(() =>
+      resolveLoggingConfig(
+        { channels: { daily: { driver: 'daily', path: 'storage/logs/my app.log' } } },
+        { env: {}, root: ROOT },
+      ),
+    ).toThrow(/daily\.name: "my app" can't be a file name/)
   })
 })

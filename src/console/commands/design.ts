@@ -7,14 +7,30 @@
  * What it changes, and nothing else:
  * 1. installs `@strutvane/design-<name>` (on the CLI's release channel) unless it is installed;
  * 2. `config/ui.ts`: `design: '<old>'` → `design: '<name>'`;
- * 3. `resources/ui/main.tsx`: the design import and the `designs['<old>']` key;
+ * 3. `resources/ui/main.tsx`: the design imports (the package and its subpaths, such as
+ *    `'@strutvane/design-<old>/fonts.css'`) and the `designs['<old>']` key; a subpath import in
+ *    `config/ui.ts` is rewritten the same way;
  * 4. `strutvane.json`: the recorded design and package, when the installer wrote them;
  * 5. removes the old design package.
  *
- * Failure scenarios, named: an unknown or malformed name is refused before anything runs; an
- * install that fails changes no file; a file in a shape it does not recognise is left alone and
- * the line to change is printed (never a guess); a failing removal of the old package is a
- * warning with the command to run, since the switch itself is done. `theme.css` is the app's own
+ * **Which designs.** Derived from the catalogue (`design-catalogue.ts`, issue #83): a package
+ * `@strutvane/design-<name>` whose package.json declares `"strutvane": { "kind": "design", "id":
+ * "<name>" }`. There is no list of names in this package, so a new design needs no framework
+ * release. The derived list is still an install allowlist: anything the catalogue does not
+ * declare a design is refused, and so is every check the registry can't answer. The first-party
+designs (crisp, strata, vivid: `KNOWN_DESIGNS`) are the fallback: they are used without a registry
+answer, and a release of theirs without the `strutvane` block is still accepted, so `design:use
+crisp` / `vivid` behave as they always did and `design:use strata` works too.
+ *
+ * Failure scenarios, named: an unknown or malformed name, a package that does not declare itself a
+ * design, and an unreachable registry are refused before anything runs; an install that fails
+ * changes no file; a package that turns out not to be a design once installed is removed again
+ * and changes no file; a file in a shape it does not recognise is left alone and the line to
+ * change is printed (never a guess); a failing removal of the old package is a
+ * warning with the command to run, since the switch itself is done; a subpath import such as
+ * `'@strutvane/design-<old>/fonts.css'` that the new design does not export is refused
+ * (`design_subpath_missing`, naming the file and line) before any file is written, and a package
+ * installed for the switch is removed again, so no import is left pointing at nothing. `theme.css` is the app's own
  * and is never touched, so overrides survive the switch. `--dry-run` writes and installs nothing.
  *
  * @module
@@ -24,6 +40,7 @@ import { join } from 'node:path'
 import { type AnyCommand, type CommandContext, defineCommand } from '../framework/command.ts'
 import { CliError } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
+import { printable } from '../framework/printable.ts'
 import {
   dependencyNames,
   detectPackageManager,
@@ -31,18 +48,128 @@ import {
   readInstalledPackage,
 } from '../project/project.ts'
 import { commandError } from './app/support.ts'
+import {
+  assertDesignId,
+  designPackage,
+  resolveDesign,
+  verifyInstalledDesign,
+} from './design-catalogue.ts'
 import { installSpec, runPackageManager } from './packages.ts'
-
-/** The first-party designs (the catalogue; a new design package is added here). */
-export const DESIGNS: readonly string[] = Object.freeze(['crisp', 'vivid'])
-
-/** The package of a design. */
-export function designPackage(name: string): string {
-  return `@strutvane/design-${name}`
-}
 
 /** `design: 'crisp'` in config/ui.ts (single or double quotes). */
 const CONFIG_DESIGN = /(\bdesign\s*:\s*)(['"])([a-z][a-z0-9-]*)\2/
+
+/** The files whose imports of the design package are rewritten (main.tsx first). */
+const IMPORT_FILES: readonly string[] = [
+  join('resources', 'ui', 'main.tsx'),
+  join('config', 'ui.ts'),
+]
+
+/** A subpath that is safe to look up in a package folder: `/fonts.css`, `/css/base.css`. */
+const SAFE_SUBPATH = /^(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)+$/
+
+/**
+ * Every import of `pkg` or one of its subpaths, in either quote style: `'@strutvane/design-crisp'`
+ * and `"@strutvane/design-crisp/fonts.css"`, never `'@strutvane/design-crisp-dark'`. Group 1 is
+ * the quote, group 2 the subpath (`/fonts.css`) when there is one.
+ */
+function importPattern(pkg: string): RegExp {
+  const escaped = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(['"])${escaped}(\\/[^'"\\s]*)?\\1`, 'g')
+}
+
+/** `text` with every import of design `from` (and its subpaths) pointed at design `to`. */
+function rewriteImports(text: string, from: string, to: string): string {
+  return text.replace(
+    importPattern(designPackage(from)),
+    (_, quote: string, subpath: string | undefined) =>
+      `${quote}${designPackage(to)}${subpath ?? ''}${quote}`,
+  )
+}
+
+/** One subpath import of a design package, where it is. */
+export interface SubpathImport {
+  /** The file, relative to the app root, with `/` separators. */
+  readonly file: string
+  /** The 1-based line. */
+  readonly line: number
+  /** The subpath, starting with `/` (`/fonts.css`). */
+  readonly subpath: string
+}
+
+/** Every subpath import of design `from` in main.tsx and config/ui.ts (`'<pkg>/fonts.css'`). */
+export function designSubpathImports(root: string, from: string): readonly SubpathImport[] {
+  const found: SubpathImport[] = []
+  for (const relative of IMPORT_FILES) {
+    const file = join(root, relative)
+    if (!existsSync(file)) continue
+    const lines = readFileSync(file, 'utf8').split('\n')
+    lines.forEach((text, index) => {
+      for (const match of text.matchAll(importPattern(designPackage(from)))) {
+        const subpath = match[2]
+        if (subpath !== undefined)
+          found.push({ file: relative.replace(/\\/g, '/'), line: index + 1, subpath })
+      }
+    })
+  }
+  return found
+}
+
+/**
+ * Does the package (its manifest and folder) provide `subpath` (`/fonts.css`)? With an `exports`
+ * map, only an exact key or a single-`*` pattern that is not `null` counts (what Node and Vite
+ * resolve); without one, the file must exist in the package folder. Anything else is `false`.
+ *
+ * @example
+ * exportsSubpath({ exports: { '.': './dist/index.js', './fonts.css': './fonts.css' } }, dir, '/fonts.css') // true
+ */
+export function exportsSubpath(
+  manifest: Readonly<Record<string, unknown>>,
+  dir: string,
+  subpath: string,
+): boolean {
+  if (!SAFE_SUBPATH.test(subpath) || subpath.split('/').includes('..')) return false
+  const exports = manifest['exports']
+  if (exports === undefined) return existsSync(join(dir, ...subpath.split('/').filter(Boolean)))
+  if (typeof exports !== 'object' || exports === null || Array.isArray(exports)) return false
+  const key = `.${subpath}`
+  const keys = Object.keys(exports)
+  if (keys.includes(key)) return Reflect.get(exports, key) !== null
+  return keys.some((pattern) => {
+    const star = pattern.indexOf('*')
+    if (star < 0 || pattern.indexOf('*', star + 1) >= 0) return false
+    const before = pattern.slice(0, star)
+    const after = pattern.slice(star + 1)
+    return (
+      key.length > before.length + after.length &&
+      key.startsWith(before) &&
+      key.endsWith(after) &&
+      Reflect.get(exports, pattern) !== null
+    )
+  })
+}
+
+/**
+ * Refuse the switch when an app file imports a subpath of design `from` that the new, installed
+ * design does not export: rewriting it would leave an import that breaks the build. A package
+ * manager without `node_modules` (Yarn Plug'n'Play) leaves nothing to read; the switch then goes on.
+ */
+export function assertSubpathsExported(root: string, from: string, target: string): void {
+  const installed = readInstalledPackage(root, target)
+  if (installed === undefined) return
+  for (const found of designSubpathImports(root, from)) {
+    if (exportsSubpath(installed.manifest, installed.dir, found.subpath)) continue
+    throw new CliError('design_subpath_missing', {
+      exitCode: EXIT.VALIDATION,
+      params: {
+        package: target,
+        subpath: printable(found.subpath, 80),
+        file: found.file,
+        line: String(found.line),
+      },
+    })
+  }
+}
 
 /** One planned file change. */
 interface Edit {
@@ -80,15 +207,20 @@ export function planDesignSwitch(
   change(
     join('config', 'ui.ts'),
     (text) =>
-      text.replace(CONFIG_DESIGN, (_, key: string, quote: string) => `${key}${quote}${to}${quote}`),
+      rewriteImports(
+        text.replace(
+          CONFIG_DESIGN,
+          (_, key: string, quote: string) => `${key}${quote}${to}${quote}`,
+        ),
+        from,
+        to,
+      ),
     `set design: '${to}'`,
   )
   change(
     join('resources', 'ui', 'main.tsx'),
     (text) =>
-      text
-        .replaceAll(`'${designPackage(from)}'`, `'${designPackage(to)}'`)
-        .replaceAll(`"${designPackage(from)}"`, `"${designPackage(to)}"`)
+      rewriteImports(text, from, to)
         .replaceAll(`designs['${from}']`, `designs['${to}']`)
         .replaceAll(`designs["${from}"]`, `designs["${to}"]`),
     `import the design from '${designPackage(to)}' and use its '${to}' export`,
@@ -106,22 +238,23 @@ export function planDesignSwitch(
 
 export const designUseCommand: AnyCommand = defineCommand({
   name: 'design:use',
-  description: 'Switch the UI to another design package (crisp, vivid)',
+  supportsDryRun: true,
+  description: 'Switch the UI to another design package from the catalogue',
   details:
-    'Installs @strutvane/design-<name>, points config/ui.ts and resources/ui/main.tsx at it and removes the old design. resources/ui/theme.css (your overrides) is kept.',
-  args: { name: { required: true, description: DESIGNS.join(', ') } },
-  examples: ['node strut design:use vivid', 'node strut design:use crisp --dry-run'],
+    'Installs @strutvane/design-<name>, points config/ui.ts and resources/ui/main.tsx at it and removes the old design. resources/ui/theme.css (your overrides) is kept. Only packages whose package.json declares "strutvane": { "kind": "design" } are used.',
+  args: {
+    name: { required: true, description: 'the design id (the package @strutvane/design-<name>)' },
+  },
+  examples: [
+    'node strut design:use strata',
+    'node strut design:use vivid',
+    'node strut design:use crisp --dry-run',
+  ],
   async run(ctx) {
     const project = ctx.requireProject()
     const root = project.root
     const name = ctx.args.name.trim().toLowerCase()
-    if (!DESIGNS.includes(name))
-      throw commandError(
-        'unknown_design',
-        `There is no design called "${name.slice(0, 40)}".`,
-        `Choose one of: ${DESIGNS.join(', ')}.`,
-        EXIT.USAGE,
-      )
+    await assertDesignId(ctx, project, name)
     const from = currentDesign(root)
     if (from === undefined)
       throw commandError(
@@ -130,12 +263,16 @@ export const designUseCommand: AnyCommand = defineCommand({
         `Add the UI first (an app made with --ui admin has it), or set design: '${name}' in config/ui.ts yourself.`,
         EXIT.VALIDATION,
       )
-    const target = designPackage(name)
-    const installed = readInstalledPackage(root, target) !== undefined
-    if (from === name && installed) {
+    // Nothing to install or write: no catalogue check needed (it may be an older design package
+    // from before the `strutvane` block, and refusing it would help nobody).
+    if (from === name && readInstalledPackage(root, designPackage(name)) !== undefined) {
       ctx.out.success(`The UI already uses the ${name} design.`)
       return { data: { design: name, changed: false } }
     }
+    // Checked against the catalogue before anything is installed or written (fail closed).
+    const design = await resolveDesign(ctx, project, name)
+    const target = design.package
+    const installed = readInstalledPackage(root, target) !== undefined
     const plan = planDesignSwitch(root, from, name)
     if (ctx.globals.dryRun) {
       if (!installed) ctx.out.line(`  would install ${target}`)
@@ -145,6 +282,15 @@ export const designUseCommand: AnyCommand = defineCommand({
     }
     // Install first: if it fails, no file has changed and the app still builds.
     if (!installed) await runPackageManager(ctx, project, 'add', [installSpec(target, ctx.version)])
+    try {
+      if (!installed) await verifyInstalledDesign(ctx, project, design)
+      // Every subpath import (`/fonts.css`) must exist in the new design before any file changes.
+      assertSubpathsExported(root, from, target)
+    } catch (error) {
+      // Not usable after all: take out what this run installed (best effort) before refusing.
+      if (!installed) await removePackage(ctx, project, target)
+      throw error
+    }
     for (const edit of plan.edits) writeFileSync(join(root, edit.file), edit.after)
     for (const line of plan.manual) ctx.out.warn(`Change by hand: ${line}`)
     await removeOldDesign(ctx, project, from, name)
@@ -166,11 +312,20 @@ async function removeOldDesign(
 ): Promise<void> {
   const old = designPackage(from)
   if (from === to || !dependencyNames(project.packageJson).includes(old)) return
+  await removePackage(ctx, project, old)
+}
+
+/** Remove a package; a failure is a warning with the command to run. */
+async function removePackage(
+  ctx: CommandContext,
+  project: ReturnType<CommandContext['requireProject']>,
+  name: string,
+): Promise<void> {
   try {
-    await runPackageManager(ctx, project, 'remove', [old])
+    await runPackageManager(ctx, project, 'remove', [name])
   } catch (error) {
     if (!(error instanceof CliError)) throw error
-    const { command, args } = packageManagerCommand(detectPackageManager(project), 'remove', [old])
-    ctx.out.warn(`${old} could not be removed; remove it yourself (${command} ${args.join(' ')}).`)
+    const { command, args } = packageManagerCommand(detectPackageManager(project), 'remove', [name])
+    ctx.out.warn(`${name} could not be removed; remove it yourself (${command} ${args.join(' ')}).`)
   }
 }

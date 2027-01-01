@@ -22,6 +22,18 @@ export interface StorageManager {
   extend(disk: StorageDisk): void
   /** Configured disk names. */
   names(): readonly string[]
+  /**
+   * May private data go on this disk? True only when the disk declares `exposure: 'private'`;
+   * a disk that says nothing (an older driver) is not provably private, so `false`. Throws for an
+   * unknown name, as {@link StorageManager.disk} does.
+   *
+   * Why one method: privacy and backup used to read `config/filesystems.ts` themselves, with
+   * different rules, and couldn't judge a disk added with `extend()` (RFC-0029 §5.3).
+   *
+   * @example
+   * if (!storage.isPrivate('exports')) throw new Error('exports must go on a private disk')
+   */
+  isPrivate(name: string): boolean
 }
 
 /** Create a manager from disks. */
@@ -48,6 +60,7 @@ export function createStorageManager(options: {
       disks.set(disk.name, disk)
     },
     names: () => [...disks.keys()],
+    isPrivate: (name) => manager.disk(name).exposure === 'private',
   }
   for (const d of options.disks) manager.extend(d)
   if (!disks.has(options.default))

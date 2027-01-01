@@ -22,7 +22,7 @@
  *
  * @module
  */
-import { DEFAULT_PATTERN_OPTIONS, type PatternOptions, redactString } from './redact-patterns.ts'
+import { DEFAULT_PATTERN_OPTIONS, type PatternOptions, redactPatterns } from './redact-patterns.ts'
 
 /**
  * How far past the cut redaction still reads (64 KiB): longer than any realistic token, URL or key,
@@ -56,7 +56,7 @@ export function redactThenTruncate(
 ): string {
   const windowEnd = maxLength + REDACT_LOOKAHEAD
   const window = value.length > windowEnd ? value.slice(0, windowEnd) : value
-  const redacted = redactString(window, options)
+  const redacted = redactPatterns(window, options)
   const unread = value.length - window.length
   if (redacted.length <= maxLength && unread === 0) return redacted
   const cut = cutOutsideMarker(redacted, maxLength)

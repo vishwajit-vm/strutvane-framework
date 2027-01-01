@@ -173,6 +173,7 @@ export {
   type LevelMethods,
   type LoggerStats,
   type LogMethod,
+  type LogSanitizeOptions,
   type PipelineOptions,
   type StrutvaneLogger,
 } from './logger.ts'
@@ -206,6 +207,10 @@ export {
   normaliseKey,
   type PatternRule,
   REDACTED,
+  REDACTION_PROFILES,
+  type RedactionProfile,
+  RedactionProfileError,
+  type RedactOptions,
   redactString,
   registerSensitiveKeys,
   type SanitizeOptions,

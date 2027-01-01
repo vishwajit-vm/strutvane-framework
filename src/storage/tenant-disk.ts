@@ -30,6 +30,8 @@ export function tenantDisk(disk: StorageDisk, tenantId: string): StorageDisk {
     file.key.startsWith(prefix) ? { ...file, key: file.key.slice(prefix.length) } : file
   return {
     name: disk.name,
+    // The tenant's files live on the parent disk: they are exactly as reachable as its own.
+    ...(disk.exposure === undefined ? {} : { exposure: disk.exposure }),
     put: async (key, body, options) => outer(await disk.put(inner(key), body, options)),
     get: (key) => disk.get(inner(key)),
     exists: (key) => disk.exists(inner(key)),

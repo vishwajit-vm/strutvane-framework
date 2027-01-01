@@ -44,6 +44,10 @@ export interface ResourceColumn {
  *   type: 'project', table: 'projects', tenantColumn: 'tenant_id',
  *   columns: [{ name: 'id', type: 'integer' }, { name: 'tenant_id', type: 'uuid' }, { name: 'name', type: 'text' }],
  * }
+ * const categories: ResourceDescription = {
+ *   type: 'category', table: 'categories', global: true,
+ *   columns: [{ name: 'id', type: 'integer' }, { name: 'name', type: 'text' }],
+ * }
  */
 export interface ResourceDescription {
   /** The resource name permissions use: `project` in `project.update` (camelCase, singular). */
@@ -57,6 +61,21 @@ export interface ResourceDescription {
    * not split by tenant: a provider must then treat the resource as platform-wide.
    */
   readonly tenantColumn?: string
+  /**
+   * `true` when the table was created (or marked) `{ global: true }`: shared data that every
+   * team may read on purpose (RFC-0027 §A3.2, categories, countries). Set only together with an
+   * absent {@link tenantColumn}; absent on every other resource.
+   *
+   * Why it exists: "no `tenantColumn`" alone can't tell a deliberately shared table from a table
+   * that merely lacks a tenant column (legacy data, a table written before teams were on). A
+   * provider may let a tenant role *read* a resource marked `global` (auth's role map lets
+   * `viewAny` and `view` wildcards reach it), and must keep treating every resource without the
+   * mark as platform-wide (fail closed). The mark never widens writes on its own.
+   *
+   * @example
+   * catalog.describe('category')?.global // true for `schema.create('categories', …, { global: true })`
+   */
+  readonly global?: true
   /** The column holding the id of the user who owns a row (`owner_id`, `user_id`), when there is one. */
   readonly ownerColumn?: string
 }

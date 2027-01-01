@@ -273,6 +273,24 @@ describe('safeFetch refuses private, loopback, link-local and metadata targets',
     }
   })
 
+  it('refuses DNS answers that embed the cloud host-agent address in an IPv6 form', async () => {
+    for (const address of [
+      '::ffff:168.63.129.16',
+      '::ffff:a83f:8110',
+      '::ffff:0:a83f:8110',
+      '64:ff9b::a83f:8110',
+      '2002:a83f:8110::',
+    ])
+      for (const allow of [[], ['*.test']]) {
+        const error = await refused(`http://service.test:${port}/`, {
+          resolver: resolverTo([address]),
+          allow,
+        })
+        expect(error.code, `${address} with [${allow.join(', ')}]`).toBe('ssrf_blocked')
+        expect(error.message).toContain('cloud host agent')
+      }
+  })
+
   it('refuses failed, empty or junk DNS answers', async () => {
     const url = `http://service.test:${port}/`
     const broken: Resolver = async () => {
@@ -481,15 +499,23 @@ describe('safeFetch connects to the address it checked (DNS rebinding)', () => {
         authorization: 'Bearer secret',
         cookie: 'a=1',
         'content-type': 'application/json',
-        'x-keep': '1',
+        'x-api-key': 'k-123',
+        'x-signature': 'sig',
+        accept: 'application/json',
+        'user-agent': 'strut-test',
       },
     })
     const [first, second] = seen
     expect(first?.headers.authorization).toBe('Bearer secret')
+    expect(first?.headers['x-api-key']).toBe('k-123')
     expect(first?.body).toBe('{"a":1}')
+    // Another origin gets only the allow-listed headers: no credentials, keys or custom headers.
     expect(second?.headers.authorization).toBeUndefined()
     expect(second?.headers.cookie).toBeUndefined()
-    expect(second?.headers['x-keep']).toBe('1')
+    expect(second?.headers['x-api-key']).toBeUndefined()
+    expect(second?.headers['x-signature']).toBeUndefined()
+    expect(second?.headers.accept).toBe('application/json')
+    expect(second?.headers['user-agent']).toBe('strut-test')
     expect(second?.body).toBe('')
     seen.length = 0
     // Same-origin 307 keeps the method, the body and the credentials.
@@ -502,6 +528,87 @@ describe('safeFetch connects to the address it checked (DNS rebinding)', () => {
     })
     expect(seen[1]?.headers.authorization).toBe('Bearer secret')
     expect(seen[1]?.body).toBe('x')
+  })
+
+  it('hands back a 307/308 to another origin instead of resending the body there', async () => {
+    const options = { resolver: resolverTo(['127.0.0.1']), allow: ['127.0.0.1/32'] }
+    const away = encodeURIComponent(`http://other.test:${port}/hello`)
+    for (const status of [307, 308]) {
+      seen.length = 0
+      const response = await safeFetch(
+        `http://service.test:${port}/redirect?status=${status}&to=${away}`,
+        { ...options, method: 'POST', body: 'payload', headers: { 'x-signature': 'sig' } },
+      )
+      expect(response.status).toBe(status)
+      expect(response.headers.get('location')).toBe(`http://other.test:${port}/hello`)
+      expect(seen).toHaveLength(1)
+    }
+    // Without a body there is nothing to resend: the redirect is followed (allow-listed headers).
+    seen.length = 0
+    const followed = await safeFetch(`http://service.test:${port}/redirect?status=307&to=${away}`, {
+      ...options,
+      headers: { 'x-signature': 'sig' },
+    })
+    expect(followed.status).toBe(200)
+    expect(seen).toHaveLength(2)
+    expect(seen[1]?.headers['x-signature']).toBeUndefined()
+  })
+
+  it('refuses connection and framing headers the client sets itself, before sending', async () => {
+    for (const name of [
+      'Host',
+      'transfer-encoding',
+      'Connection',
+      'te',
+      'upgrade',
+      'expect',
+      'keep-alive',
+      'proxy-connection',
+      'trailer',
+      'content-length',
+    ]) {
+      const error = await refused(`http://service.test:${port}/`, {
+        ...local(),
+        method: 'POST',
+        body: 'x',
+        headers: { [name]: name === 'content-length' ? '100' : 'x' },
+      })
+      expect(error.code, name).toBe('invalid_header')
+      expect(error.message).toContain(name.toLowerCase())
+    }
+  })
+
+  it('validates its numeric options like the HttpClient, before resolving or sending', async () => {
+    const before = hits
+    const resolver = resolverTo(['127.0.0.1'])
+    const cases: Array<['maxBytes' | 'maxRedirects' | 'timeoutMs', number]> = [
+      ['maxBytes', Number.NaN],
+      ['maxBytes', Number.POSITIVE_INFINITY],
+      ['maxBytes', 0],
+      ['maxBytes', 1.5],
+      ['maxRedirects', Number.NaN],
+      ['maxRedirects', -1],
+      ['maxRedirects', 21],
+      ['timeoutMs', Number.NaN],
+      ['timeoutMs', Number.POSITIVE_INFINITY],
+      ['timeoutMs', 0],
+      ['timeoutMs', 10 * 60 * 1000 + 1],
+    ]
+    for (const [name, value] of cases) {
+      const error = await safeFetch(`http://service.test:${port}/big`, {
+        resolver,
+        allow: ['127.0.0.1/32'],
+        [name]: value,
+      }).then(
+        () => undefined,
+        (caught: unknown) => caught,
+      )
+      expect(error, `${name}: ${value}`).toBeInstanceOf(BootError)
+      expect(error).toMatchObject({ code: 'invalid_http_option' })
+      expect((error as BootError).message).toContain(name)
+    }
+    expect(resolver.calls).toBe(0)
+    expect(hits).toBe(before)
   })
 
   it('enforces the timeout, the size cap and the redirect limit', async () => {
@@ -525,7 +632,7 @@ describe('safeFetch connects to the address it checked (DNS rebinding)', () => {
     const tooMany = await failure(safeFetch(loop, { ...local(), maxRedirects: 1 }))
     expect(tooMany.code).toBe('too_many_redirects')
     const spent = await failure(
-      safeFetch(`http://service.test:${port}/`, { ...local(), timeoutMs: -1 }),
+      safeFetch(`http://service.test:${port}/hang`, { ...local(), timeoutMs: 1 }),
     )
     expect(spent.code).toBe('timeout')
   })

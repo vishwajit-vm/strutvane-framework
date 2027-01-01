@@ -6,6 +6,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { LoggerToken } from '../../src/core/tokens.ts'
 import { Bus, Queue } from '../../src/facades/queue.ts'
 import { Application } from '../../src/foundation/application.ts'
 import { defineConfig } from '../../src/foundation/config.ts'
@@ -16,6 +17,7 @@ import { MemoryQueueDriver } from '../../src/queue/drivers/memory.ts'
 import { defineJob } from '../../src/queue/job.ts'
 import { DatabaseFailedJobStore } from '../../src/queue/stores.ts'
 import { createQueueTables } from '../../src/queue/tables.ts'
+import { MemoryLogger } from '../app/helpers.ts'
 import {
   appFolder,
   buildApp,
@@ -320,6 +322,29 @@ describe('queue commands', () => {
       app: make,
     })
     expect(worked.json().data).toMatchObject({ reason: 'empty' })
+  })
+
+  it("queue:work reports a discovered app job whose timeout retryAfter can't hold (media-library#14)", async () => {
+    const slowJob = `import { defineJob } from '${sourceUrl('queue/job.ts')}'
+export const SlowRender = defineJob({ name: 'slow-render', timeout: 300, async handle(_data: unknown) {} })
+`
+    const { base, app } = await preparedApp({ 'app/jobs/slow-render.ts': slowJob })
+    await app.shutdown()
+    const logger = new MemoryLogger()
+    const worked = await strut(['queue:work', '--stop-when-empty', '--json'], {
+      cwd: base,
+      app: () => {
+        const built = buildApp(base, { env: sqliteEnv }).app
+        built.container.value(LoggerToken, logger)
+        return built
+      },
+    })
+    expect(worked.code).toBe(0)
+    const warnings = logger.entries.filter(
+      (entry) => entry.fields?.['code'] === 'queue_timeout_not_below_retry_after',
+    )
+    // Only the app job that doesn't fit; write-line (60 s by default) fits the 90 s default.
+    expect(warnings.map((entry) => entry.fields?.['job'])).toEqual(['slow-render'])
   })
 
   it('queue:work names an unknown connection with a suggestion', async () => {

@@ -177,6 +177,7 @@ async function runPackageInstaller(
 
 export const addCommand: AnyCommand = defineCommand({
   name: 'add',
+  supportsDryRun: true,
   description: 'Install a package and run its installer (config, env, routes, migrations…)',
   details:
     'Flags the CLI does not know are passed to the installer, e.g. `node strut add auth --methods email`.',
@@ -213,6 +214,7 @@ export const addCommand: AnyCommand = defineCommand({
 
 export const removeCommand: AnyCommand = defineCommand({
   name: 'remove',
+  supportsDryRun: true,
   description: "Reverse a package's installer, then uninstall it (edited files are kept)",
   args: { package: { required: true, description: 'Package to remove' } },
   flags: {
@@ -283,6 +285,8 @@ function installCommandFor(packageName: string, commandName: string): AnyCommand
     details: `The same as \`node strut add ${commandName.slice('install:'.length)}\` for a package that is already installed. Flags the CLI does not know are passed to the installer.`,
     allowUnknownFlags: true,
     exactOnly: true,
+    // The installer stages every change and writes nothing on a dry run (devkit runInstaller).
+    supportsDryRun: true,
     examples: [`node strut ${commandName} --dry-run --diff`],
     async run(ctx) {
       return runPackageInstaller(ctx, ctx.requireProject(), packageName)

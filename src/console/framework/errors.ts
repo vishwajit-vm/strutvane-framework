@@ -87,6 +87,8 @@ const DEVKIT_EXIT: Readonly<Record<string, ExitCode>> = {
   file_not_found: EXIT.FAILURE,
   invalid_env_key: EXIT.VALIDATION,
   invalid_env_value: EXIT.VALIDATION,
+  unsafe_env_path: EXIT.VALIDATION,
+  env_write_failed: EXIT.FAILURE,
   invalid_package_json: EXIT.VALIDATION,
   local_dependency_spec: EXIT.VALIDATION,
   config_not_found: EXIT.VALIDATION,
@@ -98,6 +100,8 @@ const DEVKIT_EXIT: Readonly<Record<string, ExitCode>> = {
   generator_input_invalid: EXIT.VALIDATION,
   transaction_aborted: EXIT.FAILURE,
   interrupted_transaction: EXIT.FAILURE,
+  // RFC-0029 §2.3: config/tenancy.ts can't be read for certain; the fix is in the app's files.
+  tenancy_unreadable: EXIT.VALIDATION,
   // Not devkit's, but matched the same way: the registry compiler refusing to write via a link.
   unsafe_output_path: EXIT.VALIDATION,
   // The framework's: a project file that cannot be loaded, and a boot that never finished.
@@ -265,6 +269,20 @@ function isBootErrorLike(
   )
 }
 
+/**
+ * The string values of a BootError's `params` (RFC-0003 catalog parameters), read by shape so a
+ * framework copy loaded from the project works too. Anything that is not a plain string is left
+ * out: params reach the terminal and `--json`, and a catalog formats only what it expects.
+ */
+function bootErrorParams(error: Error): Record<string, string> {
+  const params: unknown = (error as { params?: unknown }).params
+  if (typeof params !== 'object' || params === null) return {}
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(params))
+    if (typeof value === 'string' && key !== 'detail') out[key] = value
+  return out
+}
+
 /** The fields of the framework's `DatabaseConnectionError` the CLI renders. */
 interface ConnectionErrorLike extends Error {
   readonly code:
@@ -430,6 +448,9 @@ export function toFailure(error: unknown): CliFailure {
             ? EXIT.FAILURE
             : EXIT.VALIDATION,
       params: {
+        // A BootError's catalog values (`params.origin` of `app_url_not_https`), for a code with
+        // its own `cli.error.<code>` entry; `detail` (message + hint) stays the fallback.
+        ...bootErrorParams(error),
         detail: `${where === undefined ? '' : `${where}: `}${error.message}
   → ${error.hint}`,
       },

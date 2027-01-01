@@ -30,6 +30,8 @@ export interface StorageFacade {
   forTenant(tenantId: string, name?: string): StorageDisk
   /** The configured disk names. */
   names(): readonly string[]
+  /** Whether a disk declares itself private (`StorageManager.isPrivate`). */
+  isPrivate(name: string): boolean
   /** Store a file on the default disk. */
   put(key: string, body: FileBody, options?: PutOptions): Promise<StoredFile>
   /** Read a file from the default disk as a stream. */
@@ -54,6 +56,7 @@ export const Storage: StorageFacade = Object.freeze({
   forTenant: (tenantId: string, name?: string): StorageDisk =>
     resolveFacade(binding, 'forTenant').forTenant(tenantId, name),
   names: (): readonly string[] => resolveFacade(binding, 'names').names(),
+  isPrivate: (name: string): boolean => resolveFacade(binding, 'isPrivate').isPrivate(name),
   put: (key: string, body: FileBody, options?: PutOptions): Promise<StoredFile> =>
     resolveFacade(binding, 'put').disk().put(key, body, options),
   get: (key: string): Promise<ReadableStream<Uint8Array>> =>

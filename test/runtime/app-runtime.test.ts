@@ -23,9 +23,11 @@ import { UI_FALLTHROUGH_HEADER } from '../../src/http/ui-paths.ts'
 import { defineRoutes, Route } from '../../src/routing/route.ts'
 import { isWildcardAddress, requestUrlHost } from '../../src/runtime/serve.ts'
 import {
+  appUrlMismatch,
   browsableUrl,
   configuredHost,
   isApplicationProject,
+  portFlagAppUrl,
   type StartedApplication,
   startApplication,
   startedUrl,
@@ -465,6 +467,67 @@ describe('DOCK-2: listening on every interface inside a container', () => {
     }
   })
 
+  // framework#127 (acceptance A-05): sign-in accepts only APP_URL's origin, so a loopback bind
+  // prints APP_URL when both name this server, and warns when the printed address is not APP_URL.
+  it('a loopback bind prints a loopback APP_URL on the same port, so the printed link can sign in', () => {
+    for (const url of ['http://127.0.0.1:3100', 'http://[::1]:3100', 'http://localhost:3100']) {
+      const server = { url, port: 3100 }
+      // `localhost` (what the skeleton writes) names a loopback bind of any spelling.
+      expect(browsableUrl(server, 'http://localhost:3100')).toBe('http://localhost:3100')
+      expect(appUrlMismatch(server, 'http://localhost:3100/')).toBeUndefined()
+    }
+    expect(
+      browsableUrl({ url: 'http://127.0.0.1:3100', port: 3100 }, 'http://127.0.0.1:3100/'),
+    ).toBe('http://127.0.0.1:3100')
+    // Port 80 is implied by a plain-http APP_URL without a port.
+    expect(browsableUrl({ url: 'http://127.0.0.1:80', port: 80 }, 'http://localhost')).toBe(
+      'http://localhost',
+    )
+    // Never print user info, a query or a fragment from APP_URL here either.
+    const withUserInfo = 'http://user:secret@localhost:3100/?token=x#y' // trufflehog:ignore
+    expect(browsableUrl({ url: 'http://127.0.0.1:3100', port: 3100 }, withUserInfo)).toBe(
+      'http://localhost:3100',
+    )
+  })
+
+  it('two different loopback addresses are never treated as one server (another process may own the other)', () => {
+    const v6 = { url: 'http://[::1]:3100', port: 3100 }
+    expect(browsableUrl(v6, 'http://127.0.0.1:3100')).toBe(v6.url)
+    expect(appUrlMismatch(v6, 'http://127.0.0.1:3100')).toContain('APP_URL=http://[::1]:3100')
+    const v4 = { url: 'http://127.0.0.1:3100', port: 3100 }
+    expect(browsableUrl(v4, 'http://[::1]:3100')).toBe(v4.url)
+    expect(appUrlMismatch(v4, 'http://[::1]:3100')).toContain('APP_URL=http://localhost:3100')
+  })
+
+  it('a local APP_URL on another port keeps the bind URL and warns with the fix (A-06)', () => {
+    const server = { url: 'http://127.0.0.1:3100', port: 3100 }
+    expect(browsableUrl(server, 'http://localhost:3000')).toBe(server.url)
+    const warning = appUrlMismatch(server, 'http://localhost:3000')
+    expect(warning).toContain('APP_URL is http://localhost:3000')
+    expect(warning).toContain('listens on http://127.0.0.1:3100')
+    expect(warning).toContain('(403)')
+    expect(warning).toContain('APP_URL=http://localhost:3100')
+  })
+
+  it('no warning for a proxy APP_URL (https or another host), without a usable APP_URL, or on a wildcard bind', () => {
+    const server = { url: 'http://127.0.0.1:3100', port: 3100 }
+    // Production behind nginx binds 127.0.0.1 on purpose; never advise a plain-http APP_URL there.
+    for (const appUrl of [
+      'https://app.example.com',
+      'http://myapp.test',
+      'https://localhost:3100',
+    ]) {
+      expect(browsableUrl(server, appUrl)).toBe(server.url)
+      expect(appUrlMismatch(server, appUrl)).toBeUndefined()
+    }
+    for (const appUrl of [undefined, '', 'not a url', 'ftp://files.example.test'])
+      expect(appUrlMismatch(server, appUrl)).toBeUndefined()
+    expect(
+      appUrlMismatch({ url: 'http://0.0.0.0:3002', port: 3002 }, 'http://localhost:8080'),
+    ).toBe(undefined)
+    expect(appUrlMismatch({ url: 'not a url', port: 1 }, 'http://localhost:1')).toBeUndefined()
+  })
+
   it('a started app on 0.0.0.0 prints and logs APP_URL; the bind address stays in the log', async () => {
     const root = appFolder()
     const app = buildApp(root, { APP_URL: 'http://localhost:3002', APP_HOST: '0.0.0.0' })
@@ -484,6 +547,21 @@ describe('DOCK-2: listening on every interface inside a container', () => {
     started = await startApplication({ root, port: 0, load: async () => app })
     expect(startedUrl(started)).toBe(started.server.url)
     expect(started.server.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+    // An https APP_URL is a proxy in front: no advice to change it (#127).
+    const logger = app.make(LoggerToken) as MemoryLogger
+    expect(logger.entries.some((entry) => entry.message.startsWith('APP_URL is'))).toBe(false)
+  })
+
+  it('a started app whose local APP_URL names another port logs the fix (#127, A-06)', async () => {
+    const root = appFolder()
+    const app = buildApp(root, { APP_URL: 'http://localhost:1' })
+    started = await startApplication({ root, port: 0, load: async () => app })
+    expect(startedUrl(started)).toBe(started.server.url)
+    const logger = app.make(LoggerToken) as MemoryLogger
+    const warning = logger.entries.find(
+      (entry) => entry.level === 'warn' && entry.message.startsWith('APP_URL is'),
+    )
+    expect(warning?.message).toContain(`APP_URL=http://localhost:${started.server.port}`)
   })
 
   it('reads APP_HOST and refuses a value that is not an address', async () => {
@@ -499,5 +577,67 @@ describe('DOCK-2: listening on every interface inside a container', () => {
     await bad.boot()
     expect(() => configuredHost(bad)).toThrow(/not an address to listen on/)
     await bad.shutdown()
+  })
+})
+
+describe('framework#128: node strut dev --port in a local app moves APP_URL with it, for that run only', () => {
+  const local = { environment: 'local', host: '127.0.0.1' }
+
+  it('a loopback APP_URL on another port follows --port, keeping its host form and path', () => {
+    const moved = portFlagAppUrl({ ...local, appUrl: 'http://localhost:3000', port: 3100 })
+    expect(moved?.appUrl).toBe('http://localhost:3100')
+    // One line that says what changed, why, and that .env is untouched.
+    expect(moved?.notice).toContain('APP_URL=http://localhost:3100')
+    expect(moved?.notice).toContain('.env')
+    expect(
+      portFlagAppUrl({ ...local, appUrl: 'http://127.0.0.1:3000/admin/', port: 3100 })?.appUrl,
+    ).toBe('http://127.0.0.1:3100/admin')
+    // A plain-http APP_URL without a port is port 80.
+    expect(portFlagAppUrl({ ...local, appUrl: 'http://localhost', port: 3100 })?.appUrl).toBe(
+      'http://localhost:3100',
+    )
+    // Never carry user info, a query or a fragment from APP_URL into the run's URL.
+    const withUserInfo = 'http://user:secret@localhost:3000/?token=x#y' // trufflehog:ignore
+    expect(portFlagAppUrl({ ...local, appUrl: withUserInfo, port: 3100 })?.appUrl).toBe(
+      'http://localhost:3100',
+    )
+  })
+
+  it('the moved APP_URL names the started server: printed as is, and no mismatch warning', () => {
+    const moved = portFlagAppUrl({ ...local, appUrl: 'http://localhost:3000', port: 3100 })
+    const server = { url: 'http://127.0.0.1:3100', port: 3100 }
+    expect(browsableUrl(server, moved?.appUrl)).toBe('http://localhost:3100')
+    expect(appUrlMismatch(server, moved?.appUrl)).toBeUndefined()
+  })
+
+  it('nothing moves outside APP_ENV=local, for a proxy or custom-host APP_URL, on the same port, or on a non-loopback bind', () => {
+    for (const environment of ['production', 'staging', 'testing', undefined])
+      expect(
+        portFlagAppUrl({
+          environment,
+          host: '127.0.0.1',
+          appUrl: 'http://localhost:3000',
+          port: 3100,
+        }),
+        String(environment),
+      ).toBeUndefined()
+    for (const appUrl of [
+      'https://localhost:3000',
+      'https://app.example.com',
+      'http://myapp.test:3000',
+      undefined,
+      '',
+      'not a url',
+    ])
+      expect(portFlagAppUrl({ ...local, appUrl, port: 3100 }), String(appUrl)).toBeUndefined()
+    expect(
+      portFlagAppUrl({ ...local, appUrl: 'http://localhost:3100', port: 3100 }),
+    ).toBeUndefined()
+    // In a container (APP_HOST=0.0.0.0) the published port legitimately differs from --port.
+    for (const host of ['0.0.0.0', '::', '192.168.1.20'])
+      expect(
+        portFlagAppUrl({ environment: 'local', host, appUrl: 'http://localhost:3000', port: 3100 }),
+        host,
+      ).toBeUndefined()
   })
 })

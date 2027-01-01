@@ -4,7 +4,9 @@
  */
 import fc from 'fast-check'
 import { describe, expect, test } from 'vitest'
+import { redactPatterns } from '../../src/core/logger/redact-patterns.ts'
 import {
+  createInternalSanitizer,
   createSanitizer,
   DEFAULT_SANITIZE,
   luhnValid,
@@ -77,7 +79,7 @@ describe('key-based redaction', () => {
   })
 
   test('redact: false keeps values but still applies safety limits', () => {
-    const s = createSanitizer({ redact: false, maxStringLength: 5 })
+    const s = createInternalSanitizer({ redact: false, maxStringLength: 5 })
     expect(s({ password: 'abcdefgh' })).toEqual({ password: 'abcde…[truncated 3 chars]' })
   })
 })
@@ -91,7 +93,7 @@ describe('pattern-based redaction', () => {
     })
 
     test(`${rule}: tripwire — disabling the rule leaks the secret`, () => {
-      const out = redactString(`x ${SECRETS[rule]} y`, {
+      const out = redactPatterns(`x ${SECRETS[rule]} y`, {
         disable: new Set([rule]),
         extraPatterns: [],
       })
@@ -119,7 +121,7 @@ describe('pattern-based redaction', () => {
   })
 
   test('short strings skip the regexes but still get extra patterns', () => {
-    expect(redactString('abc', { disable: new Set(), extraPatterns: [/b/g] })).toBe(`a${REDACTED}c`)
+    expect(redactString('abc', { extraPatterns: [/b/g] })).toBe(`a${REDACTED}c`)
   })
 })
 
@@ -276,8 +278,10 @@ describe('card numbers stored as numbers', () => {
   })
 
   test('disabling the pan rule (tripwire) or redaction keeps numbers', () => {
-    expect(createSanitizer({ disable: new Set(['pan']) })(4111111111111111)).toBe(4111111111111111)
-    expect(createSanitizer({ redact: false })(4111111111111111n)).toBe('4111111111111111')
+    expect(createInternalSanitizer({ disable: new Set(['pan']) })(4111111111111111)).toBe(
+      4111111111111111,
+    )
+    expect(createInternalSanitizer({ redact: false })(4111111111111111n)).toBe('4111111111111111')
   })
 })
 

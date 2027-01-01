@@ -5,7 +5,7 @@
 import fc from 'fast-check'
 import { describe, expect, test } from 'vitest'
 import { importsGeneratedRoutes } from '../../src/runtime/resource-generation.ts'
-import { withoutComments } from '../../src/support/source-text.ts'
+import { withoutComments, withoutStrings } from '../../src/support/source-text.ts'
 
 describe('withoutComments', () => {
   test('blanks line and block comments, keeping offsets and line breaks', () => {
@@ -91,5 +91,43 @@ describe('importsGeneratedRoutes: only a real, used import counts', () => {
     ],
   ])('%s → not linked', (_name, source) => {
     expect(importsGeneratedRoutes(source)).toBe(false)
+  })
+})
+
+describe('source-text.ts stays a leaf (RFC-0029 §2: devkit reads source text with it)', () => {
+  // devkit may import only contracts (CLAUDE.md "Boundaries"); it may use this helper only because
+  // the helper imports nothing at all. Any import here would break that.
+  test('imports nothing', async () => {
+    const { readFileSync } = await import('node:fs')
+    const source = readFileSync(
+      new URL('../../src/support/source-text.ts', import.meta.url),
+      'utf8',
+    )
+    expect(source).not.toMatch(/^\s*(import|export)\s[^;]*\bfrom\s/m)
+    expect(source).not.toMatch(/\bimport\s*\(/)
+  })
+})
+
+describe('withoutStrings: string contents are blanked, offsets kept', () => {
+  test('quotes stay, contents become spaces, code is untouched', () => {
+    expect(withoutStrings("const a = 'export default {}'")).toBe("const a = '                 '")
+    expect(withoutStrings('a = "x" + `y\nz`')).toBe('a = " " + ` \n `')
+    expect(withoutStrings("a = 'it\\'s'")).toBe("a = '     '")
+  })
+
+  test('an unterminated string is blanked to the line break', () => {
+    expect(withoutStrings("a = 'open\nb = 1")).toBe("a = '    \nb = 1")
+    expect(withoutStrings("'")).toBe("'")
+  })
+
+  test('length is always kept (property)', () => {
+    fc.assert(
+      fc.property(
+        fc.string({ unit: fc.constantFrom('a', "'", '"', '`', '\\', '\n', ' ') }),
+        (text) => {
+          return withoutStrings(text).length === text.length
+        },
+      ),
+    )
   })
 })

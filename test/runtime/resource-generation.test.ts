@@ -16,17 +16,19 @@ import { pathToFileURL } from 'node:url'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
 import { type CommandContextLike, commands } from '../../src/commands.ts'
 import { policyStub } from '../../src/console/make/migration-first.ts'
+import { LoggerToken } from '../../src/core/tokens.ts'
 import { configureOrm, registerSchema } from '../../src/database/index.ts'
 import { Application } from '../../src/foundation/application.ts'
 import type { AuthUser } from '../../src/foundation/registry.ts'
 import { defineRoutes, type RouteEntry } from '../../src/routing/route.ts'
+import { adminOnlyNotice } from '../../src/runtime/admin-only-notice.ts'
 import {
   hasAdminUi,
   importsGeneratedRoutes,
   registeredLine,
 } from '../../src/runtime/resource-generation.ts'
 import { testClient } from '../../src/testing/app-client.ts'
-import { APP_KEY } from '../app/helpers.ts'
+import { APP_KEY, MemoryLogger } from '../app/helpers.ts'
 import { strut } from '../commands/helpers.ts'
 
 const SRC = pathToFileURL(join(import.meta.dirname, '..', '..', 'src')).href
@@ -444,6 +446,105 @@ describe('migrate generates the CRUD API (FW-4)', () => {
   })
 })
 
+describe('a resource only admins can use says so (acceptance #126)', () => {
+  const AUTH_CONFIG = "export default { roles: { owner: ['*'], member: ['*.viewAny'] } }\n"
+  const notes = (output: Output): string[] =>
+    output.info.filter((line) => line.startsWith('Only admins can use'))
+  const customers = {
+    table: 'customers',
+    model: 'Customer',
+    route: 'customers',
+    menu: 'Customers',
+    ownController: false,
+  } as const
+
+  test('migrate names the new admin-only resources and the two ways to open them, once', async () => {
+    const root = appFolder()
+    write(root, 'config/auth.ts', AUTH_CONFIG)
+    const first = await migrate(root)
+    expect(notes(first)).toEqual([
+      "Only admins can use Customer yet: it has no policy file, so other signed-in users get 403 (forbidden) on them. Write the rules in a policy (node strut make:policy Customer), or let the roles of config/auth.ts decide with generatedResources: 'role-map' there (node strut permissions lists what that would open first).",
+    ])
+    // Only with new resources, like the registered: line.
+    expect(notes(await migrate(root))).toEqual([])
+  })
+
+  test('a teams app is told why owners and members get 403', async () => {
+    const root = appFolder()
+    write(root, 'config/auth.ts', AUTH_CONFIG)
+    write(root, 'config/tenancy.ts', "export default { column: 'tenant_id' }\n")
+    expect(adminOnlyNotice(root, [customers])).toContain(
+      'it has no policy file, so team owners and members get 403 (forbidden) on them.',
+    )
+  })
+
+  test('nothing to say: opted in, a policy, an own controller, or no sign-in at all', () => {
+    const root = appFolder()
+    // No config/auth.ts: nobody but the app itself signs in.
+    expect(adminOnlyNotice(root, [customers])).toBeUndefined()
+    write(root, 'config/auth.ts', AUTH_CONFIG)
+    expect(adminOnlyNotice(root, [customers])).toBeDefined()
+    expect(adminOnlyNotice(root, [{ ...customers, ownController: true }])).toBeUndefined()
+    // The opt-in in either file (0.6 moves it to config/api.ts); a commented-out one doesn't count.
+    write(root, 'config/api.ts', "export default {\n  // generatedResources: 'role-map',\n}\n")
+    expect(adminOnlyNotice(root, [customers])).toBeDefined()
+    write(root, 'config/api.ts', "export default { generatedResources: 'role-map' }\n")
+    expect(adminOnlyNotice(root, [customers])).toBeUndefined()
+    write(root, 'config/api.ts', 'export default {}\n')
+    write(root, 'config/auth.ts', `export default { generatedResources: "role-map" }\n`)
+    expect(adminOnlyNotice(root, [customers])).toBeUndefined()
+    write(root, 'config/auth.ts', AUTH_CONFIG)
+    write(root, 'app/policies/customer.policy.ts', 'export default class CustomerPolicy {}\n')
+    expect(adminOnlyNotice(root, [customers])).toBeUndefined()
+  })
+
+  test('the API logs why it refused a signed-in non-admin, once per resource; clients see only 403', async () => {
+    const root = appFolder()
+    await migrate(root)
+    const source = read(root, 'routes/resources.gen.ts').replace(
+      "from '@strutvane/framework'",
+      `from '${SRC}/index.ts'`,
+    )
+    write(root, 'routes/resources.loaded.ts', source)
+    const loaded = (await import(
+      pathToFileURL(join(root, 'routes', 'resources.loaded.ts')).href
+    )) as { default: readonly RouteEntry[] }
+    const app = Application.configure({
+      basePath: root,
+      env: { APP_ENV: 'testing', APP_KEY, ...ENV },
+    })
+      .withRouting({ api: defineRoutes([...loaded.default]) })
+      .create()
+    apps.push(app)
+    const logger = new MemoryLogger()
+    app.container.value(LoggerToken, logger)
+    await app.boot()
+    const client = testClient(app).withoutCsrf()
+    const hints = (): string[] =>
+      logger.messages('info').filter((line) => line.startsWith('Customer (customers) refused'))
+
+    // A guest and an admin never trigger it.
+    expect((await client.getJson('/api/customers')).status).toBe(401)
+    ;(await client.actingAs(ADMIN).getJson('/api/customers')).assertStatus(200)
+    expect(hints()).toEqual([])
+
+    const refused = await client.actingAs(MEMBER).getJson('/api/customers')
+    expect(refused.status).toBe(403)
+    // The client gets the standard problem, nothing about files or settings.
+    expect(JSON.stringify(refused.json)).not.toContain('policy')
+    expect(JSON.stringify(refused.json)).not.toContain('generatedResources')
+    expect(hints()).toEqual([
+      "Customer (customers) refused a signed-in user who is not an admin: it is served by the generated controller and has no policy file, so only admins may use it (generatedResources: 'admin-only', the default). In a teams app this is why team owners and members get 403. To let other roles in, add app/policies/customer.policy.ts (node strut make:policy Customer), or set generatedResources: 'role-map' in config/auth.ts so the role map decides (node strut permissions lists what that would open first). Clients only see 403 \"forbidden\"; this hint is logged once per resource.",
+    ])
+    // Bounded: more refusals (and the manifest's capability checks) log nothing more.
+    expect((await client.actingAs(MEMBER).postJson('/api/customers', { name: 'x' })).status).toBe(
+      403,
+    )
+    ;(await client.actingAs(MEMBER).getJson('/.well-known/strutvane.json')).assertStatus(200)
+    expect(hints()).toHaveLength(1)
+  })
+})
+
 describe('migrate never overwrites what the developer owns, and names the real API prefix (FW-4)', () => {
   test('a hand-edited resources.gen.ts is left alone, with a way back', async () => {
     const root = appFolder()
@@ -511,8 +612,57 @@ describe('migrate never overwrites what the developer owns, and names the real A
     )
     const output = await migrate(root)
     expect(output.warn.join('\n')).toContain(
-      "has no customer() relation. Add customer() { return this.belongsTo(<Model of customers>, 'customer_id') }",
+      "no belongsTo relation uses it. Add customer() { return this.belongsTo(<Model of customers>, 'customer_id') }",
     )
+  })
+
+  // #136: the relation is found by its key, whatever the method is called (the boot check agrees).
+  const ORDERS = migration(`    schema.create('orders', (t) => {
+      t.id()
+      t.foreignId('customer_id').constrained()
+      t.string('number', 20)
+    })`)
+  const order = (body: string): string =>
+    `import { Model } from '${SRC}/database/index.ts'\nimport { Customer } from './customer.ts'\n\nexport class Order extends Model('orders', { fillable: ['customer_id', 'number'] }) {\n${body}\n}\n`
+
+  test('a belongsTo on the key under another name is enough: no warning (#136)', async () => {
+    const root = appFolder()
+    write(root, 'database/migrations/2026_01_03_000000_create_orders_table.ts', ORDERS)
+    write(
+      root,
+      'app/models/order.ts',
+      order(`  buyer() {\n    return this.belongsTo(Customer, 'customer_id')\n  }`),
+    )
+    const output = await migrate(root)
+    expect(output.warn.join('\n')).not.toContain('customer_id')
+  })
+
+  test('a relation on another key, or a hasMany, does not count (#136)', async () => {
+    const root = appFolder()
+    write(root, 'database/migrations/2026_01_03_000000_create_orders_table.ts', ORDERS)
+    write(
+      root,
+      'app/models/order.ts',
+      order(
+        `  buyer() {\n    return this.belongsTo(Customer, 'number')\n  }\n  customers() {\n    return this.hasMany(Customer, 'customer_id')\n  }`,
+      ),
+    )
+    const output = await migrate(root)
+    expect(output.warn.join('\n')).toContain('lets clients write customer_id')
+  })
+
+  test('two belongsTo on one key, neither named like it, is reported as ambiguous (#136)', async () => {
+    const root = appFolder()
+    write(root, 'database/migrations/2026_01_03_000000_create_orders_table.ts', ORDERS)
+    write(
+      root,
+      'app/models/order.ts',
+      order(
+        `  buyer() {\n    return this.belongsTo(Customer, 'customer_id')\n  }\n  client() {\n    return this.belongsTo(Customer, 'customer_id')\n  }`,
+      ),
+    )
+    const output = await migrate(root)
+    expect(output.warn.join('\n')).toContain('buyer() and client() both belong to customer_id')
   })
 })
 
@@ -571,5 +721,100 @@ describe('an API-only app is told about its API only (acceptance B-18)', () => {
     expect(registeredLine(pivot, '/api')).toBe(
       'registered: API /api/product-tag (pivot table: no screen or menu entry)',
     )
+  })
+})
+
+describe('a table without a model is named by migrate, with the model to create (#129)', () => {
+  /** tags and product_tag from one migration: only tags gets a model from make:migration. */
+  const TAGS_AND_LINKS = (pivotColumns: string): string =>
+    migration(`    schema.create('products', (t) => {
+      t.id()
+      t.string('name', 100)
+    })
+    schema.create('tags', (t) => {
+      t.id()
+      t.string('name', 40)
+    })
+    schema.create('product_tag', (t) => {
+      t.id()
+      t.foreignId('product_id').constrained()
+      t.foreignId('tag_id').constrained()
+${pivotColumns}
+      t.timestamps()
+      t.unique(['product_id', 'tag_id'])
+    })`)
+  const shop = (pivotColumns: string): string => {
+    const root = appFolder()
+    write(
+      root,
+      'database/migrations/2026_01_03_000000_create_tags_table.ts',
+      TAGS_AND_LINKS(pivotColumns),
+    )
+    write(
+      root,
+      'app/models/product.ts',
+      `import { Model } from '${SRC}/database/index.ts'
+
+export class Product extends Model('products', { fillable: ['name'] }) {}
+`,
+    )
+    write(
+      root,
+      'app/models/tag.ts',
+      `import { Model } from '${SRC}/database/index.ts'
+
+export class Tag extends Model('tags', { fillable: ['name'] }) {}
+`,
+    )
+    return root
+  }
+  const notices = (output: Output): string[] =>
+    output.warn.filter((line) => line.startsWith('product_tag has no model'))
+
+  test('a pivot with columns of its own: why it has no API, and the model to create, once', async () => {
+    const root = shop("      t.string('note').nullable()\n      t.integer('weight').default(0)")
+    const first = await migrate(root)
+    const [notice, ...more] = notices(first)
+    expect(more).toEqual([])
+    expect(notice).toContain('product_tag has no model, so it gets no API, screen or menu entry.')
+    expect(notice).toContain(
+      'It links products and tags and has columns of its own (note, weight), so it is a resource of its own rather than a hidden pivot',
+    )
+    expect(notice).toContain('Create app/models/product-tag.ts with:')
+    expect(notice).toContain("export class ProductTag extends Model('product_tag', {")
+    expect(notice).toContain("fillable: ['product_id', 'tag_id', 'note', 'weight']")
+    expect(notice).toContain("return this.belongsTo(Product, 'product_id')")
+    expect(notice).toContain('then run node strut migrate.')
+    // Nothing serves it, and nothing pretends to.
+    expect(read(root, 'routes/resources.gen.ts')).not.toContain('product-tag')
+
+    // Said once: the next migrate knows the table (a table only your code reads needs no model).
+    expect(notices(await migrate(root))).toEqual([])
+
+    // The printed model, copied into place, is served as a resource of its own with a screen.
+    const source = (notice ?? '')
+      .split('\n')
+      .filter((line) => line.startsWith('    ') || line === '')
+      .map((line) => line.slice(4))
+      .join('\n')
+      .replace('@strutvane/framework/database', `${SRC}/database/index.ts`)
+    write(root, 'app/models/product-tag.ts', `${source.trim()}\n`)
+    const third = await migrate(root)
+    expect(third.success).toContain(
+      'registered: API /api/product-tag · UI /product-tag · menu "Product tag"',
+    )
+    expect(read(root, 'routes/resources.gen.ts')).toContain(
+      "Route.apiResource('product-tag', ProductTagController, { parameter: 'product_tag' })",
+    )
+    expect(third.warn.filter((line) => line.includes('product_tag'))).toEqual([])
+  })
+
+  test('a pure pivot without a model: its links cannot be edited, and migrate says so', async () => {
+    const root = shop('')
+    const [notice] = notices(await migrate(root))
+    expect(notice).toContain(
+      'It is the pivot between products and tags: links are added and removed through its API, so without a model they can',
+    )
+    expect(notice).toContain("fillable: ['product_id', 'tag_id']")
   })
 })

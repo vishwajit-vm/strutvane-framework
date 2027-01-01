@@ -58,6 +58,7 @@ import {
   TenantMismatchError,
 } from './errors.ts'
 import { currentModelEvents, type ModelEventVerb, modelEventName } from './events.ts'
+import { canonicalKeyText } from './key-text.ts'
 import { uuidv7 } from './keys.ts'
 import type { Page } from './pagination.ts'
 import {
@@ -1119,10 +1120,12 @@ export class ModelBase {
     const info = runtime.info()
     const type = modelEventName(info.name, verb)
     if (!events.wants(type)) return
+    const key = attribute(this, 'id')
     const payload = Object.freeze({
       table: info.name,
       model: this.constructor.name,
-      key: attribute(this, 'id'),
+      key,
+      keyText: canonicalKeyText(key, info.primaryKey.kind),
       record: Object.freeze(this.toJSON()),
       ...(extra.changed === undefined ? {} : { changed: Object.freeze([...extra.changed]) }),
       ...(extra.soft === undefined ? {} : { soft: extra.soft }),

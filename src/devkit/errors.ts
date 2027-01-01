@@ -14,6 +14,8 @@ export type DevkitErrorCode =
   | 'file_not_found'
   | 'invalid_env_key'
   | 'invalid_env_value'
+  | 'unsafe_env_path'
+  | 'env_write_failed'
   | 'invalid_package_json'
   | 'local_dependency_spec'
   | 'config_not_found'
@@ -25,6 +27,8 @@ export type DevkitErrorCode =
   | 'generator_input_invalid'
   | 'transaction_aborted'
   | 'interrupted_transaction'
+  /** `readAppTenancy` can't tell from the files whether the app has teams (RFC-0029 §2.3). */
+  | 'tenancy_unreadable'
 
 /** Base class of all devkit errors. */
 export class DevkitError extends Error {

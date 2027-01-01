@@ -121,6 +121,7 @@ async function typecheck(ctx: CommandContext, root: string): Promise<boolean | u
 
 export const upgradeCommand: AnyCommand = defineCommand({
   name: 'upgrade',
+  supportsDryRun: true,
   description: 'Bump Strutvane packages and three-way merge owned files',
   flags: {
     to: {

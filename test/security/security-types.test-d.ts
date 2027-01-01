@@ -9,7 +9,14 @@ import { forwardedClient, resolveTrustProxy } from '../../src/http/proxy.ts'
 import type { BootGuardResult } from '../../src/security/boot-guards.ts'
 import { checkBootGuards } from '../../src/security/boot-guards.ts'
 import { decrypt, type Encrypter, encrypt } from '../../src/security/encrypter.ts'
-import { HttpClient, type HttpClientErrorCode, type HttpResponse } from '../../src/security/http.ts'
+import {
+  type DnsResolver,
+  HttpClient,
+  type HttpClientError,
+  type HttpClientErrorCode,
+  type HttpResponse,
+  type ResolverSetting,
+} from '../../src/security/http.ts'
 import { type SafeResponse, safeFetch } from '../../src/security/http-client.ts'
 import { Keyring } from '../../src/security/keyring.ts'
 import { Redirector } from '../../src/security/redirect.ts'
@@ -71,6 +78,12 @@ describe('the HTTP client', () => {
       | 'dns_failed'
       | 'connection_failed'
       | 'stray_request'
+      | 'port_not_allowed'
+    >()
+    expectTypeOf<HttpClientError['status']>().toEqualTypeOf<number | undefined>()
+    expectTypeOf<ResolverSetting>().toEqualTypeOf<'system' | 'dns' | DnsResolver>()
+    expectTypeOf<DnsResolver>().toEqualTypeOf<
+      (hostname: string, signal: AbortSignal) => Promise<readonly string[]>
     >()
     typeOnly(() => {
       const http = new HttpClient()
@@ -91,6 +104,24 @@ describe('the HTTP client', () => {
       http.withHeaders({ 'x-count': 1 })
       // @ts-expect-error: a predicate returns a boolean
       http.assertSent(() => 'yes')
+      // RFC-0042 N1: resolver settings, ports, check()
+      void safeFetch('https://example.com', { resolver: 'dns', ports: [443, 8443] })
+      void safeFetch('https://example.com', { resolver: 'system', ports: 'any' })
+      void safeFetch('https://example.com', { resolver: async () => ['93.184.216.34'] })
+      void safeFetch('https://example.com', {
+        resolver: async (_h, signal) => (signal.aborted ? [] : ['1.1.1.1']),
+      })
+      void http.check('https://example.com', { timeoutMs: 1000 })
+      void http.ports([443]).check(new URL('https://example.com'))
+      void new HttpClient({ resolver: 'dns', ports: 'any' })
+      // @ts-expect-error: only 'system' and 'dns' are named resolvers
+      void safeFetch('https://example.com', { resolver: 'doh' })
+      // @ts-expect-error: ports are numbers, or 'any'
+      void safeFetch('https://example.com', { ports: ['443'] })
+      // @ts-expect-error: 'all' is not 'any'
+      http.ports('all')
+      // @ts-expect-error: a resolver returns addresses, not one string
+      void safeFetch('https://example.com', { resolver: async () => '1.1.1.1' })
     })
   })
 })

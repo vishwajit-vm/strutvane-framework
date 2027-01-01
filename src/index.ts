@@ -108,7 +108,6 @@ export {
   type Repository,
   type RepositoryOptions,
   type Scope,
-  TenantRequiredError,
   type WriteOptions,
 } from './data/repository.ts'
 export {
@@ -130,6 +129,11 @@ export {
   pgDatabase,
   pgliteDatabase,
 } from './database/drivers.ts'
+/**
+ * The ORM's one `TenantRequiredError` (RFC-0029 §3): the same constructor `/database` exports,
+ * thrown by the v1 repository and the ORM alike, so `instanceof` works across entries.
+ */
+export { TenantRequiredError } from './database/orm/errors.ts'
 // Database
 export type { Database, Dialect, Row, TransactionOptions } from './database/types.ts'
 export {
@@ -148,7 +152,7 @@ export {
   type RequestInfo,
   type RoutingOptions,
 } from './foundation/application.ts'
-export { BootError, isBootError } from './foundation/boot-error.ts'
+export { BootError, type BootErrorOptions, isBootError } from './foundation/boot-error.ts'
 export {
   ConfigError,
   type ConfigFiles,
@@ -168,6 +172,12 @@ export {
 export { APP_ENVIRONMENTS, Env } from './foundation/env.ts'
 export { app, config, now, redirect } from './foundation/helpers.ts'
 export { loadApplication } from './foundation/load.ts'
+export {
+  type ModelCatalog,
+  type ModelCatalogEntry,
+  ModelCatalogToken,
+  type RegistrableModel,
+} from './foundation/model-catalog.ts'
 export { type NavigationItem, NavigationRegistry } from './foundation/navigation.ts'
 export { type AnyProvider, ServiceProvider } from './foundation/provider.ts'
 export type {
@@ -211,7 +221,9 @@ export {
 } from './http/app/resource-controller.ts'
 export type { ResourceModel, ResourcePresentation } from './http/app/resource-model.ts'
 // The rate limiter's counter store: bind a shared store (Redis) here for limits across servers.
-export { RateLimitStoreToken } from './http/app/throttle.ts'
+// `ipBucket` is the key the limiter uses for guests (an IPv6 client's whole /64), exported so an
+// add-on that rate-limits by address keys the same way (RFC-0042 X1).
+export { ipBucket, RateLimitStoreToken } from './http/app/throttle.ts'
 // HTTP, OpenAPI and manifest
 export {
   createHttpApp,
@@ -673,10 +685,37 @@ export {
 } from './schema/compile.ts'
 export { DecryptError } from './security/aead.ts'
 export { decrypt, Encrypter, EncrypterToken, encrypt } from './security/encrypter.ts'
-export { HttpClient, HttpClientToken } from './security/http.ts'
-export { HttpClientError, safeFetch } from './security/http-client.ts'
+export {
+  HttpClient,
+  type HttpClientOptions,
+  HttpClientToken,
+  type HttpResponse,
+  type PendingRequest,
+} from './security/http.ts'
+// RFC-0042 N1: the guarded client's option, resolver and response types, for add-ons that send to
+// user-supplied URLs (webhooks, notification channels) and must not restate them.
+export {
+  type DnsResolver,
+  HttpClientError,
+  type HttpClientErrorCode,
+  type HttpClientErrorOptions,
+  type PortSetting,
+  type Resolver,
+  type ResolverSetting,
+  type SafeFetchOptions,
+  type SafeResponse,
+  safeFetch,
+} from './security/http-client.ts'
 export { Keyring, KeyringToken, keyProblem } from './security/keyring.ts'
 export { Redirector, safeRedirectTarget } from './security/redirect.ts'
+// The JSON reader the request pipeline uses for untrusted bodies: depth and key limits checked
+// before parsing, `__proto__` and `constructor.prototype` refused (RFC-0042 X1).
+export {
+  type JsonLimitCode,
+  JsonLimitError,
+  type JsonLimits,
+  parseJsonSafely,
+} from './security/safe-json.ts'
 export { type ResolvedSecurity, SecurityToken } from './security/settings.ts'
 export {
   MemoryUsedSignatureStore,
@@ -715,6 +754,11 @@ export {
   type StoreOptions,
   UploadedFile,
 } from './storage/uploaded-file.ts'
+/**
+ * Stop a child process and everything it started (SIGTERM, then SIGKILL after a grace; `taskkill
+ * /T /F` on Windows). The one implementation behind the scheduler and packages that run programs.
+ */
+export { type KillProcessTreeOptions, killProcessTree } from './support/process-tree.ts'
 export {
   DatabaseToken,
   ModelRegistryToken,

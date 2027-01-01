@@ -19,6 +19,7 @@ import { dirname, join } from 'node:path'
 import { afterAll, afterEach, describe, expect, test } from 'vitest'
 import { type CommandContextLike, commands } from '../../../src/commands.ts'
 import { HTTP_HOOKS, type HttpRequestHookPayload } from '../../../src/contracts/http-hooks.ts'
+import { MANIFEST_PATH } from '../../../src/contracts/index.ts'
 import { HooksToken, LoggerToken } from '../../../src/core/tokens.ts'
 import {
   configureOrm,
@@ -371,17 +372,50 @@ describe.each(ENGINES)('the generated CRUD API over ORM models on $name', (engin
         const byId = (await admin.getJson(`/api/customers?search=${String(acme.data['id'])}`))
           .json as typeof page
         expect(byId.data.map((row) => row.name)).toContain('Acme')
+        // A-16: customers soft-delete and have a restore route, so an admin is offered restore;
+        // orders don't soft-delete, and the member's policy has no restore ability.
+        type Manifest = {
+          resources: { name: string; capabilities: { restore: boolean } }[]
+        }
+        const restoreOf = async (
+          client: typeof admin,
+          name: string,
+        ): Promise<boolean | undefined> =>
+          ((await client.getJson(MANIFEST_PATH)).json as Manifest).resources.find(
+            (resource) => resource.name === name,
+          )?.capabilities.restore
+        expect(await restoreOf(admin, 'Customer')).toBe(true)
+        expect(await restoreOf(admin, 'Order')).toBe(false)
+        expect(await restoreOf(member, 'Customer')).toBe(false)
         const inList = (
           await admin.getJson(
             '/api/customers?filter[status][in]=active&filter[status][in]=inactive',
           )
         ).json as typeof page
         expect(inList.data).toHaveLength(4)
-        // A comma is part of the value, never a separator: "active,inactive" is one value, and
-        // not one of the enum's, so the request is refused rather than read as two statuses.
-        const commaList = await admin.getJson('/api/customers?filter[status][in]=active,inactive')
-        commaList.assertProblem(422, 'validation_failed')
-        expect(commaList.text).toContain('invalid_filter_value')
+        // A-11: on an enum none of whose options holds a comma, "active,inactive" can only mean
+        // two values, so it is split; the array form `[in][]` is the same filter.
+        const commaList = (await admin.getJson('/api/customers?filter[status][in]=active,inactive'))
+          .json as typeof page
+        expect(commaList.data).toHaveLength(4)
+        const arrayForm = (
+          await admin.getJson(
+            '/api/customers?filter[status][in][]=active&filter[status][in][]=inactive',
+          )
+        ).json as typeof page
+        expect(arrayForm.data).toHaveLength(4)
+        const onlyActive = (await admin.getJson('/api/customers?filter[status][in]=active'))
+          .json as typeof page
+        expect(onlyActive.data).toHaveLength(3)
+        // On a free-text column a comma is part of the value, never a separator.
+        const commaName = (await admin.getJson('/api/customers?filter[name][in]=Acme,Crane'))
+          .json as typeof page
+        expect(commaName.data).toEqual([])
+        for (const bad of ['active,', 'active,,inactive', 'active,unknown']) {
+          const refused = await admin.getJson(`/api/customers?filter[status][in]=${bad}`)
+          refused.assertProblem(422, 'validation_failed')
+          expect(refused.text).toContain('invalid_filter_value')
+        }
         // The documented shorthand filter[field]=value means eq (acceptance F-16: it was 422
         // unknown_parameter), with the same allow-lists as the operator form.
         const shorthand = (await admin.getJson('/api/customers?filter[status]=active&sort=-name'))

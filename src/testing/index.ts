@@ -31,6 +31,13 @@ export {
 } from './define-factory.ts'
 export { createFactory, type Factory, fakeValue, type RepositoryLookup } from './factory.ts'
 export {
+  type TenantDirectoryContractCase,
+  type TenantDirectoryContractOptions,
+  type TenantDirectoryFactory,
+  type TenantDirectorySetup,
+  tenantDirectoryContract,
+} from './tenant-directory-contract.ts'
+export {
   createTestApp,
   type ResourceClient,
   type TestApp,

@@ -28,11 +28,16 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { type Container, type Token, token } from '../core/container.ts'
 import type { Connection } from '../database/db/connection.ts'
-import { configureOrm, ormConfig } from '../database/orm/config.ts'
+import { configureOrm, markTenancyKnown, ormConfig } from '../database/orm/config.ts'
 import { registerRelationAllowList } from '../database/orm/relation-allow-list.ts'
 import { SKIPPED_REASONS, type SkippedReason } from '../database/orm/relation-methods.ts'
-import { registerSchema } from '../database/schema/registry.ts'
-import { snapshotWithInternalTables } from '../schema/internal-tables.ts'
+import { registeredSchema, registerSchema } from '../database/schema/registry.ts'
+import {
+  type FrameworkTableShapes,
+  frameworkTablesWithTenantColumn,
+  snapshotWithGlobalFrameworkTables,
+  snapshotWithInternalTables,
+} from '../schema/internal-tables.ts'
 import { parseSchemaSnapshot } from '../schema/snapshot.ts'
 import { BootError } from './boot-error.ts'
 import type { ConfigRepository } from './config.ts'
@@ -42,7 +47,7 @@ import {
   DatabaseManagerToken,
 } from './database-connections.ts'
 import { defaultDatabaseSettings, openAppConnection } from './database-safety.ts'
-import type { EnvSource } from './env.ts'
+import { Env, type EnvSource } from './env.ts'
 import { withTestDatabase } from './test-database.ts'
 
 /**
@@ -197,6 +202,45 @@ export function loadSchemaSnapshot(
   return true
 }
 
+/**
+ * Mark the framework's shared bookkeeping tables (`globalTables`, the queue's, from
+ * `queueFrameworkTables`: matched by name and columns, so an app table that only shares a name is
+ * never marked) `{ global: true }` in the registered schema, after tenancy is
+ * configured, so the tenant guard does not refuse the queue's own statements inside a tenant
+ * request or job. Apps whose `queue:table` migration predates the flag (before 0.6.1) work without
+ * a new migration.
+ *
+ * A named table with a tenant column (declared with `t.tenant()`, or named like `tenantColumn`)
+ * is left as it is, and `warn` is called once for it with the code
+ * `queue_table_has_tenant_column`, the table and the fix. Framework 0.7 refuses to boot with
+ * such a table (hub RFC-0042 §3.4).
+ *
+ * @example
+ * registerGlobalFrameworkTables(queueFrameworkTables(config.get('queue')), 'tenant_id', (message, fields) =>
+ *   logger.warn(message, fields),
+ * )
+ */
+export function registerGlobalFrameworkTables(
+  globalTables: FrameworkTableShapes,
+  tenantColumn: string | undefined,
+  warn: (message: string, fields: { readonly code: string; readonly table: string }) => void,
+): void {
+  const snapshot = registeredSchema()
+  if (snapshot === undefined) return
+  const marked = snapshotWithGlobalFrameworkTables(snapshot, globalTables, tenantColumn)
+  if (marked !== snapshot) registerSchema(marked)
+  for (const { table, column } of frameworkTablesWithTenantColumn(
+    snapshot,
+    globalTables,
+    tenantColumn,
+  ))
+    warn(
+      `The queue table "${table}" has a tenant column (${column}), but the queue's tables are shared framework tables: the queue keeps tenants apart itself, and its statements on "${table}" are refused inside a tenant job. ` +
+        `If "${table}" is the queue's table, drop the ${column} column from it in a new migration (node strut make:migration). If it is your own table, give the queue other table names in config/queue.ts and run node strut queue:table. Framework 0.7 refuses to boot with this table.`,
+      { code: 'queue_table_has_tenant_column', table },
+    )
+}
+
 /** The logger calls {@link loadRelationAllowList} needs. */
 export interface RelationAllowListLogger {
   info(message: string): void
@@ -269,15 +313,83 @@ export async function configureTenancy(
   config: ConfigRepository,
 ): Promise<string | undefined> {
   const setting = config.has('tenancy') ? config.get('tenancy') : await tenancyFile(basePath)
+  return applyTenancySetting(setting)
+}
+
+/**
+ * {@link configureTenancy} for commands that run without booting the app (`migrate --seed`,
+ * `db:seed`): the same source order, read from the files. The `tenancy` key of
+ * `config/index.ts`'s default export (its `defineConfig` run with `env`, as the app would), else
+ * `config/tenancy.ts`. Tenancy counts as known only once a decision was made: a file that fails
+ * to load throws, and leaves the readers failing closed (RFC-0029 §2.3).
+ *
+ * @example
+ * await configureTenancyFromFiles('/srv/blog', process.env) // 'tenant_id' in a teams app
+ */
+export async function configureTenancyFromFiles(
+  basePath: string,
+  env: EnvSource,
+): Promise<string | undefined> {
+  return applyTenancySetting(await tenancySettingFromFiles(basePath, env))
+}
+
+/**
+ * The tenant column the app's files turn on, read in {@link configureTenancyFromFiles}'s source
+ * order but without configuring the ORM: for the schema commands, which need the column before
+ * the ORM is prepared (the queue's global tables, hub RFC-0042 §3.4). `undefined` when tenancy is
+ * off or set nowhere.
+ *
+ * @example
+ * await tenancyColumnFromFiles('/srv/blog', process.env) // 'tenant_id' in a teams app
+ */
+export async function tenancyColumnFromFiles(
+  basePath: string,
+  env: EnvSource,
+): Promise<string | undefined> {
+  const tenancy = tenancyOf(await tenancySettingFromFiles(basePath, env))
+  return tenancy === false ? undefined : tenancy.column
+}
+
+/** The `tenancy` key of the config tree in `config/index.ts` when it lists one, else the file. */
+async function tenancySettingFromFiles(basePath: string, env: EnvSource): Promise<unknown> {
+  const index = join(basePath, 'config', 'index.ts')
+  if (existsSync(index)) {
+    const module = (await import(pathToFileURL(index).href)) as { readonly default?: unknown }
+    const tree = module.default
+    if (isRecord(tree) && Object.hasOwn(tree, 'tenancy')) {
+      const definition: unknown = tree['tenancy']
+      const build = isRecord(definition) ? definition['build'] : undefined
+      return typeof build === 'function'
+        ? Reflect.apply(build, definition, [new Env(env)])
+        : definition
+    }
+  }
+  return tenancyFile(basePath)
+}
+
+/**
+ * Apply one tenancy setting to the ORM: the one rule set behind {@link configureTenancy} and
+ * {@link configureTenancyFromFiles}. `undefined` (no setting anywhere) keeps the ORM's current
+ * value and records that it is the answer; anything else sets it (`enabled: true` → on).
+ */
+function applyTenancySetting(setting: unknown): string | undefined {
   if (setting === undefined) {
+    // No tenancy setting at all: the ORM's current value (off, unless a script configured it) is
+    // the real answer now, so the public readers may answer (RFC-0029 §2.3).
+    markTenancyKnown()
     const current = ormConfig().tenancy
     return current === false ? undefined : current.column
   }
-  const enabled = isRecord(setting) && setting['enabled'] === true
-  const column = isRecord(setting) && typeof setting['column'] === 'string' ? setting['column'] : ''
-  const tenancy = enabled ? { column: column === '' ? 'tenant_id' : column } : false
+  const tenancy = tenancyOf(setting)
   configureOrm({ tenancy })
   return tenancy === false ? undefined : tenancy.column
+}
+
+/** One tenancy setting as the ORM takes it: `enabled: true` → on (`tenant_id` unless named). */
+function tenancyOf(setting: unknown): { readonly column: string } | false {
+  const enabled = isRecord(setting) && setting['enabled'] === true
+  const column = isRecord(setting) && typeof setting['column'] === 'string' ? setting['column'] : ''
+  return enabled ? { column: column === '' ? 'tenant_id' : column } : false
 }
 
 async function tenancyFile(basePath: string): Promise<unknown> {
