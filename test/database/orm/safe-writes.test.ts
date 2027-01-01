@@ -359,6 +359,30 @@ function suite(engine: Engine): void {
         ]
         for (const work of refused) expect(await usageCode(work)).toBe('lock_unsupported_query')
       })
+      // A relation subquery never locks: lockForUpdate() inside its callback is refused, not ignored.
+      await transaction(async () => {
+        expect(
+          await usageCode(() =>
+            User.query()
+              .whereHas('posts', (posts) => {
+                posts.lockForUpdate()
+              })
+              .get(),
+          ),
+        ).toBe('lock_unsupported_query')
+        expect(
+          await usageCode(() =>
+            User.query()
+              .where('name', 'Nobody')
+              .orWhere((group) => {
+                group.whereHas('posts', (posts) => {
+                  posts.where('title', 'x').lockForUpdate()
+                })
+              })
+              .first(),
+          ),
+        ).toBe('lock_unsupported_query')
+      })
       // belongsToMany reads through a join with the pivot: that would lock the pivot rows too.
       await asA(() =>
         transaction(async () => {

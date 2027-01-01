@@ -799,14 +799,19 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * - **Only inside `transaction(…)`:** outside one the read throws `lock_outside_transaction` (a
    *   lock that ends with its own statement protects nothing).
    * - Reads with `get()`, `first()`, `find()`, `exists()` and `selectRows()`; `count()`, the
-   *   other aggregates, `paginate()`, `cursorPaginate()` and joined (`belongsToMany`) queries
-   *   throw `lock_unsupported_query`. Relations loaded with `with()` are separate queries and are
-   *   **not** locked.
-   * - The tenant scope applies as on every read: only the tenant's own rows can be locked.
+   *   other aggregates, `paginate()`, `cursorPaginate()`, joined (`belongsToMany`) queries and a
+   *   lock inside a `whereHas()` callback throw `lock_unsupported_query`. Relations loaded with
+   *   `with()` are separate queries and are **not** locked.
+   * - The tenant scope applies as on every read: only the tenant's own rows can be returned.
+   * - **Lock by key on MySQL and MariaDB:** InnoDB locks every index record the read scans (and
+   *   the gaps between them). Lock by primary key, or by an index that starts with the tenant
+   *   column (`(tenant_id, …)`); a condition no such index covers can lock other tenants' rows
+   *   until commit (contention only: no data crosses tenants).
    * - **SQLite** has no row locks: the transaction holds the whole database's write lock from its
-   *   start (`BEGIN IMMEDIATE`, waiting up to 5 s for another process), so the locking query must
-   *   be the transaction's first; otherwise it throws `lock_unsupported`. PGlite has a single
-   *   connection, so the lock is trivially held.
+   *   start (`BEGIN IMMEDIATE`, waiting up to 5 s, or the query's `timeout()`, for another
+   *   process, without blocking the event loop), so the locking query must be the transaction's
+   *   first and must not start together with other queries; otherwise it throws
+   *   `lock_unsupported`. PGlite has a single connection, so the lock is trivially held.
    *
    * @example
    * await db.transaction(async () => {
@@ -1256,8 +1261,13 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     if (constrain !== undefined) Reflect.apply(constrain, undefined, [this])
   }
 
-  /** @internal This query as a correlated subquery (scopes applied, no paging or ordering). */
+  /**
+   * @internal This query as a correlated subquery (scopes applied, no paging or ordering). A
+   * subquery (whereHas() and its kin) never locks on its own, so `lockForUpdate()` inside the
+   * callback is refused rather than silently ignored.
+   */
   subqueryAst(select: readonly SelectItem[]): SelectAst {
+    this.#refuseLock('a relation subquery (inside a whereHas() callback)')
     return withoutPaging({ ...this.#ast(select), orderBy: [] })
   }
 

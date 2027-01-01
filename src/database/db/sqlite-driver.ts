@@ -75,7 +75,21 @@ export function sqliteDriver(location: string): Driver {
           'This SQLite database is closed. Create a new connection instead of reusing a closed one.',
         )
       const unlock = await mutex.lock()
-      return { run, release: () => unlock() }
+      // node:sqlite has one connection for the whole file, so a broken session can't be
+      // destroyed and replaced like a pooled one. It is reset instead: a transaction it left open
+      // (a ROLLBACK that failed, a BEGIN whose outcome was lost) is rolled back here, so the next
+      // session never runs its statements inside it.
+      const release = (broken = false): void => {
+        if (broken && !closed && database.isTransaction) {
+          try {
+            database.exec('ROLLBACK')
+          } catch {
+            // Nothing more can be done here; the next BEGIN then fails loudly instead of nesting.
+          }
+        }
+        unlock()
+      }
+      return { run, release }
     },
     async close() {
       if (closed) return

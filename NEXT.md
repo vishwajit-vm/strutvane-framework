@@ -1,8 +1,8 @@
 # feat/rfc42-w1-safe-writes: RFC-0042 W1, `Builder.update()` and `Builder.lockForUpdate()`
 
-Worktree `packages/_work/fw07-w1`. **Stacked on `feat/rfc42-e2-orm-clock`** (framework#123), because `update()`
-sets `updated_at` with E2's `ormNow()`. Target **0.7.0**: one minor changeset (`.changeset/rfc42-w1-safe-writes.md`),
-not versioned. **Merge after framework 0.6.0 ships and after E2 (#123).** Once E2 is merged, this PR's diff shrinks to W1 alone.
+Worktree `packages/_work/fw07-w1`. **2027-01-01: based on `release/0.7.0`** (origin/release/0.7.0 merged in, b1a0ccb), and
+PR #150 retargeted to `release/0.7.0`; it is folded into the 0.7.0 integration PR #176. Target **0.7.0**: one minor
+changeset (`.changeset/rfc42-w1-safe-writes.md`), folded into the 0.7.0 CHANGELOG on the integration branch.
 
 ## Done
 - `src/database/orm/builder.ts`: `update(values)` returns the rows **matched** (a compare-and-set). Order of checks:
@@ -15,9 +15,11 @@ not versioned. **Merge after framework 0.6.0 ships and after E2 (#123).** Once E
   `update_forbidden_column`, `update_unsupported`, `lock_unsupported_query`). These are developer errors
   (`OrmUsageError`, a 500 to clients), so they follow the ORM's inline-message convention, not the client catalog.
 - `src/database/db/connection.ts`: `RunOptions.lock`. On SQLite, `BEGIN` is now sent with the transaction's first
-  statement. If that statement locks, it is `BEGIN IMMEDIATE` with `PRAGMA busy_timeout = 5000`
-  (`SQLITE_LOCK_BUSY_TIMEOUT_MS`), and the old value comes back at the end. If restoring it fails, the connection is
-  destroyed. A lock after another statement → `lock_unsupported`; a lock outside a transaction → `lock_outside_transaction`.
+  statement, and statements started together share that one BEGIN. If the first statement locks, it is
+  `BEGIN IMMEDIATE`, retried asynchronously (busy timeout 0, growing pause) for up to `SQLITE_LOCK_BUSY_TIMEOUT_MS` or the
+  statement's `timeoutMs`; the signal ends the wait; the connection's busy timeout is put back right after the BEGIN.
+  The SQLite driver's `release(true)` rolls back a transaction the session left open. A `lockForUpdate()` inside a
+  `whereHas()` callback → `lock_unsupported_query`. A lock after another statement → `lock_unsupported`; a lock outside a transaction → `lock_outside_transaction`.
 - `src/database/sql/{ast,compile}.ts`: `SelectAst.lock`, `FOR UPDATE` after paging.
 - `src/database/db/mysql-driver.ts`: `withFoundRows()` always sets `CLIENT_FOUND_ROWS` (affected = matched).
 - Docs: `docs/orm.md` "Safe writes: `update()` and `lockForUpdate()`". Type tests in `test/database/orm/types.test.ts` (`safeWrites`).
@@ -28,7 +30,18 @@ not versioned. **Merge after framework 0.6.0 ships and after E2 (#123).** Once E
   `test/database/sqlite-lock.test.ts`: cross-process lock wait (a child Node process holds `BEGIN IMMEDIATE`),
   a non-locking transaction still fails fast, `lock_unsupported`, lazy BEGIN/empty transaction, `withFoundRows`.
 
-## Verified locally
+## Hardening after the security review (2027-01-01)
+- Review findings (1 medium, 3 low, 1 info) are recorded only in the private findings file. All are addressed on
+  this branch, each with regression tests for the class: `test/database/sqlite-lock.test.ts` (statements started
+  together, a property test over mixes, a statement left running, event-loop liveness while waiting, signal and
+  timeout, busy timeout kept after a failed and a retried lock, driver `release(true)`), and
+  `test/database/orm/safe-writes.test.ts` (lock inside a relation subquery). Docs: `docs/orm.md` (lock by key).
+- The CI formatting failure in `test/database/orm/types.test.ts` is fixed.
+- Local (`STRUTVANE_TEST_DOCKER=off`, `--maxWorkers=2`): 13 files (connection, sqlite-lock, abort, safe-writes,
+  transactions, server-rollback, relations, types, cache contract/tenancy/locks/repository) 692 passed, 199 skipped;
+  `tsc --noEmit` root + ORM tsconfig clean; biome clean. The new sqlite-lock tests fail (8) on the pre-fix code.
+
+## Verified locally (before the hardening)
 - `tsc --noEmit` (root and `test/database/orm/tsconfig.json`): clean. biome: clean.
 - In-process engines only (`STRUTVANE_TEST_DOCKER=off`): safe-writes 31 passed; sqlite-lock 6 passed.
 - Docker engines (MySQL, MariaDB, PostgreSQL) and neighbour suites (transactions, tenancy, query builder, dialects,
@@ -36,5 +49,5 @@ not versioned. **Merge after framework 0.6.0 ships and after E2 (#123).** Once E
   GitHub CI, which runs the full suite on real servers.
 
 ## Next
-- Watch CI on the PR; rerun cancelled macOS jobs / Windows 3221225477 with `gh run rerun --failed`. Do not merge.
+- Evidence: GitHub CI on #150 and #176 (decision #175). Do not merge #176 before the add-ons accept `^0.7`.
 - Hub follow-up (not here): docs/20 parity row for `update()` / `lockForUpdate()`.

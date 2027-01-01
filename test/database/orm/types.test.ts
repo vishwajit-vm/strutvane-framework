@@ -310,7 +310,9 @@ async function safeWrites(): Promise<void> {
   // RFC-0042 W1: update() takes the table's columns with their types and returns matched rows.
   const matched = await Post.query().where('status', 'draft').update({ status: 'published' })
   expectTypeOf(matched).toEqualTypeOf<number>()
-  await Post.query().where('id', 1).update({ meta: { tags: ['a'] }, body: null })
+  await Post.query()
+    .where('id', 1)
+    .update({ meta: { tags: ['a'] }, body: null })
   // @ts-expect-error: no column "titel" (typo)
   await Post.query().where('id', 1).update({ titel: 'x' })
   // @ts-expect-error: "archived" is not one of the enum values
