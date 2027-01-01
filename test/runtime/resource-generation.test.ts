@@ -612,8 +612,57 @@ describe('migrate never overwrites what the developer owns, and names the real A
     )
     const output = await migrate(root)
     expect(output.warn.join('\n')).toContain(
-      "has no customer() relation. Add customer() { return this.belongsTo(<Model of customers>, 'customer_id') }",
+      "no belongsTo relation uses it. Add customer() { return this.belongsTo(<Model of customers>, 'customer_id') }",
     )
+  })
+
+  // #136: the relation is found by its key, whatever the method is called (the boot check agrees).
+  const ORDERS = migration(`    schema.create('orders', (t) => {
+      t.id()
+      t.foreignId('customer_id').constrained()
+      t.string('number', 20)
+    })`)
+  const order = (body: string): string =>
+    `import { Model } from '${SRC}/database/index.ts'\nimport { Customer } from './customer.ts'\n\nexport class Order extends Model('orders', { fillable: ['customer_id', 'number'] }) {\n${body}\n}\n`
+
+  test('a belongsTo on the key under another name is enough: no warning (#136)', async () => {
+    const root = appFolder()
+    write(root, 'database/migrations/2026_01_03_000000_create_orders_table.ts', ORDERS)
+    write(
+      root,
+      'app/models/order.ts',
+      order(`  buyer() {\n    return this.belongsTo(Customer, 'customer_id')\n  }`),
+    )
+    const output = await migrate(root)
+    expect(output.warn.join('\n')).not.toContain('customer_id')
+  })
+
+  test('a relation on another key, or a hasMany, does not count (#136)', async () => {
+    const root = appFolder()
+    write(root, 'database/migrations/2026_01_03_000000_create_orders_table.ts', ORDERS)
+    write(
+      root,
+      'app/models/order.ts',
+      order(
+        `  buyer() {\n    return this.belongsTo(Customer, 'number')\n  }\n  customers() {\n    return this.hasMany(Customer, 'customer_id')\n  }`,
+      ),
+    )
+    const output = await migrate(root)
+    expect(output.warn.join('\n')).toContain('lets clients write customer_id')
+  })
+
+  test('two belongsTo on one key, neither named like it, is reported as ambiguous (#136)', async () => {
+    const root = appFolder()
+    write(root, 'database/migrations/2026_01_03_000000_create_orders_table.ts', ORDERS)
+    write(
+      root,
+      'app/models/order.ts',
+      order(
+        `  buyer() {\n    return this.belongsTo(Customer, 'customer_id')\n  }\n  client() {\n    return this.belongsTo(Customer, 'customer_id')\n  }`,
+      ),
+    )
+    const output = await migrate(root)
+    expect(output.warn.join('\n')).toContain('buyer() and client() both belong to customer_id')
   })
 })
 

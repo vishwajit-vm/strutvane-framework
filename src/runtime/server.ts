@@ -504,6 +504,55 @@ export function appUrlMismatch(
   return `APP_URL is ${configured.origin}, but this server listens on ${bound.origin}: sign-in from the page you open is refused (403) unless it is at APP_URL. Set APP_URL=${suggested} in .env, or start the server on APP_URL's port.`
 }
 
+/** {@link portFlagAppUrl}'s result: the run's `APP_URL` and the one line that says so. */
+export interface PortFlagAppUrl {
+  /** `APP_URL` for this run: `.env`'s value with `--port`'s port (origin and path only). */
+  readonly appUrl: string
+  /** What changed and why, for the dev command's output. `.env` itself is never written. */
+  readonly notice: string
+}
+
+/**
+ * The `APP_URL` a local `node strut dev --port N` run uses, or `undefined` to keep `.env`'s.
+ * Why (framework#128): sign-in and every other cookie-carrying write accept only `APP_URL`'s
+ * origin, so `--port 3100` with `APP_URL=http://localhost:3000` served a UI whose sign-in failed
+ * with 403. The Docker path already moves `APP_URL` with the port (the skeleton's `strut.js`);
+ * this is the same rule for the no-Docker run, for that process only.
+ *
+ * It moves only a plain-http loopback `APP_URL` (the local setup the skeleton writes), keeping its
+ * host form and path, and only when `APP_ENV=local` and the server binds a loopback address. An
+ * https or custom-host `APP_URL` is a proxy in front and is never rewritten; a wildcard bind is a
+ * container, whose published port legitimately differs from the one it listens on.
+ *
+ * @example
+ * portFlagAppUrl({ environment: 'local', host: '127.0.0.1', appUrl: 'http://localhost:3000', port: 3100 })
+ * // { appUrl: 'http://localhost:3100', notice: '--port 3100: this run uses APP_URL=http://localhost:3100 …' }
+ */
+export function portFlagAppUrl(input: {
+  readonly environment: string | undefined
+  readonly host: string
+  readonly appUrl: string | undefined
+  readonly port: number
+}): PortFlagAppUrl | undefined {
+  if (input.environment !== 'local' || !isLoopbackHost(input.host)) return undefined
+  const configured = httpAppUrl(input.appUrl)
+  if (
+    configured === undefined ||
+    configured.protocol !== 'http:' ||
+    !isLoopbackHost(configured.hostname)
+  )
+    return undefined
+  const configuredPort = configured.port === '' ? 80 : Number(configured.port)
+  if (configuredPort === input.port) return undefined
+  const moved = new URL(shownUrl(configured))
+  moved.port = String(input.port)
+  const appUrl = shownUrl(moved)
+  return {
+    appUrl,
+    notice: `--port ${input.port}: this run uses APP_URL=${appUrl} (APP_URL in .env is ${configured.origin}), so sign-in works on this port. .env is unchanged.`,
+  }
+}
+
 /** `APP_URL` as a URL when it is an absolute http(s) URL, else `undefined`. */
 function httpAppUrl(appUrl: string | undefined): URL | undefined {
   const configured = appUrl?.trim() ?? ''

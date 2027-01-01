@@ -879,8 +879,8 @@ export abstract class ResourceController<
  * - `view_scope_missing`: the policy's `view` reads the record but there is no `viewScope`, so
  *   `index` can't be limited to the rows `view` allows (a list would show rows `view` refuses).
  * - `unresolved_reference`: a writable foreign key whose target model can't be found (no
- *   `belongsTo` named like the column), so the "caller may view the row it points at" check
- *   could never pass. When the relation exists but can't be used (the related model's options
+ *   `belongsTo` on the column, whatever its name, #136), so the "caller may view the row it
+ *   points at" check could never pass. When the relation exists but can't be used (the related model's options
  *   are invalid, it points at another table), the error carries that reason instead.
  *
  * @example
@@ -913,10 +913,14 @@ export function checkResourceAccess(
       // The relation exists but can't be used (the related model's options are invalid, it
       // points at another table…): say that, with the ORM's own message, not "no relation".
       const reason = error instanceof Error ? error.message : String(error)
+      // Two belongsTo on the column (#136): no relation is "the" one, so name neither as broken.
+      const ambiguous = Reflect.get(Object(error), 'code') === 'ambiguous_reference'
       throw new BootError(
         'unresolved_reference',
-        `${controllerName} lets clients write ${model.name}.${field.name}, a foreign key to "${field.references}", but ${model.name}.${relation}() can't be used: ${reason}`,
-        `Fix the problem above (in ${model.name} or in the model its ${relation}() relation returns). Every id a client writes is checked against that model's view() policy, so the resource is not served until the relation works.`,
+        ambiguous
+          ? `${controllerName} lets clients write ${model.name}.${field.name}, a foreign key to "${field.references}", but in ${model.name} ${reason}`
+          : `${controllerName} lets clients write ${model.name}.${field.name}, a foreign key to "${field.references}", but ${model.name}.${relation}() can't be used: ${reason}`,
+        `Fix the problem above (in ${model.name} or in the model its relation returns). Every id a client writes is checked against that model's view() policy, so the resource is not served until the relation works.`,
         { cause: error },
       )
     }
@@ -924,7 +928,7 @@ export function checkResourceAccess(
       throw new BootError(
         'unresolved_reference',
         `${controllerName} lets clients write ${model.name}.${field.name}, a foreign key to "${field.references}", but ${model.name} has no relation that says which model that is.`,
-        `Add the relation to the model, named like the column: ${relation}() { return this.belongsTo(<Model of ${field.references}>, '${field.name}') }. Every id a client writes is checked against that model's view() policy.`,
+        `Add a belongsTo on that column to the model (any method name works), for example ${relation}() { return this.belongsTo(<Model of ${field.references}>, '${field.name}') }. Every id a client writes is checked against that model's view() policy.`,
       )
     }
   }

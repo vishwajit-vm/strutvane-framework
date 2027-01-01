@@ -14,6 +14,23 @@
 import { UniqueViolationError } from '../orm/constraint-errors.ts'
 import { OrmError } from '../orm/errors.ts'
 
+/** The factories that were running when an error was thrown, outermost first (#135). */
+const factoryChains = new WeakMap<object, readonly string[]>()
+
+/**
+ * Record that `factory` (`PostFactory`) was running when `error` was thrown. Each factory around
+ * it adds itself in front, so a seeder failure reads `PostSeeder → PostFactory → UserFactory`.
+ * Returns `error`, to rethrow.
+ *
+ * @example
+ * try { … } catch (error) { throw noteFactory(error, 'PostFactory') }
+ */
+export function noteFactory(error: unknown, factory: string): unknown {
+  if (typeof error === 'object' && error !== null)
+    factoryChains.set(error, [factory, ...(factoryChains.get(error) ?? [])])
+  return error
+}
+
 /**
  * A seeder stopped on an ORM error (a duplicate unique value, a missing parent row, a field that
  * isn't fillable…). The seeding transaction it ran in is rolled back, so nothing it wrote is kept.
@@ -33,7 +50,8 @@ export class SeederError extends Error {
   override readonly cause: OrmError
 
   constructor(seeder: string, cause: OrmError) {
-    super(`${seeder} stopped: ${cause.message}`)
+    const chain = factoryChains.get(cause) ?? []
+    super(`${[seeder, ...chain].join(' → ')} stopped: ${cause.message}`)
     this.seeder = seeder
     this.cause = cause
     this.hint =

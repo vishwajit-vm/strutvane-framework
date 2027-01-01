@@ -31,7 +31,7 @@ import { dirname, join } from 'node:path'
 import { camelCase, humanize, modelNameForTable, singularize } from '../core/inflection.ts'
 import type { SchemaState, TableState } from '../schema/columns.ts'
 import { isPurePivot } from '../schema/generate/metadata.ts'
-import type { AppModels } from '../schema/generate/model-options.ts'
+import type { AppModels, ModelOptions } from '../schema/generate/model-options.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
 import { withoutComments } from '../support/source-text.ts'
 import { kebabCase, singular } from '../support/str.ts'
@@ -148,16 +148,13 @@ export function generateResourceRoutes(
       )
       continue
     }
-    // A writable foreign key needs the model's belongsTo, or the API refuses to boot
+    // A writable foreign key needs a belongsTo on it, or the API refuses to boot
     // (`unresolved_reference`): say so now, with the line to add.
     for (const column of table.columns) {
       if (column.references === undefined || options.fillable?.includes(column.name) !== true)
         continue
-      const relation = camelCase(column.name.replace(/_id$/, ''))
-      if (!new RegExp(`\\b${relation}\\s*\\(`).test(source))
-        warnings.push(
-          `${options.file}: ${options.model} lets clients write ${column.name}, a foreign key to "${column.references.table}", but has no ${relation}() relation. Add ${relation}() { return this.belongsTo(<Model of ${column.references.table}>, '${column.name}') }, or the API will not boot.`,
-        )
+      const warning = foreignKeyWarning(options, source, column.name, column.references.table)
+      if (warning !== undefined) warnings.push(warning)
     }
     const modelImport = importPath(options.file)
     const controller = ownController(root, options.model)
@@ -561,4 +558,36 @@ export function importsGeneratedRoutes(source: string | undefined): boolean {
   // The default import must be used (`...resources`), not only imported.
   // `...resources` counts; `other.resources` (a property of something else) does not.
   return new RegExp(`(^|\\.\\.\\.|[^\\w$.])${name.replaceAll('$', '\\$')}(?![\\w$])`).test(rest)
+}
+
+/**
+ * What `migrate` says about a writable foreign key, or `undefined` when the boot check will
+ * accept it. The same rule as the ORM's `referenceOf` (#136): a method named like the column
+ * (`customer_id` → `customer()`), else exactly one `belongsTo` whose key is the column, whatever
+ * its name. The relations come from the model file's syntax tree (`options.relations`, RFC-0009
+ * §1a), so a comment or a string that mentions `customer(` doesn't count, and neither does a
+ * `hasMany` or a `belongsTo` on another key.
+ */
+function foreignKeyWarning(
+  options: ModelOptions,
+  source: string,
+  column: string,
+  referenced: string,
+): string | undefined {
+  const named = camelCase(column.replace(/_id$/, ''))
+  const relations = options.relations ?? []
+  // A method named like the column: the boot check tries it first. Methods the tree left out of
+  // the allow-list (a chained relation, say) still count here, as they always did.
+  const skipped = (options.skippedRelations ?? []).map((entry) => entry.name)
+  if (relations.some((relation) => relation.name === named) || skipped.includes(named))
+    return undefined
+  if (options.relations === undefined && new RegExp(`\\b${named}\\s*\\(`).test(source))
+    return undefined
+  const onKey = relations.filter(
+    (relation) => relation.kind === 'belongsTo' && relation.foreignKey === column,
+  )
+  if (onKey.length === 1) return undefined
+  if (onKey.length > 1)
+    return `${options.file}: ${options.model} lets clients write ${column}, but ${onKey.map((relation) => `${relation.name}()`).join(' and ')} both belong to ${column}, so the API will not boot. Keep one, or add ${named}() { return this.belongsTo(<Model of ${referenced}>, '${column}') } for the one to check.`
+  return `${options.file}: ${options.model} lets clients write ${column}, a foreign key to "${referenced}", but no belongsTo relation uses it. Add ${named}() { return this.belongsTo(<Model of ${referenced}>, '${column}') } (any method name works), or the API will not boot.`
 }

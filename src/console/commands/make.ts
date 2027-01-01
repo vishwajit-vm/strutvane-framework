@@ -12,6 +12,7 @@ import type { GeneratedFile } from '../../devkit/index.ts'
 import { type AnyCommand, type CommandContext, defineCommand } from '../framework/command.ts'
 import { CliError, usageError } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
+import { markV1Only } from '../framework/scope.ts'
 import { appTenancy } from '../make/app-tenancy.ts'
 import {
   type AppTestModel,
@@ -785,6 +786,8 @@ export const makeResourceCommand: AnyCommand = defineCommand({
     return { data }
   },
 })
+// Only `strutvane.config.ts` projects can use it, so applications do not list it (#133).
+markV1Only(makeResourceCommand)
 
 export const makePolicyCommand: AnyCommand = defineCommand({
   name: 'make:policy',
