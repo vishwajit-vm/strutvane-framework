@@ -256,8 +256,10 @@ export async function presentRecord(
 
 /**
  * Where a foreign key column points, through the model's own `belongsTo`: the relation named
- * like the column (`customer_id` → `customer()`), whose model must own the referenced table.
- * `undefined` when the column isn't a foreign key, or the model has no such relation.
+ * like the column (`customer_id` → `customer()`), else the one `belongsTo` whose key is that
+ * column whatever its name (`buyer() { return this.belongsTo(Customer, 'customer_id') }`, #136).
+ * Its model must own the referenced table. `undefined` when the column isn't a foreign key, or
+ * no relation uses it.
  *
  * Only a *missing* relation is `undefined`. A relation that exists but can't be used throws, so
  * the boot check reports the real problem instead of "no relation": the related model's own
@@ -273,10 +275,11 @@ export function referenceOf(model: ResourceSource, column: string): ResourceRefe
     (candidate) => candidate.name === column,
   )?.references
   if (references === undefined) return undefined
-  const name = camelCase(column.replace(/_id$/, ''))
+  const named = camelCase(column.replace(/_id$/, ''))
+  const name = model.relationNames().includes(named) ? named : belongsToOn(model, column, named)
   let related: unknown
   try {
-    related = model.relation(name).relatedModel()
+    related = model.relation(name ?? named).relatedModel()
   } catch (error) {
     // Swallowing every OrmUsageError here hid a broken related model behind "Order has no
     // relation" (issue #13): only the relation being absent means "the model can't say".
@@ -290,6 +293,26 @@ export function referenceOf(model: ResourceSource, column: string): ResourceRefe
       `${model.name}.${name}() points at "${related.table}" (${related.name}), but ${model.table}.${column} references "${references.table}". Point the relation at the model of "${references.table}".`,
     )
   return { model: related, key: references.column }
+}
+
+/**
+ * The one relation method of `model` that is a `belongsTo` on `column`, for a model that has
+ * none named like the column. `undefined` when there is none; two or more are refused, because
+ * which one decides the write check would be a guess (`ambiguous_reference`). Describing a
+ * relation can throw for a broken related model: that is rethrown, never read as "no relation"
+ * (issue #13), so the boot check names the real problem.
+ */
+function belongsToOn(model: ResourceSource, column: string, named: string): string | undefined {
+  const found = model.relationNames().filter((candidate) => {
+    const shape = model.relation(candidate).describe()
+    return shape.kind === 'belongsTo' && shape.foreignKey === column
+  })
+  if (found.length > 1)
+    throw new OrmUsageError(
+      'ambiguous_reference',
+      `${found.map((name) => `${name}()`).join(' and ')} both belong to ${column}, so which model a written ${column} must name is ambiguous. Keep one, or add ${named}() for the one to check.`,
+    )
+  return found[0]
 }
 
 /**
