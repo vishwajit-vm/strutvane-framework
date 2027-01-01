@@ -24,6 +24,7 @@
  *
  * @module
  */
+import { singularize } from '../../core/inflection.ts'
 import { OrmUsageError } from '../orm/errors.ts'
 import type { ModelBase } from '../orm/model.ts'
 import type { AnyModel, AnyModelClass, InstanceOf, TableOf } from '../orm/types.ts'
@@ -99,11 +100,13 @@ interface Settings<TClass extends AnyModelClass> {
   readonly seed: number | undefined
 }
 
-/** `post_tag` → `post_tag`, `categories` → `category`: the Laravel foreign-key guess. */
+/**
+ * `post_tag` → `post_tag`, `categories` → `category`, `diagnoses` → `diagnosis`: the Laravel
+ * foreign-key guess. The same inflector as the generators (`make:migration` names the column
+ * `diagnosis_id`), so the factory's guess matches the migration it seeds (framework#193).
+ */
 function singular(table: string): string {
-  if (table.endsWith('ies')) return `${table.slice(0, -3)}y`
-  if (table.endsWith('ses') || table.endsWith('xes')) return table.slice(0, -2)
-  return table.endsWith('s') ? table.slice(0, -1) : table
+  return singularize(table)
 }
 
 /**

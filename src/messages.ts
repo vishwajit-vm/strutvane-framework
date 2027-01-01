@@ -49,8 +49,10 @@ export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'validation.include_not_allowed': 'Including "{relation}" is not allowed.',
   'validation.unique_combination': 'This combination of {attributes} is already taken.',
   'validation.too_many_includes': 'Include at most {max} relations.',
+  // framework#195: the generated CRUD list API has no cursor parameter, so the message names what
+  // every list accepts: narrow it, or sort it the other way round.
   'validation.page_too_deep':
-    'Page numbers can reach at most {max} records deep. Use the page cursor to go further.',
+    'Page numbers can reach at most {max} records deep. Narrow the list with filters or a search, or reverse the sort order, to reach the records further down.',
   'validation.total_not_allowed': 'A total count is not available for this list.',
   'errors.tenant_required.title': 'Workspace required',
   'errors.tenant_required.detail': 'Select a workspace (tenant) before doing this.',

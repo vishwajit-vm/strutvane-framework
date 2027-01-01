@@ -403,8 +403,12 @@ for (const engine of ENGINES) {
                   { tenantId: TENANT_A },
                 )
                 expect(raw).toEqual([{ data: '{"tenant":"A"}' }])
-                // Without a tenant, RLS shows nothing: cross-tenant pruning needs the owner role.
-                expect(await store.prune({ before: NOW + 1 })).toBe(0)
+                // Without a tenant, RLS would show nothing: the cross-tenant prune is refused
+                // loudly instead of "pruning" 0 rows (framework#188). Prune per tenant instead.
+                await expect(store.prune({ before: NOW + 1 })).rejects.toMatchObject({
+                  code: 'tenant_bypass_blocked_by_rls',
+                  tables: ['notifications'],
+                })
               } finally {
                 await query(connection, 'RESET ROLE')
               }

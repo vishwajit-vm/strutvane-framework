@@ -4,15 +4,19 @@
  * one more door (list, find, search, counts, eager loading, writes, pivots, foreign keys, raw SQL,
  * scope bypasses, concurrency). On PostgreSQL an extra test shows RLS as the second layer.
  */
+import { randomUUID } from 'node:crypto'
 import { afterEach, describe, expect, test } from 'vitest'
 import {
   CastError,
   type Connection,
   configureOrm,
+  count,
   MassAssignmentError,
   ModelNotFoundError,
   runWithTenant,
   sql,
+  TenantBypassBlockedError,
+  TenantBypassRelationError,
   TenantMismatchError,
   TenantRequiredError,
 } from '../../../src/database/index.ts'
@@ -376,6 +380,50 @@ function suite(engine: Engine): void {
     expect(all).toBe(2)
   })
 
+  test('framework#188: with no tenant, the audited bypasses reach every tenant where no RLS binds the role', async () => {
+    await seedTwoTenants()
+    const why = 'group-wide report'
+    // No row-level security on these tables here (PostgreSQL's is switched on in its own test
+    // below), so every engine returns both tenants' rows: nothing is refused or narrowed.
+    expect(await Project.query().unsafeWithoutTenancy(why).count()).toBe(2)
+    expect(await Project.query().unsafeWithoutTenancy(why).sum('budget')).toBe('1099.00')
+    expect((await Project.query().unsafeWithoutTenancy(why).paginate(10)).data).toHaveLength(2)
+    const projects = sql`SELECT COUNT(*) AS n FROM ${sql.id('projects')}`
+    const { rows } = await connection().run(unsafeRaw(why, projects))
+    expect(Number(rows[0]?.['n'])).toBe(2)
+    // The console-command case (#188's repro): inside runWithoutTenant, the same.
+    const scoped = await runWithoutTenant(why, () => connection().run(unsafeRaw(why, projects)))
+    expect(Number(scoped.rows[0]?.['n'])).toBe(2)
+  })
+
+  test('framework#188: a relation inside unsafeWithoutTenancy names the limit of the bypass', async () => {
+    await seedTwoTenants()
+    const bypassed = () => Project.query().unsafeWithoutTenancy('group-wide report')
+    // whereHas builds its EXISTS at once; withCount and with() when the query runs.
+    const attempts: (() => Promise<unknown>)[] = [
+      async () => bypassed().whereHas('tasks', (query) => query.where('title', 'A task')),
+      () => bypassed().withCount('tasks').get(),
+      () => bypassed().with('tasks').get(),
+    ]
+    for (const attempt of attempts) {
+      const error = await attempt().then(
+        () => undefined,
+        (caught: unknown) => caught,
+      )
+      expect(error).toBeInstanceOf(TenantBypassRelationError)
+      expect(error).toMatchObject({ code: 'tenant_bypass_relation' })
+      expect(String(error)).toMatch(/covers "projects" only: .*"tasks"/)
+      expect(String(error)).toMatch(/runWithTenant/)
+    }
+    // Outside a bypass, the same relation work keeps the plain tenant_required answer.
+    await expect(Project.query().withCount('tasks').get()).rejects.toBeInstanceOf(
+      TenantRequiredError,
+    )
+    // Inside a tenant the relation is scoped as usual, and the bypass still covers projects.
+    const counted = await asA(() => bypassed().withCount('tasks').orderBy('name').get())
+    expect(counted.map((project) => project.tasks_count)).toEqual([1, 0])
+  })
+
   test('the tenant column is configuration, and unknown tables fail closed (F-04)', async () => {
     // With the default column, team_projects has neither tenant_id nor `global`: refused.
     await expect(asA(() => TeamProject.query().get())).rejects.toBeInstanceOf(
@@ -410,30 +458,153 @@ function suite(engine: Engine): void {
   })
 
   if (engine.dialect === 'postgres') {
+    /**
+     * ADR-0007 on `projects` and `tasks`: RESTRICTIVE policy with NULLIF, FORCE RLS, and a runtime
+     * role that is neither owner, superuser nor BYPASSRLS. `fn` runs on one pinned connection as
+     * that role (a pool has several connections; SET ROLE applies to one). Undone afterwards.
+     */
+    async function asRuntimeRole(fn: () => Promise<void>): Promise<void> {
+      const db = connection()
+      const role = `sv_rls_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+      const policy = "tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid"
+      const statements = [`CREATE ROLE "${role}" NOLOGIN NOSUPERUSER NOBYPASSRLS`]
+      statements.push(
+        `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "${role}"`,
+      )
+      for (const table of ['projects', 'tasks']) {
+        statements.push(
+          `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`,
+          `ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`,
+          `CREATE POLICY tenant_isolation ON ${table} AS RESTRICTIVE FOR ALL USING (${policy}) WITH CHECK (${policy})`,
+          `CREATE POLICY tenant_access ON ${table} AS PERMISSIVE FOR ALL USING (true) WITH CHECK (true)`,
+        )
+      }
+      for (const statement of statements) await execute(db, statement)
+      try {
+        await db.session(async () => {
+          await execute(db, `SET ROLE "${role}"`)
+          try {
+            await fn()
+          } finally {
+            await execute(db, 'RESET ROLE')
+          }
+        })
+      } finally {
+        for (const table of ['projects', 'tasks']) {
+          await execute(db, `DROP POLICY tenant_isolation ON ${table}`)
+          await execute(db, `DROP POLICY tenant_access ON ${table}`)
+          await execute(db, `ALTER TABLE ${table} NO FORCE ROW LEVEL SECURITY`)
+          await execute(db, `ALTER TABLE ${table} DISABLE ROW LEVEL SECURITY`)
+        }
+        await execute(db, `DROP OWNED BY "${role}"`)
+        await execute(db, `DROP ROLE "${role}"`)
+      }
+    }
+
+    /** Resolve to the error `run` rejects with (fails the test when it resolves). */
+    async function rejection(run: () => Promise<unknown>): Promise<unknown> {
+      return run().then(
+        (value) => {
+          throw new Error(`expected a refusal, got ${JSON.stringify(value)}`)
+        },
+        (error: unknown) => error,
+      )
+    }
+
     test('PostgreSQL: row-level security still isolates when the app scope is bypassed', async () => {
       await seedTwoTenants()
-      const db = connection()
-      // ADR-0007: RESTRICTIVE policy with NULLIF, FORCE RLS, and a runtime role that is not the owner.
-      for (const statement of [
-        'ALTER TABLE projects ENABLE ROW LEVEL SECURITY',
-        'ALTER TABLE projects FORCE ROW LEVEL SECURITY',
-        "CREATE POLICY tenant_isolation ON projects AS RESTRICTIVE FOR ALL USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid) WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)",
-        'CREATE POLICY tenant_access ON projects AS PERMISSIVE FOR ALL USING (true) WITH CHECK (true)',
-        'CREATE ROLE spike11_app NOLOGIN',
-        'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO spike11_app',
-        'SET ROLE spike11_app',
-      ]) {
-        await execute(db, statement)
-      }
-      try {
+      await asRuntimeRole(async () => {
+        // Inside a tenant, RLS narrows the bypass to that tenant (documented): no leak.
         const viaBypass = await asA(() =>
           Project.query().unsafeWithoutTenancy('RLS backstop check').count(),
         )
         expect(viaBypass).toBe(1)
-        // Outside any tenant the setting is unset ('' → NULL): zero rows, not all rows.
-        expect(await Project.query().unsafeWithoutTenancy('no tenant at all').count()).toBe(0)
+        const forged = await asA(() =>
+          Project.query().unsafeWithoutTenancy('RLS backstop check').where('tenant_id', B).count(),
+        )
+        expect(forged).toBe(0)
+      })
+    })
+
+    test('framework#188: PostgreSQL refuses a bypass with no tenant instead of silently returning no rows', async () => {
+      await seedTwoTenants()
+      const events: UnsafeTenancyEvent[] = []
+      configureOrm({ onUnsafeTenancy: (event) => events.push(event) })
+      const why = 'group-wide report'
+      const db = connection()
+      const countSql = sql`SELECT COUNT(*) AS n FROM ${sql.id('projects')}`
+      await asRuntimeRole(async () => {
+        const bypassed = () => Project.query().unsafeWithoutTenancy(why)
+        // Every read shape of the builder, raw SQL, raw SQL in a console command's tenant-free
+        // scope, a raw condition on a global table, and a write: each one used to "succeed" with
+        // 0 / null / [] (the RESTRICTIVE policy compares against NULL).
+        const attempts: (() => Promise<unknown>)[] = [
+          () => bypassed().count(),
+          () => bypassed().sum('budget'),
+          () => bypassed().get(),
+          () => bypassed().first(),
+          () => bypassed().paginate(10),
+          () => bypassed().cursorPaginate(10),
+          () => bypassed().aggregate({ by: { tenant: 'tenant_id' }, values: { n: count() } }),
+          () => db.run(unsafeRaw(why, countSql)),
+          () => runWithoutTenant(why, () => db.run(unsafeRaw(why, countSql))),
+          () =>
+            Post.query()
+              .whereRaw(unsafeRaw(why, sql`EXISTS (SELECT 1 FROM ${sql.id('projects')})`))
+              .count(),
+          () => db.run(unsafeRaw(why, sql`DELETE FROM ${sql.id('tasks')}`)),
+          // The same inside a transaction: the check runs on the transaction's own connection.
+          () => db.transaction(() => bypassed().count()),
+        ]
+        for (const attempt of attempts) {
+          const error = await rejection(attempt)
+          expect(error).toBeInstanceOf(TenantBypassBlockedError)
+          expect(error).toMatchObject({ code: 'tenant_bypass_blocked_by_rls' })
+          expect(String(error)).toMatch(/row-level security/)
+          expect(String(error)).toMatch(/runWithTenant/)
+        }
+        expect(
+          (await rejection(() => db.run(unsafeRaw(why, sql`DELETE FROM ${sql.id('tasks')}`)))) as {
+            tables: readonly string[]
+          },
+        ).toMatchObject({ tables: ['tasks'] })
+        // The supported way: one pass per tenant.
+        let total = 0
+        for (const tenant of [A, B])
+          total += await runWithTenant(tenant, () => Project.query().count())
+        expect(total).toBe(2)
+        // Normal queries are untouched: still scoped, still fail closed without a tenant.
+        await expect(Project.query().count()).rejects.toBeInstanceOf(TenantRequiredError)
+        expect(await asB(() => Project.query().count())).toBe(1)
+      })
+      // Nothing ran: the refused DELETE removed no task, and every bypass was still audited.
+      expect(await Project.query().unsafeWithoutTenancy(why).count()).toBe(2)
+      expect(await Task.query().unsafeWithoutTenancy(why).count()).toBe(2)
+      expect(new Set(events.map((event) => event.kind))).toEqual(new Set(['query', 'raw', 'scope']))
+    })
+
+    test('framework#188: a role that may bypass row-level security gets every tenant', async () => {
+      await seedTwoTenants()
+      const db = connection()
+      const policy = "tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid"
+      for (const statement of [
+        'ALTER TABLE projects ENABLE ROW LEVEL SECURITY',
+        'ALTER TABLE projects FORCE ROW LEVEL SECURITY',
+        `CREATE POLICY tenant_isolation ON projects AS RESTRICTIVE FOR ALL USING (${policy})`,
+        'CREATE POLICY tenant_access ON projects AS PERMISSIVE FOR ALL USING (true)',
+      ])
+        await execute(db, statement)
+      try {
+        // The test servers connect as a superuser (like a migration role with BYPASSRLS): RLS
+        // does not bind it, so the bypass is real and nothing is refused.
+        expect(await Project.query().unsafeWithoutTenancy('superuser report').count()).toBe(2)
+        const { rows } = await db.run(
+          unsafeRaw('superuser report', sql`SELECT COUNT(*) AS n FROM ${sql.id('projects')}`),
+        )
+        expect(Number(rows[0]?.['n'])).toBe(2)
       } finally {
-        await execute(db, 'RESET ROLE')
+        await execute(db, 'DROP POLICY tenant_isolation ON projects')
+        await execute(db, 'DROP POLICY tenant_access ON projects')
         await execute(db, 'ALTER TABLE projects NO FORCE ROW LEVEL SECURITY')
         await execute(db, 'ALTER TABLE projects DISABLE ROW LEVEL SECURITY')
       }
