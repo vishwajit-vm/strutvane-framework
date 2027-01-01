@@ -1,5 +1,18 @@
 # @strutvane/framework
 
+## 0.6.3
+
+### Patch Changes
+
+- Fix (framework#195): the `page_too_deep` message told callers to "use the page cursor", but the generated CRUD list API has no cursor parameter (`page[cursor]` answers `unknown_parameter`). It now says what every list accepts: "Page numbers can reach at most {max} records deep. Narrow the list with filters or a search, or reverse the sort order, to reach the records further down." Apps that override `validation.page_too_deep` in their own catalog are unaffected.
+- Fix (framework#193): `make:migration create_diagnoses_table` named the model `Diagnose`. The inflector now turns "-ses" plurals of "-sis" nouns back into "-sis" and the other way round: `diagnoses` ⇄ `diagnosis`, `analyses`, `dialyses`, `paralyses`, `prognoses`, `synopses`, `theses`, `hypotheses`, `syntheses`, `parentheses`, `crises`, `emphases`, `oases` (also as the last part of a name, `lab_analyses` → `LabAnalysis`). Words ending in "-se" keep their "e" (`doses`, `bases`, `nurses`, `expenses`, `warehouses`), and `statuses` / `addresses` stay `status` / `address`. Factories now guess foreign keys with the same inflector as the generators (`diagnosis_id`, `warehouse_id`), where they used their own simpler rule (`diagnos_id`, `warehous_id`).
+- Fix (framework#188): `unsafeWithoutTenancy()` and `unsafeRaw()` no longer silently return nothing on PostgreSQL. The runtime role is bound by row-level security (ADR-0007), so with no tenant set the RESTRICTIVE tenant policy hid every row: a cross-tenant report counted 0, `sum()` gave `null`, `aggregate()` gave `[]`, a raw `DELETE` removed nothing, and none of it said why. Such a statement is now refused with `TenantBypassBlockedError` (`tenant_bypass_blocked_by_rls`, with the `tables` it names) before it runs, when the database says RLS binds the current role on those tables. Nothing about tenancy is loosened: normal queries are unchanged, and a bypass inside `runWithTenant` still sees only that tenant's rows on PostgreSQL.
+  
+  - The check is one catalog read on the connection the statement uses, and only for audited cross-tenant statements with no tenant set (a `SET ROLE` in a session or transaction is seen). A role that may bypass RLS (a superuser or `BYPASSRLS` migration role, PGlite's default user) gets every tenant's rows, as asked. MySQL, MariaDB and SQLite are unchanged: the bypass reaches every tenant.
+  - Covered: every builder read (`count`, `sum`, `aggregate`, `get`, `first`, `paginate`, `cursorPaginate`), `unsafeRaw` statements (also inside `runWithoutTenant`, as console commands run), `whereRaw(unsafeRaw(…))` on a global model, raw writes, and statements inside `transaction()`. `notifications:prune` with tenancy on is refused the same way on PostgreSQL instead of deleting nothing; its help text no longer suggests the owner role, which `FORCE ROW LEVEL SECURITY` binds too.
+  - The supported way to work over every tenant on PostgreSQL is one pass per tenant: `for (const id of teamIds) total += await runWithTenant(id, () => Encounter.query().count())`.
+  - `whereHas`, `withCount` and `with()` on a tenant relation inside `unsafeWithoutTenancy` now fail with `TenantBypassRelationError` (`tenant_bypass_relation`), which says the bypass covers the query's own table only, instead of a bare `tenant_required` that suggested the bypass already in place. `TenantRequiredError` now carries its `table`.
+
 ## 0.6.2
 
 ### Patch Changes
