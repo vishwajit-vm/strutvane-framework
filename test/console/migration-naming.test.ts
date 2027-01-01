@@ -42,6 +42,29 @@ describe('inflection', () => {
     ['wish', 'wishes'],
     ['tax', 'taxes'],
     ['product_warehouse', 'product_warehouses'],
+    // framework#193 (hospital stress test): "-sis" nouns gave "Diagnose"; the "-se" words above
+    // and below must keep their "e".
+    ['diagnosis', 'diagnoses'],
+    ['analysis', 'analyses'],
+    ['dialysis', 'dialyses'],
+    ['paralysis', 'paralyses'],
+    ['prognosis', 'prognoses'],
+    ['synopsis', 'synopses'],
+    ['thesis', 'theses'],
+    ['hypothesis', 'hypotheses'],
+    ['synthesis', 'syntheses'],
+    ['parenthesis', 'parentheses'],
+    ['crisis', 'crises'],
+    ['emphasis', 'emphases'],
+    ['oasis', 'oases'],
+    ['lab_analysis', 'lab_analyses'],
+    ['patient_diagnosis', 'patient_diagnoses'],
+    ['dose', 'doses'],
+    ['base', 'bases'],
+    ['nurse', 'nurses'],
+    ['expense', 'expenses'],
+    ['clause', 'clauses'],
+    ['campus', 'campuses'],
   ])('%s ⇄ %s', (singular, plural) => {
     expect(pluralize(singular)).toBe(plural)
     expect(singularize(plural)).toBe(singular)
@@ -51,6 +74,8 @@ describe('inflection', () => {
     expect(modelNameForTable('posts')).toBe('Post')
     expect(modelNameForTable('blog_posts')).toBe('BlogPost')
     expect(modelNameForTable('categories')).toBe('Category')
+    expect(modelNameForTable('diagnoses')).toBe('Diagnosis')
+    expect(modelNameForTable('lab_analyses')).toBe('LabAnalysis')
     expect(camelCase('blog_posts')).toBe('blogPosts')
     expect(humanize('author_id')).toBe('Author')
     expect(humanize('created_at')).toBe('Created at')

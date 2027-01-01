@@ -199,6 +199,13 @@ describe('messages and errors', () => {
     expect(m.format('validation.invalid_page_size', { max: 100 }, { locale: 'fr-CA' })).toBe(
       'Page size must be between 1 and 100.',
     )
+    // framework#195: the CRUD list API has no page cursor, so the message must not send callers
+    // to one; it names what every list accepts.
+    const deep = m.format('validation.page_too_deep', { max: 10_000 })
+    expect(deep).toBe(
+      'Page numbers can reach at most 10,000 records deep. Narrow the list with filters or a search, or reverse the sort order, to reach the records further down.',
+    )
+    expect(deep).not.toMatch(/cursor/i)
     expect(m.has('errors.record_in_use.title')).toBe(true)
     expect(m.resolve('errors.record_in_use.title')).toBe('Record in use')
     expect(m.format('nothing.here')).toBe('nothing.here')

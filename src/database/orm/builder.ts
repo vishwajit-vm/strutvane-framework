@@ -89,7 +89,13 @@ import {
 import { applyCast, fromDatabase, toDatabase } from './casts.ts'
 import { MAX_AGGREGATE_GROUPS, ormConfig, ormNow } from './config.ts'
 import { translateConstraintError } from './constraint-errors.ts'
-import { CastError, ModelNotFoundError, OrmUsageError } from './errors.ts'
+import {
+  CastError,
+  ModelNotFoundError,
+  OrmUsageError,
+  TenantBypassRelationError,
+  TenantRequiredError,
+} from './errors.ts'
 import type { ModelBase } from './model.ts'
 import {
   type CursorPage,
@@ -113,6 +119,8 @@ import { currentTenant } from './tenancy.ts'
 import {
   assertReason,
   assertSelectScoped,
+  crossTenantTables,
+  markCrossTenant,
   markScoped,
   tenantColumn,
   tenantCondition,
@@ -396,7 +404,9 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     constrain?: (query: RelatedQuery<InstanceOf<TClass>, TName>) => void,
   ): this {
     const relation = this.#model.relation(name)
-    const query = relation.subquery(this.#alias, `${this.#alias}__${name}`, constrain, 'exists')
+    const query = this.#underBypass(`whereHas('${name}')`, () =>
+      relation.subquery(this.#alias, `${this.#alias}__${name}`, constrain, 'exists'),
+    )
     this.#where.push({ kind: 'exists', conjunction: 'and', query, negated: false })
     return this
   }
@@ -727,9 +737,17 @@ export class Builder<TClass extends AnyModelClass, TResult> {
 
   /**
    * Drop the tenant filter for deliberate cross-tenant work (reports, maintenance jobs). The
-   * name says what it is: on MySQL and SQLite nothing else protects the data, so it needs a
-   * reason, and every use is reported to `onUnsafeTenancy` (wire it to the audit log). On
-   * PostgreSQL, row-level security still limits a request-scoped connection to its tenant.
+   * name says what it is: on MySQL, MariaDB and SQLite nothing else protects the data, so it needs
+   * a reason, and every use is reported to `onUnsafeTenancy` (wire it to the audit log).
+   *
+   * On PostgreSQL, row-level security still binds the runtime role (ADR-0007 rule 4): inside
+   * `runWithTenant` the query sees only that tenant's rows, and with no tenant set it is refused
+   * with `TenantBypassBlockedError` (`tenant_bypass_blocked_by_rls`) instead of silently returning
+   * no rows (framework#188). Work over every tenant there runs once per tenant:
+   * `runWithTenant(id, () => Project.query().count())`, summed in the app.
+   *
+   * The bypass covers this query's own table. Relations it reaches (`whereHas`, `withCount`,
+   * `with`) are queries of their own and still need a tenant (`TenantBypassRelationError`).
    *
    * @example
    * await Project.query().unsafeWithoutTenancy('nightly usage report').count()
@@ -1279,10 +1297,12 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     const fetched = rows.map((row) => ({ model: this.#hydrate(row, fromList), row }))
     // Eager loads run on their own relation builders; they inherit this query's signal and
     // deadline (RFC-0014 §4), so one withSignal() covers the whole read.
-    await withInheritedAbort(effectiveAbort(this.#abort), () =>
-      loadRelations(
-        fetched.map((item) => item.model),
-        this.#eager,
+    await this.#underBypass('with()', () =>
+      withInheritedAbort(effectiveAbort(this.#abort), () =>
+        loadRelations(
+          fetched.map((item) => item.model),
+          this.#eager,
+        ),
       ),
     )
     return fetched
@@ -1889,9 +1909,11 @@ export class Builder<TClass extends AnyModelClass, TResult> {
         : this.#where
     const counts: SelectItem[] = this.#counts.map(({ name, constrain }) => ({
       kind: 'subquery',
-      query: this.#model
-        .relation(name)
-        .subquery(this.#alias, `${this.#alias}__${name}_count`, constrain, 'count'),
+      query: this.#underBypass(`withCount('${name}')`, () =>
+        this.#model
+          .relation(name)
+          .subquery(this.#alias, `${this.#alias}__${name}_count`, constrain, 'count'),
+      ),
       as: `${name}_count`,
     }))
     return {
@@ -1952,10 +1974,37 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     return this.#send(this.#compile(ast), touchesScopedTable(ast), lock)
   }
 
-  /** The single exit to SQL: check every tenant reference in the tree, then compile. */
+  /**
+   * The single exit to SQL: check every tenant reference in the tree, then compile. What the tree
+   * crosses on purpose (`unsafeWithoutTenancy`, `unsafeRaw` conditions) is marked, so the
+   * connection refuses it where row-level security would silently hide the rows (framework#188).
+   */
   #compile(ast: SelectAst): SqlFragment {
-    assertSelectScoped(ast, this.#tenancy === 'bypassed' ? new Set([this.#alias]) : new Set())
-    return markScoped(compileSelect(ast, this.#model.connection().grammar))
+    const bypass: ReadonlySet<string> =
+      this.#tenancy === 'bypassed' ? new Set([this.#alias]) : new Set()
+    assertSelectScoped(ast, bypass)
+    const fragment = markScoped(compileSelect(ast, this.#model.connection().grammar))
+    return markCrossTenant(fragment, crossTenantTables(ast, bypass))
+  }
+
+  /**
+   * Build or run relation work (`via`) of a bypassed query: a tenant table it reaches still needs
+   * a tenant, and the error says the bypass stops at this query's own table instead of suggesting
+   * the bypass again. Returns whatever `work` returns (a subquery, or the eager-load promise).
+   */
+  #underBypass<T>(via: string, work: () => T): T {
+    if (this.#tenancy !== 'bypassed') return work()
+    const explain = (error: unknown): never => {
+      if (error instanceof TenantRequiredError)
+        throw new TenantBypassRelationError(this.#model.table, via, error.table)
+      throw error
+    }
+    try {
+      const result = work()
+      return result instanceof Promise ? (result.catch(explain) as T) : result
+    } catch (error) {
+      return explain(error)
+    }
   }
 
   #cursorOrders(): OrderNode[] {

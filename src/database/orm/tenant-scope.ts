@@ -23,14 +23,20 @@
  *   (`runWithTenant`, or `db:seed --tenant` for a seeder), and their error says so (B-26).
  * - **Bypasses are explicit, named `unsafe…`, need a reason, and are reported** to
  *   `onUnsafeTenancy` for the audit log.
+ * - **A bypass never silently returns nothing (framework#188).** On PostgreSQL the runtime role is
+ *   bound by row-level security (ADR-0007 rule 4), so a bypass with no tenant set would see no
+ *   rows and look like a true, empty answer. Such statements carry a row-security check: the
+ *   connection asks the database whether RLS binds the role on those tables, and refuses with
+ *   `TenantBypassBlockedError` (`tenant_bypass_blocked_by_rls`) when it does. Inside a tenant, RLS
+ *   narrows a bypass to that tenant, as documented on `unsafeWithoutTenancy`.
  */
 
-import { setStatementGuard } from '../db/guard.ts'
+import { type RowSecurityCheck, setStatementGuard } from '../db/guard.ts'
 import { allTables, tableState } from '../schema/registry.ts'
 import type { ColumnRef, SelectAst, WhereNode } from '../sql/ast.ts'
 import type { SqlFragment } from '../sql/fragment.ts'
 import { ormConfig } from './config.ts'
-import { OrmError, OrmUsageError, TenantRequiredError } from './errors.ts'
+import { OrmError, OrmUsageError, TenantBypassBlockedError, TenantRequiredError } from './errors.ts'
 import { currentTenant, enterTenantFreeScope, tenantFreeReason } from './tenancy.ts'
 
 /**
@@ -271,16 +277,66 @@ export function markScoped(fragment: SqlFragment): SqlFragment {
   return fragment
 }
 
+/** Statements that deliberately cross tenants, with the tenant tables they cross. */
+const crossTenant = new WeakMap<SqlFragment, readonly string[]>()
+
+/**
+ * Remember that a fragment deliberately reaches every tenant's rows in `tables` (an
+ * `unsafeWithoutTenancy` query, an `unsafeRaw` statement), so that when it runs with no tenant
+ * set the connection first checks that row-level security will not silently hide those rows
+ * (framework#188). Only tenant-scoped tables count; global ones have no tenant policy.
+ *
+ * @example
+ * markCrossTenant(markScoped(fragment), ['projects'])
+ */
+export function markCrossTenant(fragment: SqlFragment, tables: readonly string[]): SqlFragment {
+  const scoped = [...new Set(tables)].filter((table) => tenantMode(table) === 'scoped')
+  if (scoped.length > 0) crossTenant.set(fragment, scoped)
+  return fragment
+}
+
+/**
+ * The tenant tables a checked SELECT tree crosses on purpose: references the builder unscoped
+ * with `unsafeWithoutTenancy` (the aliases in `bypass`), and `unsafeRaw` conditions anywhere in the
+ * tree (a `whereRaw(unsafeRaw(…))` naming another tenant table).
+ *
+ * @example
+ * crossTenantTables(ast, new Set(['projects'])) // ['projects']
+ */
+export function crossTenantTables(ast: SelectAst, bypass: ReadonlySet<string>): string[] {
+  const found = new Set<string>()
+  const visit = (query: SelectAst): void => {
+    const references = [
+      { table: query.table, alias: query.alias },
+      ...query.joins.map((join) => ({ table: join.table, alias: join.alias })),
+    ]
+    for (const reference of references) if (bypass.has(reference.alias)) found.add(reference.table)
+    for (const fragment of rawFragments(query.where))
+      for (const table of crossTenant.get(fragment) ?? []) found.add(table)
+    for (const item of query.select) if (item.kind === 'subquery') visit(item.query)
+    for (const nested of nestedQueries(query.where)) visit(nested)
+  }
+  visit(ast)
+  return [...found]
+}
+
 /**
  * Run hand-written SQL that mentions tenant tables, on purpose, with a reason for the audit log.
+ *
+ * On MySQL, MariaDB and SQLite it reaches every tenant's rows. On PostgreSQL row-level security
+ * still binds the runtime role (ADR-0007): inside `runWithTenant` the statement sees that tenant's
+ * rows, and with no tenant set it is refused with `TenantBypassBlockedError`
+ * (`tenant_bypass_blocked_by_rls`) rather than silently reading or changing no rows
+ * (framework#188). Work over every tenant there runs once per tenant in `runWithTenant`.
  *
  * @example
  * await connection.run(unsafeRaw('nightly usage report', sql`SELECT tenant_id, COUNT(*) FROM projects GROUP BY tenant_id`))
  */
 export function unsafeRaw(reason: string, fragment: SqlFragment): SqlFragment {
   assertReason(reason)
-  ormConfig().onUnsafeTenancy({ kind: 'raw', tables: tenantTablesIn(fragment), reason })
-  return markScoped(fragment)
+  const tables = tenantTablesIn(fragment)
+  ormConfig().onUnsafeTenancy({ kind: 'raw', tables, reason })
+  return markCrossTenant(markScoped(fragment), tables)
 }
 
 /**
@@ -300,12 +356,25 @@ export function assertReason(reason: string): void {
 
 // The guard every statement passes (installed once, when this module loads).
 setStatementGuard((fragment) => {
-  if (checked.has(fragment) || !rawGuardApplies()) return
+  if (checked.has(fragment)) return rowSecurityCheck(fragment)
+  if (!rawGuardApplies()) return undefined
   refuseRawOnTenantTables(
     tenantTablesIn(fragment),
     'hand-written SQL that names a tenant table cannot be checked for a tenant condition',
   )
+  return undefined
 })
+
+/**
+ * For a deliberate cross-tenant statement with no tenant active: ask the connection to confirm
+ * row-level security won't hide the rows (on PostgreSQL), and how to refuse if it would. With a
+ * tenant active, RLS narrows the statement to that tenant, which `unsafeWithoutTenancy` documents.
+ */
+function rowSecurityCheck(fragment: SqlFragment): RowSecurityCheck | undefined {
+  const tables = crossTenant.get(fragment)
+  if (tables === undefined || currentTenant() !== undefined) return undefined
+  return { tables, blocked: (limited) => new TenantBypassBlockedError(limited) }
+}
 
 /** Tenant (or unscopable) tables a fragment mentions, as an identifier or as a word in its text. */
 function tenantTablesIn(fragment: SqlFragment): string[] {
@@ -379,6 +448,16 @@ function conjuncts(nodes: readonly WhereNode[]): WhereNode[] {
 
 function sameColumn(ref: ColumnRef, alias: string, column: string): boolean {
   return ref.alias === alias && ref.column === column
+}
+
+/** Raw condition fragments anywhere in a condition list (inside groups included). */
+function rawFragments(nodes: readonly WhereNode[]): SqlFragment[] {
+  const fragments: SqlFragment[] = []
+  for (const node of nodes) {
+    if (node.kind === 'raw') fragments.push(node.fragment)
+    if (node.kind === 'group') fragments.push(...rawFragments(node.nodes))
+  }
+  return fragments
 }
 
 /** Subqueries anywhere in a condition list (EXISTS inside groups included). */

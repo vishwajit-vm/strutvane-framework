@@ -117,7 +117,11 @@ export interface PackageQuery {
   withTrashed(): this
   onlyTrashed(): this
   withoutGlobalScope(name: string): this
-  /** A deliberate cross-tenant query (audited through `onUnsafeTenancy`). */
+  /**
+   * A deliberate cross-tenant query (audited through `onUnsafeTenancy`). On PostgreSQL with no
+   * tenant set it is refused with `tenant_bypass_blocked_by_rls` (row-level security would hide
+   * every row); see `Builder.unsafeWithoutTenancy`.
+   */
   unsafeWithoutTenancy(reason: string): this
   timeout(ms: number): this
   withSignal(signal: AbortSignal): this

@@ -21,6 +21,16 @@ const IRREGULAR_SINGULARS: ReadonlyMap<string, string> = new Map(
   [...IRREGULAR_PLURALS].map(([singular, plural]) => [plural, singular]),
 )
 
+/**
+ * Greek-origin "-sis" nouns whose plural is "-ses" (framework#193: `diagnoses` gave `Diagnose`).
+ * Matched as word endings, so `dialysis`, `paralysis`, `prognosis`, `hypothesis`, `synthesis`
+ * and `parenthesis` are covered too. Kept to endings no common "-se" word shares: `bases` stays
+ * `base` (a `databases` table is far likelier than `basis`), `doses` stays `dose`.
+ */
+const SIS_STEM = '(aly|gno|synop|the|cri|empha|oa)'
+const SIS_SINGULAR = new RegExp(`${SIS_STEM}sis$`)
+const SIS_PLURAL = new RegExp(`${SIS_STEM}ses$`)
+
 /** Words that are the same in singular and plural, so we must leave them alone. */
 const UNCOUNTABLE: ReadonlySet<string> = new Set([
   'equipment',
@@ -51,6 +61,7 @@ export function pluralize(word: string): string {
  * @example
  * singularize('categories') // 'category'
  * singularize('statuses') // 'status'
+ * singularize('diagnoses') // 'diagnosis'
  */
 export function singularize(word: string): string {
   return inflectLastPart(word, singularizeOne)
@@ -66,6 +77,8 @@ function pluralizeOne(word: string): string {
   if (UNCOUNTABLE.has(word)) return word
   const irregular = IRREGULAR_PLURALS.get(word)
   if (irregular !== undefined) return irregular
+  // "diagnosis" → "diagnoses", "analysis" → "analyses".
+  if (SIS_SINGULAR.test(word)) return `${word.slice(0, -3)}ses`
   // "category" → "categories", but "day" → "days" (a vowel before the y keeps it).
   if (/[^aeiou]y$/.test(word)) return `${word.slice(0, -1)}ies`
   // "status" → "statuses", "box" → "boxes", "match" → "matches".
@@ -78,6 +91,8 @@ function singularizeOne(word: string): string {
   const irregular = IRREGULAR_SINGULARS.get(word)
   if (irregular !== undefined) return irregular
   if (word.endsWith('ies')) return `${word.slice(0, -3)}y`
+  // "diagnoses" → "diagnosis", "analyses" → "analysis" (framework#193).
+  if (SIS_PLURAL.test(word)) return `${word.slice(0, -3)}sis`
   // "boxes", "matches", "classes", "statuses", "buses": the "es" was added. A plain "-ses" was
   // not: "warehouses" → "warehouse", "databases" → "database", "houses" → "house" (acceptance
   // F-12: it gave "Warehous"). A vowel before "-uses" means a word ending in "-use".

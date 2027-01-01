@@ -88,6 +88,8 @@ export {
   ModelNotFoundError,
   OrmError,
   OrmUsageError,
+  TenantBypassBlockedError,
+  TenantBypassRelationError,
   TenantMismatchError,
   TenantRequiredError,
 } from './orm/errors.ts'
