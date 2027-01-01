@@ -33,10 +33,11 @@
  * @module
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { camelCase, humanize, modelNameForTable, singularize } from '../core/inflection.ts'
 import { RESOURCE_EXTRAS } from '../routing/resource-extras.ts'
+import { RESERVED_RELATION_SEGMENTS, relationSegment } from '../routing/route.ts'
 import type { ResourceExtra } from '../routing/types.ts'
 import type { SchemaState, TableState } from '../schema/columns.ts'
 import { isPurePivot } from '../schema/generate/metadata.ts'
@@ -65,6 +66,8 @@ export interface GeneratedResource {
   readonly menu: string
   /** `true` when the app's own controller is used. */
   readonly ownController: boolean
+  /** Relations with a related list route (RFC-0046 §5.3): `GET /customers/{customer}/orders`. */
+  readonly relations?: readonly string[]
   /** A pure pivot table (RFC-0009): an API, but no screen or menu entry. */
   readonly pivot?: true
   /** The extra routes written for it (RFC-0046); absent when none. */
@@ -142,6 +145,9 @@ export function generateResourceRoutes(
     readonly binding: string
   })[] = []
   const withoutModel: TableWithoutModel[] = []
+  const relatedByDefault = relatedRoutesByDefault(root)
+  const appRoutes = readAppRoutes(root)
+  const optedOut = optedOutTables(root, models)
   const extrasOn = resourceExtrasEnabled(root)
   for (const table of state.tables) {
     if (!servable(table)) continue
@@ -171,6 +177,16 @@ export function generateResourceRoutes(
     const modelImport = importPath(options.file)
     const controller = ownController(root, options.model)
     const route = table.name.replace(/_/g, '-')
+    const relations = relatedRoutesFor({
+      options,
+      source,
+      route,
+      ownController: controller !== undefined,
+      byDefault: relatedByDefault,
+      appRoutes,
+      optedOut,
+      warnings,
+    })
     const extras = extrasFor(
       modelExtras(source, options.file, warnings),
       extrasOn,
@@ -183,6 +199,7 @@ export function generateResourceRoutes(
       route,
       menu: humanize(table.name),
       ownController: controller !== undefined,
+      ...(relations.length > 0 ? { relations } : {}),
       ...(isPurePivot(state, table) ? { pivot: true as const } : {}),
       ...(extras.length === 0 ? {} : { extras }),
       importLine:
@@ -236,6 +253,172 @@ export function generateResourceRoutes(
     warnings,
     withoutModel,
   }
+}
+
+/**
+ * `relatedRoutes: true` in `config/api.ts` (RFC-0046 §6.2), read as text: every model served by
+ * the generated controller gets a related list route per allow-listed to-many relation. Off by
+ * default.
+ */
+function relatedRoutesByDefault(root: string): boolean {
+  const file = join(root, 'config', 'api.ts')
+  if (!existsSync(file)) return false
+  return /\brelatedRoutes\s*:\s*true\b/.test(withoutComments(readFileSync(file, 'utf8')))
+}
+
+/**
+ * What a model's `static readonly api = { relations: … }` says (RFC-0046 §6.1): a list of
+ * relation names, `false` (none), `undefined` (not set), or `'unreadable'` (set, but not as a
+ * plain list of string literals, so generation can't know it without running code).
+ */
+function apiRelationsOf(source: string): readonly string[] | false | undefined | 'unreadable' {
+  const api = readApiValue(source)
+  if (api.kind === 'absent' || api.kind === 'boolean') return undefined
+  // Set in some form this reader doesn't know (nested braces, a variable): fail closed with a
+  // warning, rather than silently treating an explicit `relations: false` as "not set".
+  if (api.kind === 'unreadable') return 'unreadable'
+  const body = api.body
+  if (!/\brelations\s*:/.test(body)) return undefined
+  if (/\brelations\s*:\s*false\b/.test(body)) return false
+  const list = /\brelations\s*:\s*\[([^\]]*)\]/.exec(body)
+  if (list === null) return 'unreadable'
+  const items = (list[1] ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item !== '')
+  const names: string[] = []
+  for (const item of items) {
+    const literal = /^(['"])([A-Za-z][A-Za-z0-9]*)\1$/.exec(item)
+    if (literal === null) return 'unreadable'
+    names.push(literal[2] ?? '')
+  }
+  return names
+}
+
+interface RelatedRoutesInput {
+  readonly options: ModelOptions
+  readonly source: string
+  readonly route: string
+  readonly ownController: boolean
+  readonly byDefault: boolean
+  /** Every `routes/*.ts` file but the generated one, as text: an app's own route for the same path wins. */
+  readonly appRoutes: string
+  /** Tables whose model says `static readonly api = false`: never listed through another model. */
+  readonly optedOut: ReadonlySet<string>
+  readonly warnings: string[]
+}
+
+/** What a relation method name must look like to become a route segment (as `Route.apiResource` checks). */
+const RELATION_METHOD = /^[a-z][A-Za-z0-9]*$/
+
+/** Every `routes/*.ts` file except the generated one, joined (read as text, never run). */
+function readAppRoutes(root: string): string {
+  const folder = join(root, 'routes')
+  if (!existsSync(folder)) return ''
+  return readdirSync(folder)
+    .filter((name) => name.endsWith('.ts') && `routes/${name}` !== RESOURCE_ROUTES_FILE)
+    .sort()
+    .map((name) => readFileSync(join(folder, name), 'utf8'))
+    .join('\n')
+}
+
+/** Tables whose model opts out of the API (`static readonly api = false`). */
+function optedOutTables(root: string, models: AppModels): ReadonlySet<string> {
+  const tables = new Set<string>()
+  for (const [table, options] of models.tables) {
+    const file = join(root, ...options.file.split('/'))
+    if (
+      existsSync(file) &&
+      /static\s+(?:readonly\s+)?api\s*=\s*false/.test(readFileSync(file, 'utf8'))
+    )
+      tables.add(table)
+  }
+  return tables
+}
+
+/**
+ * The relations one resource gets related list routes for (RFC-0046 §5.3, §6): the model's own
+ * `api.relations`, else every to-many relation when `config/api.ts` turns them on and the
+ * generated controller serves the model (an app's own controller is never given routes it didn't
+ * ask for). Only allow-listed `hasMany` / `belongsToMany` relations; a name the route would
+ * collide on (`restore`, `force`, `edit`) or that `routes/api.ts` already serves is skipped with
+ * a warning, so the generated file always boots.
+ */
+function relatedRoutesFor(input: RelatedRoutesInput): string[] {
+  const { options, source, route, ownController, byDefault, appRoutes, optedOut, warnings } = input
+  const skipped = new Set((options.skippedRelations ?? []).map((relation) => relation.name))
+  const toMany = new Set(
+    (options.relations ?? [])
+      .filter((relation) => relation.kind === 'hasMany' || relation.kind === 'belongsToMany')
+      .filter((relation) => !skipped.has(relation.name))
+      .map((relation) => relation.name),
+  )
+  const targets = new Map(
+    (options.relations ?? []).map((relation) => [relation.name, relation.table]),
+  )
+  const declared = apiRelationsOf(source)
+  let wanted: readonly string[]
+  if (declared === false) return []
+  if (declared === 'unreadable') {
+    // Only worth a warning when there is a relation a route could be for (an unreadable `api`
+    // value is already reported once by the extras reader).
+    if (toMany.size === 0) return []
+    warnings.push(
+      `${options.file}: ${options.model}'s api.relations is not a plain list of relation names, so it gets no related list routes. Write relations: ['orders'].`,
+    )
+    return []
+  }
+  if (declared !== undefined) {
+    for (const name of declared)
+      if (!toMany.has(name))
+        warnings.push(
+          `${options.file}: "${name}" in ${options.model}'s api.relations is not a hasMany or belongsToMany relation of it, so it gets no related list route.`,
+        )
+    wanted = declared.filter((name) => toMany.has(name))
+  } else wanted = byDefault && !ownController ? [...toMany] : []
+  return wanted.filter((name) => {
+    if (!RELATION_METHOD.test(name)) {
+      warnings.push(
+        `${options.file}: the relation method "${name}" can't name a route segment (letters and digits, starting with a lower-case letter), so it gets no related list route.`,
+      )
+      return false
+    }
+    const target = targets.get(name)
+    if (target !== undefined && optedOut.has(target)) {
+      warnings.push(
+        `${options.file}: ${options.model}.${name}() points at ${target}, whose model says \`static readonly api = false\`, so it gets no related list route.`,
+      )
+      return false
+    }
+    const segment = relationSegment(name)
+    if (RESERVED_RELATION_SEGMENTS.has(segment)) {
+      warnings.push(
+        `${options.file}: the relation "${name}" would take /${route}/{id}/${segment}, which the resource already uses, so it gets no related list route. Rename the relation method.`,
+      )
+      return false
+    }
+    if (servedByApp(appRoutes, route, segment)) {
+      warnings.push(
+        `Your routes already serve /${route}/{…}/${segment}, so the generated related list route for ${options.model}.${name} is left out (yours wins).`,
+      )
+      return false
+    }
+    return true
+  })
+}
+
+/**
+ * `true` when the app's routes (as text) register the nested resource `customers.orders`, or a
+ * path `/customers/{…}/orders`: the app's own route for the same URL wins (RFC-0046 §5.3).
+ */
+function servedByApp(apiRoutes: string, route: string, segment: string): boolean {
+  if (apiRoutes === '') return false
+  const text = withoutComments(apiRoutes)
+  // Both are [a-z0-9-] only (a table name with dashes, a relation method's segment): nothing in
+  // them means anything to a regular expression.
+  const nested = new RegExp(`(['"\`])${route}\\.${segment}\\1`)
+  const path = new RegExp(`/${route}/\\{[^}]*\\}/${segment}(?:['"\`/])`)
+  return nested.test(text) || path.test(text)
 }
 
 /** Options for {@link registeredLine}. */
@@ -439,6 +622,34 @@ export function resourceExtrasEnabled(root: string): boolean {
   return /\bresourceExtras\s*:\s*true\b/.test(withoutComments(readFileSync(file, 'utf8')))
 }
 
+/** A model's `static api = …` as text: absent, a boolean, an object literal's body, or unreadable. */
+type ApiValue =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'boolean' }
+  | { readonly kind: 'object'; readonly body: string }
+  | { readonly kind: 'unreadable'; readonly value: string }
+
+/**
+ * Read `static [override] [readonly] api[: Type] = …` from a model file, comments ignored (RFC-0046
+ * §4, §6.1). The value up to the end of its line, or, for an object literal, up to its closing
+ * brace however many lines it spans (`{⏎ extras: false ⏎}` must be read, not fall back to a
+ * default). One reader for every key of `api`, so the extras and the related routes agree.
+ *
+ * @example
+ * readApiValue("static override readonly api: ApiOptions = { extras: false }") // { kind: 'object', body: ' extras: false ' }
+ */
+export function readApiValue(source: string): ApiValue {
+  const api =
+    /static\s+(?:override\s+)?(?:readonly\s+)?api\s*(?::\s*[A-Za-z_$][\w$.<>, ]*)?=\s*(\{[^{}]*\}|[^\n;]*)/.exec(
+      withoutComments(source),
+    )
+  if (api === null) return { kind: 'absent' }
+  const value = api[1]?.trim() ?? ''
+  if (value === 'false' || value === 'true') return { kind: 'boolean' }
+  const object = /^\{([^{}]*)\}$/.exec(value)
+  return object === null ? { kind: 'unreadable', value } : { kind: 'object', body: object[1] ?? '' }
+}
+
 /**
  * What a model file says about its extras: a list, `false` (none), or `undefined` (nothing said:
  * the app's default). An `api` value that can't be read as text (a variable, a spread) is a
@@ -449,23 +660,17 @@ function modelExtras(
   file: string,
   warnings: string[],
 ): readonly ResourceExtra[] | false | undefined {
-  const code = withoutComments(source)
-  // The value up to the end of its line, or, for an object literal, up to its closing brace,
-  // however many lines it spans (`{⏎ extras: false ⏎}` must be read, not fall back to a default).
-  const api = /static\s+(?:readonly\s+)?api\s*=\s*(\{[^{}]*\}|[^\n;]*)/.exec(code)
-  if (api === null) return undefined
-  const value = api[1]?.trim() ?? ''
+  const api = readApiValue(source)
   // `api = false` turns the whole API off; that is decided elsewhere and has no extras to read.
-  if (value === 'false' || value === 'true') return undefined
-  const object = /^\{([^{}]*)\}$/.exec(value)
-  if (object === null) {
+  if (api.kind === 'absent' || api.kind === 'boolean') return undefined
+  if (api.kind === 'unreadable') {
     // Fail closed: a value migrate can't read opens no extra, whatever config/api.ts says.
     warnings.push(
-      `${file}: \`static api = ${value}\` can't be read without running the file, so no extra routes are written for it. Write a literal such as \`{ extras: ['options', 'count'] }\`.`,
+      `${file}: \`static api = ${api.value}\` can't be read without running the file, so no extra routes are written for it. Write a literal such as \`{ extras: ['options', 'count'] }\`.`,
     )
     return []
   }
-  const extras = /\bextras\s*:\s*(false|\[([^\]]*)\])/.exec(object[1] ?? '')
+  const extras = /\bextras\s*:\s*(false|\[([^\]]*)\])/.exec(api.body)
   if (extras === null) return undefined
   if (extras[1] === 'false') return false
   const names = [...(extras[2] ?? '').matchAll(/['"]([A-Za-z]+)['"]/g)].map(
@@ -550,6 +755,9 @@ function renderRoutesFile(
     '// - Your own controller: create app/http/controllers/<model>.controller.ts exporting',
     '//   <Model>Controller (node strut make:controller CustomerController --resource).',
     '// - No API for a model: add `static readonly api = false` to its class.',
+    '// - A list route per to-many relation (GET /<path>/{id}/<relation>): add',
+    "//   `static readonly api = { relations: ['<relation>'] }` to the model, or set",
+    '//   `relatedRoutes: true` in config/api.ts for every model the generated controller serves.',
     // No resources yet: no import at all, because an unused `Route` fails `tsc` under the app's
     // `noUnusedLocals` (N-05). The file must typecheck in every state: none, one or many.
     ...(resources.length === 0
@@ -574,6 +782,9 @@ function renderRoutesFile(
       ...(resource.extras === undefined
         ? []
         : [`extras: [${resource.extras.map((name) => `'${name}'`).join(', ')}]`]),
+      ...(resource.relations === undefined
+        ? []
+        : [`relations: [${resource.relations.map((name) => `'${name}'`).join(', ')}]`]),
     ]
     const options = settings.length === 0 ? '' : `, { ${settings.join(', ')} }`
     lines.push(`  ${RESOURCE_MARKER} ${resource.table}`)

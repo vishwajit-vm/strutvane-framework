@@ -36,6 +36,16 @@ export type ServedPolicy = Policy<unknown> | null | undefined
 export interface ServedPolicies {
   /** The policy `model` is served under (see {@link ServedPolicy}). */
   policyFor(model: object): Promise<ServedPolicy>
+  /**
+   * RFC-0046 §5: whether `model`'s own API lists it under its policy alone: some
+   * `ResourceController` serves its `index`, and none of them narrows its lists further
+   * (`indexConstraints()`) or turns `relatedQueries` off. Only then do the related query forms
+   * (related list routes, nested and `*` includes, counts) follow its policy; otherwise they treat
+   * it as admins only, because they can't replay what the model's own controller adds. Decided
+   * per table (a relation may name another class for the same table, such as a scoped variant).
+   * Absent (an older binding): `false`.
+   */
+  listedAlike?(table: string): Promise<boolean>
 }
 
 /**

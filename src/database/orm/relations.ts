@@ -14,7 +14,7 @@ import { compileDelete, compileInsert } from '../sql/compile.ts'
 import { Builder } from './builder.ts'
 import { toDatabase } from './casts.ts'
 import { ModelNotFoundError, OrmUsageError } from './errors.ts'
-import { type PerParentCap, perParentCapOf } from './include-cap.ts'
+import { loadPerParent, type PerParentCap, perParentCapOf } from './include-cap.ts'
 import type { ModelBase } from './model.ts'
 import {
   attribute,
@@ -243,25 +243,69 @@ export class HasManyRelation<TRelated extends AnyModelClass>
     constrain: StoredCallback | undefined,
   ): Promise<ModelBase[]> {
     const groups = new Map<string, ModelBase[]>()
-    const loaded: ModelBase[] = []
     for (const keys of chunks(distinctKeys(parents, this.#localKey))) {
-      const query = new Builder<TRelated, InstanceOf<TRelated>>(this.#related)
-      query.addCondition({
-        kind: 'in',
-        conjunction: 'and',
-        column: { alias: this.#related.table, column: this.#foreignKey },
-        values: keys,
-        negated: false,
-      })
-      query.applyConstraint(constrain)
-      for (const { model } of await query.fetchWithRows()) {
-        addToGroup(groups, keyText(attribute(model, this.#foreignKey)), model)
-        loaded.push(model)
-      }
+      const query = this.#eagerQuery(keys, constrain)
+      // A nested or `*` include of a generated API caps the rows per parent (RFC-0046 §5.2).
+      const cap = perParentCapOf(query)
+      if (cap === undefined) {
+        for (const { model } of await query.fetchWithRows())
+          addToGroup(groups, keyText(attribute(model, this.#foreignKey)), model)
+      } else await this.#loadCapped(keys, constrain, cap, groups)
     }
     for (const parent of parents)
       setLoaded(parent, name, groups.get(keyText(attribute(parent, this.#localKey))) ?? [])
-    return loaded
+    return [...groups.values()].flat()
+  }
+
+  /** The eager-load query for some parents: related rows pointing at them, constrained. */
+  #eagerQuery(
+    keys: readonly unknown[],
+    constrain: StoredCallback | undefined,
+  ): Builder<TRelated, InstanceOf<TRelated>> {
+    const query = new Builder<TRelated, InstanceOf<TRelated>>(this.#related)
+    query.addCondition({
+      kind: 'in',
+      conjunction: 'and',
+      column: { alias: this.#related.table, column: this.#foreignKey },
+      values: keys,
+      negated: false,
+    })
+    query.applyConstraint(constrain)
+    return query
+  }
+
+  /** Load with a per-parent cap in bounded rounds ({@link loadPerParent}), as belongsToMany does. */
+  async #loadCapped(
+    keys: readonly unknown[],
+    constrain: StoredCallback | undefined,
+    cap: PerParentCap,
+    groups: Map<string, ModelBase[]>,
+  ): Promise<void> {
+    await loadPerParent(
+      keys,
+      cap,
+      async (open, limit) =>
+        (await this.#ordered(this.#eagerQuery(open, constrain)).limit(limit).fetchWithRows()).map(
+          ({ model }) => ({ model, parent: keyText(attribute(model, this.#foreignKey)) }),
+        ),
+      (parent, model) => addToGroup(groups, parent, model),
+      keyText,
+    )
+  }
+
+  /** Parent key first, then the related primary key: stable, and each parent's rows together. */
+  #ordered(
+    query: Builder<TRelated, InstanceOf<TRelated>>,
+  ): Builder<TRelated, InstanceOf<TRelated>> {
+    query.addOrder({
+      column: { alias: this.#related.table, column: this.#foreignKey },
+      direction: 'asc',
+    })
+    query.addOrder({
+      column: { alias: this.#related.table, column: this.#related.info().primaryKey.name },
+      direction: 'asc',
+    })
+    return query
   }
 
   subquery(
@@ -457,7 +501,7 @@ export class BelongsToManyRelation<TRelated extends AnyModelClass>
       if (cap === undefined) {
         for (const { model, row } of await query.fetchWithRows())
           addToGroup(groups, keyText(row['sv_pivot_parent']), model)
-      } else await this.#loadCapped(keys, constrain, query, cap, groups)
+      } else await this.#loadCapped(keys, constrain, cap, groups)
     }
     for (const parent of parents)
       setLoaded(parent, name, groups.get(keyText(attribute(parent, 'id'))) ?? [])
@@ -493,46 +537,25 @@ export class BelongsToManyRelation<TRelated extends AnyModelClass>
    * Load with a per-parent cap, in a bounded number of rows (RFC-0009 §7). One query takes at most
    * `parents × max + 1` rows, ordered by parent and then related key, so each parent's rows are
    * together. A parent with more than `max` rows is cut at `max` (and reported). If the bound was
-   * reached, a parent whose rows may be incomplete (the last one seen, and any not seen yet) is
-   * loaded on its own with `max + 1` rows, so one busy parent never starves the others.
+   * reached, the parents whose rows may be incomplete (the last one seen, and any not seen yet) are
+   * read again in the next round ({@link loadPerParent}), so one busy parent never starves the others.
    */
   async #loadCapped(
     keys: readonly unknown[],
     constrain: StoredCallback | undefined,
-    query: Builder<TRelated, InstanceOf<TRelated>>,
     cap: PerParentCap,
     groups: Map<string, ModelBase[]>,
   ): Promise<void> {
-    const limit = keys.length * cap.max + 1
-    const rows = await this.#ordered(query).limit(limit).fetchWithRows()
-    const seen = new Map<string, ModelBase[]>()
-    const finished = new Set<string>()
-    let previous: string | undefined
-    for (const { model, row } of rows) {
-      const parent = keyText(row['sv_pivot_parent'])
-      if (previous !== undefined && parent !== previous) finished.add(previous)
-      previous = parent
-      const list = seen.get(parent) ?? []
-      seen.set(parent, list)
-      if (list.length < cap.max) list.push(model)
-      else {
-        cap.onCut()
-        finished.add(parent)
-      }
-    }
-    const complete = rows.length < limit
-    for (const key of keys) {
-      const parent = keyText(key)
-      if (complete || finished.has(parent)) {
-        for (const model of seen.get(parent) ?? []) addToGroup(groups, parent, model)
-        continue
-      }
-      const own = await this.#ordered(this.#eagerQuery([key], constrain))
-        .limit(cap.max + 1)
-        .fetchWithRows()
-      if (own.length > cap.max) cap.onCut()
-      for (const { model } of own.slice(0, cap.max)) addToGroup(groups, parent, model)
-    }
+    await loadPerParent(
+      keys,
+      cap,
+      async (open, limit) =>
+        (await this.#ordered(this.#eagerQuery(open, constrain)).limit(limit).fetchWithRows()).map(
+          ({ model, row }) => ({ model, parent: keyText(row['sv_pivot_parent']) }),
+        ),
+      (parent, model) => addToGroup(groups, parent, model),
+      keyText,
+    )
   }
 
   /** Parent key first, then the related primary key: stable, and each parent's rows together. */

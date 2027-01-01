@@ -82,6 +82,8 @@ export interface CompiledRoute {
   readonly pattern: RegExp
   /** The resource action this route serves (`posts.show` → `show`), for boot checks. */
   readonly resourceAction?: string
+  /** The relation a related list route serves (`customers.related.orders` → `orders`, RFC-0046 §5.3). */
+  readonly relation?: string
   /** `true` for a `Route.fallback()`. */
   readonly fallback?: boolean
   /** Route model binding includes soft-deleted rows (`.withTrashed()`). */
@@ -260,18 +262,19 @@ function flatten(
     } else {
       for (const route of entry.routes) {
         // RFC-0046: an extra also gets the per-action middleware of the action it extends
-        // (`middlewareFor(['destroy'], …)` guards bulk and force delete too), before its own.
-        const base = extraBase(route.action)
+        // (`middlewareFor(['destroy'], …)` guards bulk and force delete too), before its own. A
+        // related list route is a view of `show`: it gets `show`'s middlewareFor() (§5.3).
+        const base = route.action === 'related' ? 'show' : extraBase(route.action)
         const own = [
           ...entry.middlewareList,
           ...(base === undefined ? [] : (entry.middlewareByAction[base] ?? [])),
-          ...(entry.middlewareByAction[route.action] ?? []),
+          ...(route.action === 'related' ? [] : (entry.middlewareByAction[route.action] ?? [])),
         ]
         table.push(
           compileOne({
             methods: route.methods,
             uri: joinPath(scope.prefix, route.path),
-            name: `${scope.namePrefix}${entry.resourceName}.${route.action}`,
+            name: `${scope.namePrefix}${entry.resourceName}.${route.name ?? route.action}`,
             action: { kind: 'controller', controller: entry.controller, method: route.action },
             middleware: [...scope.middleware, ...own],
             ownMiddleware: own,
@@ -280,6 +283,7 @@ function flatten(
               ...entry.excludedMiddleware.map((alias) => ({ alias, source: 'route' as const })),
             ],
             resourceAction: route.action,
+            ...(route.relation === undefined ? {} : { relation: route.relation }),
             ...(route.withTrashed === true ? { withTrashed: true } : {}),
           }),
         )

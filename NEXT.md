@@ -1,28 +1,23 @@
-# feat/resource-api-extras: RFC-0046 resource API extras, part 1 (2027-01-01)
+# feat/resource-related-queries: RFC-0046 part 2 (items 6–9)
 
-Worktree `packages/_work/fw-api-extras`, branch `feat/resource-api-extras` from `origin/main` 7915473, with
-`origin/main` merged in before the PR. Design: hub RFC-0046 (hub#135, proposed, not accepted yet). The notes of
-earlier branches are in git history: `git show <branch head>:NEXT.md`.
+Worktree `packages/_work/fw-related`, branch `feat/resource-related-queries` from `origin/main` c8c0ae2 (framework
+0.7.1). Part 1 (items 1–5, the extras) is framework PR #205 (`feat/resource-api-extras`); both ship in 0.8.0 with
+RFC-0048 (storage parity). Spec: hub `docs/rfcs/0046-resource-api-extras.md` §5, §6, §8 (hub PR #135, merged).
 
-## Done (PR 1: RFC-0046 items 1–5)
-- Opt-in extras on `Route.apiResource(..., { extras })`: `options`, `count`, `export`, `bulk` (store, update,
-  delete), `trash` (trashed list, bulk restore, force delete). Each inherits `only`/`except` and `middlewareFor()`
-  from the action it extends; collection extras are registered before `/{id}`.
-- `ResourceController` actions, `resource-extras-support.ts` (query narrowing, batch reading, export stream with
-  idle/total deadlines), `csv.ts` (`csvCell`, formula-safe, separator-aware).
-- `configureOrm` limits `maxBatchSize`, `maxExportRows`, `maxOptionsPerPage`, `exportTimeoutSeconds`; manifest
-  capabilities + `limits`; role map `export` / `forceDelete`; `migrate` writes extras only with
-  `resourceExtras: true` in `config/api.ts` or a model's `static api = { extras }`.
-- Boot check `extra_skips_override`. Security review done; every medium fixed, the rest recorded privately.
-- Tests: `test/routing/resource-extras.test.ts`, `test/http/resource-extras-support.test.ts`,
-  `test/database/orm/resource-extras.test.ts` (SQLite, PostgreSQL, MySQL, MariaDB),
-  `test/runtime/resource-extras-generation.test.ts`, type tests in `test/routing/types.test-d.ts`.
+## Done
+- `?include=*`, nested includes (depth cap, per-hop access, per-parent caps on every to-many hop and the shared row
+  budget in nested / `*` requests), `?withCount=` (constrained `Builder.withCount({ … })`), the related list route
+  (`relations` option, `related` action, `Model.paginateRelated`), `relatedQueries = false`, `configureOrm` limits,
+  manifest `relationRoutes`, generator opt-in (`relatedRoutes` in `config/api.ts`, `api.relations` per model).
+- Tests: `test/database/orm/related-queries.test.ts` (ORM, every engine), `related-queries-http.test.ts` (HTTP with
+  policies, every engine), `test/runtime/resource-generation.test.ts` (generator), `test/routing/types.test-d.ts`.
+- Docs: `docs/crud-api.md` § "Related data", README pointer. Changeset: minor.
 
-## Next (PR 2: RFC-0046 items 6–9, not started)
-- `?include=*`, nested includes (depth 2, policy at every hop, caps only for the new forms), the related list
-  route `GET /<path>/{id}/<relation>` (`relationRoutes`), `?withCount=`; attack tests for each.
-- ui: the screens are tracked in strutvane-ui#48 / #47 (comments link this PR).
+## Merged with PR #205
+PR #205 (part 1, the extras) was merged into `main` first; `origin/main` is merged into this branch. Conflicts were
+resolved by keeping both: `ListOptions` has `base` and `onlyTrashed`; `ResourceOptions` has `extras` then `relations`;
+related routes come after the extras' member routes; both `static api` keys go through one reader
+(`readApiValue` in `src/runtime/resource-generation.ts`).
 
-## How to verify
-`npm ci && npm run ci`; the real-engine suite needs Docker for PostgreSQL/MySQL/MariaDB
-(`STRUTVANE_TEST_DOCKER=off` runs SQLite only).
+## Verify
+`npm ci && npm run ci`; Docker engines for the server suites (`STRUTVANE_TEST_DOCKER=off` runs SQLite/PGlite only).
