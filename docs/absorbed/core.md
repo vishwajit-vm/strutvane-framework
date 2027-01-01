@@ -166,4 +166,4 @@ Please report vulnerabilities privately. See [SECURITY.md](SECURITY.md).
 
 ## License
 
-[MIT](LICENSE) © 2026 The Strutvane Authors
+[MIT](LICENSE) © 2026 Vishwajit Mall
