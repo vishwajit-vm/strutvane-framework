@@ -818,3 +818,137 @@ export class Tag extends Model('tags', { fillable: ['name'] }) {}
     expect(notice).toContain("fillable: ['product_id', 'tag_id']")
   })
 })
+
+describe('related list routes in the generated file (RFC-0046 §5.3, §6)', () => {
+  const ORDERS = migration(`    schema.create('orders', (t) => {
+      t.id()
+      t.foreignId('customer_id').constrained()
+      t.string('number', 30)
+    })`)
+  const order = `import { Model } from '${SRC}/database/index.ts'
+import { Customer } from './customer.ts'
+
+export class Order extends Model('orders', { fillable: ['customer_id', 'number'] }) {
+  customer() {
+    return this.belongsTo(Customer, 'customer_id')
+  }
+}
+`
+  const customer = (api: string): string => `import { Model } from '${SRC}/database/index.ts'
+import { Order } from './order.ts'
+
+export class Customer extends Model('customers', { fillable: ['name', 'email'] }) {
+  ${api}
+  orders() {
+    return this.hasMany(Order, 'customer_id')
+  }
+  restore() {
+    return this.hasMany(Order, 'customer_id')
+  }
+}
+`
+  function shop(api: string): string {
+    const root = appFolder()
+    write(root, 'database/migrations/2026_01_03_000000_create_orders_table.ts', ORDERS)
+    write(root, 'app/models/order.ts', order)
+    write(root, 'app/models/customer.ts', customer(api))
+    return root
+  }
+  const generatedLine = (root: string): string =>
+    read(root, 'routes/resources.gen.ts')
+      .split('\n')
+      .find((line) => line.includes("Route.apiResource('customers'")) ?? ''
+
+  test('off by default; a model lists its own, and wrong names are warned about', async () => {
+    const plain = shop('')
+    await migrate(plain)
+    expect(generatedLine(plain)).toBe(
+      "  Route.apiResource('customers', CustomerController).middleware('auth'),",
+    )
+    const listed = shop("static readonly api = { relations: ['orders', 'customer', 'nope'] }")
+    const output = await migrate(listed)
+    expect(generatedLine(listed)).toContain("{ relations: ['orders'] }")
+    const warnings = output.warn.join('\n')
+    expect(warnings).toContain(
+      '"customer" in Customer\'s api.relations is not a hasMany or belongsToMany',
+    )
+    expect(warnings).toContain('"nope" in Customer\'s api.relations')
+  })
+
+  test('config/api.ts relatedRoutes turns them on; reserved names and the app’s own routes are skipped', async () => {
+    const root = shop('')
+    write(root, 'config/api.ts', "export default { prefix: '/api', relatedRoutes: true }\n")
+    const output = await migrate(root)
+    // `restore` would collide with the restore route: skipped, with a warning; the file boots.
+    expect(generatedLine(root)).toContain("{ relations: ['orders'] }")
+    expect(output.warn.join('\n')).toContain(
+      'the relation "restore" would take /customers/{id}/restore',
+    )
+    // The app's own route for the same URL wins.
+    write(
+      root,
+      'routes/api.ts',
+      API_ROUTES.replace(
+        "Route.get('/health', HealthController).name('api.health')",
+        "Route.get('/health', HealthController).name('api.health'), Route.get('/customers/{customer}/orders', HealthController)",
+      ),
+    )
+    const again = await migrate(root)
+    expect(generatedLine(root)).not.toContain('relations')
+    expect(again.warn.join('\n')).toContain('Your routes already serve /customers/{…}/orders')
+  })
+
+  test('targets that opted out, names a route can’t take, typed options and other routes files', async () => {
+    const root = shop("static override readonly api: ApiOptions = { relations: ['orders'] }")
+    write(root, 'config/api.ts', "export default { prefix: '/api', relatedRoutes: true }\n")
+    // The typed, `override` form is read.
+    await migrate(root)
+    expect(generatedLine(root)).toContain("{ relations: ['orders'] }")
+    // A target whose model opted out of the API is never listed through another model.
+    write(
+      root,
+      'app/models/order.ts',
+      order.replace('{\n  customer()', '{\n  static readonly api = false\n  customer()'),
+    )
+    const optedOut = await migrate(root)
+    expect(generatedLine(root)).not.toContain('relations')
+    expect(optedOut.warn.join('\n')).toContain(
+      'points at orders, whose model says `static readonly api = false`',
+    )
+    // A route in another routes file wins too.
+    write(root, 'app/models/order.ts', order)
+    write(root, 'routes/web.ts', "export default [Route.get('/customers/{customer}/orders', X)]\n")
+    const mine = await migrate(root)
+    expect(generatedLine(root)).not.toContain('relations')
+    expect(mine.warn.join('\n')).toContain('Your routes already serve /customers/{…}/orders')
+  })
+
+  test('a relation method that can’t name a segment is skipped, so the file still boots', async () => {
+    const root = shop('')
+    write(
+      root,
+      'app/models/customer.ts',
+      customer('').replace(
+        '  orders() {',
+        "  order_lines() {\n    return this.hasMany(Order, 'customer_id')\n  }\n  orders() {",
+      ),
+    )
+    write(root, 'config/api.ts', "export default { prefix: '/api', relatedRoutes: true }\n")
+    const output = await migrate(root)
+    expect(generatedLine(root)).toContain("{ relations: ['orders'] }")
+    expect(output.warn.join('\n')).toContain(
+      'the relation method "order_lines" can\'t name a route segment',
+    )
+  })
+
+  test('relations: false opts a model out; an unreadable list is warned about and gives none', async () => {
+    const off = shop('static readonly api = { relations: false }')
+    write(off, 'config/api.ts', "export default { prefix: '/api', relatedRoutes: true }\n")
+    await migrate(off)
+    expect(generatedLine(off)).not.toContain('relations')
+    const computed = shop('static readonly api = { relations: NAMES }')
+    const output = await migrate(computed)
+    expect(generatedLine(computed)).not.toContain('relations')
+    expect(output.warn.join('\n')).toContain('is not a plain list of relation names')
+  })
+})

@@ -35,6 +35,20 @@ export interface OrmConfig {
    */
   readonly maxAggregateGroups: number
   /**
+   * RFC-0046 §5: the most relations `?include=*` may expand to (default 10). A model with more
+   * allow-listed relations answers 422 `too_many_includes`, whatever the caller may see.
+   */
+  readonly maxWildcardIncludes: number
+  /** RFC-0046 §5.2: the deepest `?include=` path, `orders.items` being 2 (default 2, at most 3). */
+  readonly maxIncludeDepth: number
+  /**
+   * RFC-0046 §5.2: the most rows all includes of one request may load when it uses a nested path
+   * or `*` (default 5,000); past it, 422 `include_too_large`.
+   */
+  readonly maxIncludedRows: number
+  /** RFC-0046 §5.4: the most relations one `?withCount=` may name (default 5). */
+  readonly maxRelationCounts: number
+  /**
    * The most items one bulk request (`POST/PATCH /posts/bulk`, `POST /posts/bulk/delete`,
    * `POST /posts/bulk/restore`) may carry (RFC-0046 §4.4); more is refused with `batch_too_large`
    * before any item is read. Default 100; range 1–1,000.
@@ -98,6 +112,17 @@ export interface UnsafeTenancyEvent {
 /** The upper bound of `maxAggregateGroups` (and of a per-call `maxGroups`). */
 export const MAX_AGGREGATE_GROUPS = 1_000_000
 
+/** The RFC-0046 §5 caps and their upper bounds: a typo fails at boot, never opens a huge read. */
+const RELATED_QUERY_LIMITS: readonly (readonly [
+  'maxWildcardIncludes' | 'maxIncludeDepth' | 'maxIncludedRows' | 'maxRelationCounts',
+  number,
+])[] = [
+  ['maxWildcardIncludes', 50],
+  ['maxIncludeDepth', 3],
+  ['maxIncludedRows', 50_000],
+  ['maxRelationCounts', 20],
+]
+
 /** The RFC-0046 limits and their upper bounds. */
 const RESOURCE_LIMITS: readonly (readonly [
   'maxBatchSize' | 'maxExportRows' | 'maxOptionsPerPage' | 'exportTimeoutSeconds',
@@ -115,6 +140,10 @@ let config: OrmConfig = {
   maxInValues: 1000,
   maxIncludedPerParent: 100,
   maxAggregateGroups: 10_000,
+  maxWildcardIncludes: 10,
+  maxIncludeDepth: 2,
+  maxIncludedRows: 5_000,
+  maxRelationCounts: 5,
   maxBatchSize: 100,
   maxExportRows: 10_000,
   maxOptionsPerPage: 50,
@@ -140,6 +169,13 @@ let tenancyKnown = false
  * configureOrm({ maxPerPage: 500 })
  */
 export function configureOrm(changes: Partial<OrmConfig>): void {
+  for (const [name, max] of RELATED_QUERY_LIMITS) {
+    const value = changes[name]
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1 || value > max))
+      throw new RangeError(
+        `configureOrm: ${name} must be a whole number from 1 to ${max.toLocaleString('en')}; got ${String(value)}.`,
+      )
+  }
   const cap = changes.maxIncludedPerParent
   if (cap !== undefined && (!Number.isSafeInteger(cap) || cap < 1))
     throw new RangeError(

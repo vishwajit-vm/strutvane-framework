@@ -27,7 +27,9 @@ RFC: hub `rfc/storage-parity` (hub#137, draft), `docs/rfcs/0048-storage-parity.m
 
 - PR #206 opened (Closes #204). RFC-0048 accepted (decision #178, hub#137): Q1 local permissions on by
   default (Laravel's 0644/0600, 0755/0700; `DEFAULT_LOCAL_PERMISSIONS`), Q2 deleteMany, Q3 501, Q4
-  read-through deletes both. origin/main (#202 add-on rename, #205) merged in.
+  read-through deletes both. origin/main (#202 add-on rename, #205) merged in; then origin/main b853ae3
+  (#207, RFC-0046 part 2 related queries) merged in, conflicts kept both sides (messages.ts: #207's
+  `include_too_large` and the storage catalog; this file keeps this branch's notes).
 
 ## Next
 - PR CI green, then the coordinator merges (not this branch's agent).

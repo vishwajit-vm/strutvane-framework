@@ -30,6 +30,8 @@ export interface MatchedRoute {
   readonly uri: string
   /** `PostController@show`, or `Closure`. */
   readonly action: string
+  /** On a related list route (RFC-0046 §5.3), the relation it lists. */
+  readonly relation?: string
 }
 
 /**

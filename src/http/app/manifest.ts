@@ -75,6 +75,8 @@ export interface ManifestResource {
    * `restore` for a `POST …/{id}/restore` route to the same controller).
    */
   readonly actions: ReadonlySet<string>
+  /** The relations with a related list route to this controller (RFC-0046 §5.3). */
+  readonly relationRoutes?: ReadonlySet<string>
   /** The controller's metadata (table, model name, labels, fields). */
   readonly metadata: ResourceMetadata
   /** The policy in force; `undefined` denies everything. */
@@ -103,6 +105,12 @@ export interface AppManifestOptions {
    * relation pass runs after the last one. Omitted: no handlers run (unit tests, tools).
    */
   readonly hooks?: HookRegistry<Record<string, unknown>>
+  /**
+   * RFC-0046 §5: whether a table's own API lists it under its policy alone (`ServedPolicies`).
+   * A relation route to any other table answers admins only, so it is left out of
+   * `relationRoutes` (the hint never offers a tab that answers 403). Omitted: none is listed.
+   */
+  readonly listedAlike?: (table: string) => Promise<boolean>
 }
 
 /** `resources.json` filter operators → the manifest's (contracts) operators. */
@@ -140,6 +148,31 @@ const TYPES: Readonly<Record<string, string>> = Object.freeze({
 
 /** A field name the UI accepts (it ends up in URLs and DOM ids). */
 const FIELD_NAME = /^[A-Za-z][A-Za-z0-9_]*$/
+
+/**
+ * The relations of `resource` with a related list route whose related resource this actor may
+ * list (RFC-0046 §8): the related table is in this actor's manifest with `list`. Deny by default:
+ * a relation `resources.json` doesn't describe, or whose target isn't served, is left out.
+ */
+async function listableRelationRoutes(
+  resource: ManifestResource,
+  full: GeneratedResource | undefined,
+  context: RelationContext,
+  listedAlike: ((table: string) => Promise<boolean>) | undefined,
+): Promise<string[]> {
+  const routed = resource.relationRoutes
+  if (routed === undefined || routed.size === 0 || full === undefined || listedAlike === undefined)
+    return []
+  const declared = Array.isArray(full.relations) ? full.relations : []
+  const shown: string[] = []
+  for (const relation of declared) {
+    if (!routed.has(relation.name)) continue
+    if (relation.kind !== 'hasMany' && relation.kind !== 'belongsToMany') continue
+    if (context.described.get(relation.resource)?.capabilities.list !== true) continue
+    if (await listedAlike(relation.resource)) shown.push(relation.name)
+  }
+  return shown
+}
 
 /**
  * Build the manifest for one actor.
@@ -200,9 +233,19 @@ export async function buildAppManifest(options: AppManifestOptions): Promise<Res
       const descriptor = await manyToManyOf(relation, entry.resource, context)
       if (descriptor !== undefined) relations.push(descriptor)
     }
+    const relationRoutes = await listableRelationRoutes(
+      entry.resource,
+      full,
+      context,
+      options.listedAlike,
+    )
     // Only when there is one: an older UI never sees the member, and a newer one treats a
     // missing member as none.
-    resources.push(relations.length > 0 ? { ...entry.descriptor, relations } : entry.descriptor)
+    resources.push({
+      ...entry.descriptor,
+      ...(relations.length > 0 ? { relations } : {}),
+      ...(relationRoutes.length > 0 ? { relationRoutes } : {}),
+    })
   }
   const built: ResourceManifest = {
     manifestVersion: MANIFEST_VERSION,

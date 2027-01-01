@@ -113,6 +113,49 @@ describe('route names and parameters are typed from routes files', () => {
   })
 })
 
+describe('related list routes are typed (RFC-0046 §5.3)', () => {
+  const related = defineRoutes([
+    Route.apiResource('customers', PostController, { relations: ['orders', 'lineItems'] }),
+    Route.apiResource('drafts', PostController, { relations: ['orders'], except: ['show'] }),
+  ])
+  type Registry = RoutesOf<[typeof related]>
+
+  it('names each route <resource>.related.<relation>, with the parent parameter', () => {
+    expectTypeOf<keyof Registry['customers.related.orders']>().toEqualTypeOf<'customer'>()
+    expectTypeOf<keyof Registry['customers.related.lineItems']>().toEqualTypeOf<'customer'>()
+    // They follow show: no show, no related routes.
+    expectTypeOf<
+      'drafts.related.orders' extends keyof Registry ? true : false
+    >().toEqualTypeOf<false>()
+  })
+
+  it('needs a `related` action on the controller', () => {
+    /** The five API actions, but no `related`. */
+    class FiveActions {
+      index(ctx: HttpContext): Response {
+        return handler(ctx)
+      }
+      store(ctx: HttpContext): Response {
+        return handler(ctx)
+      }
+      show(ctx: HttpContext): Response {
+        return handler(ctx)
+      }
+      update(ctx: HttpContext): Response {
+        return handler(ctx)
+      }
+      destroy(ctx: HttpContext): Response {
+        return handler(ctx)
+      }
+    }
+    typeOnly(() => {
+      Route.apiResource('plain', FiveActions)
+      // @ts-expect-error: relations need a `related(ctx)` action
+      Route.apiResource('plain', FiveActions, { relations: ['orders'] })
+    })
+  })
+})
+
 describe('controller method references are checked', () => {
   it('rejects a method the controller does not have, or a property that is not an action', () => {
     typeOnly(() => {

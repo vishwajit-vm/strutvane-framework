@@ -50,6 +50,10 @@ export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'validation.include_not_allowed': 'Including "{relation}" is not allowed.',
   'validation.unique_combination': 'This combination of {attributes} is already taken.',
   'validation.too_many_includes': 'Include at most {max} relations.',
+  // RFC-0046 §5: nested includes, `*` and relation counts.
+  'validation.include_too_deep': 'An include path can be at most {max} relations deep.',
+  'validation.count_not_allowed': 'Counting "{relation}" is not allowed.',
+  'validation.too_many_counts': 'Count at most {max} relations.',
   // framework#195: the generated CRUD list API has no cursor parameter, so the message names what
   // every list accepts: narrow it, or sort it the other way round.
   'validation.page_too_deep':
@@ -106,6 +110,10 @@ export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'errors.query_timed_out.title': 'Request took too long',
   'errors.query_timed_out.detail':
     'Reading the data for this request took too long. Narrow the request, or try again later.',
+  // RFC-0046 §5.2: the includes of one nested or `*` request together passed `maxIncludedRows`.
+  'errors.include_too_large.title': 'Too many included records',
+  'errors.include_too_large.detail':
+    'The includes of this request would load more than {max} records. Include less, or page through the related list route (for example /customers/7/orders).',
   // RFC-0048: storage (read-only disks, cross-tenant copies, unsupported operations).
   ...STORAGE_MESSAGES_EN,
 })
@@ -140,6 +148,8 @@ export const FRAMEWORK_ERRORS: readonly ErrorDefinition[] = Object.freeze([
       ['aggregate_out_of_range', 500, 'Result out of range'],
       ['query_aborted', 503, 'Request cancelled'],
       ['query_timed_out', 503, 'Request took too long'],
+      // RFC-0046 §5.2: refused, never silently cut (the per-parent cap is the reported cut).
+      ['include_too_large', 422, 'Too many included records'],
     ] as const
   ).map(([code, status, title]) =>
     Object.freeze({ code, status, title, owner: '@strutvane/framework' }),

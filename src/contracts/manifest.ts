@@ -267,6 +267,12 @@ export interface ResourceDescriptor {
    */
   readonly relations?: readonly ResourceRelationDescriptor[]
   /**
+   * RFC-0046 §8: the relations with a related list route (`GET /customers/{id}/orders`) whose
+   * related resource this actor may list, so a detail screen can show a tab per relation.
+   * Optional and additive: treat a missing value as `[]`.
+   */
+  readonly relationRoutes?: readonly string[]
+  /**
    * The caps of the resource's extra routes (RFC-0046 §8). Optional and additive: sent only when
    * the resource has a bulk, export or options route.
    */

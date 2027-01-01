@@ -1129,7 +1129,13 @@ export class Application implements CoreApplication<object> {
       logger.warn(
         `The tables ${tables.join(' and ')} share the resource name "${type}", so the role map of config/auth.ts applies to neither (admins only) and a PermissionProvider is never asked about them. Rename one of the tables, or give each model a policy file (node strut make:policy).`,
       )
-    container.value(ServedPoliciesToken, { policyFor: (model) => this.#servedPolicy(model) })
+    container.value(ServedPoliciesToken, {
+      policyFor: (model) => this.#servedPolicy(model),
+      listedAlike: async (table) => {
+        await this.#servedOnce()
+        return this.#listedAlike.has(table)
+      },
+    })
     // Every connection checks its settings on first use and its runtime role when it opens
     // (CONSISTENCY #132): production refuses, elsewhere the log says what production would refuse.
     const databaseSafety = {
@@ -1834,7 +1840,13 @@ export class Application implements CoreApplication<object> {
             throw new NotFoundError()
           }
           const routed = ctx.forRoute(
-            { name: route.name, method, uri: route.uri, action: actionLabel(route.action) },
+            {
+              name: route.name,
+              method,
+              uri: route.uri,
+              action: actionLabel(route.action),
+              ...(route.relation === undefined ? {} : { relation: route.relation }),
+            },
             matched?.params ?? { fallbackPlaceholder: path },
             { ...ctx.state, method },
           )
@@ -1876,6 +1888,11 @@ export class Application implements CoreApplication<object> {
       maxPerPage: maxListPageSize(),
       // `manifest.build` handlers adapt it to the actor (auth's field rules, framework#44).
       hooks: this.make(HooksToken),
+      // RFC-0046 §5: a related list tab only where the related route follows the target's policy.
+      listedAlike: async (table) => {
+        await this.#servedOnce()
+        return this.#listedAlike.has(table)
+      },
     })
     // RFC-0016: the screens and sidebar links this actor may see (deny by default).
     const container = this.container
@@ -1928,6 +1945,8 @@ export class Application implements CoreApplication<object> {
   }
 
   #served: Promise<Map<object, Policy<unknown> | null>> | undefined
+  /** Tables whose own API lists them under their policy alone (filled with {@link #served}). */
+  #listedAlike: ReadonlySet<string> = new Set()
 
   async #collectServedPolicies(): Promise<Map<object, Policy<unknown> | null>> {
     const booted = this.#booted('related policies')
@@ -1936,6 +1955,10 @@ export class Application implements CoreApplication<object> {
     // The model each controller class serves (`null`: not a ResourceController).
     const models = new Map<ControllerClass, object | null>()
     const gated = new Set<object>()
+    // RFC-0046 §5: tables some controller lists (`index`), and tables a controller narrows.
+    const tables = new Map<ControllerClass, string>()
+    const indexed = new Set<string>()
+    const narrowed = new Set<string>()
     for (const route of [...booted.routes, ...booted.fallbacks.map((fallback) => fallback.route)]) {
       const action = route.action
       if (action.kind !== 'controller') continue
@@ -1954,8 +1977,13 @@ export class Application implements CoreApplication<object> {
             null
           // A second controller class for the same model must agree, or neither decides.
           byModel.set(model, byModel.has(model) && byModel.get(model) !== policy ? null : policy)
+          const table = controller.resourceMetadata().table
+          tables.set(action.controller, table)
+          if (!controller.listsUnderPolicyAlone()) narrowed.add(table)
         }
       }
+      const table = tables.get(action.controller)
+      if (table !== undefined && route.resourceAction === 'index') indexed.add(table)
       // A route gate can't be replayed for a related check: admins only there (fail closed).
       if (
         model !== null &&
@@ -1964,6 +1992,7 @@ export class Application implements CoreApplication<object> {
         gated.add(model)
     }
     for (const model of gated) byModel.set(model, null)
+    this.#listedAlike = new Set([...indexed].filter((table) => !narrowed.has(table)))
     return byModel
   }
 
@@ -1979,6 +2008,7 @@ export class Application implements CoreApplication<object> {
       {
         readonly controller: ResourceController<ResourceModel<ResourceRecord>>
         readonly actions: Set<string>
+        readonly relationRoutes: Set<string>
         path: string | undefined
       }
     >()
@@ -2000,8 +2030,12 @@ export class Application implements CoreApplication<object> {
           buildUnchecked(this.container, action.controller),
         )
         if (!(controller instanceof ResourceController)) continue
-        entry = { controller, actions: new Set(), path: undefined }
+        entry = { controller, actions: new Set(), relationRoutes: new Set(), path: undefined }
         found.set(action.controller, entry)
+      }
+      if (resourceAction === 'related') {
+        if (route.relation !== undefined) entry.relationRoutes.add(route.relation)
+        continue
       }
       entry.actions.add(resourceAction)
       if (resourceAction === 'index' || resourceAction === 'store')
@@ -2009,7 +2043,7 @@ export class Application implements CoreApplication<object> {
     }
     const registry = this.make(PolicyRegistryToken)
     const resources: ManifestResource[] = []
-    for (const { controller, actions, path } of found.values()) {
+    for (const { controller, actions, relationRoutes, path } of found.values()) {
       if (path === undefined || path.includes('{') || path.includes('/')) continue
       const metadata = controller.resourceMetadata()
       if (isInternalResource(metadata)) continue
@@ -2022,7 +2056,7 @@ export class Application implements CoreApplication<object> {
         (controller.explicitPolicy() as Policy<unknown> | undefined) ??
         (await registry.discover(controller.resourceModel())) ??
         (this.#scope(() => controller.fallbackPolicy()) as Policy<unknown> | undefined)
-      resources.push({ path, actions, metadata, policy })
+      resources.push({ path, actions, relationRoutes, metadata, policy })
     }
     return resources
   }

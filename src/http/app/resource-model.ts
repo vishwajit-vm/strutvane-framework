@@ -119,6 +119,22 @@ export interface ResourceMetadata {
    * A pure pivot table (RFC-0009 §5): writes also need `update` on both rows a link names.
    */
   readonly pivot?: boolean
+  /**
+   * The allow-listed relations (RFC-0009, `resources.json`): what `?include=*`, `?withCount=` and
+   * the related list routes (RFC-0046 §5) may name. Absent: none of them.
+   */
+  readonly relations?: readonly ResourceRelation[]
+}
+
+/**
+ * One allow-listed relation of a resource, as the controller needs it.
+ *
+ * @example
+ * const orders: ResourceRelation = { name: 'orders', kind: 'hasMany' }
+ */
+export interface ResourceRelation {
+  readonly name: string
+  readonly kind: 'belongsTo' | 'hasMany' | 'belongsToMany'
 }
 
 /**
@@ -155,7 +171,8 @@ export interface ResourcePresentation {
 }
 
 /**
- * What an `?include=` may show of a related model, from that model's own policy: its list scope
+ * What an `?include=` path may show of a related model (keyed by the path: `orders`,
+ * `orders.items`), from that model's own policy: its list scope
  * (`constraints`, ANDed into the eager load), its readable fields, and its `view` per row (a row
  * `view` refuses is dropped even if the scope let it through).
  *
@@ -182,6 +199,26 @@ export interface ResourceReadAccess {
   /** The fields this user may read; `undefined` means all (hidden ones never). */
   readonly readable: readonly string[] | undefined
   readonly includes: ReadonlyMap<string, IncludeAccess>
+  /**
+   * RFC-0046 §5.1: the relations `?include=*` stands for, for this user (the ones whose related
+   * policy lets them list). Absent: `*` stands for none.
+   */
+  readonly wildcard?: readonly string[]
+  /**
+   * RFC-0046 §5.4: per `?withCount=` name, the related policy's list scope the count is limited
+   * to. A name missing here may not be counted.
+   */
+  readonly counts?: ReadonlyMap<string, CountAccess>
+}
+
+/**
+ * What a `?withCount=` may count of a related model: only the rows its policy's list scope keeps.
+ *
+ * @example
+ * const orders: CountAccess = { constraints: [{ column: 'owner_id', equals: 7 }] }
+ */
+export interface CountAccess {
+  readonly constraints: readonly Constraint[]
 }
 
 /**
@@ -269,6 +306,18 @@ export interface ResourceModel<TRecord extends ResourceRecord = ResourceRecord> 
    * policy (`viewAny`) before its rows are loaded; `undefined` when the name may not be included.
    */
   includable?(name: string): ResourceModel | undefined
+  /**
+   * RFC-0046 §5.3: one page of the rows a to-many relation links to `parent`, as the related
+   * model's index would list them (`query`, `constraints` and `access` are the related model's).
+   * Throws for a relation that is not an allow-listed `hasMany` / `belongsToMany`.
+   */
+  paginateRelated?(
+    parent: TRecord,
+    relation: string,
+    query: URLSearchParams,
+    constraints: readonly Constraint[],
+    access?: ResourceReadAccess,
+  ): Promise<ResourcePage<ResourceRecord>>
   /**
    * Apply `?include=`, `?fields=` and the read `access` to one record (show, store, update,
    * restore). May say which includes were cut at their per-parent cap (RFC-0009 §7).
