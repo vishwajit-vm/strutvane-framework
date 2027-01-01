@@ -189,7 +189,7 @@
   },
   "strutvane": {
     "commands": "./dist/commands.mjs",
-    "compat": "^0.7.0"
+    "compat": "^0.8.0"
   },
   "allowScripts": {
     "esbuild@0.18.20": true,
