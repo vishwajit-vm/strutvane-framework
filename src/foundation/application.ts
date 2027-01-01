@@ -188,6 +188,11 @@ import { SessionStoreToken } from '../session/contract.ts'
 import { FileSessionStore } from '../session/file-store.ts'
 import { createStorageManager } from '../storage/manager.ts'
 import { type PublicMount, publicMounts, servePublicFile } from '../storage/public-files.ts'
+import {
+  type SignedFileOptions,
+  serveSignedFileFrom,
+  signedFileMounts,
+} from '../storage/serve-signed.ts'
 import { closestMatch } from '../support/str.ts'
 import { StorageManagerToken } from '../tokens.ts'
 import { BootError, isBootError } from './boot-error.ts'
@@ -1070,7 +1075,7 @@ export class Application implements CoreApplication<object> {
     const keyring = container.make(KeyringToken)
     const clock = container.make(ClockToken)
     this.#bindDefaults(keyring)
-    const publicFiles = this.#bindStorage(config, boot.env)
+    const { publicFiles, signedFiles } = this.#bindStorage(config, boot.env)
     // The data layer: the schema and tenancy for the ORM now, the connection on the first query.
     // Configured framework table names are treated as internal (see framework-tables.ts).
     loadSchemaSnapshot(
@@ -1198,6 +1203,14 @@ export class Application implements CoreApplication<object> {
       }),
     )
     const stages: KernelStage[] = [trustedHostStage(security)]
+    // Signed links of private disks (`temporaryUrl()`, #131) before the public disks: the
+    // skeleton's private `local` disk signs under `/storage/local`, inside the public disk's
+    // `/storage`. Only requests that carry a signature are taken; the signature and its expiry are
+    // the authorisation, so like public files they never reach the router or its middleware.
+    if (signedFiles.length > 0)
+      stages.push(
+        async (ctx, next) => (await serveSignedFileFrom(ctx.request, signedFiles)) ?? next(),
+      )
     // Public disks (`/storage/…`) right after the host check: like files a web server serves,
     // they stay readable during maintenance, and never reach the router or its middleware.
     if (publicFiles.length > 0)
@@ -1373,10 +1386,17 @@ export class Application implements CoreApplication<object> {
 
   /**
    * The storage disks from `config/filesystems.ts` (a default private `local` disk without it),
-   * unless a provider bound its own manager (`@strutvane/files`), and the public disks to serve.
-   * A bad disk config stops the boot, naming the setting.
+   * unless a provider bound its own manager (`@strutvane/files`), the public disks to serve, and
+   * the private disks whose signed links to serve. A provider's own manager serves its own signed
+   * links, so none are mounted then. A bad disk config stops the boot, naming the setting.
    */
-  #bindStorage(config: ConfigRepository, env: EnvSource): readonly PublicMount[] {
+  #bindStorage(
+    config: ConfigRepository,
+    env: EnvSource,
+  ): {
+    readonly publicFiles: readonly PublicMount[]
+    readonly signedFiles: readonly SignedFileOptions[]
+  } {
     const container = this.container
     const raw = config.has('filesystems') ? config.get('filesystems') : undefined
     if (raw !== undefined && (typeof raw !== 'object' || raw === null || Array.isArray(raw)))
@@ -1386,6 +1406,7 @@ export class Application implements CoreApplication<object> {
         "Example: defineConfig((env) => ({ default: env.string('FILESYSTEM_DISK', 'local'), disks: { local: { driver: 'local', root: 'storage/app/private' } } }))",
       )
     const settings = raw as AppFilesystemsConfig | undefined
+    let signed: readonly SignedFileOptions[] = []
     if (!container.has(StorageManagerToken)) {
       let storage: ReturnType<typeof storageFromConfig>
       try {
@@ -1401,14 +1422,17 @@ export class Application implements CoreApplication<object> {
         )
       }
       container.value(StorageManagerToken, createStorageManager(storage))
+      signed = storage.signedFiles
     }
     const manager = container.make(StorageManagerToken)
     const disks =
       typeof settings?.disks === 'object' && settings.disks !== null ? settings.disks : {}
-    return publicMounts(
+    const publicFiles = publicMounts(
       disks,
       manager.names().map((name) => manager.disk(name)),
     )
+    const publicDisks = new Set(publicFiles.map((mount) => mount.disk.name))
+    return { publicFiles, signedFiles: signedFileMounts(signed, disks, publicDisks) }
   }
 
   /** The core aliases and groups. App aliases can't take a core name (that would swap a protection). */

@@ -79,6 +79,10 @@ export interface StorageDisk {
   ): Promise<FileListPage>
   /** A permanent URL for a `public` file. Rejects for private files. */
   url(key: string): Promise<string>
-  /** A short-lived signed URL (default expiry: 300 seconds). */
+  /**
+   * A short-lived signed URL (default expiry: 300 seconds). For disks built from
+   * `config/filesystems.ts` the app serves the link itself (the path of the disk's `url`, else
+   * `/storage/<disk>`); a storage manager a provider binds (`@strutvane/files`) serves its own.
+   */
   temporaryUrl(key: string, options?: { readonly expiresInSeconds?: number }): Promise<string>
 }
