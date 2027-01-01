@@ -25,6 +25,8 @@ export {
 export {
   type AppTenancy,
   DEFAULT_TENANT_COLUMN,
+  type InstallTenancyContext,
+  installTenancy,
   type ReadableAppFs,
   readAppTenancy,
   TENANCY_FILE,
@@ -55,6 +57,7 @@ export {
   looksSecret,
   sectionHeader,
 } from './env-editor.ts'
+export { type ReplaceEnvSecretOptions, replaceEnvSecret } from './env-secret.ts'
 export {
   DevkitError,
   type DevkitErrorCode,

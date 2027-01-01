@@ -6,6 +6,9 @@
  * - **Type:** `camelCase(singular(table))`: `projects` → `project`, `order_items` → `orderItem`,
  *   the names `config/auth.ts` role maps and `wildcardExclude` use.
  * - **Tenant column:** the ORM's tenant column, when tenancy is on and the table has it.
+ * - **Global:** `global: true` when the table is marked `{ global: true }` (shared with every
+ *   team, RFC-0027 §A3.2) and no tenant column is described; never on any other table, so a
+ *   table that only lacks a tenant column stays platform-wide for the provider (fail closed).
  * - **Owner column:** `owner_id`, else `user_id`, when it references `users`: the same columns
  *   the generated API fills from the signed-in user (`actor-owner.ts`).
  * - **Columns:** those whose values memory and SQL compare alike (text, uuid, integers, doubles,
@@ -22,7 +25,7 @@ import type {
   ResourceColumnType,
   ResourceDescription,
 } from '../../contracts/resource-catalog.ts'
-import { camelCase, singularize } from '../../core/inflection.ts'
+import { resourceTypeOf } from '../../core/resource-type.ts'
 import { tenantColumn } from '../../database/orm/tenant-scope.ts'
 import {
   allTables,
@@ -33,6 +36,9 @@ import {
 import type { ColumnDef, ColumnKind } from '../../schema/columns.ts'
 import { isInternalTable } from '../../schema/internal-tables.ts'
 import { ownerColumnOf } from './actor-owner.ts'
+
+/** Re-exported for the modules that read it from the catalog; defined in `core/resource-type.ts`. */
+export { resourceTypeOf }
 
 const TYPES: Partial<Readonly<Record<ColumnKind, ResourceColumnType>>> = {
   id: 'integer',
@@ -46,16 +52,6 @@ const TYPES: Partial<Readonly<Record<ColumnKind, ResourceColumnType>>> = {
   uuid: 'uuid',
   double: 'float',
   boolean: 'boolean',
-}
-
-/**
- * The permission resource name of a table.
- *
- * @example
- * resourceTypeOf('order_items') // 'orderItem'
- */
-export function resourceTypeOf(table: string): string {
-  return camelCase(singularize(table))
 }
 
 /** Whether a table is one the catalog may describe: in the schema, and not internal. */
@@ -138,14 +134,16 @@ function describe(table: string): ResourceDescription | undefined {
     if (type !== undefined) columns.push(Object.freeze({ name: column.name, type }))
   }
   const tenant = tenantColumn()
+  const scoped = tenant !== undefined && state.columns.some((column) => column.name === tenant)
   const owner = ownerColumnOf(state.columns)
   return Object.freeze({
     type: resourceTypeOf(table),
     table,
     columns: Object.freeze(columns),
-    ...(tenant !== undefined && state.columns.some((column) => column.name === tenant)
-      ? { tenantColumn: tenant }
-      : {}),
+    ...(scoped ? { tenantColumn: tenant } : {}),
+    // The mark and a tenant column never go together: schema refuses that pair, and should a
+    // snapshot hold it anyway, the tenant column wins (narrower for every provider).
+    ...(state.global === true && !scoped ? { global: true as const } : {}),
     ...(owner === undefined ? {} : { ownerColumn: owner }),
   })
 }

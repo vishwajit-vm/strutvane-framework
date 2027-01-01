@@ -1,6 +1,7 @@
 /**
  * Global ORM switches (Laravel's `Model::preventLazyLoading()` and friends), set once at boot.
  */
+import { type Clock, systemClock } from '../../core/clock.ts'
 
 /**
  * The ORM's global settings.
@@ -43,6 +44,20 @@ export interface OrmConfig {
   readonly tenancy: { readonly column: string } | false
   /** Called for every deliberate tenancy bypass (`unsafeWithoutTenancy`, `unsafeRaw`): wire it to the audit log. */
   readonly onUnsafeTenancy: (event: UnsafeTenancyEvent) => void
+  /**
+   * Where `created_at`, `updated_at` and `deleted_at` get their time (RFC-0042 E2): on create,
+   * save, soft delete and query-level updates. Default: the system clock. An `Application` sets
+   * its bound `ClockToken` here at kernel boot (after every provider's `register()`, so a
+   * provider that rebinds the clock is honoured), so a test clock shows one time in rows, logs
+   * and events alike instead of two.
+   *
+   * **Process-wide:** two applications booted in one process (two test apps in one worker) share
+   * the clock of the one booted last; an app puts the system clock back when it shuts down.
+   *
+   * **Not used for** `timeout()` deadlines (they must be real time) or UUIDv7 keys (they must stay
+   * unique when a test clock stands still).
+   */
+  readonly clock: Clock
 }
 
 /**
@@ -72,6 +87,7 @@ let config: OrmConfig = {
   maxAggregateGroups: 10_000,
   tenancy: false,
   onUnsafeTenancy: () => undefined,
+  clock: systemClock,
 }
 
 /**
@@ -102,6 +118,16 @@ export function configureOrm(changes: Partial<OrmConfig>): void {
   )
     throw new RangeError(
       `configureOrm: maxAggregateGroups must be a whole number from 1 to 1,000,000; got ${String(groups)}.`,
+    )
+  const clock: unknown = changes.clock
+  if (
+    clock !== undefined &&
+    (typeof clock !== 'object' ||
+      clock === null ||
+      typeof (clock as { readonly now?: unknown }).now !== 'function')
+  )
+    throw new TypeError(
+      'configureOrm: clock must be a Clock ({ now(): number }), e.g. the bound ClockToken or createTestClock().',
     )
   config = { ...config, ...changes }
   if (changes.tenancy !== undefined) tenancyKnown = true
@@ -141,6 +167,24 @@ export function isTenancyKnown(): boolean {
 export function resetTenancyForTests(): void {
   tenancyKnown = false
   config = { ...config, tenancy: false }
+}
+
+/**
+ * The time the ORM writes into `created_at`, `updated_at` and `deleted_at`: `configureOrm({ clock })`
+ * (the app's `ClockToken`), as a `Date`. A clock that returns something other than a finite
+ * number is refused (`RangeError`) rather than writing an invalid date into a row.
+ *
+ * @example
+ * configureOrm({ clock: createTestClock(Date.UTC(2030, 0, 1)) })
+ * ormNow().toISOString() // '2030-01-01T00:00:00.000Z'
+ */
+export function ormNow(): Date {
+  const ms: unknown = config.clock.now()
+  if (typeof ms !== 'number' || !Number.isFinite(ms))
+    throw new RangeError(
+      `The ORM clock returned ${String(ms)}, not a time in milliseconds. Bind a ClockToken whose now() returns Date.now()-style numbers.`,
+    )
+  return new Date(ms)
 }
 
 /**

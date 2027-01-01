@@ -11,6 +11,7 @@
  *
  * @module
  */
+import { escapeHtml as escapeText } from '../support/html.ts'
 
 /** CSP for the docs page: no scripts, no external resources, inline styles only. */
 export const DOCS_PAGE_CSP: string =
@@ -18,14 +19,16 @@ export const DOCS_PAGE_CSP: string =
 
 const METHODS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options'] as const
 
-/** Escape text for HTML element content and double-quoted attributes. */
+/**
+ * Escape any OpenAPI value for HTML: `String(value)`, then the framework's one escaper
+ * (src/support/html.ts, RFC-0042 §12.1). The document is JSON, so values may be numbers or
+ * booleans.
+ *
+ * @example
+ * escapeHtml(404) // '404'
+ */
 export function escapeHtml(value: unknown): string {
-  return String(value)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;')
+  return escapeText(String(value))
 }
 
 type Json = Record<string, unknown>

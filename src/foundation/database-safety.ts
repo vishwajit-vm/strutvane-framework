@@ -174,7 +174,11 @@ export function openAppConnection(
   options: ConnectionSafetyOptions,
 ): Connection {
   const afterOpen = runtimeRoleGuard(settings, options)
-  return openDatabaseLazily(settings, afterOpen === undefined ? {} : { afterOpen })
+  // The name goes on every query event (RFC-0042 O1), so an inspector tells connections apart.
+  return openDatabaseLazily(settings, {
+    name: options.name,
+    ...(afterOpen === undefined ? {} : { afterOpen }),
+  })
 }
 
 /**
@@ -282,7 +286,7 @@ async function serverFindings(
 ): Promise<DatabaseFinding[]> {
   let connection: Connection
   try {
-    connection = await openDatabase(settings)
+    connection = await openDatabase(settings, { name })
   } catch (error) {
     return [unreachable(name, error)]
   }

@@ -715,6 +715,8 @@ function tlsOptions(
 export interface LazyDatabaseOptions {
   /** Checks on the freshly opened engine, before the first statement (see `lazyDriver`). */
   readonly afterOpen?: (driver: Driver) => Promise<void>
+  /** The connection's configured name, reported on every query event (RFC-0042 O1). */
+  readonly name?: string
 }
 
 /**
@@ -797,6 +799,11 @@ export interface OpenDatabaseOptions {
    * fails fast instead of queueing every request behind its own lock.
    */
   readonly forMigrations?: { readonly lockTimeoutMs: number }
+  /**
+   * The connection's configured name (`default`, `reports`, …), reported on every query event
+   * (`QueryEvent.connection`, RFC-0042 O1). Leave it out for a connection with no app name.
+   */
+  readonly name?: string
 }
 
 /**
@@ -812,15 +819,17 @@ export async function openDatabase(
   options: OpenDatabaseOptions = {},
 ): Promise<Connection> {
   if (options.forMigrations === undefined) warnAboutStatementTimeout(settings)
+  const named = connectionOptions(options.name)
   switch (settings.connection) {
     case 'sqlite':
-      return new Connection(sqliteDriver(settings.filename ?? DEFAULT_SQLITE_FILE))
+      return new Connection(sqliteDriver(settings.filename ?? DEFAULT_SQLITE_FILE), named)
     case 'pgsql':
-      return new Connection(pgDriver(pgOptions(settings, options), cancelOptions(settings)))
+      return new Connection(pgDriver(pgOptions(settings, options), cancelOptions(settings)), named)
     case 'mysql':
     case 'mariadb':
       return new Connection(
         await connectMysqlFamily(mysqlOptions(settings, options), cancelOptions(settings)),
+        named,
       )
   }
 }
@@ -846,18 +855,21 @@ export function openDatabaseLazily(
 ): Connection {
   const afterOpen = options.afterOpen === undefined ? {} : { afterOpen: options.afterOpen }
   const cancel = cancelOptions(settings)
+  const named = connectionOptions(options.name)
   warnAboutStatementTimeout(settings)
   switch (settings.connection) {
     case 'sqlite': {
       const file = settings.filename ?? DEFAULT_SQLITE_FILE
       return new Connection(
         lazyDriver({ dialect: 'sqlite', open: async () => sqliteDriver(file), ...afterOpen }),
+        named,
       )
     }
     case 'pgsql': {
       const pool = pgOptions(settings, {})
       return new Connection(
         lazyDriver({ dialect: 'postgres', open: async () => pgDriver(pool, cancel), ...afterOpen }),
+        named,
       )
     }
     case 'mysql':
@@ -870,9 +882,15 @@ export function openDatabaseLazily(
           open: () => connectMysqlFamily(pool, cancel),
           ...afterOpen,
         }),
+        named,
       )
     }
   }
+}
+
+/** The {@link Connection} options for a configured name (none: the connection's own default). */
+function connectionOptions(name: string | undefined): { readonly name?: string } {
+  return name === undefined ? {} : { name }
 }
 
 /** Log {@link statementTimeoutWarning} when it applies. */

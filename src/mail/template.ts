@@ -22,6 +22,7 @@
  *
  * @module
  */
+import { escapeHtml } from '../support/html.ts'
 import { invalidMessage } from './errors.ts'
 
 /**
@@ -66,20 +67,9 @@ export interface TemplateData {
 /** What `html` interpolates: values, nothing (`null`, `undefined`, `false`) or lists of them. */
 export type HtmlInterpolation = TemplateValue | null | undefined | readonly HtmlInterpolation[]
 
-/**
- * Escape text for HTML (element content and quoted attribute values).
- *
- * @example
- * escapeHtml('<b>"Tom" & Jerry</b>') // '&lt;b&gt;&quot;Tom&quot; &amp; Jerry&lt;/b&gt;'
- */
-export function escapeHtml(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;')
-}
+// The framework's one HTML escaper (src/support/html.ts), re-exported where the mail API has
+// always offered it (RFC-0042 §12.1).
+export { escapeHtml }
 
 /**
  * Mark your own, trusted markup as safe. Never pass user input: that is exactly the XSS this

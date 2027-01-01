@@ -63,6 +63,8 @@ export interface HttpFacade {
   maxRedirects(count: number): PendingRequest
   /** A request allowed to reach these private hosts or ranges. */
   allow(entries: readonly string[]): PendingRequest
+  /** A request to a user-supplied URL: no allow list, default ports, the `'dns'` resolver. */
+  untrusted(): PendingRequest
   /** `GET` a URL. */
   get(url: string, query?: Query): Promise<HttpResponse>
   /** `HEAD` a URL. */
@@ -111,6 +113,7 @@ export const Http: HttpFacade = Object.freeze({
     resolveFacade(binding, 'maxRedirects').maxRedirects(count),
   allow: (entries: readonly string[]): PendingRequest =>
     resolveFacade(binding, 'allow').allow(entries),
+  untrusted: (): PendingRequest => resolveFacade(binding, 'untrusted').untrusted(),
   get: (url: string, query?: Query): Promise<HttpResponse> =>
     resolveFacade(binding, 'get').get(url, query),
   head: (url: string, query?: Query): Promise<HttpResponse> =>

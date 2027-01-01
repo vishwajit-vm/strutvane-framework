@@ -14,6 +14,8 @@ export type DevkitErrorCode =
   | 'file_not_found'
   | 'invalid_env_key'
   | 'invalid_env_value'
+  | 'unsafe_env_path'
+  | 'env_write_failed'
   | 'invalid_package_json'
   | 'local_dependency_spec'
   | 'config_not_found'

@@ -67,6 +67,40 @@ export class Encrypter {
    * encrypter.decryptString(payload)
    */
   decryptString(payload: string, options: CryptOptions = {}): string {
+    return this.#open(payload, options).value
+  }
+
+  /**
+   * {@link Encrypter.decryptString}, plus whether the payload was sealed with a previous key
+   * (`APP_PREVIOUS_KEYS`), so the caller can re-seal it with the current key now instead of
+   * shipping a "reseal everything" command after each `key:rotate` (RFC-0042 K1).
+   *
+   * Why one call and not a `needsReseal(payload)` check: the key id is readable without the key,
+   * so a separate check would answer for a forged or tampered string, and "check, then decrypt"
+   * invites trusting the flag alone. Here `stale` is computed only after the payload has been
+   * authenticated; every failure throws {@link DecryptError} exactly as `decryptString` does, and
+   * nothing more is revealed.
+   *
+   * @returns the plaintext and `stale: true` when a previous key opened it.
+   * @throws {@link DecryptError} on any tampering, truncation, wrong purpose or unknown key.
+   *
+   * @example
+   * const { value, stale } = encrypter.decryptStringWithKeyInfo(row.secret, { purpose: 'webhook' })
+   * if (stale) await row.update({ secret: encrypter.encryptString(value, { purpose: 'webhook' }) })
+   */
+  decryptStringWithKeyInfo(
+    payload: string,
+    options: CryptOptions = {},
+  ): { readonly value: string; readonly stale: boolean } {
+    const { value, keyId } = this.#open(payload, options)
+    return { value, stale: keyId !== this.#keyring.current.id }
+  }
+
+  /** Authenticate and open a payload; returns the plaintext and the id of the key that opened it. */
+  #open(
+    payload: string,
+    options: CryptOptions,
+  ): { readonly value: string; readonly keyId: string } {
     const [prefix, keyId, body, extra] = payload.split('.')
     if (
       prefix !== PREFIX ||
@@ -78,11 +112,14 @@ export class Encrypter {
       throw new DecryptError()
     const key = this.#keyring.byId(keyId)
     if (key === undefined) throw new DecryptError()
-    return openSealed(
+    // openSealed throws DecryptError unless the GCM tag verifies: nothing below runs for a forged
+    // or tampered payload.
+    const value = openSealed(
       this.#keyring.derive('encrypt', key),
       unpackSealed(Buffer.from(body, 'base64url')),
       aad(options),
     ).toString('utf8')
+    return { value, keyId: key.id }
   }
 
   /**

@@ -10,7 +10,11 @@ export {
   type AfterCommitCallback,
   type AfterCommitOptions,
   Connection,
+  type ConnectionOptions,
+  QUERY_LISTENER_WARNING,
   type QueryEvent,
+  SQLITE_LOCK_BUSY_TIMEOUT_MS,
+  UNNAMED_CONNECTION,
 } from './db/connection.ts'
 export type {
   AcquireOptions,
@@ -109,7 +113,7 @@ export {
   packageModel,
 } from './orm/package-model.ts'
 export type { CursorPage, Page } from './orm/pagination.ts'
-export type { RelationKind } from './orm/relation-methods.ts'
+export { type RelationKind, relationSingular } from './orm/relation-methods.ts'
 export type { BelongsTo, BelongsToMany, HasMany } from './orm/relations.ts'
 export {
   MAX_PAGE_DEPTH,
