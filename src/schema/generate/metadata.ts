@@ -13,7 +13,7 @@
  *
  * **Mass assignment comes from the model** (`app/models`, read by `readAppModels`): a field is
  * `fillable` only when the table's model lists it in `fillable`. Without a model, only plain
- * columns are: never a secret, a hidden column or a privilege-like name (`is_*`, `*_at`, `role`…),
+ * columns are: never a secret, a hidden column or a privilege-like name (`is_*`, `approved_at`, `role`…),
  * and with a model those still need the model's `allowSensitive`. The model's `hidden` list hides
  * fields too. So the metadata never invites a request to set what the model would refuse.
  *
@@ -42,6 +42,7 @@ import {
 import { isInternalTable } from '../internal-tables.ts'
 import type { ModelOptions } from './model-options.ts'
 import { isFillable, isRequiredOnCreate, isReturnedByApi, isWritable } from './semantics.ts'
+import { titleFieldOf } from './title-field.ts'
 
 /**
  * How a value is converted between the database, JSON and forms.
@@ -181,7 +182,11 @@ export interface ResourceMetadata {
   readonly route: string
   readonly label: { readonly singular: string; readonly plural: string }
   readonly primaryKey: string
-  /** The field that names a row in pickers and breadcrumbs (`name`, `title`, …). */
+  /**
+   * The field that names a row in lists, pickers, relation cells and breadcrumbs: guessed from the
+   * columns a client may see (`name`, `title`, `company_name`, `reference`, …; see
+   * `title-field.ts` for the order), never a hidden or secret column; the key when nothing fits.
+   */
   readonly titleField: string
   readonly slug?: { readonly field: string; readonly from: string }
   readonly timestamps: boolean
@@ -253,9 +258,6 @@ const DEFAULT_PER_PAGE = 25
 /** At most this many fields are searched by `?search=` (decision #53); the rest are left out. */
 const MAX_SEARCHABLE = 10
 
-/** Preferred title columns, in order. The first one that exists names the row. */
-const TITLE_CANDIDATES = ['name', 'title', 'label', 'email'] as const
-
 /**
  * Derive metadata for every table.
  *
@@ -321,13 +323,15 @@ function resourceFor(
       ? undefined
       : declaredRelationsOf(state, table, options.relations)
   const skipped = [...(options?.skippedRelations ?? []), ...(declared?.skipped ?? [])]
+  const primaryKey = primaryKeyOf(table)?.name ?? 'id'
+  const titleField = titleFieldOf(table, new Set(options?.hidden ?? []))
   return {
     table: table.name,
     model,
     route: table.name.replace(/_/g, '-'),
     label: { singular: humanize(singularize(table.name)), plural: humanize(table.name) },
-    primaryKey: primaryKeyOf(table)?.name ?? 'id',
-    titleField: titleFieldOf(table),
+    primaryKey,
+    titleField,
     ...(slugColumn?.slugFrom === undefined
       ? {}
       : { slug: { field: slugColumn.name, from: slugColumn.slugFrom } }),
@@ -335,7 +339,11 @@ function resourceFor(
     softDeletes: has('deleted_at'),
     defaultSort: has('created_at') ? '-created_at' : '-id',
     perPage: DEFAULT_PER_PAGE,
-    fields: capSearchable(table.columns.map((column) => fieldFor(table, column, options))),
+    fields: capSearchable(
+      table.columns.map((column) =>
+        withKeyListed(fieldFor(table, column, options), primaryKey, titleField),
+      ),
+    ),
     relations: declared?.relations ?? relationsOf(state, table),
     sidebar: { order: 0, hidden: pivot },
     ...(pivot ? { pivot: true } : {}),
@@ -507,19 +515,21 @@ function inputFor(column: ColumnDef): FieldInput {
   }
 }
 
+/**
+ * The primary key is a list column only when it is also the title (framework#200): people don't
+ * work with surrogate ids, and as the first column it took the most prominent place of every list.
+ * A table with nothing better to show keeps it, so each row still has something to click.
+ */
+function withKeyListed(field: FieldMetadata, primaryKey: string, title: string): FieldMetadata {
+  if (field.name !== primaryKey || !field.listed || title === primaryKey) return field
+  return { ...field, listed: false }
+}
+
 /** List views show short, scannable columns: no long text, JSON, secrets or bookkeeping timestamps. */
 function isListed(column: ColumnDef): boolean {
   if (isHiddenColumn(column)) return false
   if (column.kind === 'text' || column.kind === 'json') return false
   return !(MANAGED_TIMESTAMPS.has(column.name) && column.name !== 'created_at')
-}
-
-function titleFieldOf(table: TableState): string {
-  for (const candidate of TITLE_CANDIDATES) {
-    if (table.columns.some((column) => column.name === candidate && column.kind === 'string'))
-      return candidate
-  }
-  return table.columns.find((column) => column.kind === 'slug')?.name ?? 'id'
 }
 
 /**
