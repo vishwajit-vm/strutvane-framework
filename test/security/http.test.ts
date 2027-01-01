@@ -102,6 +102,39 @@ describe('real requests', () => {
     expect((await failure(guarded.get('http://169.254.169.254/'))).code).toBe('ssrf_blocked')
   })
 
+  // The cloud host-agent address sits in public space, so it is refused by its own table entry
+  // (hub RFC-0035 §11 gap 16, RFC-0042 §2.7): as a literal, as a DNS answer, and in every IPv6
+  // spelling that embeds it, through the client as well as safeFetch.
+  it('refuses the cloud host-agent address as a literal, a DNS answer and an embedded IPv6 form', async () => {
+    const literal = new HttpClient()
+    for (const url of [
+      'http://168.63.129.16/machine?comp=goalstate',
+      'http://[::ffff:168.63.129.16]/',
+      'http://[::ffff:a83f:8110]/',
+      'http://[64:ff9b::a83f:8110]/',
+      'http://[2002:a83f:8110::]/',
+    ]) {
+      const error = await failure(literal.get(url))
+      expect(error.code, url).toBe('ssrf_blocked')
+      expect(error.message, url).toContain('cloud host agent')
+    }
+    for (const answer of [
+      '168.63.129.16',
+      '::ffff:168.63.129.16',
+      '::ffff:a83f:8110',
+      '64:ff9b::a83f:8110',
+      '2002:a83f:8110::',
+    ])
+      for (const allow of [[], ['*.test']]) {
+        const resolved = new HttpClient({ resolver: async () => [answer], allow })
+        const error = await failure(resolved.get(`http://agent.test:${port}/`))
+        expect(error.code, `${answer} with [${allow.join(', ')}]`).toBe('ssrf_blocked')
+        // A public answer next to it does not make the name acceptable.
+        const mixed = new HttpClient({ resolver: async () => ['93.184.216.34', answer], allow })
+        expect((await failure(mixed.get(`http://agent.test:${port}/`))).code).toBe('ssrf_blocked')
+      }
+  })
+
   it('a wildcard allow entry keeps the address checks, per request and client-wide', async () => {
     const guarded = new HttpClient({ resolver: async () => ['127.0.0.1'] })
     const perRequest = await failure(guarded.allow(['*.test']).get(`http://api.test:${port}/ok`))

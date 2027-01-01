@@ -41,6 +41,7 @@ describe('listen errors', () => {
     expect((error as Error).message).toContain(`Port ${port} is already in use (127.0.0.1:${port})`)
     expect((error as Error).message).toContain('APP_PORT')
     expect((error as Error).message).toContain('--port')
+    expect((error as Error).message).toContain('APP_URL')
     expect((error as Error).cause).toMatchObject({ code: 'EADDRINUSE' })
   })
 

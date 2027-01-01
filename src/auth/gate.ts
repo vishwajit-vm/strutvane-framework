@@ -64,6 +64,15 @@ export interface Policy<TModel> {
 }
 
 /**
+ * A policy that allows nothing (no method, so every ability is denied): what a resource without
+ * any policy gets, and what the model catalog hands out for a model no policy covers. Frozen.
+ *
+ * @example
+ * const policy: Policy<unknown> = found ?? DENY_ALL_POLICY
+ */
+export const DENY_ALL_POLICY: Policy<unknown> = Object.freeze({})
+
+/**
  * What {@link Policy.viewScope} answers: every row, no row, or the conditions a row must meet.
  *
  * @example

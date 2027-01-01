@@ -125,6 +125,29 @@ describe('generatedFactory', () => {
     expect(generated.content).not.toContain('views')
   })
 
+  test('leaves a slug made from another column to the framework; a person table keeps person names (#135)', () => {
+    const categories = table(
+      'categories',
+      [
+        id,
+        col('name', 'string'),
+        col('slug', 'slug', { slugFrom: 'name' }),
+        col('code', 'slug', { length: 40 }),
+      ],
+      [{ name: 'categories_slug_unique', columns: ['slug'], unique: true }],
+    )
+    const generated = generatedFactory(categories, never)
+    expect(generated.columns).toEqual(['name', 'code'])
+    expect(generated.content).not.toMatch(/^\s+slug:/m)
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the generated source text, on purpose
+    expect(generated.content).toContain('code: `category-${sequence}`,')
+    expect(generated.content).toContain('name: faker.words(2),')
+    for (const people of ['users', 'customers', 'people'])
+      expect(generatedFactory(table(people, [id, col('name', 'string')]), never).content).toContain(
+        'name: faker.name(),',
+      )
+  })
+
   test('only destructures what the definition uses', () => {
     const flags = table('flags', [id, col('meta', 'json')])
     expect(generatedFactory(flags, never).content).toContain('defineFactory(Flag, () => ({')
@@ -264,7 +287,7 @@ export default defineFactory(Post, ({ faker }) => ({
     const category = read(root, 'database/factories/category.factory.ts')
     expect(category).toContain("import { Category } from '../../app/models/category.ts'")
     // biome-ignore lint/suspicious/noTemplateCurlyInString: the generated source text, on purpose
-    expect(category).toContain('name: `${faker.name()} ${sequence}`,')
+    expect(category).toContain('name: `${faker.words(2)} ${sequence}`,')
     // Idempotent.
     expect(fillNewFactories(root, { tables: [categories, posts] })).toEqual([])
   })

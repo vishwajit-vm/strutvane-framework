@@ -44,7 +44,7 @@ It is one repo of the **Strutvane** ecosystem. On branch `v2/consolidate` it als
 
 ## Gotchas learned while building it
 
-- drizzle-kit opens interactive prompts on any diff that both adds and removes tables/columns; only call it through `planner.ts` (guarded by `assertPromptFree`). It is loaded lazily.
+- drizzle-kit opens interactive prompts on any diff that both adds and removes tables/columns; only call it through `planner.ts` (guarded by `assertPromptFree`). It is loaded lazily through `src/migrations/drizzle-kit.ts` and is an optional peer + dev dependency since 0.6 (#55): never import it anywhere else, and never statically (`test/migrations/drizzle-kit-optional.test.ts` and `scripts/smoke-dist.mjs` run without it).
 - Remove columns in a separate diff before dropping tables: Postgres `DROP TABLE … CASCADE` silently removes FKs that a later `DROP CONSTRAINT` then can't find.
 - Postgres error `23001` (restrict_violation) is what `ON DELETE RESTRICT` raises, not `23503`.
 - libSQL throws for integers beyond 2^53 unless the client uses `intMode: 'bigint'` (what `connectDatabase` does).
@@ -54,7 +54,7 @@ It is one repo of the **Strutvane** ecosystem. On branch `v2/consolidate` it als
 
 ## Boundaries (non-negotiable)
 
-- Internal layering (was the repo boundary): `src/contracts` imports nothing of ours; `src/core` imports only `contracts`; `src/devkit` only `contracts`; `src/console` may use `contracts`, `core` and `devkit`. Two shared leaves are allowed in every layer: `src/support/lazy.ts` (load a heavy dependency on first use, #35) and `src/support/safe-file.ts` (open a file under a shared directory without following a link at it); both import only Node built-ins, and `test/support/lazy.test.ts` fails if either ever imports anything of ours. It must never import `@strutvane/auth` or `@strutvane/ui`; it cooperates with them only through contracts resolved from the container.
+- Internal layering (was the repo boundary): `src/contracts` imports nothing of ours; `src/core` imports only `contracts`; `src/devkit` only `contracts`; `src/console` may use `contracts`, `core` and `devkit`. Five shared leaves are allowed in every layer: `src/support/lazy.ts` (load a heavy dependency on first use, #35) and `src/support/safe-file.ts` (open a file under a shared directory without following a link at it), which import only Node built-ins (`test/support/lazy.test.ts` fails if either ever imports anything of ours); `src/support/source-text.ts` (read TypeScript source without its comments; devkit's `readAppTenancy` uses it, RFC-0029 §2), which imports nothing (`test/support/source-text.test.ts`); and `src/support/process-tree.ts` (`killProcessTree()`, RFC-0029 §5.2) and `src/support/system-tool.ts`: Node built-ins only, plus process-tree's import of system-tool (`test/support/process-tree.test.ts`). It must never import `@strutvane/auth` or `@strutvane/ui`; it cooperates with them only through contracts resolved from the container.
 - The framework's own modules (everything outside `contracts/`, `core/`, `devkit/` and `console/`) use only `contracts` and `core`.
 - Cooperation with other Strutvane packages happens **only through the contracts (`@strutvane/framework/contracts`)**, resolved at runtime via the core container.
 - Public API changes need a changeset, docs and tests. Contract changes need an RFC.

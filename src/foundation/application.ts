@@ -148,6 +148,7 @@ import {
   NotificationChannelRegistryToken,
 } from '../notifications/channels.ts'
 import { bindQueue, QueueManagerToken } from '../queue/config.ts'
+import { warnJobTimeouts } from '../queue/manager.ts'
 import {
   defineRoutes,
   Route,
@@ -187,6 +188,11 @@ import { SessionStoreToken } from '../session/contract.ts'
 import { FileSessionStore } from '../session/file-store.ts'
 import { createStorageManager } from '../storage/manager.ts'
 import { type PublicMount, publicMounts, servePublicFile } from '../storage/public-files.ts'
+import {
+  type SignedFileOptions,
+  serveSignedFileFrom,
+  signedFileMounts,
+} from '../storage/serve-signed.ts'
 import { closestMatch } from '../support/str.ts'
 import { StorageManagerToken } from '../tokens.ts'
 import { BootError, isBootError } from './boot-error.ts'
@@ -213,15 +219,17 @@ import {
   databaseEnv,
   loadRelationAllowList,
   loadSchemaSnapshot,
+  registerGlobalFrameworkTables,
 } from './database.ts'
 import { DatabaseManagerToken } from './database-connections.ts'
 import { defaultDatabaseSettings } from './database-safety.ts'
 import { type EnvSource, loadEnvSource } from './env.ts'
-import { configuredFrameworkTables } from './framework-tables.ts'
+import { configuredFrameworkTables, queueFrameworkTables } from './framework-tables.ts'
 import { buildUnchecked } from './inject.ts'
 import { ListenerRegistry } from './listeners.ts'
 import { bindMail } from './mail.ts'
 import { spoofedMethod } from './method-spoofing.ts'
+import { AppModelCatalog, ModelCatalogToken } from './model-catalog.ts'
 import { NavigationRegistry } from './navigation.ts'
 import { bindNotifications } from './notifications.ts'
 import { PackageMessages } from './package-messages.ts'
@@ -512,6 +520,17 @@ export class Application implements CoreApplication<object> {
   #tenantColumn: string | undefined
   /** The merged environment (process env, `.env`, the `env` option), read once at boot. */
   #env: EnvSource | undefined
+  /** The env the default connection is built from (set when the kernel boots; see databaseEnv()). */
+  #databaseEnv: (() => EnvSource) | undefined
+  /** The app's model classes by table (RFC-0029 §6), bound to `ModelCatalogToken`. */
+  readonly #modelCatalog: AppModelCatalog = new AppModelCatalog({
+    served: () => this.#servedOnce(),
+    assertBooted: () => {
+      this.#booted('the model catalog')
+    },
+    warn: (message) => this.make(LoggerToken).warn(message),
+    discover: (model) => this.make(PolicyRegistryToken).discover(model),
+  })
   /** Message catalogs packages added with {@link Application.addMessages}. */
   readonly #packageMessages = new PackageMessages()
   /** Model events (`post.created`, …) go to this app's event bus, after commit. */
@@ -558,6 +577,8 @@ export class Application implements CoreApplication<object> {
       this.#packageMessages.over(createMessages()),
     )
     this.#core.container.value(CacheDriverRegistryToken, new CacheDriverRegistry())
+    // RFC-0029 §6: before any provider's register(), the only place app code may register models.
+    this.#core.container.value(ModelCatalogToken, this.#modelCatalog)
     this.#core.container.value(MailDriverRegistryToken, new MailDriverRegistry())
     this.#core.container.value(NotificationChannelRegistryToken, new NotificationChannelRegistry())
     // Logging (ADR-0022): the log manager replaces core's stdout fallback as the app's Logger. It
@@ -862,6 +883,25 @@ export class Application implements CoreApplication<object> {
   }
 
   /**
+   * The env the app's default database connection is built from: the merged environment, then
+   * `config/database.ts` over the `DB_*` keys, then the test database when `APP_ENV=testing`. The
+   * same values, by the same code path, that the app's own connection uses, so a package that
+   * opens its own connection (backup's `BACKUP_DB_*`, which inherit `DB_*`) never maps the config
+   * differently and never targets the wrong database (RFC-0029 §5.1).
+   *
+   * It holds every secret `app.env()` holds (`DB_PASSWORD`, `APP_KEY`): never log it;
+   * `describeDatabase()` is the safe form. Throws `not_booted` before the app boots.
+   *
+   * @example
+   * const settings = databaseSettings(app.databaseEnv(), app.basePath, { prefix: 'BACKUP_DB_' })
+   */
+  databaseEnv(): Readonly<Record<string, string | undefined>> {
+    const read = this.#databaseEnv
+    if (read === undefined) throw notBooted('app.databaseEnv()')
+    return Object.freeze({ ...read() })
+  }
+
+  /**
    * Add a package's message catalogs (RFC-0003): its error titles and texts in every language it
    * ships. Call it in a provider's `register()` or `boot()`. Package messages only fill keys the
    * app and the framework don't define, so an app can always reword them in its own catalog.
@@ -1024,6 +1064,8 @@ export class Application implements CoreApplication<object> {
   /** The first boot step, after every provider registered: defaults, security, routes. */
   async #bootKernel(): Promise<void> {
     this.#registering = false
+    // Every provider's register() ran: the model catalog's classes are fixed from here on.
+    this.#modelCatalog.freeze()
     const boot = this.#pending
     if (boot === undefined) throw notBooted('kernel boot')
     const { config, environment, showDetails } = boot
@@ -1033,7 +1075,7 @@ export class Application implements CoreApplication<object> {
     const keyring = container.make(KeyringToken)
     const clock = container.make(ClockToken)
     this.#bindDefaults(keyring)
-    const publicFiles = this.#bindStorage(config, boot.env)
+    const { publicFiles, signedFiles } = this.#bindStorage(config, boot.env)
     // The data layer: the schema and tenancy for the ORM now, the connection on the first query.
     // Configured framework table names are treated as internal (see framework-tables.ts).
     loadSchemaSnapshot(
@@ -1047,6 +1089,13 @@ export class Application implements CoreApplication<object> {
     // RFC-0009: the relations `migrate` allow-listed; skipped ones are logged once, here.
     loadRelationAllowList(this.basePath, logger)
     this.#tenantColumn = await configureTenancy(this.basePath, config)
+    // The queue's tables are shared framework tables under tenancy (hub RFC-0042 §3.4): marked
+    // global here, so a `queue:table` migration written before the flag still works.
+    registerGlobalFrameworkTables(
+      queueFrameworkTables(config.has('queue') ? config.get('queue') : undefined),
+      this.#tenantColumn,
+      (message, fields) => logger.warn(message, fields),
+    )
     // Who may use a policy-less generated resource (config/auth.ts generatedResources; 0.5.6).
     container.value(GeneratedResourcesToken, await readGeneratedResources(this.basePath, config))
     for (const { type, tables } of ambiguousResourceTypes())
@@ -1062,6 +1111,7 @@ export class Application implements CoreApplication<object> {
       warn: (message: string) => logger.warn(message),
     }
     const defaultDatabase = (): EnvSource => databaseEnv(config, boot.env, environment)
+    this.#databaseEnv = defaultDatabase
     bindDatabase(container, { basePath: this.basePath, env: defaultDatabase, ...databaseSafety })
     bindDatabaseManager(container, {
       basePath: this.basePath,
@@ -1153,6 +1203,14 @@ export class Application implements CoreApplication<object> {
       }),
     )
     const stages: KernelStage[] = [trustedHostStage(security)]
+    // Signed links of private disks (`temporaryUrl()`, #131) before the public disks: the
+    // skeleton's private `local` disk signs under `/storage/local`, inside the public disk's
+    // `/storage`. Only requests that carry a signature are taken; the signature and its expiry are
+    // the authorisation, so like public files they never reach the router or its middleware.
+    if (signedFiles.length > 0)
+      stages.push(
+        async (ctx, next) => (await serveSignedFileFrom(ctx.request, signedFiles)) ?? next(),
+      )
     // Public disks (`/storage/…`) right after the host check: like files a web server serves,
     // they stay readable during maintenance, and never reach the router or its middleware.
     if (publicFiles.length > 0)
@@ -1207,6 +1265,10 @@ export class Application implements CoreApplication<object> {
       signIn: this.container.has(PermissionProviderToken),
     })
     await this.#checkScreens()
+    // Every provider booted, so every package job is registered: one whose timeout its
+    // connection's retryAfter can't hold would be refused at each dispatch (media-library#14).
+    if (this.container.has(QueueManagerToken))
+      warnJobTimeouts(this.make(QueueManagerToken), this.make(LoggerToken))
     if (this.cacheStatus.routes === 'used') return
     await this.#checkRoutes()
   }
@@ -1324,10 +1386,17 @@ export class Application implements CoreApplication<object> {
 
   /**
    * The storage disks from `config/filesystems.ts` (a default private `local` disk without it),
-   * unless a provider bound its own manager (`@strutvane/files`), and the public disks to serve.
-   * A bad disk config stops the boot, naming the setting.
+   * unless a provider bound its own manager (`@strutvane/files`), the public disks to serve, and
+   * the private disks whose signed links to serve. A provider's own manager serves its own signed
+   * links, so none are mounted then. A bad disk config stops the boot, naming the setting.
    */
-  #bindStorage(config: ConfigRepository, env: EnvSource): readonly PublicMount[] {
+  #bindStorage(
+    config: ConfigRepository,
+    env: EnvSource,
+  ): {
+    readonly publicFiles: readonly PublicMount[]
+    readonly signedFiles: readonly SignedFileOptions[]
+  } {
     const container = this.container
     const raw = config.has('filesystems') ? config.get('filesystems') : undefined
     if (raw !== undefined && (typeof raw !== 'object' || raw === null || Array.isArray(raw)))
@@ -1337,6 +1406,7 @@ export class Application implements CoreApplication<object> {
         "Example: defineConfig((env) => ({ default: env.string('FILESYSTEM_DISK', 'local'), disks: { local: { driver: 'local', root: 'storage/app/private' } } }))",
       )
     const settings = raw as AppFilesystemsConfig | undefined
+    let signed: readonly SignedFileOptions[] = []
     if (!container.has(StorageManagerToken)) {
       let storage: ReturnType<typeof storageFromConfig>
       try {
@@ -1352,14 +1422,17 @@ export class Application implements CoreApplication<object> {
         )
       }
       container.value(StorageManagerToken, createStorageManager(storage))
+      signed = storage.signedFiles
     }
     const manager = container.make(StorageManagerToken)
     const disks =
       typeof settings?.disks === 'object' && settings.disks !== null ? settings.disks : {}
-    return publicMounts(
+    const publicFiles = publicMounts(
       disks,
       manager.names().map((name) => manager.disk(name)),
     )
+    const publicDisks = new Set(publicFiles.map((mount) => mount.disk.name))
+    return { publicFiles, signedFiles: signedFileMounts(signed, disks, publicDisks) }
   }
 
   /** The core aliases and groups. App aliases can't take a core name (that would swap a protection). */
@@ -1797,12 +1870,20 @@ export class Application implements CoreApplication<object> {
    * related check tries again instead of failing for the life of the process.
    */
   async #servedPolicy(model: object): Promise<ServedPolicy> {
+    const served = await this.#servedOnce()
+    return served.has(model) ? (served.get(model) ?? null) : undefined
+  }
+
+  /**
+   * The served-model → policy map, built once and shared by the related-policy check and the
+   * model catalog (RFC-0029 §6), so the two can never disagree. A failed build is not kept.
+   */
+  #servedOnce(): Promise<Map<object, Policy<unknown> | null>> {
     this.#served ??= this.#collectServedPolicies().catch((error: unknown) => {
       this.#served = undefined
       throw error
     })
-    const served = await this.#served
-    return served.has(model) ? (served.get(model) ?? null) : undefined
+    return this.#served
   }
 
   #served: Promise<Map<object, Policy<unknown> | null>> | undefined
@@ -1862,7 +1943,15 @@ export class Application implements CoreApplication<object> {
     >()
     for (const route of booted.routes) {
       const action = route.action
-      if (route.resourceAction === undefined || action.kind !== 'controller') continue
+      if (action.kind !== 'controller') continue
+      // The restore route is a plain `Route.post('/posts/{post}/restore', [PostController,
+      // 'restore'])` (what resources.gen.ts writes for a soft-deleting table), not part of
+      // apiResource: count it as the controller's `restore` action, so the manifest can offer the
+      // button (A-16: it always said restore: false).
+      const resourceAction =
+        route.resourceAction ??
+        (action.method === 'restore' && route.uri.endsWith('}/restore') ? 'restore' : undefined)
+      if (resourceAction === undefined) continue
       if (!route.uri.startsWith(prefix)) continue
       let entry = found.get(action.controller)
       if (entry === undefined) {
@@ -1873,8 +1962,8 @@ export class Application implements CoreApplication<object> {
         entry = { controller, actions: new Set(), path: undefined }
         found.set(action.controller, entry)
       }
-      entry.actions.add(route.resourceAction)
-      if (route.resourceAction === 'index' || route.resourceAction === 'store')
+      entry.actions.add(resourceAction)
+      if (resourceAction === 'index' || resourceAction === 'store')
         entry.path = route.uri.slice(prefix.length)
     }
     const registry = this.make(PolicyRegistryToken)

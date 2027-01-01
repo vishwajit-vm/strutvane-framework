@@ -50,6 +50,24 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.file_exists': '{detail}',
   'cli.hint.file_exists':
     'Pass --force to overwrite generated files, or --dry-run --diff to compare.',
+  // RFC-0029 §2.3: devkit's readAppTenancy never guesses "off" (the detail says which file and why).
+  'cli.error.tenancy_unreadable': '{detail}',
+  'cli.hint.tenancy_unreadable':
+    'Generators read config/tenancy.ts as text and never run it. Write enabled: true or enabled: false there as a literal (and a quoted column), then run the command again.',
+  // RFC-0029 §12: the other new developer-error codes. The message is the error's own (it names
+  // what went wrong); the hint is the fix, kept here so every code has one catalog entry.
+  'cli.error.tenancy_unknown': '{detail}',
+  'cli.hint.tenancy_unknown':
+    "Read tenantColumn() and tenantMode() once the app has booted (a provider's boot(), a request, a job or a command), or call configureOrm() with the tenancy setting first in a standalone script.",
+  'cli.error.model_catalog_frozen': '{detail}',
+  'cli.hint.model_catalog_frozen':
+    "Register models in a provider's register(): app.make(ModelCatalogToken).register(Model). Every lookup then sees the same classes.",
+  'cli.error.invalid_model_class': '{detail}',
+  'cli.hint.invalid_model_class':
+    "Register a class built with Model('table') or packageModel('table'): the class itself, not an instance.",
+  'cli.error.invalid_redaction_profile': '{detail}',
+  'cli.hint.invalid_redaction_profile':
+    "Use the profile 'strict' (the default, for logs and anything leaving the machine) or 'records' (business data stored as records).",
   'cli.error.registry_errors':
     'The registry has {count, plural, one {# error} other {# errors}}; nothing was written.',
   'cli.hint.registry_errors':
@@ -104,14 +122,43 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.hint.incompatible_plugins': 'Run `node strut doctor` for details.',
   'cli.error.framework_required': '`node strut {command}` is provided by @strutvane/framework.',
   'cli.hint.framework_required': 'Install it with: node strut add framework',
+  'cli.error.framework_command_planned':
+    '`node strut {command}` is planned but not available in any @strutvane/framework release yet.',
+  'cli.hint.framework_command_planned':
+    'Run `node strut list` to see the commands this project has. Track the plans in the framework changelog.',
   'cli.error.framework_command_missing':
     'The installed @strutvane/framework does not provide `node strut {command}`.',
   'cli.hint.framework_command_missing':
     'Run `node strut doctor` to see why its commands were not loaded (e.g. a version mismatch), then `node strut upgrade`.',
+  'cli.error.dry_run_unsupported':
+    '`node strut {command}` does not support --dry-run, so it was not run and nothing changed.',
+  'cli.hint.dry_run_unsupported':
+    'Run it without --dry-run to make the change. To preview database changes, use `node strut migrate --pretend`, `node strut migrate:rollback --pretend` or `node strut migrate:status`.',
   'cli.error.production_guard':
     '`node strut {command}` is destructive and APP_ENV is {env}; it runs without confirmation only in local, test, testing or development.',
   'cli.hint.production_guard':
     'Set APP_ENV for this project, or pass --force --i-understand if you really mean it.',
+  // framework#83: `design:use` installs only what the catalogue declares a design (fail closed).
+  // {designs} is the catalogue's design ids, or the catalogue's address when they can't be listed.
+  'cli.error.unknown_design': 'There is no design called "{name}" in the catalogue.',
+  'cli.hint.unknown_design':
+    'Choose a design from the catalogue ({designs}). A design is a package @strutvane/design-<name> whose package.json declares "strutvane": { "kind": "design", "id": "<name>" }.',
+  'cli.error.design_not_declared':
+    '{package} does not declare itself a design, so design:use will not install it.',
+  'cli.hint.design_not_declared':
+    'Its package.json needs "strutvane": { "kind": "design", "id": "{id}" }. Ask the package author to add it (or update the package if a newer version has it), or choose a design from the catalogue ({designs}).',
+  'cli.error.design_id_mismatch':
+    '{package} declares the design id "{declared}", not "{id}", so design:use will not install it.',
+  'cli.hint.design_id_mismatch':
+    'The package @strutvane/design-<name> must declare the same name in "strutvane": { "id": "<name>" }. Ask the package author to fix it, or choose a design from the catalogue ({designs}).',
+  'cli.error.design_subpath_missing':
+    '{file} line {line} imports {subpath} from the design, but {package} does not export {subpath}, so design:use stops before changing any file.',
+  'cli.hint.design_subpath_missing':
+    'Remove that import or change it to a file {package} provides (see "exports" in its package.json), then run design:use again.',
+  'cli.error.design_catalogue_unavailable':
+    'Could not check {package} in the npm registry ({detail}), so design:use stops here.',
+  'cli.hint.design_catalogue_unavailable':
+    'design:use installs only packages the catalogue declares as designs. Check the network and the registry settings (.npmrc), then run it again. A design that is already installed is checked from node_modules, without the registry.',
   'cli.error.command_failed': '`{command}` failed with exit code {code}.',
   'cli.error.command_not_found': 'Could not find `{command}` on PATH.',
   'cli.hint.command_not_found':
@@ -129,7 +176,7 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
     'A previous run was interrupted. Run the command again; devkit recovers it first.',
   'cli.error.port_in_use': 'Port {port} on {host} is already in use.',
   'cli.hint.port_in_use':
-    'Stop the other process, or choose another port: set APP_PORT in .env, or pass --port <number>.',
+    'Stop the other process, or choose another port: set APP_PORT in .env, or pass --port <number>. If you change APP_PORT, set APP_URL to the same port: sign-in is accepted only from APP_URL.',
   'cli.error.port_access_denied': 'Not allowed to listen on {host}:{port}.',
   'cli.hint.port_access_denied':
     'Ports below 1024 usually need extra privileges: set a higher APP_PORT in .env, or pass --port <number>.',
@@ -142,6 +189,14 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'cli.error.boot_failed': '{detail}',
   'cli.hint.boot_failed':
     'A service the app needs at startup failed. Check that it is running and that its settings in .env and config/ are right.',
+  // framework#61: start/dev refuse a production APP_URL that is not https. Worded exactly as the
+  // BootError the framework throws (src/security/boot-guards.ts); a test keeps the two identical.
+  // `origin` is only the URL's origin, `not set`, `empty`, `not a URL` or `a <scheme> URL`: never a
+  // credential, path or query.
+  'cli.error.app_url_not_https':
+    "The app refuses to start: APP_ENV=production with an APP_URL that is not https ({origin}): session and CSRF cookies can't be Secure.",
+  'cli.hint.app_url_not_https':
+    'Set APP_URL to the public https URL people open. Behind a TLS-terminating proxy that is still the https URL (and set TRUST_PROXY to the number of proxies). Only if a proxy in front rewrites the scheme and makes the cookies Secure itself, set APP_REQUIRE_HTTPS=false to start anyway.',
   'cli.error.boot_timeout': '{detail}',
   'cli.hint.boot_timeout':
     'Check that the database and other services in .env are reachable from this machine.',

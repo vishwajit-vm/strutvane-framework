@@ -205,7 +205,8 @@ export async function securityFindings(
         : {
             check: 'https',
             status: 'fail',
-            // The text `start` logs (B-11): one finding, worded once (insecureAppUrl).
+            // The text `start` refuses with (B-11, framework#61): one finding, worded once
+            // (insecureAppUrl). Still a failure with APP_REQUIRE_HTTPS=false: cookies stay non-Secure.
             detail: `${urlFinding?.message ?? ''} ${urlFinding?.hint ?? ''}`.trim(),
           },
     production && !https

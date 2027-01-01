@@ -18,8 +18,13 @@
  * Only the keys each module reads are read, and only values that are table names: anything else
  * is ignored here (the module itself refuses it at boot).
  *
+ * The queue's tables are also shared framework tables under tenancy ({@link queueFrameworkTables},
+ * default names included): they are marked `{ global: true }` the same way, so a `queue:table`
+ * migration written before 0.6.1 works inside tenant jobs (hub RFC-0042 §3.4).
+ *
  * @module
  */
+import { DEFAULT_QUEUE_TABLES, QUEUE_TABLE_COLUMNS, type QueueTables } from '../queue/tables.ts'
 import { BootError } from './boot-error.ts'
 import { readConfigFile } from './config-file.ts'
 import type { EnvSource } from './env.ts'
@@ -71,6 +76,75 @@ export function configuredFrameworkTables(config: FrameworkModuleConfig): Readon
 }
 
 /**
+ * The tables the queue module uses with this `config/queue.ts`, **default names included**, each
+ * with the columns its role has ({@link QUEUE_TABLE_COLUMNS}): the jobs table of every `database`
+ * connection (the built-in `database` connection too, unless the app replaced it), the failed-job
+ * table (unless the failed store is the memory store), the unique-lock, batch, batch-member,
+ * outbox and completed-job tables. The names are resolved exactly as the queue module resolves
+ * them (`queue/config.ts`).
+ *
+ * Why it exists: the queue keeps tenants apart itself (each envelope carries its signed tenant),
+ * so its tables are shared framework bookkeeping, `{ global: true }` like the cache and scheduler
+ * lock tables. Migrations written by `queue:table` before 0.6.1 lack that flag; boot and the
+ * schema commands mark these tables global (`withGlobalFrameworkTables`), so those apps work under
+ * tenancy without a new migration. The columns let that marking tell the queue's table from an
+ * app table that only shares the name (an app's own `jobs` table stays as it was: refused under
+ * tenancy until it gets a tenant column).
+ *
+ * @example
+ * [...queueFrameworkTables(undefined).keys()]
+ * // ['jobs', 'failed_jobs', 'queue_locks', 'job_batches', 'job_batch_jobs', 'queue_outbox', 'queue_completed']
+ * queueFrameworkTables({ completed: { table: 'work_done' } }).get('work_done') // ['connection', 'id', 'outcome', 'completed_at']
+ */
+export function queueFrameworkTables(queueConfig: unknown): ReadonlyMap<string, readonly string[]> {
+  const found = new Map<string, readonly string[]>()
+  const add = (value: unknown, role: keyof QueueTables): void => {
+    // An unset name means the default; a set name that is not a plain table name is refused by
+    // the queue module at boot, so it names no table here.
+    if (value === undefined) found.set(DEFAULT_QUEUE_TABLES[role], QUEUE_TABLE_COLUMNS[role])
+    else if (typeof value === 'string' && TABLE_NAME.test(value))
+      found.set(value, QUEUE_TABLE_COLUMNS[role])
+  }
+  const queue = record(queueConfig)
+  // The built-in connections, then the app's (which may replace them), as `bindQueue` does.
+  const connections: Readonly<Record<string, unknown>> = {
+    sync: { driver: 'sync' },
+    database: { driver: 'database' },
+    ...record(queue['connections']),
+  }
+  for (const connection of Object.values(connections))
+    if (record(connection)['driver'] === 'database') add(record(connection)['table'], 'jobs')
+  const failed = record(queue['failed'])
+  if (failed['driver'] !== 'memory') add(failed['table'], 'failed')
+  add(queue['locksTable'], 'locks')
+  add(record(queue['batching'])['table'], 'batches')
+  add(record(queue['batching'])['jobsTable'], 'batchJobs')
+  add(record(queue['outbox'])['table'], 'outbox')
+  add(record(queue['completed'])['table'], 'completed')
+  return found
+}
+
+/**
+ * The config trees of the modules with configurable tables, read from the app's config files
+ * (each as the app reads it), for the schema commands, which run without booting the app.
+ *
+ * @example
+ * const config = await readFrameworkModuleConfig('/srv/blog', process.env)
+ * configuredFrameworkTables(config)
+ */
+export async function readFrameworkModuleConfig(
+  root: string,
+  env: EnvSource,
+): Promise<FrameworkModuleConfig> {
+  const [queue, cache, notifications] = await Promise.all([
+    readModuleConfig(root, 'queue', env),
+    readModuleConfig(root, 'cache', env),
+    readModuleConfig(root, 'notifications', env),
+  ])
+  return { queue, cache, notifications }
+}
+
+/**
  * {@link configuredFrameworkTables} from the app's config files (`config/queue.ts`,
  * `config/cache.ts`, `config/notifications.ts`, each read as the app reads it), for the schema
  * commands, which run without booting the app.
@@ -82,12 +156,7 @@ export async function readConfiguredFrameworkTables(
   root: string,
   env: EnvSource,
 ): Promise<ReadonlySet<string>> {
-  const [queue, cache, notifications] = await Promise.all([
-    readModuleConfig(root, 'queue', env),
-    readModuleConfig(root, 'cache', env),
-    readModuleConfig(root, 'notifications', env),
-  ])
-  return configuredFrameworkTables({ queue, cache, notifications })
+  return configuredFrameworkTables(await readFrameworkModuleConfig(root, env))
 }
 
 /**

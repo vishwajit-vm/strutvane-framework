@@ -15,11 +15,13 @@
 import { type AnyCommand, defineCommand } from '../framework/command.ts'
 import { CliError } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
+import { markPlanned, plannedCommandError } from '../framework/scope.ts'
 import { readInstalledPackage } from '../project/project.ts'
 
 /** The framework package that provides these commands. */
 export const FRAMEWORK_PACKAGE = '@strutvane/framework'
 
+/** The database commands the framework ships (its `strutvane.commands` replaces each one). */
 const DATABASE_COMMANDS: readonly [name: string, description: string, destructive: boolean][] = [
   [
     'migrate',
@@ -30,8 +32,22 @@ const DATABASE_COMMANDS: readonly [name: string, description: string, destructiv
   ['migrate:rollback', 'Roll back the last batch of migrations', true],
   ['migrate:reset', 'Roll back every migration', true],
   ['migrate:fresh', 'Drop all tables and migrate from scratch', true],
-  ['migrate:squash', 'Squash applied migrations into a baseline', false],
   ['db:seed', 'Run the database seeders', false],
+]
+
+/**
+ * Database commands that are planned (docs/09 §4) but no framework release provides yet. They are
+ * hidden from `node strut list` (A-12: they were listed, and running one said "upgrade the
+ * framework" when no version had them), and running one says it is planned. The names stay
+ * reserved: the destructive ones keep the production guard for whichever package implements them
+ * first, and a package that does replaces the placeholder (and becomes visible) as usual.
+ */
+const PLANNED_DATABASE_COMMANDS: readonly [
+  name: string,
+  description: string,
+  destructive: boolean,
+][] = [
+  ['migrate:squash', 'Squash applied migrations into a baseline', false],
   ['db:pull', 'Introspect an existing database into model files', false],
   ['db:wipe', 'Drop all tables, views and types', true],
   ['db:shell', 'Open the database shell with the current credentials', false],
@@ -67,7 +83,38 @@ Destructive: type the full name; unless APP_ENV is local, test, testing or devel
   })
 }
 
-/** Every framework placeholder. */
-export const frameworkPlaceholders: readonly AnyCommand[] = DATABASE_COMMANDS.map(
-  ([name, description, destructive]) => frameworkPlaceholder(name, description, destructive),
-)
+/**
+ * The placeholder for a planned command no framework release provides yet: hidden from listings,
+ * and running it or asking for its help explains that it is planned (never "upgrade", which can't
+ * help). Marked with `markPlanned`, so `help` knows (#133).
+ */
+export function plannedPlaceholder(
+  name: string,
+  description: string,
+  destructive: boolean,
+): AnyCommand {
+  return markPlanned(
+    defineCommand({
+      name,
+      description: `${description} (planned)`,
+      placeholder: true,
+      hidden: true,
+      destructive,
+      allowUnknownFlags: true,
+      details: `Planned for a later ${FRAMEWORK_PACKAGE} release; not available yet.`,
+      run() {
+        throw plannedCommandError(name)
+      },
+    }),
+  )
+}
+
+/** Every framework placeholder: the shipped commands, then the planned (hidden) ones. */
+export const frameworkPlaceholders: readonly AnyCommand[] = [
+  ...DATABASE_COMMANDS.map(([name, description, destructive]) =>
+    frameworkPlaceholder(name, description, destructive),
+  ),
+  ...PLANNED_DATABASE_COMMANDS.map(([name, description, destructive]) =>
+    plannedPlaceholder(name, description, destructive),
+  ),
+]

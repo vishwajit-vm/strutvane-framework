@@ -558,7 +558,8 @@ export class ServerListenError extends Error {
           : `Cannot listen on ${where}: this machine has no such address.`
     super(
       `${what} Choose another port with APP_PORT in .env or --port <number>` +
-        `${code === 'address_not_available' ? ', or another interface with --host' : ''}.`,
+        `${code === 'address_not_available' ? ', or another interface with --host' : ''}.` +
+        `${code === 'port_in_use' ? ' If you change APP_PORT, set APP_URL to the same port: sign-in is accepted only from APP_URL.' : ''}`,
       cause === undefined ? undefined : { cause },
     )
     this.code = code

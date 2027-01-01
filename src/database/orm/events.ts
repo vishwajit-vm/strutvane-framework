@@ -23,6 +23,16 @@
  * already removed), so it is safe to log, queue or send. Listeners that need the instance load it
  * by `key` (inside the same tenant scope).
  *
+ * **An add-on seam (framework#91):** add-ons that attach data to app records (media files, tags,
+ * comments, activity entries) clean up by listening to `modelEventName(table, 'deleted')` on
+ * `EventBusToken` (integration map §5, domain events). The event carries the table, the key in
+ * canonical text form (`keyText`), whether the delete was soft (`soft`: the row is only trashed
+ * and may come back with `restored`) and, on the `DomainEvent`, the tenant. Delivery is
+ * in-process and at-most-once until the RFC-0006 outbox: a crash between the commit and the
+ * listener loses the event, so an add-on keeps a sweep for orphans. Rows removed by the
+ * database itself (`ON DELETE CASCADE`) and pivot rows removed by `detach()` / `sync()` are not
+ * model deletes and emit nothing.
+ *
  * @module
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -47,8 +57,14 @@ export interface ModelEventPayload {
   readonly table: string
   /** The model class name, e.g. `Post`. */
   readonly model: string
-  /** The primary key value. */
+  /** The primary key value, as the driver returned it (`number`, `bigint` or `string`). */
   readonly key: unknown
+  /**
+   * The primary key in canonical text form ({@link canonicalKeyText}): integers in base 10
+   * without leading zeros, UUIDs in lower case. Add-ons that store a record's key as text
+   * (media, comments, tags) match on this, so every driver's spelling of one row is one key.
+   */
+  readonly keyText: string
   /** The row as the API would show it (`toJSON()`: hidden columns removed). */
   readonly record: Readonly<Record<string, unknown>>
   /** `updated` only: the columns that changed. */

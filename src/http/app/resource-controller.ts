@@ -31,6 +31,7 @@
 import {
   allows,
   authorize,
+  DENY_ALL_POLICY,
   hasAdminRole,
   listScope,
   needsViewScope,
@@ -60,6 +61,7 @@ import type { FormRequest } from '../../validation/form-request.ts'
 import { MetadataRequest } from '../../validation/from-metadata.ts'
 import { uniqueCombinationIssue } from '../errors.ts'
 import { actorOwnedColumns, ownerValue } from './actor-owner.ts'
+import { adminOnlyWithHint } from './admin-only-hint.ts'
 import type { HttpContext } from './context.ts'
 import { generatedResourcesAccess } from './generated-resources.ts'
 import type {
@@ -94,7 +96,7 @@ export abstract class Controller {}
 export type RecordOf<TModel> = TModel extends ResourceModel<infer TRecord> ? TRecord : never
 
 /** A policy that denies everything: what a resource without any policy gets. */
-const DENY_ALL: Policy<unknown> = Object.freeze({})
+const DENY_ALL: Policy<unknown> = DENY_ALL_POLICY
 
 /** "Any of nothing": a constraint no row meets (a list scope of `'none'`). */
 const NO_ROWS: Constraint = Object.freeze({ anyOf: Object.freeze([]) })
@@ -125,8 +127,18 @@ const roleMapPolicies = new Map<string, Policy<unknown>>()
  * await allows(generatedPolicy(Project), 'create', teamOwner) // true only with the opt-in and owner: ['*']
  */
 export function generatedPolicy(model: ResourceModel<ResourceRecord>): Policy<unknown> {
-  if (generatedResourcesAccess() !== 'role-map') return ADMIN_ONLY
   const table = model.metadata().table
+  if (generatedResourcesAccess() !== 'role-map') {
+    // Decides exactly like ADMIN_ONLY, and also logs once per app why a signed-in non-admin
+    // (a team owner, say) was refused and how to let them in (acceptance #126,
+    // `admin-only-hint.ts`). One object per table, like the role-map policies.
+    let policy = adminOnlyPolicies.get(table)
+    if (policy === undefined) {
+      policy = adminOnlyWithHint({ name: model.name, table })
+      adminOnlyPolicies.set(table, policy)
+    }
+    return policy
+  }
   let policy = roleMapPolicies.get(table)
   if (policy === undefined) {
     policy = roleMapPolicy(table)
@@ -134,6 +146,9 @@ export function generatedPolicy(model: ResourceModel<ResourceRecord>): Policy<un
   }
   return policy
 }
+
+/** One admins-only policy per table, with its once-per-app log hint (#126). */
+const adminOnlyPolicies = new Map<string, Policy<unknown>>()
 
 /**
  * The policy that guards a *related* model (an include, a referenced row, a pivot's parent):
@@ -862,8 +877,8 @@ export abstract class ResourceController<
  * - `view_scope_missing`: the policy's `view` reads the record but there is no `viewScope`, so
  *   `index` can't be limited to the rows `view` allows (a list would show rows `view` refuses).
  * - `unresolved_reference`: a writable foreign key whose target model can't be found (no
- *   `belongsTo` named like the column), so the "caller may view the row it points at" check
- *   could never pass. When the relation exists but can't be used (the related model's options
+ *   `belongsTo` on the column, whatever its name, #136), so the "caller may view the row it
+ *   points at" check could never pass. When the relation exists but can't be used (the related model's options
  *   are invalid, it points at another table), the error carries that reason instead.
  *
  * @example
@@ -896,10 +911,14 @@ export function checkResourceAccess(
       // The relation exists but can't be used (the related model's options are invalid, it
       // points at another table…): say that, with the ORM's own message, not "no relation".
       const reason = error instanceof Error ? error.message : String(error)
+      // Two belongsTo on the column (#136): no relation is "the" one, so name neither as broken.
+      const ambiguous = Reflect.get(Object(error), 'code') === 'ambiguous_reference'
       throw new BootError(
         'unresolved_reference',
-        `${controllerName} lets clients write ${model.name}.${field.name}, a foreign key to "${field.references}", but ${model.name}.${relation}() can't be used: ${reason}`,
-        `Fix the problem above (in ${model.name} or in the model its ${relation}() relation returns). Every id a client writes is checked against that model's view() policy, so the resource is not served until the relation works.`,
+        ambiguous
+          ? `${controllerName} lets clients write ${model.name}.${field.name}, a foreign key to "${field.references}", but in ${model.name} ${reason}`
+          : `${controllerName} lets clients write ${model.name}.${field.name}, a foreign key to "${field.references}", but ${model.name}.${relation}() can't be used: ${reason}`,
+        `Fix the problem above (in ${model.name} or in the model its relation returns). Every id a client writes is checked against that model's view() policy, so the resource is not served until the relation works.`,
         { cause: error },
       )
     }
@@ -907,7 +926,7 @@ export function checkResourceAccess(
       throw new BootError(
         'unresolved_reference',
         `${controllerName} lets clients write ${model.name}.${field.name}, a foreign key to "${field.references}", but ${model.name} has no relation that says which model that is.`,
-        `Add the relation to the model, named like the column: ${relation}() { return this.belongsTo(<Model of ${field.references}>, '${field.name}') }. Every id a client writes is checked against that model's view() policy.`,
+        `Add a belongsTo on that column to the model (any method name works), for example ${relation}() { return this.belongsTo(<Model of ${field.references}>, '${field.name}') }. Every id a client writes is checked against that model's view() policy.`,
       )
     }
   }

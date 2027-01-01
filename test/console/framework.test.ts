@@ -423,6 +423,8 @@ describe('errors', () => {
     expect(rendered.message).toBe('Port 3000 on 127.0.0.1 is already in use.')
     expect(rendered.hint).toContain('APP_PORT')
     expect(rendered.hint).toContain('--port')
+    // framework#128: sign-in accepts only APP_URL's address, so a moved port needs APP_URL too.
+    expect(rendered.hint).toContain('APP_URL')
     expect(rendered.hint).not.toContain('report the bug')
     for (const code of ['port_access_denied', 'address_not_available']) {
       const f = toFailure(listen(code))
@@ -484,6 +486,35 @@ describe('errors', () => {
     expect(toFailure(new StrutvaneError('SOMETHING', { params: { x: 1 } }))).toMatchObject({
       code: 'SOMETHING',
       exitCode: 1,
+    })
+  })
+
+  test('every new RFC-0029 developer-error code has a catalog message and a fix (RFC-0029 §12)', () => {
+    for (const code of [
+      'tenancy_unreadable',
+      'tenancy_unknown',
+      'model_catalog_frozen',
+      'invalid_model_class',
+      'invalid_redaction_profile',
+    ]) {
+      const rendered = renderMessages({
+        code,
+        exitCode: EXIT.FAILURE,
+        params: { detail: `the ${code} detail` },
+        issues: [],
+        error: new Error(code),
+        unexpected: false,
+      })
+      expect(rendered.message, code).toBe(`the ${code} detail`)
+      expect(rendered.hint, code).toMatch(/\S.{20,}/)
+      // Rendered as written: no `{…}` placeholder swallowed part of the fix.
+      expect(rendered.hint, code).not.toMatch(/[{}]/)
+    }
+    // tenancy_unknown reaches the CLI as an OrmUsageError: its message, then the catalog's fix.
+    const failure = toFailure(new OrmUsageError('tenancy_unknown', 'Tenancy is not known yet.'))
+    expect(renderMessages(failure)).toEqual({
+      message: 'Tenancy is not known yet.',
+      hint: expect.stringContaining('configureOrm() with the tenancy setting'),
     })
   })
 

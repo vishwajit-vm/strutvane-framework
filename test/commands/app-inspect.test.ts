@@ -15,6 +15,7 @@ import { appModels } from '../../src/console/commands/app/inspect.ts'
 import { configureOrm } from '../../src/database/orm/config.ts'
 import { registerSchema } from '../../src/database/schema/registry.ts'
 import { cli, fakeSpawner } from '../console/helpers.ts'
+import { commandLines, fakeRegistry } from './design-registry.ts'
 import { appFolder, cleanupFolders, sourceUrl, testEnv, writeFiles } from './helpers.ts'
 
 afterEach(cleanupFolders)
@@ -73,6 +74,10 @@ const RESOURCES = {
   ],
 }
 
+/** A model file as migrate reads it (text only: the import never has to resolve). */
+const MODEL = (name: string, table: string): string =>
+  `import { Model } from '@strutvane/framework/database'\n\nexport class ${name} extends Model('${table}', { fillable: [] }) {}\n`
+
 /** A real app: an ability used by a route, a Customer policy, and resources.json. */
 function inspectableApp(extra: Record<string, string> = {}): string {
   const root = appFolder()
@@ -104,7 +109,9 @@ export default Application.configure({ basePath: dirname(import.meta.dirname) })
   .withMiddleware((m) => m.defineAbility('manage-customers', () => true))
   .create()
 `,
-    'app/models/customer.ts': 'export {}\n',
+    // Read as text (never run): a model maps its table, which is what gives it an API (#129).
+    'app/models/customer.ts': MODEL('Customer', 'customers'),
+    'app/models/order.ts': MODEL('Order', 'orders'),
     'app/policies/customer.policy.ts': `export default class CustomerPolicy {
   viewAny() { return true }
   update() { return false }
@@ -133,7 +140,8 @@ describe('models on an application (FW-11)', () => {
       },
       {
         name: 'Order',
-        file: null,
+        file: 'app/models/order.ts',
+        served: true,
         policy: null,
         fallback: 'admins',
         softDeletes: true,
@@ -183,6 +191,58 @@ describe('models on an application (FW-11)', () => {
     const run = await cli(['models'], { cwd: root, env })
     expect(run.code).toBe(3)
     expect(run.stderr).toContain('node strut migrate')
+  })
+})
+
+describe('a table without a model is reported as unserved, not as admins only (#129)', () => {
+  /** resources.json lists product_tag (migrate lists every table), but no model maps to it. */
+  const withPivot = (): string =>
+    inspectableApp({
+      '.strutvane/resources.json': JSON.stringify({
+        ...RESOURCES,
+        resources: [
+          ...RESOURCES.resources,
+          {
+            ...RESOURCES.resources[0],
+            table: 'product_tag',
+            model: 'ProductTag',
+            route: 'product-tag',
+            label: { singular: 'Product tag', plural: 'Product tags' },
+            titleField: 'id',
+          },
+        ],
+      }),
+    })
+
+  it('models: no file, not served, no fallback, and the model to create', async () => {
+    const root = withPivot()
+    expect(appModels(root).find((model) => model.name === 'ProductTag')).toMatchObject({
+      file: null,
+      served: false,
+      policy: null,
+      fallback: null,
+    })
+    const text = await cli(['models', '--model', 'ProductTag'], { cwd: root, env })
+    expect(text.stdout).toContain('no API serves product_tag: it has no model.')
+    expect(text.stdout).toContain('app/models/product-tag.ts')
+    expect(text.stdout).not.toContain('admins only')
+  })
+
+  it('permissions: denied with the reason, never "admins only (generated controller)"', async () => {
+    const run = await cli(['permissions', '--json'], { cwd: withPivot(), env })
+    expect(run.code).toBe(0)
+    const rows = (
+      run.json().data as { rows: { permission: string; kind: string; source: string }[] }
+    ).rows
+    expect(rows.find((row) => row.permission === 'ProductTag.*')).toEqual({
+      permission: 'ProductTag.*',
+      kind: 'denied',
+      source:
+        'no API: product_tag has no model (create app/models/product-tag.ts; node strut migrate printed its content when the table appeared)',
+      routes: [],
+    })
+    // Served tables are unchanged.
+    expect(rows.find((row) => row.permission === 'Order.*')?.kind).toBe('fallback')
   })
 })
 
@@ -597,10 +657,12 @@ const read = (root: string, file: string): string => readFileSync(join(root, fil
 describe('design:use (FW-14)', () => {
   it('installs the design, points config/ui.ts and main.tsx at it, and removes the old one', async () => {
     const root = uiApp()
-    const spawn = fakeSpawner()
+    const spawn = fakeRegistry(root)
     const run = await cli(['design:use', 'vivid'], { cwd: root, env, spawn })
     expect(run.code).toBe(0)
-    expect(spawn.calls.map((call) => [call.command, ...call.args].join(' '))).toEqual([
+    expect(commandLines(spawn.calls)).toEqual([
+      // #83: the catalogue says it is a design before anything is installed.
+      'npm view @strutvane/design-vivid strutvane --json',
       expect.stringMatching(/^npm (install|add|i) @strutvane\/design-vivid/),
       expect.stringMatching(/^npm (uninstall|remove|rm) @strutvane\/design-crisp$/),
     ])
@@ -618,29 +680,35 @@ describe('design:use (FW-14)', () => {
 
   it('changes nothing when the install fails, or on a dry run', async () => {
     const root = uiApp()
-    const failing = fakeSpawner(() => ({ code: 1 }))
+    const failing = fakeRegistry(root, {
+      respond: (call) => (call.args[0] === 'install' ? { code: 1 } : undefined),
+    })
     expect((await cli(['design:use', 'vivid'], { cwd: root, env, spawn: failing })).code).not.toBe(
       0,
     )
     expect(read(root, 'config/ui.ts')).toContain("design: 'crisp'")
-    const spawn = fakeSpawner()
+    const spawn = fakeRegistry(root)
     const dry = await cli(['design:use', 'vivid', '--dry-run'], { cwd: root, env, spawn })
     expect(dry.code).toBe(0)
     expect(dry.stdout).toContain('would update config/ui.ts')
-    expect(spawn.calls).toEqual([])
+    // A dry run asks the registry (read-only) but installs nothing.
+    expect(commandLines(spawn.calls)).toEqual(['npm view @strutvane/design-vivid strutvane --json'])
     expect(read(root, 'resources/ui/main.tsx')).toContain('design-crisp')
   })
 
   it('refuses an unknown design, does nothing when already in use, and needs a UI', async () => {
     const root = uiApp()
-    const spawn = fakeSpawner()
+    const spawn = fakeRegistry(root)
     const unknown = await cli(['design:use', '../../evil'], { cwd: root, env, spawn })
     expect(unknown.code).toBe(2)
-    expect(unknown.stderr).toContain('crisp, vivid')
-    const same = await cli(['design:use', 'crisp'], { cwd: root, env, spawn })
+    // The hint lists the designs the catalogue declares; the malformed name never reaches npm.
+    expect(unknown.stderr).toContain('crisp, strata, vivid')
+    expect(commandLines(spawn.calls).some((line) => line.includes('evil'))).toBe(false)
+    const quiet = fakeSpawner()
+    const same = await cli(['design:use', 'crisp'], { cwd: root, env, spawn: quiet })
     expect(same.code).toBe(0)
     expect(same.stdout).toContain('already uses the crisp design')
-    expect(spawn.calls).toEqual([])
+    expect(quiet.calls).toEqual([])
     const apiOnly = await cli(['design:use', 'vivid'], { cwd: inspectableApp(), env, spawn })
     expect(apiOnly.code).toBe(3)
     expect(apiOnly.stderr).toContain('config/ui.ts')

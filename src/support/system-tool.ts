@@ -7,7 +7,8 @@
  * real one. Tools that ship with Windows always live in `%SystemRoot%\System32`, so the absolute
  * path removes the lookup altogether.
  *
- * Internal to the scheduler (not exported by the `/schedule` entry).
+ * Internal (not exported by any entry): used by the scheduler and `killProcessTree()`
+ * (`process-tree.ts`). A shared leaf: it imports only Node built-ins.
  *
  * @module
  */

@@ -36,7 +36,6 @@ const transport: Transport =
   scenario === 'hung' ? hung : fileTransport({ dir, writer: slowWriter, days: 0 })
 const log = createPipelineLogger({
   transport,
-  sanitize: { redact: false },
   maxBatchBytes: 8 * 1024,
   queue: { maxRecords: 100_000, maxBytes: 64 * 1024 * 1024 },
 })

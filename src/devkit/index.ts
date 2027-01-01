@@ -8,8 +8,6 @@
  *   TypeScript templates, staged writes.
  * - **Upgrades** (`planUpgrade`, `applyUpgrade`): a normalising three-way merge that never loses a
  *   user's edit (ADR-0012).
- * - **Tenancy** (`installTenancy`, `readAppTenancy`): the one reader of `config/tenancy.ts`, so every
- *   installer builds tenant tables exactly when the app has teams (framework#151).
  * - **Building blocks**: the staged file system, editors, safe paths and multi-file transactions.
  *
  * @packageDocumentation
@@ -24,6 +22,15 @@ export {
   createAppPatcher,
   PROVIDERS_FILE,
 } from './app-patcher.ts'
+export {
+  type AppTenancy,
+  DEFAULT_TENANT_COLUMN,
+  type ReadableAppFs,
+  readAppTenancy,
+  TENANCY_FILE,
+  type TenancySources,
+  tenancyFromSources,
+} from './app-tenancy.ts'
 export {
   type ConfigPatcher,
   type ConfigPatcherFs,
@@ -132,15 +139,6 @@ export {
   type StagedFs,
   type WriteOptions,
 } from './staged-fs.ts'
-export {
-  type AppTenancy,
-  DEFAULT_TENANT_COLUMN,
-  installTenancy,
-  readAppTenancy,
-  TENANCY_CONFIG_FILE,
-  type TenancyReadFs,
-  tenancyFromSource,
-} from './tenancy.ts'
 export {
   type Eol,
   fromLines,

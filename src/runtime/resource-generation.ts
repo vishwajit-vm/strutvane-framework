@@ -28,13 +28,14 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { camelCase, humanize, singularize } from '../core/inflection.ts'
+import { camelCase, humanize, modelNameForTable, singularize } from '../core/inflection.ts'
 import type { SchemaState, TableState } from '../schema/columns.ts'
 import { isPurePivot } from '../schema/generate/metadata.ts'
-import type { AppModels } from '../schema/generate/model-options.ts'
+import type { AppModels, ModelOptions } from '../schema/generate/model-options.ts'
 import { isInternalTable } from '../schema/internal-tables.ts'
 import { withoutComments } from '../support/source-text.ts'
 import { kebabCase, singular } from '../support/str.ts'
+import { modelFileForTable } from './model-generation.ts'
 
 /** The machine-owned routes file, relative to the project root. */
 export const RESOURCE_ROUTES_FILE = 'routes/resources.gen.ts'
@@ -78,6 +79,37 @@ export interface ResourceGeneration {
   readonly handEdited?: true
   /** Models that could not be used (no export, …), with the reason. */
   readonly warnings: readonly string[]
+  /**
+   * Tables an API could serve but that no model maps to, so they get none (acceptance #129):
+   * `migrate` names each new one with the model file to create ({@link withoutModelNotice}).
+   */
+  readonly withoutModel: readonly TableWithoutModel[]
+}
+
+/**
+ * A table that could get a generated API (not internal, has an `id`) but has no model, so it gets
+ * no API, screen or menu entry, and a pivot among them gets no link editing either.
+ *
+ * Why this is reported rather than fixed by writing a model: a model is owned code, written by
+ * `make:migration create_<table>_table` (one table per migration). A migration that creates a
+ * second table (`tags` and `product_tag` together) leaves that one without a model, and a table
+ * only the app's own code reads needs none.
+ */
+export interface TableWithoutModel {
+  readonly table: string
+  /** The model class `make:migration create_<table>_table` would have written (`ProductTag`). */
+  readonly model: string
+  /** Its file, relative to the project root (`app/models/product-tag.ts`). */
+  readonly file: string
+  /**
+   * Set when the table links two tables (exactly two foreign keys, like a pivot): the two tables,
+   * and the columns it carries besides its keys, `id`, the tenant column and timestamps
+   * (`['note', 'weight']`; empty for a pure pivot).
+   */
+  readonly links?: {
+    readonly tables: readonly [string, string]
+    readonly columns: readonly string[]
+  }
 }
 
 /**
@@ -98,9 +130,14 @@ export function generateResourceRoutes(
     readonly importLine: string
     readonly binding: string
   })[] = []
+  const withoutModel: TableWithoutModel[] = []
   for (const table of state.tables) {
+    if (!servable(table)) continue
     const options = models.tables.get(table.name)
-    if (options === undefined || !servable(table)) continue
+    if (options === undefined) {
+      withoutModel.push(tableWithoutModel(table))
+      continue
+    }
     const modelFile = join(root, ...options.file.split('/'))
     const source = existsSync(modelFile) ? readFileSync(modelFile, 'utf8') : ''
     if (/static\s+(?:readonly\s+)?api\s*=\s*false/.test(source)) continue
@@ -111,16 +148,13 @@ export function generateResourceRoutes(
       )
       continue
     }
-    // A writable foreign key needs the model's belongsTo, or the API refuses to boot
+    // A writable foreign key needs a belongsTo on it, or the API refuses to boot
     // (`unresolved_reference`): say so now, with the line to add.
     for (const column of table.columns) {
       if (column.references === undefined || options.fillable?.includes(column.name) !== true)
         continue
-      const relation = camelCase(column.name.replace(/_id$/, ''))
-      if (!new RegExp(`\\b${relation}\\s*\\(`).test(source))
-        warnings.push(
-          `${options.file}: ${options.model} lets clients write ${column.name}, a foreign key to "${column.references.table}", but has no ${relation}() relation. Add ${relation}() { return this.belongsTo(<Model of ${column.references.table}>, '${column.name}') }, or the API will not boot.`,
-        )
+      const warning = foreignKeyWarning(options, source, column.name, column.references.table)
+      if (warning !== undefined) warnings.push(warning)
     }
     const modelImport = importPath(options.file)
     const controller = ownController(root, options.model)
@@ -155,7 +189,7 @@ export function generateResourceRoutes(
   const plain = resources.map(({ importLine: _import, binding: _binding, ...rest }) => rest)
   if (existed && !generatedUnchanged(previous)) {
     // The developer changed the generated file: theirs now. Nothing is written or announced.
-    return { resources: plain, added: [], written, handEdited: true, warnings }
+    return { resources: plain, added: [], written, handEdited: true, warnings, withoutModel }
   }
   if (content !== previous) {
     mkdirSync(dirname(file), { recursive: true })
@@ -181,6 +215,7 @@ export function generateResourceRoutes(
     ...(manualLink === undefined ? {} : { manualLink }),
     ...(unlinked === undefined ? {} : { unlinked }),
     warnings,
+    withoutModel,
   }
 }
 
@@ -272,6 +307,99 @@ function generatedUnchanged(text: string): boolean {
 
 function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex')
+}
+
+/**
+ * The tables `.strutvane/resources.json` lists before `migrate` rewrites it, so the warning for a
+ * table without a model ({@link withoutModelNotice}) is given once, when the table first appears,
+ * not on every migrate (a table only the app's own code reads needs no model and should not nag).
+ * `undefined` when there is no readable file yet: then every table is new.
+ *
+ * Reads only the table names, never the rest; the full reader lives with the manifest
+ * (`readAppMetadata`), which the CLI does not load.
+ *
+ * @example
+ * const known = knownResourceTables(root) // Set { 'customers', 'tags' }
+ */
+export function knownResourceTables(root: string): ReadonlySet<string> | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(join(root, '.strutvane', 'resources.json'), 'utf8'))
+  } catch {
+    return undefined
+  }
+  const resources: unknown =
+    typeof parsed === 'object' && parsed !== null ? Reflect.get(parsed, 'resources') : undefined
+  if (!Array.isArray(resources)) return undefined
+  const tables = new Set<string>()
+  for (const resource of resources as unknown[]) {
+    const table: unknown =
+      typeof resource === 'object' && resource !== null ? Reflect.get(resource, 'table') : undefined
+    if (typeof table === 'string') tables.add(table)
+  }
+  return tables
+}
+
+/** Columns that say nothing about what a link means: keys, the tenant column, timestamps. */
+const LINK_BOOKKEEPING: ReadonlySet<string> = new Set([
+  'id',
+  'created_at',
+  'updated_at',
+  'deleted_at',
+])
+
+/** What {@link generateResourceRoutes} reports for a servable table that no model maps to. */
+function tableWithoutModel(table: TableState): TableWithoutModel {
+  const keys = table.columns.filter(
+    (column) => column.references !== undefined && column.tenant !== true,
+  )
+  const [first, second] = keys
+  const base = { table: table.name, model: modelNameForTable(table.name) }
+  const file = modelFileForTable(table.name)
+  if (keys.length !== 2 || first?.references === undefined || second?.references === undefined)
+    return { ...base, file }
+  const columns = table.columns
+    .filter(
+      (column) =>
+        column.references === undefined &&
+        column.tenant !== true &&
+        !LINK_BOOKKEEPING.has(column.name),
+    )
+    .map((column) => column.name)
+  return {
+    ...base,
+    file,
+    links: { tables: [first.references.table, second.references.table], columns },
+  }
+}
+
+/**
+ * The `migrate` warning for a new table without a model (acceptance #129): why it has no API,
+ * screen or link editing, and the model file to create. `modelSource` is the model `migrate`
+ * would have filled for it (`generatedModel(...).content`), printed indented so it can be copied.
+ *
+ * A pivot that carries columns of its own (`note`, `weight`) is a resource of its own, not a
+ * hidden pivot (RFC-0011 "Decided defaults" 1): once it has a model, its links and their columns
+ * are managed through its own API and screen. A pure pivot without a model can't be edited either,
+ * because its links are written through the pivot's API (RFC-0011 §2).
+ *
+ * @example
+ * withoutModelNotice(productTag, source)
+ * // 'product_tag has no model, so it gets no API, screen or menu entry. It links products and tags …'
+ */
+export function withoutModelNotice(table: TableWithoutModel, modelSource: string): string {
+  const why =
+    table.links === undefined
+      ? ''
+      : table.links.columns.length > 0
+        ? ` It links ${table.links.tables[0]} and ${table.links.tables[1]} and has columns of its own (${table.links.columns.join(', ')}), so it is a resource of its own rather than a hidden pivot: once it has a model, its links and those columns are added, changed and removed through its own API and screen (a belongsToMany through it still works for ?include=, but the admin offers no link editor for it).`
+        : ` It is the pivot between ${table.links.tables[0]} and ${table.links.tables[1]}: links are added and removed through its API, so without a model they can't be edited in the API or the admin (a belongsToMany through it still works for ?include=).`
+  const source = modelSource
+    .trimEnd()
+    .split('\n')
+    .map((line) => (line === '' ? '' : `    ${line}`))
+    .join('\n')
+  return `${table.table} has no model, so it gets no API, screen or menu entry.${why} Create ${table.file} with:\n${source}\n  then run node strut migrate. (A table only your own code reads needs no model.)`
 }
 
 const MANUAL_LINES: readonly string[] = [
@@ -430,4 +558,36 @@ export function importsGeneratedRoutes(source: string | undefined): boolean {
   // The default import must be used (`...resources`), not only imported.
   // `...resources` counts; `other.resources` (a property of something else) does not.
   return new RegExp(`(^|\\.\\.\\.|[^\\w$.])${name.replaceAll('$', '\\$')}(?![\\w$])`).test(rest)
+}
+
+/**
+ * What `migrate` says about a writable foreign key, or `undefined` when the boot check will
+ * accept it. The same rule as the ORM's `referenceOf` (#136): a method named like the column
+ * (`customer_id` → `customer()`), else exactly one `belongsTo` whose key is the column, whatever
+ * its name. The relations come from the model file's syntax tree (`options.relations`, RFC-0009
+ * §1a), so a comment or a string that mentions `customer(` doesn't count, and neither does a
+ * `hasMany` or a `belongsTo` on another key.
+ */
+function foreignKeyWarning(
+  options: ModelOptions,
+  source: string,
+  column: string,
+  referenced: string,
+): string | undefined {
+  const named = camelCase(column.replace(/_id$/, ''))
+  const relations = options.relations ?? []
+  // A method named like the column: the boot check tries it first. Methods the tree left out of
+  // the allow-list (a chained relation, say) still count here, as they always did.
+  const skipped = (options.skippedRelations ?? []).map((entry) => entry.name)
+  if (relations.some((relation) => relation.name === named) || skipped.includes(named))
+    return undefined
+  if (options.relations === undefined && new RegExp(`\\b${named}\\s*\\(`).test(source))
+    return undefined
+  const onKey = relations.filter(
+    (relation) => relation.kind === 'belongsTo' && relation.foreignKey === column,
+  )
+  if (onKey.length === 1) return undefined
+  if (onKey.length > 1)
+    return `${options.file}: ${options.model} lets clients write ${column}, but ${onKey.map((relation) => `${relation.name}()`).join(' and ')} both belong to ${column}, so the API will not boot. Keep one, or add ${named}() { return this.belongsTo(<Model of ${referenced}>, '${column}') } for the one to check.`
+  return `${options.file}: ${options.model} lets clients write ${column}, a foreign key to "${referenced}", but no belongsTo relation uses it. Add ${named}() { return this.belongsTo(<Model of ${referenced}>, '${column}') } (any method name works), or the API will not boot.`
 }

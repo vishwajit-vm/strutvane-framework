@@ -194,8 +194,40 @@ export class HttpClientError extends Error {
 }
 
 const REDIRECTS: ReadonlySet<number> = new Set([301, 302, 303, 307, 308])
-const CREDENTIAL_HEADERS = ['authorization', 'cookie', 'proxy-authorization']
 const BODY_HEADERS = ['content-type', 'content-length']
+/**
+ * The only request headers a redirect to another origin keeps. Everything else (credentials, API
+ * keys, signatures, custom headers) was meant for the origin the caller named, not wherever it
+ * redirects to.
+ */
+const CROSS_ORIGIN_HEADERS: ReadonlySet<string> = new Set([
+  'accept',
+  'accept-language',
+  'cache-control',
+  'content-type',
+  'pragma',
+  'user-agent',
+])
+/**
+ * Headers that describe the connection or the message framing. Node sets them itself from the URL
+ * and the body; a caller-supplied value could make the server read the message differently.
+ */
+const CONNECTION_HEADERS: ReadonlySet<string> = new Set([
+  'connection',
+  'content-length',
+  'expect',
+  'host',
+  'keep-alive',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+])
+/** The bounds `safeFetch` and the `HttpClient` accept for their numeric options. */
+export const MAX_TIMEOUT_MS: number = 10 * 60 * 1000
+export const MAX_RESPONSE_BYTES: number = 1024 * 1024 * 1024
+export const MAX_REDIRECTS: number = 20
 /** An HTTP header name (RFC 9110 token). */
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9a-z-]+$/i
 
@@ -251,8 +283,15 @@ export async function safeFetch(
 ): Promise<SafeResponse> {
   const allow = isAllowList(options.allow) ? options.allow : parseAllowList(options.allow ?? [])
   const headers = checkedHeaders(options.headers ?? {})
-  const deadline = Date.now() + (options.timeoutMs ?? 10_000)
-  const maxRedirects = options.maxRedirects ?? 3
+  const timeoutMs = boundedOption('timeoutMs', options.timeoutMs ?? 10_000, 1, MAX_TIMEOUT_MS)
+  const maxBytes = boundedOption(
+    'maxBytes',
+    options.maxBytes ?? 5 * 1024 * 1024,
+    1,
+    MAX_RESPONSE_BYTES,
+  )
+  const maxRedirects = boundedOption('maxRedirects', options.maxRedirects ?? 3, 0, MAX_REDIRECTS)
+  const deadline = Date.now() + timeoutMs
   let url = parseFetchTarget(target)
   let method = (options.method ?? 'GET').toUpperCase()
   let body = options.body
@@ -263,14 +302,21 @@ export async function safeFetch(
       headers,
       body,
       deadline,
-      maxBytes: options.maxBytes ?? 5 * 1024 * 1024,
+      maxBytes,
     })
     const next = response.headers.get('location')
     if (!REDIRECTS.has(response.status) || next === null) return response
     if (hop >= maxRedirects)
       throw new HttpClientError('too_many_redirects', `More than ${maxRedirects} redirects.`)
     const nextUrl = parseFetchTarget(URL.canParse(next, url) ? new URL(next, url) : next)
-    if (nextUrl.origin !== url.origin) for (const name of CREDENTIAL_HEADERS) delete headers[name]
+    if (nextUrl.origin !== url.origin) {
+      // 307/308 would resend the body to the other origin: hand the redirect back instead, so the
+      // caller decides whether that origin should get it.
+      if ((response.status === 307 || response.status === 308) && body !== undefined)
+        return response
+      for (const name of Object.keys(headers))
+        if (!CROSS_ORIGIN_HEADERS.has(name)) delete headers[name]
+    }
     url = nextUrl
     // 303 (and, as browsers do, 301/302 after POST) continues as a GET without a body.
     if (
@@ -288,7 +334,10 @@ function isAllowList(value: SafeFetchOptions['allow']): value is AllowList {
   return value !== undefined && !Array.isArray(value)
 }
 
-/** Lower-cased copies of the headers, refusing names and values that could split a request. */
+/**
+ * Lower-cased copies of the headers, refusing names and values that could split a request, and
+ * the connection and framing headers Node sets itself.
+ */
 function checkedHeaders(headers: Readonly<Record<string, string>>): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [name, value] of Object.entries(headers)) {
@@ -297,9 +346,34 @@ function checkedHeaders(headers: Readonly<Record<string, string>>): Record<strin
         'invalid_header',
         `The header "${name.slice(0, 64)}" has an invalid name or a control character (such as a line break) in its value.`,
       )
-    out[name.toLowerCase()] = value
+    const lower = name.toLowerCase()
+    if (CONNECTION_HEADERS.has(lower))
+      throw new HttpClientError(
+        'invalid_header',
+        `The header "${lower}" is set by the client from the URL and the body; leave it out.`,
+      )
+    out[lower] = value
   }
   return out
+}
+
+/**
+ * A numeric option, checked: a whole number from `min` to `max`. `NaN`, `Infinity` or a fraction
+ * would otherwise turn a cap into no cap (every comparison with `NaN` is false). Shared by
+ * `safeFetch` and the `HttpClient`, so both refuse the same values.
+ *
+ * @throws {@link BootError} `invalid_http_option`, naming the option and the range.
+ * @example
+ * boundedOption('maxRedirects', 3, 0, MAX_REDIRECTS) // 3
+ */
+export function boundedOption(name: string, value: number, min: number, max: number): number {
+  if (!Number.isInteger(value) || value < min || value > max)
+    throw new BootError(
+      'invalid_http_option',
+      `${name} must be a whole number from ${min} to ${max} (got ${String(value)}).`,
+      `Pass a value in range as ${name}.`,
+    )
+  return value
 }
 
 async function defaultResolver(hostname: string): Promise<readonly string[]> {

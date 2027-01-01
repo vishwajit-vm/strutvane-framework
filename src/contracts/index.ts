@@ -132,3 +132,4 @@ export type {
 } from './storage.ts'
 export type { TenantContext, TenantStrategy } from './tenancy.ts'
 export { TENANT_STRATEGIES } from './tenancy.ts'
+export type { TenantDirectory, TenantDirectoryPage } from './tenant-directory.ts'

@@ -89,7 +89,11 @@ const MAX_INCLUDES = 5
 const MAX_IN_VALUES = 100
 const MAX_SEARCH = 200
 const MAX_SEARCH_WORDS = 5
-const FILTER_KEY = /^filter\[([^\][]*)\]\[([^\][]*)\]$/
+/**
+ * `filter[status][in]=draft`, and `filter[status][in][]=draft` (the array form PHP and qs write):
+ * the trailing `[]` only marks a list, so both keys mean the same filter (A-11).
+ */
+const FILTER_KEY = /^filter\[([^\][]*)\]\[([^\][]*)\](?:\[\])?$/
 /** `filter[status]=draft`: the same as `filter[status][eq]=draft`. */
 const FILTER_SHORTHAND = /^filter\[([^\][]*)\]$/
 const SINGLE_KEYS: ReadonlySet<string> = new Set([
@@ -252,8 +256,10 @@ export async function presentRecord(
 
 /**
  * Where a foreign key column points, through the model's own `belongsTo`: the relation named
- * like the column (`customer_id` → `customer()`), whose model must own the referenced table.
- * `undefined` when the column isn't a foreign key, or the model has no such relation.
+ * like the column (`customer_id` → `customer()`), else the one `belongsTo` whose key is that
+ * column whatever its name (`buyer() { return this.belongsTo(Customer, 'customer_id') }`, #136).
+ * Its model must own the referenced table. `undefined` when the column isn't a foreign key, or
+ * no relation uses it.
  *
  * Only a *missing* relation is `undefined`. A relation that exists but can't be used throws, so
  * the boot check reports the real problem instead of "no relation": the related model's own
@@ -269,10 +275,11 @@ export function referenceOf(model: ResourceSource, column: string): ResourceRefe
     (candidate) => candidate.name === column,
   )?.references
   if (references === undefined) return undefined
-  const name = camelCase(column.replace(/_id$/, ''))
+  const named = camelCase(column.replace(/_id$/, ''))
+  const name = model.relationNames().includes(named) ? named : belongsToOn(model, column, named)
   let related: unknown
   try {
-    related = model.relation(name).relatedModel()
+    related = model.relation(name ?? named).relatedModel()
   } catch (error) {
     // Swallowing every OrmUsageError here hid a broken related model behind "Order has no
     // relation" (issue #13): only the relation being absent means "the model can't say".
@@ -286,6 +293,26 @@ export function referenceOf(model: ResourceSource, column: string): ResourceRefe
       `${model.name}.${name}() points at "${related.table}" (${related.name}), but ${model.table}.${column} references "${references.table}". Point the relation at the model of "${references.table}".`,
     )
   return { model: related, key: references.column }
+}
+
+/**
+ * The one relation method of `model` that is a `belongsTo` on `column`, for a model that has
+ * none named like the column. `undefined` when there is none; two or more are refused, because
+ * which one decides the write check would be a guess (`ambiguous_reference`). Describing a
+ * relation can throw for a broken related model: that is rethrown, never read as "no relation"
+ * (issue #13), so the boot check names the real problem.
+ */
+function belongsToOn(model: ResourceSource, column: string, named: string): string | undefined {
+  const found = model.relationNames().filter((candidate) => {
+    const shape = model.relation(candidate).describe()
+    return shape.kind === 'belongsTo' && shape.foreignKey === column
+  })
+  if (found.length > 1)
+    throw new OrmUsageError(
+      'ambiguous_reference',
+      `${found.map((name) => `${name}()`).join(' and ')} both belong to ${column}, so which model a written ${column} must name is ambiguous. Keep one, or add ${named}() for the one to check.`,
+    )
+  return found[0]
 }
 
 /**
@@ -473,13 +500,51 @@ function filterOperand(
       ? raw[0] === 'true'
       : INVALID
   if (operator === 'in') {
-    if (raw.length < 1 || raw.length > MAX_IN_VALUES) return INVALID
-    const values = raw.map((value) => typedValue(field, value))
+    const list = inValues(field, raw)
+    if (list.length < 1 || list.length > MAX_IN_VALUES) return INVALID
+    const values = list.map((value) => typedValue(field, value))
     return values.includes(INVALID) ? INVALID : values
   }
   const [value] = raw
   if (raw.length !== 1 || value === undefined || value === '') return INVALID
   return operator === 'contains' || operator === 'startsWith' ? value : typedValue(field, value)
+}
+
+/** Column kinds whose values never contain a comma, so `a,b` can only mean two values. */
+const COMMA_FREE_KINDS: ReadonlySet<string> = new Set([
+  'id',
+  'integer',
+  'bigInteger',
+  'foreignId',
+  'double',
+  'decimal',
+  'uuid',
+  'boolean',
+])
+
+/**
+ * The values of an `in` filter. Repeating the parameter always works
+ * (`filter[status][in]=draft&filter[status][in]=sent`, the documented form, safe for values with
+ * commas). A single comma-separated value (`filter[status][in]=draft,sent`, what people type and
+ * what other frameworks accept) is split too, but only for a field whose values can never hold a
+ * comma: numbers, ids, uuids, booleans, and enums none of whose options has one (A-11). On a free
+ * text column `a,b` stays one value, so a title with a comma still matches exactly.
+ *
+ * @example
+ * inValues(statusField, ['draft,sent']) // ['draft', 'sent']
+ * inValues(titleField, ['Hello, world']) // ['Hello, world']
+ */
+function inValues(field: FieldMetadata, raw: readonly string[]): readonly string[] {
+  const [only] = raw
+  if (raw.length !== 1 || only === undefined || !only.includes(',')) return raw
+  const commaFree =
+    COMMA_FREE_KINDS.has(field.kind) ||
+    (field.kind === 'enum' &&
+      field.options !== undefined &&
+      field.options.every((option) => !option.includes(',')))
+  if (!commaFree) return raw
+  // An empty item (`draft,,sent`, a trailing comma) is refused, never read as "".
+  return only.split(',').map((item) => item.trim())
 }
 
 /** Text from a URL → the type the column's cast expects (booleans and doubles need conversion). */
@@ -676,7 +741,8 @@ function applyConstraint(
       return
     }
     if (constraint.equals === null) target.filter(constraint.column, 'null', true)
-    else target.filter(constraint.column, 'eq', constraint.equals)
+    // Exact, like the policy's own `view`: MySQL's default collations would fold case and accents.
+    else target.whereExactly(constraint.column, constraint.equals)
   }
   if (conjunction === 'and') add(builder)
   else builder.orWhere((group) => add(group))

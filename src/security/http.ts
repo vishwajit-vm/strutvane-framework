@@ -23,13 +23,16 @@
  * @module
  */
 import { type Token, token } from '../core/container.ts'
-import { BootError } from '../foundation/boot-error.ts'
 import {
   ALLOW_NOTHING,
   type AllowList,
+  boundedOption,
   bufferedResponse,
   checkLiteralTarget,
   HttpClientError,
+  MAX_REDIRECTS,
+  MAX_RESPONSE_BYTES,
+  MAX_TIMEOUT_MS,
   parseAllowList,
   parseFetchTarget,
   type Resolver,
@@ -151,9 +154,6 @@ export interface HttpClientState {
   readonly recorded: RecordedRequest[]
 }
 
-const MAX_TIMEOUT_MS = 10 * 60 * 1000
-const MAX_BYTES = 1024 * 1024 * 1024
-
 /**
  * One request being built: every method returns a new `PendingRequest`, so a configured base can
  * be shared safely.
@@ -221,7 +221,7 @@ export class PendingRequest {
    * http.timeout(3_000).get(url)
    */
   timeout(ms: number): PendingRequest {
-    return this.#with({ timeoutMs: bounded('timeout', ms, 1, MAX_TIMEOUT_MS) })
+    return this.#with({ timeoutMs: boundedOption('timeout', ms, 1, MAX_TIMEOUT_MS) })
   }
 
   /**
@@ -231,7 +231,7 @@ export class PendingRequest {
    * http.maxBytes(64 * 1024).get(url)
    */
   maxBytes(bytes: number): PendingRequest {
-    return this.#with({ maxBytes: bounded('maxBytes', bytes, 1, MAX_BYTES) })
+    return this.#with({ maxBytes: boundedOption('maxBytes', bytes, 1, MAX_RESPONSE_BYTES) })
   }
 
   /**
@@ -241,7 +241,7 @@ export class PendingRequest {
    * http.maxRedirects(0).get(url)
    */
   maxRedirects(count: number): PendingRequest {
-    return this.#with({ maxRedirects: bounded('maxRedirects', count, 0, 20) })
+    return this.#with({ maxRedirects: boundedOption('maxRedirects', count, 0, MAX_REDIRECTS) })
   }
 
   /**
@@ -387,9 +387,14 @@ export class HttpClient {
     }
     this.#defaults = Object.freeze({
       headers: {},
-      timeoutMs: bounded('timeout', options.timeoutMs ?? 10_000, 1, MAX_TIMEOUT_MS),
-      maxBytes: bounded('maxBytes', options.maxBytes ?? 5 * 1024 * 1024, 1, MAX_BYTES),
-      maxRedirects: bounded('maxRedirects', options.maxRedirects ?? 3, 0, 20),
+      timeoutMs: boundedOption('timeout', options.timeoutMs ?? 10_000, 1, MAX_TIMEOUT_MS),
+      maxBytes: boundedOption(
+        'maxBytes',
+        options.maxBytes ?? 5 * 1024 * 1024,
+        1,
+        MAX_RESPONSE_BYTES,
+      ),
+      maxRedirects: boundedOption('maxRedirects', options.maxRedirects ?? 3, 0, MAX_REDIRECTS),
       allow: options.allow === undefined ? ALLOW_NOTHING : parseAllowList(options.allow),
       form: false,
     })
@@ -651,16 +656,6 @@ export class HttpClient {
  * app.make(HttpClientToken).fake()
  */
 export const HttpClientToken: Token<HttpClient> = token<HttpClient>('strutvane.http-client')
-
-function bounded(name: string, value: number, min: number, max: number): number {
-  if (!Number.isInteger(value) || value < min || value > max)
-    throw new BootError(
-      'invalid_http_option',
-      `${name} must be a whole number from ${min} to ${max} (got ${String(value)}).`,
-      `Pass a value in range to ${name}().`,
-    )
-  return value
-}
 
 function withQuery(url: string, query: QueryValues | undefined): string {
   if (query === undefined) return url

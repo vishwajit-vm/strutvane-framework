@@ -15,7 +15,10 @@ export const GLOBAL_FLAGS: Readonly<
   Record<string, FlagDefinition & { readonly description: string }>
 > = {
   json: { type: 'boolean', description: 'Machine-readable output (one JSON document)' },
-  'dry-run': { type: 'boolean', description: 'Show what would happen; write nothing' },
+  'dry-run': {
+    type: 'boolean',
+    description: 'Show what would happen; write nothing (commands that cannot preview refuse it)',
+  },
   diff: { type: 'boolean', description: 'Show a unified diff of file changes' },
   yes: { type: 'boolean', short: 'y', description: 'Accept all defaults; never prompt' },
   interactive: {
