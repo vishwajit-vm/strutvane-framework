@@ -189,6 +189,7 @@ import {
 } from '../security/signer.ts'
 import { SessionStoreToken } from '../session/contract.ts'
 import { FileSessionStore } from '../session/file-store.ts'
+import { StorageDriverRegistry, StorageDriverRegistryToken } from '../storage/drivers.ts'
 import { createStorageManager } from '../storage/manager.ts'
 import { type PublicMount, publicMounts, servePublicFile } from '../storage/public-files.ts'
 import {
@@ -589,6 +590,8 @@ export class Application implements CoreApplication<object> {
     // RFC-0029 §6: before any provider's register(), the only place app code may register models.
     this.#core.container.value(ModelCatalogToken, this.#modelCatalog)
     this.#core.container.value(MailDriverRegistryToken, new MailDriverRegistry())
+    // framework#204: packages add storage drivers (s3, gcs, …) in register(), before storage boots.
+    this.#core.container.value(StorageDriverRegistryToken, new StorageDriverRegistry())
     this.#core.container.value(NotificationChannelRegistryToken, new NotificationChannelRegistry())
     // Logging (ADR-0022): the log manager replaces core's stdout fallback as the app's Logger. It
     // is built on first use (the kernel resolves it at boot, after config/logging.ts is loaded),
@@ -1437,16 +1440,19 @@ export class Application implements CoreApplication<object> {
     let signed: readonly SignedFileOptions[] = []
     if (!container.has(StorageManagerToken)) {
       let storage: ReturnType<typeof storageFromConfig>
+      const drivers = container.make(StorageDriverRegistryToken)
+      drivers.seal()
       try {
         storage = storageFromConfig(settings, {
           root: this.basePath,
           appKey: configText(config, 'app.key') ?? env['APP_KEY'],
+          drivers: drivers.factories,
         })
       } catch (error) {
         throw new BootError(
           'invalid_filesystems_config',
           error instanceof Error ? error.message : String(error),
-          'Fix the disk in config/filesystems.ts: drivers are local and memory (cloud disks come from @strutvane/files), and default must name a disk.',
+          'Fix the disk in config/filesystems.ts: built-in drivers are local, memory, scoped and read-through (cloud disks come from @strutvane/storage: node strut add storage), and default must name a disk.',
         )
       }
       container.value(StorageManagerToken, createStorageManager(storage))
@@ -1455,9 +1461,14 @@ export class Application implements CoreApplication<object> {
     const manager = container.make(StorageManagerToken)
     const disks =
       typeof settings?.disks === 'object' && settings.disks !== null ? settings.disks : {}
+    // Only disks configured public are mounted; resolving just those leaves disks built on a
+    // package's disk (scoped, read-through) to be made when first used.
     const publicFiles = publicMounts(
       disks,
-      manager.names().map((name) => manager.disk(name)),
+      manager
+        .names()
+        .filter((name) => Object.hasOwn(disks, name) && disks[name]?.visibility === 'public')
+        .map((name) => manager.disk(name)),
     )
     const publicDisks = new Set(publicFiles.map((mount) => mount.disk.name))
     return { publicFiles, signedFiles: signedFileMounts(signed, disks, publicDisks) }

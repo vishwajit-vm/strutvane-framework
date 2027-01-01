@@ -21,6 +21,7 @@ import { MAIL_ERRORS, MAIL_MESSAGES_EN } from './mail/catalog.ts'
 import { MAINTENANCE_ERRORS, MAINTENANCE_MESSAGES_EN } from './maintenance/catalog.ts'
 import { NOTIFICATION_ERRORS, NOTIFICATION_MESSAGES_EN } from './notifications/catalog.ts'
 import { SECURITY_ERRORS, SECURITY_MESSAGES_EN } from './security/catalog.ts'
+import { STORAGE_ERRORS, STORAGE_MESSAGES_EN } from './storage/catalog.ts'
 
 /** English messages for the framework's issue and problem codes. */
 export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
@@ -93,11 +94,13 @@ export const FRAMEWORK_MESSAGES_EN: MessageCatalog = defineMessages('en', {
   'errors.query_timed_out.title': 'Request took too long',
   'errors.query_timed_out.detail':
     'Reading the data for this request took too long. Narrow the request, or try again later.',
+  // RFC-0048: storage (read-only disks, cross-tenant copies, unsupported operations).
+  ...STORAGE_MESSAGES_EN,
 })
 
 /** Error codes the framework registers (status + default title). */
-export const FRAMEWORK_ERRORS: readonly ErrorDefinition[] = Object.freeze(
-  (
+export const FRAMEWORK_ERRORS: readonly ErrorDefinition[] = Object.freeze([
+  ...(
     [
       ['tenant_required', 403, 'Workspace required'],
       ['record_in_use', 409, 'Record in use'],
@@ -126,7 +129,9 @@ export const FRAMEWORK_ERRORS: readonly ErrorDefinition[] = Object.freeze(
   ).map(([code, status, title]) =>
     Object.freeze({ code, status, title, owner: '@strutvane/framework' }),
   ),
-)
+  // Storage exists in v1 `createHttpApp` projects too, so its codes are framework codes.
+  ...STORAGE_ERRORS,
+])
 
 /** Register the framework's error codes (idempotent: codes already present are skipped). */
 export function registerFrameworkErrors(registry: ErrorRegistry): void {

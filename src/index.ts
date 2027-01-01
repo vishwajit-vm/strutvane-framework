@@ -675,6 +675,7 @@ export {
   ServerLimitError,
   type ServerLimits,
 } from './runtime/server-limits.ts'
+export type { AppDiskConfig, AppFilesystemsConfig } from './runtime/storage-config.ts'
 // Schema and migrations
 export {
   compilePg,
@@ -728,10 +729,45 @@ export {
 export { type SessionStore, SessionStoreToken } from './session/contract.ts'
 export { FileSessionStore, SESSION_FOLDER } from './session/file-store.ts'
 export { FileNotFoundError } from './storage/body.ts'
+export { STORAGE_ERRORS, STORAGE_MESSAGES_EN } from './storage/catalog.ts'
+export {
+  contentDispositionHeader,
+  type Disposition,
+  parseContentDisposition,
+} from './storage/disposition.ts'
+export {
+  BUILT_IN_STORAGE_DRIVERS,
+  type StorageDriverContext,
+  type StorageDriverFactory,
+  StorageDriverRegistry,
+  StorageDriverRegistryToken,
+} from './storage/drivers.ts'
+export { type FakeDisk, fakeDisk, persistentFakeDisk } from './storage/fake.ts'
+export { type FileResponseOptions, fileResponse } from './storage/file-response.ts'
+export {
+  type AppendOptions,
+  type Filesystem,
+  filesystem,
+  isFilesystem,
+  type ListAllOptions,
+  type TemporaryUrlBuilder,
+  type TemporaryUrlRequest,
+} from './storage/filesystem.ts'
 export { assertSafeKey, sanitizeFileName, UnsafeKeyError } from './storage/keys.ts'
-export { createLocalDisk, type LocalDiskOptions } from './storage/local-disk.ts'
+export {
+  assertLocalPermissions,
+  createLocalDisk,
+  type LocalDiskOptions,
+  type LocalPermissions,
+} from './storage/local-disk.ts'
 // Storage and uploads
-export { createStorageManager, type StorageManager } from './storage/manager.ts'
+export {
+  createStorageManager,
+  type DerivedDiskFactory,
+  type OnDemandDiskBuilder,
+  type StorageManager,
+  type StorageManagerOptions,
+} from './storage/manager.ts'
 export { createMemoryDisk, type MemoryDiskOptions } from './storage/memory-disk.ts'
 export { ACTIVE_CONTENT, detectMime, isActiveContent, mimeMatches } from './storage/mime.ts'
 export { type MultipartLimits, type MultipartResult, parseMultipart } from './storage/multipart.ts'
@@ -741,12 +777,15 @@ export {
   publicMounts,
   servePublicFile,
 } from './storage/public-files.ts'
+export { readOnlyDisk } from './storage/read-only-disk.ts'
+export { type ReadThroughOptions, readThroughDisk } from './storage/read-through-disk.ts'
+export { type ScopedDiskOptions, scopedDisk } from './storage/scoped-disk.ts'
 export {
   type SignedFileOptions,
   serveSignedFile,
   signedFilePrefix,
 } from './storage/serve-signed.ts'
-export { signUrl, verifySignedUrl } from './storage/signing.ts'
+export { type SignedResponseOverrides, signUrl, verifySignedUrl } from './storage/signing.ts'
 export { tenantDisk, tenantPrefix } from './storage/tenant-disk.ts'
 export {
   type FileRules,

@@ -43,6 +43,34 @@ export interface StoredFile {
   readonly createdAt: string
 }
 
+/**
+ * Options for {@link StorageDisk.temporaryUrl}. The two response overrides are Laravel's
+ * `ResponseContentType` / `ResponseContentDisposition` (RFC-0048 §2.4): a disk signs them into the
+ * link, so nobody can add, change or drop them afterwards.
+ *
+ * @example
+ * const options: TemporaryUrlOptions = { expiresInSeconds: 600, contentDisposition: 'attachment; filename="q1.pdf"' }
+ */
+export interface TemporaryUrlOptions {
+  /** 1 second to 7 days. Default 300. */
+  readonly expiresInSeconds?: number
+  /** The `Content-Type` the link answers with. Active content (HTML, SVG, scripts) is still a download. */
+  readonly contentType?: string
+  /** `inline` or `attachment`, optionally with a file name: `attachment; filename="q1.pdf"`. */
+  readonly contentDisposition?: string
+}
+
+/**
+ * Options for {@link StorageDisk.directories}.
+ *
+ * @example
+ * const options: DirectoryOptions = { recursive: true }
+ */
+export interface DirectoryOptions {
+  /** Every level below the folder, not only the next one. Default false. */
+  readonly recursive?: boolean
+}
+
 /** One page of a listing. */
 export interface FileListPage {
   readonly items: readonly StoredFile[]
@@ -55,6 +83,15 @@ export interface FileListPage {
  * - stream (never buffer whole large files in memory),
  * - reject keys containing `..`, a leading `/`, backslashes or control characters,
  * - make `delete` idempotent (deleting a missing file is not an error).
+ *
+ * The members after `temporaryUrl` are **optional natives** (RFC-0048 §2.1): a disk implements the
+ * ones its backend does better than `get` + `put` (S3 `CopyObject`, batch deletes, delimiter
+ * listings). The framework's `Filesystem` view (`filesystem(disk)`) gives every disk all of them,
+ * calling a native when present and a streaming fallback otherwise, so a disk written before these
+ * members existed keeps working unchanged.
+ *
+ * Folders (`dir`) are written like keys without a trailing `/` (`'invoices/2026'`); results are
+ * full paths from the disk's top level, sorted.
  */
 export interface StorageDisk {
   /** Disk name as configured, e.g. `"local"`. */
@@ -84,5 +121,26 @@ export interface StorageDisk {
    * `config/filesystems.ts` the app serves the link itself (the path of the disk's `url`, else
    * `/storage/<disk>`); a storage manager a provider binds (`@strutvane/files`) serves its own.
    */
-  temporaryUrl(key: string, options?: { readonly expiresInSeconds?: number }): Promise<string>
+  temporaryUrl(key: string, options?: TemporaryUrlOptions): Promise<string>
+  /**
+   * True when every write is refused (a `readOnly` disk, RFC-0048 §3.2). Absent: writable. The
+   * framework's operations check it before writing, and `copyTo` refuses a read-only target.
+   */
+  readonly readOnly?: boolean
+  /** Copy a file on this disk (overwrites `to`). Rejects with a not-found error for a missing `from`. */
+  copy?(from: string, to: string): Promise<StoredFile>
+  /** Move a file on this disk (overwrites `to`). Rejects with a not-found error for a missing `from`. */
+  move?(from: string, to: string): Promise<StoredFile>
+  /** Delete several files. Every key is validated before anything is deleted; missing keys are fine. */
+  deleteMany?(keys: readonly string[]): Promise<void>
+  /** Change a stored file's visibility. Rejects with a not-found error for a missing file. */
+  setVisibility?(key: string, visibility: FileVisibility): Promise<void>
+  /** Folders under `dir` (`''`: the top level), as full paths, sorted. */
+  directories?(dir: string, options?: DirectoryOptions): Promise<readonly string[]>
+  /** Make a folder. Object stores have no folders: there it only validates the name. */
+  makeDirectory?(dir: string): Promise<void>
+  /** Delete every file under `dir` (never `''`, the whole disk). Idempotent. */
+  deleteDirectory?(dir: string): Promise<void>
+  /** The file's absolute path on this machine. Only disks with real files implement it. */
+  path?(key: string): string
 }

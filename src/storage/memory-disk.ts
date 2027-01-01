@@ -12,6 +12,8 @@ import type {
   StoredFile,
 } from '../contracts/index.ts'
 import { FileNotFoundError, measuring, toStream } from './body.ts'
+import { assertTemporaryUrlOptions } from './disposition.ts'
+import { type Filesystem, filesystem } from './filesystem.ts'
 import { assertSafeKey, assertSafePrefix } from './keys.ts'
 import { assertStorableContentType } from './mime.ts'
 import { signUrl } from './signing.ts'
@@ -32,11 +34,32 @@ export interface MemoryDiskOptions {
   readonly now?: () => Date
 }
 
-/** Create an in-memory disk. */
-export function createMemoryDisk(options: MemoryDiskOptions = {}): StorageDisk {
+/**
+ * Create an in-memory disk, with every `Filesystem` operation (RFC-0048).
+ *
+ * @example
+ * const disk = createMemoryDisk({ name: 'scratch' })
+ * await disk.put('a.txt', 'hello')
+ * await disk.copy('a.txt', 'b.txt')
+ */
+export function createMemoryDisk(options: MemoryDiskOptions = {}): Filesystem {
+  return filesystem(createMemoryDiskObject(options))
+}
+
+/**
+ * The plain disk object behind {@link createMemoryDisk} (the fakes add assertions to it before
+ * making the view). Internal to the storage module.
+ */
+export function createMemoryDiskObject(options: MemoryDiskOptions = {}): StorageDisk {
   const name = options.name ?? 'memory'
   const now = options.now ?? (() => new Date())
   const files = new Map<string, { info: StoredFile; bytes: Uint8Array }>()
+  const mustGet = (key: string): { info: StoredFile; bytes: Uint8Array } => {
+    assertSafeKey(key)
+    const f = files.get(key)
+    if (!f) throw new FileNotFoundError(key)
+    return f
+  }
 
   return {
     name,
@@ -107,12 +130,38 @@ export function createMemoryDisk(options: MemoryDiskOptions = {}): StorageDisk {
     },
     async temporaryUrl(key, opts = {}) {
       assertSafeKey(key)
+      const seconds = assertTemporaryUrlOptions(opts)
       if (!options.signingSecret)
         throw new Error(`Disk "${name}" has no signing secret for temporary URLs`)
-      return signUrl(options.url ?? `/storage/${name}`, name, key, opts.expiresInSeconds ?? 300, {
+      return signUrl(options.url ?? `/storage/${name}`, name, key, seconds, {
         secret: options.signingSecret,
         now: () => now().getTime(),
+        response: { contentType: opts.contentType, contentDisposition: opts.contentDisposition },
       })
+    },
+    // Natives (RFC-0048 §2.2): cheap in memory, and they keep the stored metadata exactly.
+    async copy(from, to) {
+      const source = mustGet(from)
+      assertSafeKey(to)
+      const info: StoredFile = { ...source.info, key: to, createdAt: now().toISOString() }
+      files.set(to, { info, bytes: source.bytes.slice() })
+      return info
+    },
+    async move(from, to) {
+      const source = mustGet(from)
+      assertSafeKey(to)
+      const info: StoredFile = { ...source.info, key: to }
+      files.set(to, { info, bytes: source.bytes })
+      if (from !== to) files.delete(from)
+      return info
+    },
+    async deleteMany(keys) {
+      for (const key of keys) assertSafeKey(key)
+      for (const key of keys) files.delete(key)
+    },
+    async setVisibility(key, visibility) {
+      const f = mustGet(key)
+      files.set(key, { ...f, info: { ...f.info, visibility } })
     },
   }
 }

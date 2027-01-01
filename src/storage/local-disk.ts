@@ -16,18 +16,32 @@
  * @module
  */
 import { randomUUID } from 'node:crypto'
-import { createReadStream } from 'node:fs'
-import { cp, stat as fsStat, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { createReadStream, type Dirent } from 'node:fs'
+import {
+  chmod,
+  cp,
+  stat as fsStat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import type {
   FileBody,
   FileListPage,
+  FileVisibility,
   PutOptions,
   StorageDisk,
   StoredFile,
 } from '../contracts/index.ts'
 import { FileNotFoundError, measuring, toStream } from './body.ts'
+import { assertTemporaryUrlOptions } from './disposition.ts'
+import { type Filesystem, filesystem } from './filesystem.ts'
 import { assertSafeKey, assertSafePrefix, UnsafeKeyError } from './keys.ts'
 import { listLocalKeys } from './local-list.ts'
 import { assertStorableContentType } from './mime.ts'
@@ -61,6 +75,53 @@ export function localDiskSidecar(root: string): { readonly meta: string; readonl
   return { meta: join(base, 'meta'), tmp: join(base, 'tmp') }
 }
 
+/**
+ * File and folder modes per visibility (Laravel's local `permissions`, RFC-0048 §7). Laravel's
+ * defaults are `file: { public: 0o644, private: 0o600 }`, `dir: { public: 0o755, private: 0o700 }`.
+ *
+ * @example
+ * const permissions: LocalPermissions = { file: { public: 0o644, private: 0o600 } }
+ */
+export interface LocalPermissions {
+  readonly file?: { readonly public?: number; readonly private?: number }
+  readonly dir?: { readonly public?: number; readonly private?: number }
+}
+
+/**
+ * Refuse modes that would weaken the disk (thrown at boot by `config/filesystems.ts`): not a whole
+ * number from 0 to 0o777, world-writable (`0o002`), or a **private** mode that grants anything to
+ * "other" accounts (`0o007`), which would make private files readable by every account.
+ *
+ * @example
+ * assertLocalPermissions({ file: { private: 0o644 } }) // throws: private files readable by others
+ */
+export function assertLocalPermissions(permissions: LocalPermissions | undefined): void {
+  if (permissions === undefined) return
+  if (typeof permissions !== 'object' || permissions === null)
+    throw new TypeError('permissions must be an object such as { file: { private: 0o600 } }')
+  for (const kind of ['file', 'dir'] as const) {
+    const modes: unknown = permissions[kind]
+    if (modes === undefined) continue
+    if (typeof modes !== 'object' || modes === null)
+      throw new TypeError(`permissions.${kind} must be an object such as { private: 0o600 }`)
+    for (const visibility of ['public', 'private'] as const) {
+      const mode: unknown = (modes as Record<string, unknown>)[visibility]
+      if (mode === undefined) continue
+      const where = `permissions.${kind}.${visibility}`
+      if (typeof mode !== 'number' || !Number.isInteger(mode) || mode < 0 || mode > 0o777)
+        throw new RangeError(`${where} must be a mode from 0 to 0o777, such as 0o600`)
+      if ((mode & 0o002) !== 0)
+        throw new RangeError(
+          `${where} (0o${mode.toString(8)}) lets every account write; use a mode such as 0o644`,
+        )
+      if (visibility === 'private' && (mode & 0o007) !== 0)
+        throw new RangeError(
+          `${where} (0o${mode.toString(8)}) lets other accounts read private files; end it in 0, such as 0o600`,
+        )
+    }
+  }
+}
+
 /** Options for {@link createLocalDisk}. */
 export interface LocalDiskOptions {
   readonly name?: string
@@ -78,15 +139,44 @@ export interface LocalDiskOptions {
    * `StorageManager.isPrivate()` treats as not private.
    */
   readonly exposure?: 'private' | 'public'
+  /** File and folder modes per visibility ({@link LocalPermissions}). Unset: the umask decides. */
+  readonly permissions?: LocalPermissions
   readonly now?: () => Date
 }
 
-/** Create a local-folder disk. */
-export function createLocalDisk(options: LocalDiskOptions): StorageDisk {
+/**
+ * Create a local-folder disk, with every `Filesystem` operation (RFC-0048).
+ *
+ * @example
+ * const disk = createLocalDisk({ root: 'storage/app/private' })
+ * await disk.move('tmp/upload.pdf', 'invoices/7.pdf') // a rename
+ */
+export function createLocalDisk(options: LocalDiskOptions): Filesystem {
+  return filesystem(createLocalDiskObject(options))
+}
+
+/**
+ * The plain disk object behind {@link createLocalDisk} (the persistent fake adds assertions to it
+ * before making the view). Internal to the storage module.
+ */
+export function createLocalDiskObject(options: LocalDiskOptions): StorageDisk {
   const name = options.name ?? 'local'
   const root = resolve(options.root)
   const now = options.now ?? (() => new Date())
   const sidecar = localDiskSidecar(root)
+  assertLocalPermissions(options.permissions)
+  const permissions = options.permissions
+  const defaultVisibility: FileVisibility = options.visibility ?? 'private'
+  /** The mode new folders get (the disk's default visibility), or none without `permissions`. */
+  const dirMode = permissions?.dir?.[defaultVisibility]
+  const makeDirs = async (path: string): Promise<void> => {
+    await mkdir(path, { recursive: true, ...(dirMode === undefined ? {} : { mode: dirMode }) })
+  }
+  /** Apply the configured file mode for `visibility` (no-op without `permissions`). */
+  const applyFileMode = async (path: string, visibility: FileVisibility): Promise<void> => {
+    const mode = permissions?.file?.[visibility]
+    if (mode !== undefined) await chmod(path, mode)
+  }
   // Once per disk: move sidecars an older version kept inside the root out of it.
   let moved: Promise<void> | undefined
   const ready = (): Promise<void> => {
@@ -110,6 +200,15 @@ export function createLocalDisk(options: LocalDiskOptions): StorageDisk {
   }
   const metaOf = (key: string): string => `${pathOf(key, sidecar.meta)}.json`
 
+  /** Write metadata atomically, like the bytes: readers see the old, none, or the new. */
+  const writeMeta = async (key: string, info: StoredFile): Promise<void> => {
+    const meta = metaOf(key)
+    await mkdir(dirname(meta), { recursive: true })
+    await mkdir(sidecar.tmp, { recursive: true })
+    const metaTmp = join(sidecar.tmp, `${randomUUID()}.json`)
+    await writeFile(metaTmp, JSON.stringify(info), 'utf8')
+    await rename(metaTmp, meta)
+  }
   const readMeta = async (key: string): Promise<StoredFile | undefined> => {
     await ready()
     try {
@@ -120,7 +219,7 @@ export function createLocalDisk(options: LocalDiskOptions): StorageDisk {
     }
   }
 
-  return {
+  const disk: StorageDisk = {
     name,
     ...(options.exposure === undefined ? {} : { exposure: options.exposure }),
     async put(key: string, body: FileBody, put: PutOptions = {}): Promise<StoredFile> {
@@ -139,7 +238,7 @@ export function createLocalDisk(options: LocalDiskOptions): StorageDisk {
       try {
         await toStream(body).pipeThrough(m.stream).pipeTo(Writable.toWeb(out))
         await closed
-        await mkdir(dirname(target), { recursive: true })
+        await makeDirs(dirname(target))
         // Overwrite: drop the old metadata first, so the new bytes are never served under the
         // old file's visibility or type (a public file replaced by a private one, for example).
         await rm(meta, { force: true })
@@ -157,14 +256,12 @@ export function createLocalDisk(options: LocalDiskOptions): StorageDisk {
         size,
         sha256,
         contentType: put.contentType ?? 'application/octet-stream',
-        visibility: put.visibility ?? options.visibility ?? 'private',
+        visibility: put.visibility ?? defaultVisibility,
         createdAt: now().toISOString(),
       }
-      await mkdir(dirname(meta), { recursive: true })
-      // Atomic, like the bytes: a reader sees the old metadata, none, or the new, never half.
-      const metaTmp = join(sidecar.tmp, `${randomUUID()}.json`)
-      await writeFile(metaTmp, JSON.stringify(info), 'utf8')
-      await rename(metaTmp, meta)
+      // The mode before the metadata: a file is never served while its mode is still too open.
+      await applyFileMode(target, info.visibility)
+      await writeMeta(key, info)
       return info
     },
     async get(key) {
@@ -228,14 +325,116 @@ export function createLocalDisk(options: LocalDiskOptions): StorageDisk {
     },
     async temporaryUrl(key, opts = {}) {
       pathOf(key)
+      const seconds = assertTemporaryUrlOptions(opts)
       if (!options.signingSecret)
         throw new Error(`Disk "${name}" has no signing secret for temporary URLs`)
-      return signUrl(options.url ?? `/storage/${name}`, name, key, opts.expiresInSeconds ?? 300, {
+      return signUrl(options.url ?? `/storage/${name}`, name, key, seconds, {
         secret: options.signingSecret,
         now: () => now().getTime(),
+        response: { contentType: opts.contentType, contentDisposition: opts.contentDisposition },
       })
     },
+    // Natives (RFC-0048 §2.2): renames, real folders and modes.
+    async move(from, to) {
+      const source = pathOf(from)
+      const target = pathOf(to)
+      await ready()
+      try {
+        if (!(await fsStat(source)).isFile()) throw new FileNotFoundError(from)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new FileNotFoundError(from)
+        throw error
+      }
+      const info = await readMeta(from)
+      await makeDirs(dirname(target))
+      // Order: drop the target's metadata, rename, write the new metadata, drop the old. A crash
+      // leaves at worst a file without metadata (never served publicly, not listed) or stale
+      // metadata for a file that is gone; never bytes served under another file's metadata.
+      await rm(metaOf(to), { force: true })
+      try {
+        await rename(source, target)
+      } catch (error) {
+        // Another device under the root (a mounted sub-folder): copy, then delete.
+        if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
+        const stored = await disk.put(to, await disk.get(from), {
+          ...(info?.contentType ? { contentType: info.contentType } : {}),
+          ...(info?.visibility ? { visibility: info.visibility } : {}),
+        })
+        await disk.delete(from)
+        return stored
+      }
+      await rm(metaOf(from), { force: true })
+      if (info === undefined) {
+        // A file put there by hand has no metadata: it stays private and unlisted, as before.
+        const size = (await fsStat(target)).size
+        return {
+          disk: name,
+          key: to,
+          size,
+          sha256: '',
+          contentType: 'application/octet-stream',
+          visibility: 'private',
+          createdAt: now().toISOString(),
+        }
+      }
+      const moved: StoredFile = { ...info, key: to }
+      await writeMeta(to, moved)
+      return moved
+    },
+    async setVisibility(key, visibility) {
+      const path = pathOf(key)
+      const info = await readMeta(key)
+      if (info === undefined) throw new FileNotFoundError(key)
+      // Making a file private: tighten the mode first, then record it. Making it public: record
+      // it, then open the mode. Either way the file is never more open than its metadata says.
+      if (visibility === 'private') await applyFileMode(path, visibility)
+      await writeMeta(key, { ...info, visibility })
+      if (visibility === 'public') await applyFileMode(path, visibility)
+    },
+    async directories(dir, opts = {}) {
+      const base = dir === '' ? root : pathOf(dir)
+      const found: string[] = []
+      const walk = async (path: string, keyPrefix: string): Promise<void> => {
+        let entries: Dirent[]
+        try {
+          entries = await readdir(path, { withFileTypes: true })
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code === 'ENOENT' || code === 'ENOTDIR') return
+          throw error
+        }
+        for (const entry of entries) {
+          // Symbolic links are never followed; folders a key can't name are not reported.
+          if (!entry.isDirectory() || LEGACY_DIRS.has(entry.name)) continue
+          const key = `${keyPrefix}${entry.name}`
+          try {
+            assertSafeKey(key)
+          } catch {
+            continue
+          }
+          found.push(key)
+          if (opts.recursive === true) await walk(join(path, entry.name), `${key}/`)
+        }
+      }
+      await ready()
+      await walk(base, dir === '' ? '' : `${dir}/`)
+      return found.sort()
+    },
+    async makeDirectory(dir) {
+      await makeDirs(pathOf(dir))
+    },
+    async deleteDirectory(dir) {
+      const path = pathOf(dir)
+      await ready()
+      // Metadata first, as delete() does: a file without metadata is never served publicly.
+      await rm(pathOf(dir, sidecar.meta), { recursive: true, force: true })
+      await rm(path, { recursive: true, force: true })
+    },
+    path(key) {
+      return pathOf(key)
+    },
   }
+  return disk
 }
 
 /**
