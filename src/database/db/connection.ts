@@ -606,7 +606,6 @@ export class Connection {
     })
   }
 
-  /** Set the tenant once per transaction; refuse a second, different tenant. */
   /**
    * The tables among `tables` whose row-level security binds the current PostgreSQL role: RLS is
    * on, and the role is neither a superuser nor `BYPASSRLS`, nor the owner of a table that does
@@ -629,6 +628,7 @@ export class Connection {
     return rows.map((row) => String(row['name']))
   }
 
+  /** Set the tenant once per transaction; refuse a second, different tenant. */
   async #applyTenant(state: TransactionState, tenantId: string | undefined): Promise<void> {
     if (tenantId === undefined || this.grammar.dialect !== 'postgres') return
     if (state.shared.tenantId === tenantId) return
