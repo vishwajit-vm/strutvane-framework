@@ -9,6 +9,9 @@
  * - Responses carry `X-Content-Type-Options: nosniff`, a sandboxing CSP, `Cache-Control: private,
  *   no-store`, and active content (HTML, SVG, XML, scripts) is sent as an `attachment` with type
  *   `application/octet-stream`, so a signed link to an uploaded SVG can never execute script.
+ * - A link's signed `response-content-type` / `response-content-disposition` (RFC-0048 §2.4) are
+ *   honoured through the same rules: an override can ask for a download or a name, never for
+ *   active content inline.
  *
  * Mount it with `createHttpApp(app, { signedFiles: [{ disk, secret, prefix }] })`.
  *
@@ -17,9 +20,10 @@
 import type { StorageDisk } from '../contracts/index.ts'
 import { ForbiddenError, NotFoundError, StrutvaneError } from '../core/index.ts'
 import { FileNotFoundError } from './body.ts'
+import { validResponseOverrides } from './disposition.ts'
+import { requestedDisposition, storedFileHeaders } from './file-response.ts'
 import { assertSafeKey } from './keys.ts'
-import { servedType } from './mime.ts'
-import { verifySignedUrl } from './signing.ts'
+import { RESPONSE_CONTENT_DISPOSITION, RESPONSE_CONTENT_TYPE, verifySignedUrl } from './signing.ts'
 
 /** Options for {@link serveSignedFile}. */
 export interface SignedFileOptions {
@@ -108,24 +112,30 @@ export async function serveSignedFile(
   } catch {
     throw new NotFoundError()
   }
+  const contentType = url.searchParams.get(RESPONSE_CONTENT_TYPE) ?? undefined
+  const contentDisposition = url.searchParams.get(RESPONSE_CONTENT_DISPOSITION) ?? undefined
   const valid = verifySignedUrl(
     options.disk.name,
     key,
-    { expires: url.searchParams.get('expires'), signature: url.searchParams.get('signature') },
+    {
+      expires: url.searchParams.get('expires'),
+      signature: url.searchParams.get('signature'),
+      responseContentType: contentType,
+      responseContentDisposition: contentDisposition,
+    },
     { secret: options.secret, method: 'GET', ...(options.now ? { now: options.now } : {}) },
   )
-  if (!valid) throw new ForbiddenError()
+  // A signed override is checked again as served: a link signed by an older or foreign signer
+  // must not smuggle a header the framework would refuse to make (RFC-0048 §2.4).
+  if (!valid || !validResponseOverrides({ contentType, contentDisposition }))
+    throw new ForbiddenError()
   const info = await options.disk.stat(key)
   if (!info) throw new NotFoundError()
-  const served = servedType(info.contentType)
-  const name = (key.split('/').pop() ?? 'file').replace(/[^a-z0-9._=-]/g, '_')
-  const headers = new Headers({
-    'Content-Type': served.contentType,
-    'Content-Disposition': `${served.disposition}; filename="${name}"`,
-    'Content-Length': String(info.size),
-    'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': "default-src 'none'; sandbox",
-    'Cache-Control': 'private, no-store',
+  const asked = requestedDisposition(contentDisposition, key)
+  const headers = storedFileHeaders(info, {
+    wanted: asked.type,
+    name: asked.filename,
+    contentType,
   })
   if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
   try {

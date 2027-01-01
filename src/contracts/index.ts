@@ -124,12 +124,14 @@ export type {
   StandardSchemaV1Types,
 } from './standard-schema.ts'
 export type {
+  DirectoryOptions,
   FileBody,
   FileListPage,
   FileVisibility,
   PutOptions,
   StorageDisk,
   StoredFile,
+  TemporaryUrlOptions,
 } from './storage.ts'
 export type { TenantContext, TenantStrategy } from './tenancy.ts'
 export { TENANT_STRATEGIES } from './tenancy.ts'

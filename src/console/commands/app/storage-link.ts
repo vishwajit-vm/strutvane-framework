@@ -170,6 +170,40 @@ export function linkStorage(
   return { link, target, status: replaced ? 'replaced' : 'created' }
 }
 
+/** What happened to one link on `storage:unlink`. */
+export interface StorageUnlinkResult {
+  readonly link: string
+  readonly status: 'removed' | 'missing'
+}
+
+/**
+ * Remove one link `storage:link` made (RFC-0048 §6). Only a symbolic link or junction is removed;
+ * a real file or folder at the link's place is never touched (a CLI error), and the target folder
+ * and its files are never touched either. A missing link is fine (running it twice succeeds).
+ *
+ * @example
+ * unlinkStorage('/srv/blog', 'public/storage') // { link: 'public/storage', status: 'removed' }
+ */
+export function unlinkStorage(base: string, link: string): StorageUnlinkResult {
+  const linkPath = inside(base, link, 'link')
+  let existing: ReturnType<typeof lstatSync> | undefined
+  try {
+    existing = lstatSync(linkPath)
+  } catch {
+    return { link, status: 'missing' }
+  }
+  if (!existing.isSymbolicLink())
+    throw commandError(
+      'storage_link_exists',
+      `${link} is a real ${existing.isDirectory() ? 'folder' : 'file'}, not a link.`,
+      'storage:unlink only removes links made by storage:link; move or delete it yourself if you meant to.',
+      EXIT.CONFLICT,
+    )
+  // unlink removes the link itself (a junction on Windows too), never what it points at.
+  unlinkSync(linkPath)
+  return { link, status: 'removed' }
+}
+
 /**
  * The `storage:link` command.
  *
