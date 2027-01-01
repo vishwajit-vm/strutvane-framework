@@ -10,11 +10,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import fc from 'fast-check'
-import { afterAll, afterEach, describe, expect, test } from 'vitest'
+import { afterAll, afterEach, describe, expect, test, vi } from 'vitest'
 import { withFoundRows } from '../../src/database/db/mysql-driver.ts'
 import {
   Connection,
   OrmUsageError,
+  QUERY_LISTENER_WARNING,
   QueryAbortedError,
   sql,
   sqliteDriver,
@@ -55,6 +56,9 @@ async function holdWriteLock(
   const script = `
     const { DatabaseSync } = require('node:sqlite')
     const db = new DatabaseSync(process.argv[1])
+    // Its COMMIT needs the exclusive lock; a waiter's BEGIN IMMEDIATE attempt holds a shared
+    // lock for an instant, so let the COMMIT wait for that, as a real app's connection would.
+    db.exec('PRAGMA busy_timeout = 5000')
     db.exec('BEGIN IMMEDIATE')
     db.exec('UPDATE items SET qty = qty + 100 WHERE id = 1')
     process.stdout.write('locked\\n')
@@ -72,6 +76,38 @@ async function holdWriteLock(
       if (chunk.toString().includes('locked')) resolve()
     })
     child.on('exit', (code) => reject(new Error(`the lock holder exited early (${code})`)))
+  })
+  return { done }
+}
+
+/**
+ * Another process that holds a READ transaction on the file for `holdMs` (rollback journal:
+ * a writer's COMMIT must wait for it). Resolves once the read is held.
+ */
+async function holdRead(
+  file: string,
+  holdMs: number,
+): Promise<{ readonly done: Promise<number | null> }> {
+  const script = `
+    const { DatabaseSync } = require('node:sqlite')
+    const db = new DatabaseSync(process.argv[1])
+    db.exec('BEGIN')
+    db.prepare('SELECT qty FROM items').all()
+    process.stdout.write('reading\\n')
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.argv[2]))
+    db.exec('COMMIT')
+    db.close()
+  `
+  const child = spawn(process.execPath, ['-e', script, file, String(holdMs)], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  })
+  children.push(child)
+  const done = new Promise<number | null>((resolve) => child.on('exit', resolve))
+  await new Promise<void>((resolve, reject) => {
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (chunk.toString().includes('reading')) resolve()
+    })
+    child.on('exit', (code) => reject(new Error(`the reader exited early (${code})`)))
   })
   return { done }
 }
@@ -330,6 +366,70 @@ describe('SQLite: waiting for the write lock', () => {
   })
 })
 
+describe('SQLite: a locking transaction finishes cleanly', () => {
+  test("its COMMIT waits for another process's reader instead of failing", async () => {
+    const { file, db } = await database()
+    const reader = await holdRead(file, 400)
+    await db.transaction(async () => {
+      await db.run(sql`SELECT qty FROM items WHERE id = ${1}`, { lock: true })
+      await db.run(sql`UPDATE items SET qty = 11 WHERE id = ${1}`)
+    })
+    expect(await reader.done).toBe(0)
+    const { rows } = await db.run(sql`SELECT qty FROM items WHERE id = ${1}`)
+    expect(Number(rows[0]?.['qty'])).toBe(11)
+    expect(await busyTimeout(db)).toBe(0)
+  })
+
+  test('a lock query left running stops waiting once the transaction returns', async () => {
+    const { file, db } = await database()
+    const holder = await holdWriteLock(file, 2_500)
+    let late: Promise<unknown> | undefined
+    const started = performance.now()
+    await db.transaction(async () => {
+      late = db.run(sql`SELECT qty FROM items WHERE id = ${1}`, { lock: true })
+      late.catch(() => undefined)
+    })
+    expect(performance.now() - started).toBeLessThan(1_000)
+    await expect(late).rejects.toThrow(/locked|busy|finished/i)
+    expect(await holder.done).toBe(0)
+    await db.transaction(() => db.run(sql`SELECT 1 AS one`))
+  })
+})
+
+describe('query listeners never break a transaction', () => {
+  test('a listener that throws on every statement: the transaction commits and the connection is clean', async () => {
+    const { db } = await database()
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined)
+    const stop = db.onQuery(() => {
+      throw new Error('tracer bug')
+    })
+    try {
+      await db.transaction(() => db.run(sql`UPDATE items SET qty = 5 WHERE id = ${1}`))
+      await db.transaction(async () => {
+        await db.run(sql`SELECT qty FROM items WHERE id = ${1}`, { lock: true })
+        await db.run(sql`UPDATE items SET qty = 6 WHERE id = ${1}`)
+      })
+      const failed = await caught(() =>
+        db.transaction(async () => {
+          await db.run(sql`UPDATE items SET qty = 99 WHERE id = ${1}`)
+          throw new Error('undo')
+        }),
+      )
+      expect(String(failed)).toMatch(/undo/)
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('tracer bug'),
+        expect.objectContaining({ code: QUERY_LISTENER_WARNING }),
+      )
+    } finally {
+      stop()
+      warn.mockRestore()
+    }
+    const { rows } = await db.run(sql`SELECT qty FROM items WHERE id = ${1}`)
+    expect(Number(rows[0]?.['qty'])).toBe(6)
+    await db.transaction(() => db.run(sql`SELECT 1 AS one`))
+  })
+})
+
 describe('SQLite driver: release(broken)', () => {
   test('a broken session leaves no open transaction for the next one', async () => {
     const driver = sqliteDriver(':memory:')
@@ -338,9 +438,14 @@ describe('SQLite driver: release(broken)', () => {
       await first.run('BEGIN', [])
       first.release(true)
       const second = await driver.acquire()
-      await second.run('BEGIN', [])
-      await second.run('COMMIT', [])
-      second.release()
+      await second.run('PRAGMA busy_timeout = 1234', [])
+      second.release(true)
+      const reset = await driver.acquire()
+      const { rows } = await reset.run('PRAGMA busy_timeout', [])
+      expect(Number(Object.values(rows[0] ?? {})[0])).toBe(0)
+      await reset.run('BEGIN', [])
+      await reset.run('COMMIT', [])
+      reset.release()
       // A healthy release keeps the session as it is (the connection owns its transaction).
       const third = await driver.acquire()
       await third.run('BEGIN', [])

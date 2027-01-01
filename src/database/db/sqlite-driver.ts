@@ -38,6 +38,8 @@ export function sqliteDriver(location: string): Driver {
   database.function(SQLITE_UNICODE_LOWER, { deterministic: true }, (value) =>
     typeof value === 'string' ? value.toLowerCase() : value,
   )
+  // The busy timeout as opened: a broken session's release puts it back (see release below).
+  const openedBusyTimeout = busyTimeoutOf(database)
   const statements = new Map<string, StatementSync>()
   const mutex = new Mutex()
   let closed = false
@@ -77,16 +79,10 @@ export function sqliteDriver(location: string): Driver {
       const unlock = await mutex.lock()
       // node:sqlite has one connection for the whole file, so a broken session can't be
       // destroyed and replaced like a pooled one. It is reset instead: a transaction it left open
-      // (a ROLLBACK that failed, a BEGIN whose outcome was lost) is rolled back here, so the next
-      // session never runs its statements inside it.
+      // (a ROLLBACK that failed, a BEGIN whose outcome was lost) is rolled back, and the busy
+      // timeout goes back to its value at open, so the next session starts clean.
       const release = (broken = false): void => {
-        if (broken && !closed && database.isTransaction) {
-          try {
-            database.exec('ROLLBACK')
-          } catch {
-            // Nothing more can be done here; the next BEGIN then fails loudly instead of nesting.
-          }
-        }
+        if (broken && !closed) resetSession(database, openedBusyTimeout)
         unlock()
       }
       return { run, release }
@@ -96,6 +92,27 @@ export function sqliteDriver(location: string): Driver {
       closed = true
       database.close()
     },
+  }
+}
+
+/** The connection's busy timeout in milliseconds (0 when it can't be read). */
+function busyTimeoutOf(database: DatabaseSync): number {
+  const row = database.prepare('PRAGMA busy_timeout').get()
+  const value = Number(Object.values(row ?? {})[0] ?? 0)
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0
+}
+
+/** Roll back an open transaction and put the busy timeout back; best effort, never throws. */
+function resetSession(database: DatabaseSync, busyTimeout: number): void {
+  try {
+    if (database.isTransaction) database.exec('ROLLBACK')
+  } catch {
+    // Nothing more can be done here; the next BEGIN then fails loudly instead of nesting.
+  }
+  try {
+    database.exec(`PRAGMA busy_timeout = ${busyTimeout}`)
+  } catch {
+    // Same: best effort. The value is a checked integer read from this connection at open.
   }
 }
 

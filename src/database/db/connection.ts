@@ -53,7 +53,8 @@
  *   `BEGIN IMMEDIATE` is sent with a busy timeout of 0 and retried with a short, growing pause for
  *   up to {@link SQLITE_LOCK_BUSY_TIMEOUT_MS}; the statement's signal and `timeoutMs` end the wait
  *   early. The connection's own busy timeout is put back before the BEGIN's result is returned,
- *   whether it succeeded or not.
+ *   whether it succeeded or not. The COMMIT of a locking transaction waits the same way (in the
+ *   default rollback-journal mode it needs every other process's readers to finish).
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { abortErrorFor, QueryAbortedError } from '../orm/abort.ts'
@@ -253,6 +254,11 @@ interface TransactionState {
      * it fails, so a later statement may try again.
      */
     beginning: Promise<void> | undefined
+    /**
+     * SQLite: putting the connection's busy timeout back failed, so the session is released as
+     * broken (the driver then resets what it can) instead of being reused as it is.
+     */
+    busyTimeoutLost: boolean
   }
   /** True while a nested level is open (two parallel savepoints on one connection would interleave). */
   childOpen: boolean
@@ -479,6 +485,7 @@ export class Connection {
         afterCommit: [],
         begun: undefined,
         beginning: undefined,
+        busyTimeoutLost: false,
       },
       childOpen: false,
       level: { undone: false, parent: undefined },
@@ -507,7 +514,12 @@ export class Connection {
       const rolledBack = state.shared.rolledBack
       if (rolledBack !== undefined) throw rolledBack.error
       // A SQLite transaction that ran no statement never began: nothing to commit.
-      if (state.shared.begun !== undefined) await this.#execute(session, plain('COMMIT'))
+      if (state.shared.begun === 'immediate' && this.grammar.dialect === 'sqlite')
+        // The COMMIT of a locking transaction may have to wait for another process's readers
+        // (rollback journal): the same asynchronous wait as its BEGIN IMMEDIATE.
+        await this.#withAsyncBusyWait(state, () => this.#retryWhileBusy(state, 'COMMIT', {}))
+      else if (state.shared.begun !== undefined) await this.#execute(session, plain('COMMIT'))
+      broken = state.shared.busyTimeoutLost
     } catch (error) {
       state.shared.ended = true
       // A BEGIN still on its way would otherwise land after the decision below, leaving the
@@ -522,6 +534,7 @@ export class Connection {
           : state.shared.begun === undefined
             ? cancelled !== undefined
             : (await this.#rollback(session)) || cancelled !== undefined
+      if (state.shared.busyTimeoutLost) broken = true
       failed = true
       // framework#65: whatever the callback made of it (caught it, wrapped it, hit a refused
       // statement), the transaction failed because the server rolled it back: rethrow the server's
@@ -678,12 +691,7 @@ export class Connection {
         )
     }
     try {
-      return await this.#execute(state.session, rendered, statement, (abort) => {
-        state.shared.cancelled ??= abort
-        // A transaction inside session() runs on the pinned connection: that is cancelled too.
-        const pinned = this.#pinned.getStore()
-        if (pinned !== undefined && pinned.session === state.session) pinned.cancelled ??= abort
-      })
+      return await this.#execute(state.session, rendered, statement, this.#cancelIn(state))
     } catch (error) {
       // An abort is handled by the cancelled state above (rule 5), even when its cause is a lock
       // error; anything else that made the server end the transaction is recorded here.
@@ -732,55 +740,89 @@ export class Connection {
     lock: boolean,
     statement: StatementOptions,
   ): Promise<void> {
-    const { shared, session } = state
     if (!lock) {
-      await this.#execute(session, plain('BEGIN'))
-      shared.begun = 'deferred'
+      await this.#execute(state.session, plain('BEGIN'))
+      state.shared.begun = 'deferred'
       return
     }
-    // node:sqlite's busy handler sleeps on the thread (no request would be served meanwhile), so
-    // the wait happens here instead: busy timeout 0, then retries with a pause between them.
+    await this.#withAsyncBusyWait(state, () =>
+      this.#retryWhileBusy(state, 'BEGIN IMMEDIATE', statement),
+    )
+  }
+
+  /**
+   * Run `work` with the connection's busy timeout at 0, then put the timeout back. node:sqlite's
+   * busy handler sleeps on the thread (no other request would be served meanwhile), so a wait for
+   * another process's lock happens in {@link #retryWhileBusy} instead. The first error wins; if
+   * putting the timeout back fails too, the session is marked so it is released as broken.
+   */
+  async #withAsyncBusyWait(state: TransactionState, work: () => Promise<void>): Promise<void> {
+    const { session } = state
     const { rows } = await this.#execute(session, plain('PRAGMA busy_timeout'))
     const raw = Number(Object.values(rows[0] ?? {})[0] ?? 0)
     const before = Number.isSafeInteger(raw) && raw > 0 ? raw : 0
     if (before !== 0) await this.#execute(session, plain('PRAGMA busy_timeout = 0'))
+    let failure: { readonly error: unknown } | undefined
     try {
-      await this.#beginImmediate(state, statement)
-    } finally {
-      // Put the connection's own timeout back whatever happened, before anything else runs on
-      // it. If even that fails, the error surfaces: a begun transaction then rolls back, and the
-      // driver's release(broken) clears what it can.
-      if (before !== 0) await this.#execute(session, plain(`PRAGMA busy_timeout = ${before}`))
+      await work()
+    } catch (error) {
+      failure = { error }
     }
+    if (before !== 0) {
+      try {
+        await this.#execute(session, plain(`PRAGMA busy_timeout = ${before}`))
+      } catch (restoreError) {
+        state.shared.busyTimeoutLost = true
+        if (failure === undefined) throw restoreError
+      }
+    }
+    if (failure !== undefined) throw failure.error
   }
 
   /**
-   * `BEGIN IMMEDIATE`, retried while another process holds the write lock (`SQLITE_BUSY`), for
-   * up to {@link SQLITE_LOCK_BUSY_TIMEOUT_MS} or the statement's `timeoutMs`, whichever is
-   * shorter. The statement's signal ends the wait at once, cancelling the transaction (rule 5).
+   * Send `command` (`BEGIN IMMEDIATE` or a locking transaction's `COMMIT`), retried while another
+   * process holds the lock (`SQLITE_BUSY`), for up to {@link SQLITE_LOCK_BUSY_TIMEOUT_MS} or the
+   * statement's `timeoutMs`, whichever is shorter. The statement's signal ends the wait at once,
+   * cancelling the transaction (rule 5). A BEGIN stops retrying once the transaction has ended
+   * (nothing is left to run in it).
    */
-  async #beginImmediate(state: TransactionState, statement: StatementOptions): Promise<void> {
+  async #retryWhileBusy(
+    state: TransactionState,
+    command: 'BEGIN IMMEDIATE' | 'COMMIT',
+    statement: StatementOptions,
+  ): Promise<void> {
     const { shared, session } = state
     const budget = Math.min(SQLITE_LOCK_BUSY_TIMEOUT_MS, statement.timeoutMs ?? Infinity)
     const deadline = performance.now() + budget
     let pause = SQLITE_LOCK_RETRY_FIRST_MS
     for (;;) {
       try {
-        await this.#execute(session, plain('BEGIN IMMEDIATE'), statement, (abort) => {
-          shared.cancelled ??= abort
-        })
-        shared.begun = 'immediate'
+        await this.#execute(session, plain(command), statement, this.#cancelIn(state))
+        if (command === 'BEGIN IMMEDIATE') shared.begun = 'immediate'
         return
       } catch (error) {
         if (!isSqliteBusy(error) || performance.now() + pause > deadline) throw error
+        if (command === 'BEGIN IMMEDIATE' && shared.ended) throw error
       }
       const { signal } = statement
       if ((await pauseUnlessAborted(pause, signal)) && signal !== undefined) {
         const error = abortErrorFor(signal, undefined)
-        shared.cancelled ??= { error, inFlight: false }
+        this.#cancelIn(state)({ error, inFlight: false })
         throw error
       }
       pause = Math.min(pause * 2, SQLITE_LOCK_RETRY_MAX_MS)
+    }
+  }
+
+  /**
+   * What an abort inside a transaction cancels (rule 5): the transaction and, inside `session()`,
+   * the pinned connection it runs on.
+   */
+  #cancelIn(state: TransactionState): (abort: Cancelled) => void {
+    return (abort) => {
+      state.shared.cancelled ??= abort
+      const pinned = this.#pinned.getStore()
+      if (pinned !== undefined && pinned.session === state.session) pinned.cancelled ??= abort
     }
   }
 
@@ -906,7 +948,16 @@ export class Connection {
       startedAt: performance.timeOrigin + started,
       connection: this.name,
     }
-    for (const listener of this.#listeners) listener(event)
+    // A listener (tracing, logging, a test) must never turn a statement that ran into a failure:
+    // after a BEGIN or COMMIT that would leave the connection's transaction state unknown to the
+    // caller (a BEGIN it never rolls back, a COMMIT it reports as failed).
+    for (const listener of this.#listeners) {
+      try {
+        listener(event)
+      } catch (error) {
+        reportListenerError(error)
+      }
+    }
     return result
   }
 }
@@ -947,6 +998,19 @@ async function runRollbackHooks(entries: readonly AfterCommitEntry[]): Promise<v
       // Ignored by design (see above): hooks report their own errors (the queue logs them).
     }
   }
+}
+
+/** The warning code a throwing query listener is reported with. */
+export const QUERY_LISTENER_WARNING = 'STRUTVANE_QUERY_LISTENER_FAILED'
+
+/** Report a query listener that threw, without failing the statement it listened to. */
+function reportListenerError(error: unknown): void {
+  if (typeof process === 'undefined' || typeof process.emitWarning !== 'function') return
+  const why = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  process.emitWarning(
+    `A db.onQuery() listener threw (${why}). The statement itself succeeded; fix the listener so it never throws.`,
+    { type: 'Warning', code: QUERY_LISTENER_WARNING },
+  )
 }
 
 /** Wait for `promise` to settle, ignoring its outcome (its own awaiters handle a rejection). */

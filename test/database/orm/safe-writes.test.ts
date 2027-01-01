@@ -383,6 +383,28 @@ function suite(engine: Engine): void {
           ),
         ).toBe('lock_unsupported_query')
       })
+      // A where() group keeps only its conditions: a lock inside it is refused, not dropped.
+      await transaction(async () => {
+        expect(
+          await usageCode(() =>
+            Post.query()
+              .where((group) => {
+                group.where('title', 'Lock').lockForUpdate()
+              })
+              .first(),
+          ),
+        ).toBe('lock_unsupported_query')
+        expect(
+          await usageCode(() =>
+            Post.query()
+              .where('title', 'A')
+              .orWhere((group) => {
+                group.where('title', 'B').lockForUpdate()
+              })
+              .get(),
+          ),
+        ).toBe('lock_unsupported_query')
+      })
       // belongsToMany reads through a join with the pivot: that would lock the pivot rows too.
       await asA(() =>
         transaction(async () => {

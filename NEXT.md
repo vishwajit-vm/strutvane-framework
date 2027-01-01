@@ -36,9 +36,16 @@ changeset (`.changeset/rfc42-w1-safe-writes.md`), folded into the 0.7.0 CHANGELO
   together, a property test over mixes, a statement left running, event-loop liveness while waiting, signal and
   timeout, busy timeout kept after a failed and a retried lock, driver `release(true)`), and
   `test/database/orm/safe-writes.test.ts` (lock inside a relation subquery). Docs: `docs/orm.md` (lock by key).
+- A second review of the hardening commit (findings also recorded privately) led to a follow-up commit: a locking
+  SQLite transaction's COMMIT waits asynchronously like its BEGIN; a throwing `db.onQuery()` listener no longer fails
+  the statement (process warning `STRUTVANE_QUERY_LISTENER_FAILED`); `release(true)` also restores the busy timeout;
+  a lock inside a `where()` group or a global scope is refused; a BEGIN stops retrying once the transaction ended;
+  an abort during the wait also cancels a pinned `session()`. Tests in the same two files. `QUERY_LISTENER_WARNING` and
+  `SQLITE_LOCK_BUSY_TIMEOUT_MS` are exported from `/database`.
 - The CI formatting failure in `test/database/orm/types.test.ts` is fixed.
 - Local (`STRUTVANE_TEST_DOCKER=off`, `--maxWorkers=2`): 13 files (connection, sqlite-lock, abort, safe-writes,
   transactions, server-rollback, relations, types, cache contract/tenancy/locks/repository) 692 passed, 199 skipped;
+  after the follow-up: 24 files (adds tenancy, dialects, query-builder, queue) 1,008 passed, 441 skipped; sqlite-lock 3x green;
   `tsc --noEmit` root + ORM tsconfig clean; biome clean. The new sqlite-lock tests fail (8) on the pre-fix code.
 
 ## Verified locally (before the hardening)

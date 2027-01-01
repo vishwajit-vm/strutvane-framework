@@ -1721,6 +1721,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     if (typeof first === 'function') {
       const group = new Builder<TClass, TResult>(this.#model, this.#alias)
       Reflect.apply(first, undefined, [group])
+      // A group keeps only its conditions: a lock set inside it would be silently dropped.
+      group.#refuseLock('a where() group callback (call lockForUpdate() on the query itself)')
       return { kind: 'group', conjunction, nodes: group.#where }
     }
     if (typeof first !== 'string')
@@ -1871,6 +1873,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
       if (this.#withoutScopes.has(name)) continue
       const group = new Builder<TClass, TResult>(this.#model, this.#alias)
       Reflect.apply(scope, undefined, [group])
+      group.#refuseLock(`the global scope "${name}" (a scope adds conditions only)`)
       conditions.push({ kind: 'group', conjunction: 'and', nodes: group.#where })
     }
     return conditions
