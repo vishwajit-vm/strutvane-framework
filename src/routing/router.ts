@@ -17,6 +17,7 @@ import {
   type ActionHandler,
   type ControllerClass,
   INVOKE_METHOD,
+  type ResourceAction,
   type StoredAction,
 } from './types.ts'
 
@@ -80,6 +81,8 @@ export interface CompiledRoute {
   readonly pattern: RegExp
   /** The resource action this route serves (`posts.show` → `show`), for boot checks. */
   readonly resourceAction?: string
+  /** The relation a related list route serves (`customers.related.orders` → `orders`, RFC-0046 §5.3). */
+  readonly relation?: string
   /** `true` for a `Route.fallback()`. */
   readonly fallback?: boolean
   /** Route model binding includes soft-deleted rows (`.withTrashed()`). */
@@ -257,12 +260,14 @@ function flatten(
       fallbacks.push(entry)
     } else {
       for (const route of entry.routes) {
-        const own = [...entry.middlewareList, ...(entry.middlewareByAction[route.action] ?? [])]
+        // A related list route is a view of `show`: it gets `show`'s middlewareFor() (RFC-0046 §5.3).
+        const base: ResourceAction = route.action === 'related' ? 'show' : route.action
+        const own = [...entry.middlewareList, ...(entry.middlewareByAction[base] ?? [])]
         table.push(
           compileOne({
             methods: route.methods,
             uri: joinPath(scope.prefix, route.path),
-            name: `${scope.namePrefix}${entry.resourceName}.${route.action}`,
+            name: `${scope.namePrefix}${entry.resourceName}.${route.name ?? route.action}`,
             action: { kind: 'controller', controller: entry.controller, method: route.action },
             middleware: [...scope.middleware, ...own],
             ownMiddleware: own,
@@ -271,6 +276,7 @@ function flatten(
               ...entry.excludedMiddleware.map((alias) => ({ alias, source: 'route' as const })),
             ],
             resourceAction: route.action,
+            ...(route.relation === undefined ? {} : { relation: route.relation }),
           }),
         )
       }

@@ -294,6 +294,35 @@ export type ResourceSignature<
       : RouteSignature<`${TName}.${TAction}`, `/${TMember}/{${TParam}}`>
 
 /**
+ * `lineItems` → `line-items`: the path segment of a related list route (RFC-0046 §5.3).
+ *
+ * @example
+ * type S = KebabCase<'lineItems'> // 'line-items'
+ */
+export type KebabCase<TText extends string> = TText extends `${infer THead}${infer TTail}`
+  ? `${THead extends Lowercase<THead> ? THead : `-${Lowercase<THead>}`}${KebabCase<TTail>}`
+  : TText
+
+/**
+ * The signature of one related list route (RFC-0046 §5.3): `customers.related.orders` →
+ * `/customers/{customer}/orders`.
+ *
+ * @example
+ * type R = RelatedSignature<'customers', 'customers', 'customer', 'orders'>
+ */
+export type RelatedSignature<
+  TName extends string,
+  TMember extends string,
+  TParam extends string,
+  TRelation extends string,
+> = TRelation extends string
+  ? RouteSignature<
+      `${TName}.related.${TRelation}`,
+      `/${TMember}/{${TParam}}/${KebabCase<TRelation>}`
+    >
+  : never
+
+/**
  * The signature of one singleton action (no `{param}`: there is one record).
  *
  * @example

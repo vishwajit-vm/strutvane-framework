@@ -682,14 +682,48 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    */
   withCount<TName extends RelationNames<InstanceOf<TClass>>>(
     ...names: TName[]
-  ): QueryBuilder<TClass, WithCounts<TResult, TName>> {
+  ): QueryBuilder<TClass, WithCounts<TResult, TName>>
+  /**
+   * Count only the related rows a constraint keeps (RFC-0046 §5.4: a generated API counts only
+   * what the related policy would list). The constraint runs on the count's subquery.
+   *
+   * @example
+   * User.query().withCount({ posts: (query) => query.where('status', 'published') })
+   */
+  withCount<TName extends RelationNames<InstanceOf<TClass>>>(
+    constraints: {
+      readonly [TKey in TName]: (query: RelatedQuery<InstanceOf<TClass>, TKey>) => void
+    },
+  ): QueryBuilder<TClass, WithCounts<TResult, TName>>
+  withCount(...args: readonly unknown[]): unknown {
     this.#refuseWithRows('withCount()')
-    for (const name of names) {
+    const [first] = args
+    if (typeof first === 'object' && first !== null) {
+      for (const [name, constrain] of Object.entries(first)) {
+        if (typeof constrain !== 'function')
+          throw new OrmUsageError(
+            'invalid_constraint',
+            `The count constraint for "${name}" must be a function (query) => …`,
+          )
+        this.#model.relation(name)
+        this.#counts.push({
+          name,
+          constrain: (query: never) => Reflect.apply(constrain, undefined, [query]),
+        })
+      }
+      return this
+    }
+    for (const name of args) {
+      if (typeof name !== 'string')
+        throw new OrmUsageError(
+          'invalid_relation_path',
+          'withCount() takes relation names, or { relation: (query) => … }.',
+        )
       // Resolve now so a typo fails here, with a suggestion, rather than at execution.
       this.#model.relation(name)
       this.#counts.push({ name, constrain: undefined })
     }
-    return this.#retype<WithCounts<TResult, TName>>()
+    return this
   }
 
   // -------------------------------------------------------------------------------------------

@@ -35,6 +35,20 @@ export interface OrmConfig {
    */
   readonly maxAggregateGroups: number
   /**
+   * RFC-0046 §5: the most relations `?include=*` may expand to (default 10). A model with more
+   * allow-listed relations answers 422 `too_many_includes`, whatever the caller may see.
+   */
+  readonly maxWildcardIncludes: number
+  /** RFC-0046 §5.2: the deepest `?include=` path, `orders.items` being 2 (default 2, at most 3). */
+  readonly maxIncludeDepth: number
+  /**
+   * RFC-0046 §5.2: the most rows all includes of one request may load when it uses a nested path
+   * or `*` (default 5,000); past it, 422 `include_too_large`.
+   */
+  readonly maxIncludedRows: number
+  /** RFC-0046 §5.4: the most relations one `?withCount=` may name (default 5). */
+  readonly maxRelationCounts: number
+  /**
    * Multi-tenancy: the one canonical tenant column for the whole app (`tenant_id`, or `team_id`
    * for "teams"), or `false` for a single-tenant app (the default; `config/tenancy.ts`'s
    * `enabled` turns it on, CONSISTENCY #90). With tenancy on, every table either has that column
@@ -79,12 +93,27 @@ export interface UnsafeTenancyEvent {
 /** The upper bound of `maxAggregateGroups` (and of a per-call `maxGroups`). */
 export const MAX_AGGREGATE_GROUPS = 1_000_000
 
+/** The RFC-0046 §5 caps and their upper bounds: a typo fails at boot, never opens a huge read. */
+const RELATED_QUERY_LIMITS: readonly (readonly [
+  'maxWildcardIncludes' | 'maxIncludeDepth' | 'maxIncludedRows' | 'maxRelationCounts',
+  number,
+])[] = [
+  ['maxWildcardIncludes', 50],
+  ['maxIncludeDepth', 3],
+  ['maxIncludedRows', 50_000],
+  ['maxRelationCounts', 20],
+]
+
 let config: OrmConfig = {
   preventLazyLoading: process.env['NODE_ENV'] !== 'production',
   maxPerPage: 100,
   maxInValues: 1000,
   maxIncludedPerParent: 100,
   maxAggregateGroups: 10_000,
+  maxWildcardIncludes: 10,
+  maxIncludeDepth: 2,
+  maxIncludedRows: 5_000,
+  maxRelationCounts: 5,
   tenancy: false,
   onUnsafeTenancy: () => undefined,
   clock: systemClock,
@@ -106,6 +135,13 @@ let tenancyKnown = false
  * configureOrm({ maxPerPage: 500 })
  */
 export function configureOrm(changes: Partial<OrmConfig>): void {
+  for (const [name, max] of RELATED_QUERY_LIMITS) {
+    const value = changes[name]
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1 || value > max))
+      throw new RangeError(
+        `configureOrm: ${name} must be a whole number from 1 to ${max.toLocaleString('en')}; got ${String(value)}.`,
+      )
+  }
   const cap = changes.maxIncludedPerParent
   if (cap !== undefined && (!Number.isSafeInteger(cap) || cap < 1))
     throw new RangeError(

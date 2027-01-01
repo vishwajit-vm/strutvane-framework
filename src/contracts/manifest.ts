@@ -234,6 +234,12 @@ export interface ResourceDescriptor {
    * additive: older servers don't send it, so treat a missing value as `[]`.
    */
   readonly relations?: readonly ResourceRelationDescriptor[]
+  /**
+   * RFC-0046 §8: the relations with a related list route (`GET /customers/{id}/orders`) whose
+   * related resource this actor may list, so a detail screen can show a tab per relation.
+   * Optional and additive: treat a missing value as `[]`.
+   */
+  readonly relationRoutes?: readonly string[]
   /** Optional UI hints (icon name, sidebar group, default columns). */
   readonly ui?: {
     readonly icon?: string

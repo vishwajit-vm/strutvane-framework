@@ -28,10 +28,11 @@
  * @module
  */
 
-import { type IssueInput, ValidationError } from '../../core/errors/errors.ts'
+import { type IssueInput, StrutvaneError, ValidationError } from '../../core/errors/errors.ts'
 import { camelCase } from '../../core/inflection.ts'
 import type {
   Constraint,
+  CountAccess,
   IncludeAccess,
   ResourceModel,
   ResourcePage,
@@ -49,10 +50,10 @@ import {
 import type { ModelOptions } from '../../schema/generate/model-options.ts'
 import { registeredSchema, tableState } from '../schema/registry.ts'
 import type { SchemaSnapshot } from '../schema/snapshot.ts'
-import { Builder, type EagerTree, loadRelations } from './builder.ts'
+import { Builder } from './builder.ts'
 import { ormConfig } from './config.ts'
 import { CastError, OrmUsageError } from './errors.ts'
-import { capPerParent } from './include-cap.ts'
+import { capPerParent, type IncludeBudget, includeBudget } from './include-cap.ts'
 import type { ModelBase } from './model.ts'
 import {
   relationAllowListVersion,
@@ -100,6 +101,7 @@ const SINGLE_KEYS: ReadonlySet<string> = new Set([
   'sort',
   'search',
   'include',
+  'withCount',
   'fields',
   'page[size]',
   'page[number]',
@@ -150,6 +152,20 @@ export function resourceMetadataOf(model: ResourceSource): OrmResourceMetadata {
 }
 
 /**
+ * How {@link listForRequest} reads, besides the request.
+ *
+ * @example
+ * const options: ListOptions = { base: customer.orders() as never }
+ */
+export interface ListOptions {
+  /**
+   * The query to start from instead of the whole table: a relation query (RFC-0046 §5.3, the rows
+   * a to-many relation links to one parent), which every filter and constraint then narrows.
+   */
+  readonly base?: Builder<AnyModelClass, ModelBase>
+}
+
+/**
  * One page of rows for a list request, after every name in it was checked against the
  * resource's allow-lists. Throws one 422 `validation_failed` listing every problem.
  *
@@ -161,10 +177,11 @@ export async function listForRequest(
   query: URLSearchParams,
   constraints: readonly Constraint[],
   access?: ResourceReadAccess,
+  options: ListOptions = {},
 ): Promise<ResourcePage<ModelBase>> {
   const meta = readableMeta(resourceMetadataOf(model), access?.readable)
   const issues: IssueInput[] = []
-  const builder = new Builder<AnyModelClass, ModelBase>(model)
+  const builder = options.base ?? new Builder<AnyModelClass, ModelBase>(model)
   const keys = [...new Set(query.keys())]
   if (keys.length > MAX_PARAMETERS)
     throw new ValidationError([
@@ -188,7 +205,8 @@ export async function listForRequest(
   }
   applySearch(builder, meta, query.get('search'), issues)
   applySort(builder, meta, query.get('sort'), issues)
-  const includes = parseIncludes(model, query.get('include'), issues, access)
+  const plan = parseIncludes(model, query.get('include'), issues, access)
+  const counts = parseCounts(model, query.get('withCount'), issues, access)
   const fields = parseFields(meta, query.get('fields'), issues)
   const page = parsePage(meta, query, issues)
   if (issues.length > 0) throw new ValidationError(issues)
@@ -196,16 +214,18 @@ export async function listForRequest(
 
   const total = page.withTotal ? await builder.clone().count() : undefined
   const truncated = new Set<string>()
-  if (includes.length > 0) builder.with(includeConstraints(model, includes, access, truncated))
+  if (counts.length > 0) builder.withCount(countConstraints(model, counts, access))
   const rows = await builder
     .limit(page.size + 1)
     .offset((page.number - 1) * page.size)
     .get()
   const hasMore = rows.length > page.size
   const data = hasMore ? rows.slice(0, page.size) : rows
-  await concealIncludes(model, data, includes, access)
+  // After the page is cut: no include is loaded for the look-ahead row.
+  await loadIncludes(model, data, plan, access, truncated)
   const shown = fields ?? (access?.readable === undefined ? undefined : readableKeys(meta))
-  if (shown !== undefined) for (const row of data) row.setVisible([...shown, ...includes])
+  if (shown !== undefined)
+    for (const row of data) row.setVisible([...shown, ...topLevel(plan), ...countKeys(counts)])
   return {
     data,
     meta: {
@@ -219,6 +239,24 @@ export async function listForRequest(
       ...(truncated.size === 0 ? {} : { truncated: [...truncated].sort() }),
     },
   }
+}
+
+/**
+ * The related model a related list route (RFC-0046 §5.3) lists: `relation` must be an
+ * allow-listed `hasMany` or `belongsToMany` of `model` whose class still defines it; anything
+ * else throws `unknown_relation` (a route for it can't be registered in the first place).
+ *
+ * @example
+ * relatedListModel(Customer, 'orders').name // 'Order'
+ */
+export function relatedListModel(model: ResourceSource, relation: string): ResourceSource {
+  const related = includableModel(model, relation)
+  if (related === undefined || !isToMany(model, relation))
+    throw new OrmUsageError(
+      'unknown_relation',
+      `${model.name} has no allow-listed hasMany or belongsToMany relation "${relation}" to list. Add a one-line relation method and run node strut migrate.`,
+    )
+  return related
 }
 
 /**
@@ -237,20 +275,21 @@ export async function presentRecord(
   const meta = readableMeta(resourceMetadataOf(model), access?.readable)
   const issues: IssueInput[] = []
   for (const key of new Set(query.keys())) {
-    if (key !== 'include' && key !== 'fields')
+    if (key !== 'include' && key !== 'fields' && key !== 'withCount')
       issues.push({ path: ['query', key], code: 'unknown_parameter', params: { name: key } })
     else if (query.getAll(key).length > 1)
       issues.push({ path: ['query', key], code: 'duplicate_parameter', params: { name: key } })
   }
-  const includes = parseIncludes(model, query.get('include'), issues, access)
+  const plan = parseIncludes(model, query.get('include'), issues, access)
+  const counts = parseCounts(model, query.get('withCount'), issues, access)
   const fields = parseFields(meta, query.get('fields'), issues)
   if (issues.length > 0) throw new ValidationError(issues)
   // Not a lazy load in a loop: one record, its relations loaded in one query each.
   const truncated = new Set<string>()
-  if (includes.length > 0) await loadOnto(record, includeTree(model, includes, access, truncated))
-  await concealIncludes(model, [record], includes, access)
+  await loadIncludes(model, [record], plan, access, truncated)
+  if (counts.length > 0) await countOnto(model, record, counts, access)
   const shown = fields ?? (access?.readable === undefined ? undefined : readableKeys(meta))
-  if (shown !== undefined) record.setVisible([...shown, ...includes])
+  if (shown !== undefined) record.setVisible([...shown, ...topLevel(plan), ...countKeys(counts)])
   return { truncated: [...truncated].sort() }
 }
 
@@ -613,7 +652,130 @@ function applySort(
   if (accepted.length > 0) builder.sort(accepted.join(','))
 }
 
+/**
+ * The includes of one request, resolved (RFC-0009, RFC-0046 §5.1–5.2): every path to load, each
+ * after the paths it goes through (`orders` before `orders.items`), and whether the stricter caps
+ * of nested paths and `*` apply.
+ */
+interface IncludePlan {
+  readonly paths: readonly string[]
+  /** A nested path or `*`: per-parent caps on every to-many hop, and the row budget. */
+  readonly extended: boolean
+}
+
+const NO_INCLUDES: IncludePlan = { paths: [], extended: false }
+
 function parseIncludes(
+  model: ResourceSource,
+  raw: string | null,
+  issues: IssueInput[],
+  access: ResourceReadAccess | undefined,
+): IncludePlan {
+  if (raw === null || raw === '') return NO_INCLUDES
+  const parts = [...new Set(raw.split(',').map((name) => name.trim()))]
+  const wildcard = parts.includes('*')
+  // `*` doesn't count against the five names: it has its own cap below.
+  const explicit = parts.filter((part) => part !== '*')
+  if (explicit.length > MAX_INCLUDES) {
+    issues.push({
+      path: ['query', 'include'],
+      code: 'too_many_includes',
+      params: { max: MAX_INCLUDES },
+    })
+    return NO_INCLUDES
+  }
+  const paths: string[] = []
+  const add = (path: string): void => {
+    if (!paths.includes(path)) paths.push(path)
+  }
+  const maxDepth = ormConfig().maxIncludeDepth
+  for (const path of explicit) {
+    const hops = path.split('.')
+    if (hops.length > maxDepth) {
+      issues.push({
+        path: ['query', 'include'],
+        code: 'include_too_deep',
+        params: { max: maxDepth },
+      })
+      continue
+    }
+    // A nested path needs access decided by a controller (RFC-0046 §5.2): without one, only
+    // the one-level includes of RFC-0009 are open, as before.
+    const walked =
+      hops.length > 1 && access === undefined ? undefined : walkPath(model, hops, access)
+    if (walked === undefined) {
+      // Unknown, not allow-listed and refused hops answer alike (RFC-0009 §1c).
+      issues.push({
+        path: ['query', 'include'],
+        code: 'include_not_allowed',
+        params: { relation: path },
+      })
+      warnRefusedInclude(model)
+    } else walked.forEach(add)
+  }
+  if (wildcard) {
+    const names = resourceMetadataOf(model).relations.map((relation) => relation.name)
+    const max = ormConfig().maxWildcardIncludes
+    // Checked against the allow-list, before any policy: the answer never depends on what the
+    // caller may see.
+    if (names.length > max)
+      issues.push({ path: ['query', 'include'], code: 'too_many_includes', params: { max } })
+    else if (access?.wildcard === undefined)
+      // No controller decided what `*` may reach (plain `Model.paginate(query)` in app code, or a
+      // controller with `relatedQueries = false`): refused, never every relation unchecked.
+      issues.push({
+        path: ['query', 'include'],
+        code: 'include_not_allowed',
+        params: { relation: '*' },
+      })
+    else
+      for (const name of access.wildcard)
+        if (includableModel(model, name) !== undefined && access.includes.has(name)) add(name)
+  }
+  return { paths, extended: wildcard || explicit.some((path) => path.includes('.')) }
+}
+
+/**
+ * The paths one include path goes through (`orders`, `orders.items`), when every hop is an
+ * allow-listed relation of the model before it and, with access decided, cleared by the
+ * controller; `undefined` otherwise.
+ */
+function walkPath(
+  model: ResourceSource,
+  hops: readonly string[],
+  access: ResourceReadAccess | undefined,
+): string[] | undefined {
+  const walked: string[] = []
+  let current = model
+  for (const hop of hops) {
+    const path = walked.length === 0 ? hop : `${walked.at(-1)}.${hop}`
+    const related = includableModel(current, hop)
+    if (related === undefined || (access !== undefined && !access.includes.has(path)))
+      return undefined
+    walked.push(path)
+    current = related
+  }
+  return walked
+}
+
+/** The top-level include names of a plan (what a row shows next to its fields). */
+function topLevel(plan: IncludePlan): string[] {
+  return plan.paths.filter((path) => !path.includes('.'))
+}
+
+/** The direct children of `prefix` in a plan (`''` for the top level). */
+function childrenOf(plan: IncludePlan, prefix: string): string[] {
+  const start = prefix === '' ? '' : `${prefix}.`
+  return plan.paths
+    .filter((path) => path.startsWith(start) && !path.slice(start.length).includes('.'))
+    .map((path) => path.slice(start.length))
+}
+
+/**
+ * `?withCount=orders,tags` (RFC-0046 §5.4): allow-listed `hasMany` / `belongsToMany` relations,
+ * cleared by the controller when access was decided, at most `maxRelationCounts`.
+ */
+function parseCounts(
   model: ResourceSource,
   raw: string | null,
   issues: IssueInput[],
@@ -621,27 +783,44 @@ function parseIncludes(
 ): string[] {
   if (raw === null || raw === '') return []
   const names = [...new Set(raw.split(',').map((name) => name.trim()))]
-  if (names.length > MAX_INCLUDES) {
-    issues.push({
-      path: ['query', 'include'],
-      code: 'too_many_includes',
-      params: { max: MAX_INCLUDES },
-    })
+  const max = ormConfig().maxRelationCounts
+  if (names.length > max) {
+    issues.push({ path: ['query', 'withCount'], code: 'too_many_counts', params: { max } })
     return []
   }
   const accepted: string[] = []
   for (const name of names) {
-    // With access decided, an include the controller didn't clear is refused like an unknown one.
-    if (includableModel(model, name) === undefined || (access && !access.includes.has(name))) {
+    if (
+      !isToMany(model, name) ||
+      includableModel(model, name) === undefined ||
+      // Counts need access decided by a controller: each counts under the related list scope.
+      access?.counts?.has(name) !== true
+    )
       issues.push({
-        path: ['query', 'include'],
-        code: 'include_not_allowed',
+        path: ['query', 'withCount'],
+        code: 'count_not_allowed',
         params: { relation: name },
       })
-      warnRefusedInclude(model)
-    } else accepted.push(name)
+    else accepted.push(name)
   }
   return accepted
+}
+
+/** The allow-listed kind of `name` on `model`. */
+function relationKind(
+  model: ResourceSource,
+  name: string,
+): 'belongsTo' | 'hasMany' | 'belongsToMany' | undefined {
+  return resourceMetadataOf(model).relations.find((relation) => relation.name === name)?.kind
+}
+
+function isToMany(model: ResourceSource, name: string): boolean {
+  const kind = relationKind(model, name)
+  return kind === 'hasMany' || kind === 'belongsToMany'
+}
+
+function countKeys(counts: readonly string[]): string[] {
+  return counts.map((name) => `${name}_count`)
 }
 
 function parseFields(
@@ -753,11 +932,6 @@ function isResourceSource(value: unknown): value is ResourceSource {
   return isModelRuntime(value) && typeof Reflect.get(value, 'options') === 'object'
 }
 
-/** Load relations onto one record without the lazy-loading guard (it is not a loop). */
-async function loadOnto(record: ModelBase, tree: EagerTree): Promise<void> {
-  await loadRelations([record], tree)
-}
-
 /** The metadata as one user may use it: unreadable fields count as hidden (never named). */
 function readableMeta(
   meta: OrmResourceMetadata,
@@ -778,102 +952,143 @@ function readableKeys(meta: OrmResourceMetadata): string[] {
   return meta.fields.filter((field) => !field.hidden).map((field) => field.name)
 }
 
-/** `with({ orders: (query) => … })`: each include limited to the related policy's scope. */
-function includeConstraints(
+/**
+ * Load a plan's includes onto `rows`, one query per relation and level (RFC-0009, RFC-0046 §5.2).
+ * Every hop is limited by the related policy's list scope, its `view` per row (a refused row is
+ * dropped before anything under it is loaded) and its readable fields. A `belongsToMany` hop is
+ * capped per parent as before; in an extended plan (a nested path or `*`) every to-many hop is,
+ * and all hops together share the `maxIncludedRows` budget.
+ */
+async function loadIncludes(
   model: ResourceSource,
-  includes: readonly string[],
+  rows: readonly ModelBase[],
+  plan: IncludePlan,
   access: ResourceReadAccess | undefined,
   truncated: Set<string>,
+): Promise<void> {
+  if (plan.paths.length === 0 || rows.length === 0) return
+  const max = ormConfig().maxIncludedRows
+  const budget = plan.extended
+    ? includeBudget(max, () => new StrutvaneError('include_too_large', { params: { max } }))
+    : undefined
+  await loadLevel({ model, parents: rows, prefix: '', plan, access, truncated, budget })
+}
+
+interface IncludeLevel {
+  readonly model: ResourceSource
+  readonly parents: readonly ModelBase[]
+  /** The path of `parents` (`''` at the top). */
+  readonly prefix: string
+  readonly plan: IncludePlan
+  readonly access: ResourceReadAccess | undefined
+  readonly truncated: Set<string>
+  readonly budget: IncludeBudget | undefined
+}
+
+async function loadLevel(level: IncludeLevel): Promise<void> {
+  const { model, parents, prefix, plan, access, truncated, budget } = level
+  for (const name of childrenOf(plan, prefix)) {
+    const path = prefix === '' ? name : `${prefix}.${name}`
+    const related = includableModel(model, name)
+    if (related === undefined) continue
+    const rule = access?.includes.get(path)
+    const kind = relationKind(model, name)
+    const capped = kind === 'belongsToMany' || (plan.extended && kind === 'hasMany')
+    const key = related.info().primaryKey.name
+    const max = ormConfig().maxIncludedPerParent
+    const constrain = (query: Builder<AnyModelClass, ModelBase>): void => {
+      for (const constraint of rule?.constraints ?? [])
+        applyConstraint(query, constraint, 'and', key)
+      if (capped)
+        capPerParent(query, {
+          max,
+          onCut: () => truncated.add(path),
+          ...(budget === undefined ? {} : { budget }),
+        })
+    }
+    const loaded = await model
+      .relation(name)
+      .eagerLoad(parents, name, (query: never) => Reflect.apply(constrain, undefined, [query]))
+    // Capped hops count their rows as they read them; a belongsTo hop reads one row per parent.
+    if (!capped) budget?.spend(loaded.length)
+    const children = childrenOf(plan, path)
+    const keys =
+      rule?.readable === undefined
+        ? undefined
+        : readableKeys(readableMeta(resourceMetadataOf(related), rule.readable))
+    const kept = new Set<ModelBase>()
+    for (const parent of parents) {
+      const value = attribute(parent, name)
+      if (Array.isArray(value)) {
+        const shown = await visibleOnly(value, rule, keys, children)
+        setLoaded(parent, name, shown)
+        for (const row of shown) if (isModel(row)) kept.add(row)
+      } else if (value instanceof Object) {
+        const [shown] = await visibleOnly([value], rule, keys, children)
+        setLoaded(parent, name, shown ?? null)
+        if (isModel(shown)) kept.add(shown)
+      }
+    }
+    if (children.length > 0 && kept.size > 0)
+      await loadLevel({ ...level, model: related, parents: [...kept], prefix: path })
+  }
+}
+
+/** `?withCount=` on a list: each count limited to the related policy's list scope. */
+function countConstraints(
+  model: ResourceSource,
+  counts: readonly string[],
+  access: ResourceReadAccess | undefined,
 ): Record<string, (query: Builder<AnyModelClass, ModelBase>) => void> {
   const constrained: Record<string, (query: Builder<AnyModelClass, ModelBase>) => void> = {}
-  for (const name of includes) constrained[name] = includeConstraint(model, name, access, truncated)
+  for (const name of counts) {
+    const related = includableModel(model, name)
+    const rule: CountAccess | undefined = access?.counts?.get(name)
+    const key = related?.info().primaryKey.name ?? 'id'
+    constrained[name] = (query) => {
+      for (const constraint of rule?.constraints ?? [])
+        applyConstraint(query, constraint, 'and', key)
+    }
+  }
   return constrained
 }
 
-/** The eager-loading tree for one record's includes, constrained like {@link includeConstraints}. */
-function includeTree(
+/** `?withCount=` on one record: the same counts, read with one query for that row. */
+async function countOnto(
   model: ResourceSource,
-  includes: readonly string[],
-  access: ResourceReadAccess | undefined,
-  truncated: Set<string>,
-): EagerTree {
-  const tree: EagerTree = new Map()
-  for (const name of includes) {
-    const constrain = includeConstraint(model, name, access, truncated)
-    tree.set(name, {
-      constrain: (query: never) => Reflect.apply(constrain, undefined, [query]),
-      children: new Map(),
-    })
-  }
-  return tree
-}
-
-/**
- * One include's constraint: the related policy's scope (when access was decided) and, for a
- * `belongsToMany`, the per-parent cap of RFC-0009 §7 (`maxIncludedPerParent`). A cut adds the
- * include's name to `truncated`, which the response reports.
- */
-function includeConstraint(
-  model: ResourceSource,
-  name: string,
-  access: ResourceReadAccess | undefined,
-  truncated: Set<string>,
-): (query: Builder<AnyModelClass, ModelBase>) => void {
-  const rule = access?.includes.get(name)
-  const related = includableModel(model, name)
-  if (related === undefined) return () => undefined
-  const key = related.info().primaryKey.name
-  const capped = resourceMetadataOf(model).relations.some(
-    (relation) => relation.name === name && relation.kind === 'belongsToMany',
-  )
-  const max = ormConfig().maxIncludedPerParent
-  return (query) => {
-    for (const constraint of rule?.constraints ?? []) applyConstraint(query, constraint, 'and', key)
-    if (capped) capPerParent(query, { max, onCut: () => truncated.add(name) })
-  }
-}
-
-/**
- * After loading: drop included rows the related policy's `view` refuses (the scope is its SQL
- * form; `view` has the last word), and show only that policy's readable fields.
- */
-async function concealIncludes(
-  model: ResourceSource,
-  rows: readonly ModelBase[],
-  includes: readonly string[],
+  record: ModelBase,
+  counts: readonly string[],
   access: ResourceReadAccess | undefined,
 ): Promise<void> {
-  if (access === undefined) return
-  for (const name of includes) {
-    const rule = access.includes.get(name)
-    if (rule === undefined) continue
-    const related = includableModel(model, name)
-    const keys =
-      rule.readable === undefined || related === undefined
-        ? undefined
-        : readableKeys(readableMeta(resourceMetadataOf(related), rule.readable))
-    for (const row of rows) {
-      const loaded = attribute(row, name)
-      if (Array.isArray(loaded)) {
-        const kept = await visibleOnly(loaded, rule, keys)
-        setLoaded(row, name, kept)
-      } else if (loaded instanceof Object) {
-        const [kept] = await visibleOnly([loaded], rule, keys)
-        setLoaded(row, name, kept ?? null)
-      }
-    }
-  }
+  const primaryKey = resourceMetadataOf(model).primaryKey
+  const counter = new Builder<AnyModelClass, ModelBase>(model)
+  const id = attribute(record, primaryKey)
+  const value = typeof id === 'bigint' ? id.toString() : id
+  if (typeof value !== 'string' && typeof value !== 'number')
+    throw new OrmUsageError(
+      'parent_not_saved',
+      `${model.name} has no ${primaryKey} to count relations for. Save it first.`,
+    )
+  // The record is already in hand (possibly soft-deleted, after a restore): count for it as it is.
+  counter.withTrashed().whereExactly(primaryKey, value)
+  const [row] = await counter
+    .withCount(countConstraints(model, counts, access))
+    .limit(1)
+    .get()
+  for (const key of countKeys(counts))
+    setLoaded(record, key, row === undefined ? 0 : attribute(row, key))
 }
 
 async function visibleOnly(
   records: readonly unknown[],
-  rule: IncludeAccess,
+  rule: IncludeAccess | undefined,
   keys: readonly string[] | undefined,
+  children: readonly string[],
 ): Promise<unknown[]> {
   const kept: unknown[] = []
   for (const record of records) {
-    if (!(await rule.visible(record))) continue
-    if (keys !== undefined && isModel(record)) record.setVisible(keys)
+    if (rule !== undefined && !(await rule.visible(record))) continue
+    if (keys !== undefined && isModel(record)) record.setVisible([...keys, ...children])
     kept.push(record)
   }
   return kept

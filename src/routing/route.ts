@@ -38,6 +38,7 @@ import type {
   HasSignatures,
   MemberPath,
   PrefixSignatures,
+  RelatedSignature,
   ResourceAction,
   ResourceParam,
   ResourceSignature,
@@ -352,6 +353,7 @@ export interface ResourceOptions<
   TExcept extends ResourceAction,
   TParam extends string,
   TShallow extends boolean,
+  TRelation extends string = never,
 > {
   /** Register only these actions. */
   readonly only?: readonly TOnly[]
@@ -366,6 +368,14 @@ export interface ResourceOptions<
    * (`/comments/{comment}` instead of `/posts/{post}/comments/{comment}`), Laravel's `shallow()`.
    */
   readonly shallow?: TShallow
+  /**
+   * RFC-0046 §5.3: a related list route per named to-many relation, `GET /customers/{customer}/orders`
+   * (route name `customers.related.orders`, controller action `related`). It follows `show`: it
+   * exists only while `show` is registered and gets `show`'s `middlewareFor()` middleware. The
+   * parent must be one the caller may `view` (else 404); the rows follow the related model's own
+   * policy.
+   */
+  readonly relations?: readonly TRelation[]
 }
 
 /**
@@ -375,9 +385,13 @@ export interface ResourceOptions<
  * const row: ResourceActionRoute = { action: 'show', methods: ['GET'], path: '/posts/{post}' }
  */
 export interface ResourceActionRoute {
-  readonly action: ResourceAction
+  readonly action: ResourceAction | 'related'
   readonly methods: readonly HttpMethod[]
   readonly path: string
+  /** The route name's suffix when it isn't the action (`related.orders`). */
+  readonly name?: string
+  /** The relation a related list route serves (RFC-0046 §5.3). */
+  readonly relation?: string
 }
 
 interface ResourceInit {
@@ -719,7 +733,7 @@ function buildResource<TSignatures>(
   name: string,
   controller: ControllerClass,
   allowed: readonly ResourceAction[],
-  options: ResourceOptions<ResourceAction, ResourceAction, string, boolean>,
+  options: ResourceOptions<ResourceAction, ResourceAction, string, boolean, string>,
 ): ResourceRoutes<TSignatures> {
   if (typeof name !== 'string' || !RESOURCE_NAME.test(name))
     throw invalidName(String(name), 'resource')
@@ -731,13 +745,24 @@ function buildResource<TSignatures>(
   const except = new Set(options.except ?? [])
   const parameter = options.parameter ?? singular(last)
   const placeholder = options.bindBy === undefined ? parameter : `${parameter}:${options.bindBy}`
-  const routes = RESOURCE_TABLE.filter(
+  const routes: ResourceActionRoute[] = RESOURCE_TABLE.filter(
     (row) => allowed.includes(row.action) && only.includes(row.action) && !except.has(row.action),
   ).map((row) => ({
     action: row.action,
     methods: row.methods,
     path: row.member ? `${member}/{${placeholder}}${row.suffix}` : `${collection}${row.suffix}`,
   }))
+  // Related list routes follow `show` (RFC-0046 §5.3): two segments under the member, so no
+  // member route (`/{customer}`) can capture them, nor they a member route.
+  if (routes.some((route) => route.action === 'show'))
+    for (const relation of checkedRelations(options.relations, name))
+      routes.push({
+        action: 'related',
+        methods: ['GET'],
+        path: `${member}/{${placeholder}}/${relationSegment(relation)}`,
+        name: `related.${relation}`,
+        relation,
+      })
   return register(
     new ResourceRoutes<TSignatures>({
       resourceName: name,
@@ -748,6 +773,50 @@ function buildResource<TSignatures>(
       excluded: [],
     }),
   )
+}
+
+/** Relation names a related list route may use: a method name, never a reserved segment. */
+const RELATION_NAME = /^[a-z][A-Za-z0-9]*$/
+/** Segments that already mean something under a member (`restore`, RFC-0046's `force`, `edit`). */
+export const RESERVED_RELATION_SEGMENTS: ReadonlySet<string> = new Set(['restore', 'force', 'edit'])
+
+function checkedRelations(relations: unknown, resource: string): readonly string[] {
+  if (relations === undefined) return []
+  if (!Array.isArray(relations))
+    throw new BootError(
+      'invalid_resource_relations',
+      `The relations of the "${resource}" resource must be a list of relation names.`,
+      "Write relations: ['orders', 'lineItems'].",
+    )
+  const seen = new Set<string>()
+  for (const relation of relations as readonly unknown[]) {
+    if (typeof relation !== 'string' || !RELATION_NAME.test(relation))
+      throw new BootError(
+        'invalid_resource_relations',
+        `${JSON.stringify(relation)} is not a relation name for the "${resource}" resource.`,
+        'Use the name of a relation method, such as orders or lineItems.',
+      )
+    if (RESERVED_RELATION_SEGMENTS.has(relationSegment(relation)))
+      throw new BootError(
+        'invalid_resource_relations',
+        `A related list route for "${relation}" would take /{id}/${relationSegment(relation)}, which the "${resource}" resource already uses.`,
+        'Rename the relation method, or leave it out of relations.',
+      )
+    seen.add(relation)
+  }
+  return [...seen]
+}
+
+/**
+ * The path segment of a related list route: `lineItems` → `line-items`. Exactly the
+ * `KebabCase` type (each capital becomes `-` plus its lower case), so typed route names and URLs
+ * agree; `support/str`'s `kebabCase` folds runs of capitals differently.
+ *
+ * @example
+ * relationSegment('lineItems') // 'line-items'
+ */
+export function relationSegment(name: string): string {
+  return name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)
 }
 
 function singletonRoutes(name: string, actions: readonly SingletonAction[]): ResourceActionRoute[] {
@@ -987,18 +1056,24 @@ export interface Router {
     const TExcept extends ResourceAction = never,
     const TParam extends string = ResourceParam<TName>,
     const TShallow extends boolean = false,
+    const TRelation extends string = never,
   >(
     name: TName,
-    controller: ControllerWith<NoInfer<Exclude<TOnly, TExcept>>>,
-    options?: ResourceOptions<TOnly, TExcept, TParam, TShallow>,
+    controller: ControllerWith<
+      NoInfer<Exclude<TOnly, TExcept> | ([TRelation] extends [never] ? never : 'related')>
+    >,
+    options?: ResourceOptions<TOnly, TExcept, TParam, TShallow, TRelation>,
   ): ResourceRoutes<
-    ResourceSignature<
-      TName,
-      CollectionPath<TName>,
-      MemberPath<TName, TShallow>,
-      TParam,
-      Exclude<TOnly, TExcept>
-    >
+    | ResourceSignature<
+        TName,
+        CollectionPath<TName>,
+        MemberPath<TName, TShallow>,
+        TParam,
+        Exclude<TOnly, TExcept>
+      >
+    | ('show' extends Exclude<TOnly, TExcept>
+        ? RelatedSignature<TName, MemberPath<TName, TShallow>, TParam, TRelation>
+        : never)
   >
   /** The five API resource routes (no `create`/`edit` form pages). */
   apiResource<
@@ -1007,18 +1082,24 @@ export interface Router {
     const TExcept extends ApiResourceAction = never,
     const TParam extends string = ResourceParam<TName>,
     const TShallow extends boolean = false,
+    const TRelation extends string = never,
   >(
     name: TName,
-    controller: ControllerWith<NoInfer<Exclude<TOnly, TExcept>>>,
-    options?: ResourceOptions<TOnly, TExcept, TParam, TShallow>,
+    controller: ControllerWith<
+      NoInfer<Exclude<TOnly, TExcept> | ([TRelation] extends [never] ? never : 'related')>
+    >,
+    options?: ResourceOptions<TOnly, TExcept, TParam, TShallow, TRelation>,
   ): ResourceRoutes<
-    ResourceSignature<
-      TName,
-      CollectionPath<TName>,
-      MemberPath<TName, TShallow>,
-      TParam,
-      Exclude<TOnly, TExcept>
-    >
+    | ResourceSignature<
+        TName,
+        CollectionPath<TName>,
+        MemberPath<TName, TShallow>,
+        TParam,
+        Exclude<TOnly, TExcept>
+      >
+    | ('show' extends Exclude<TOnly, TExcept>
+        ? RelatedSignature<TName, MemberPath<TName, TShallow>, TParam, TRelation>
+        : never)
   >
   /** A singleton resource: show, edit and update one record with no id. */
   singleton<const TName extends string>(

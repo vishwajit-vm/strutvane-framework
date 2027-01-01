@@ -84,6 +84,7 @@ import {
   type OrmResourceMetadata,
   presentRecord,
   referenceOf,
+  relatedListModel,
   resourceMetadataOf,
   routeKeyOf,
 } from './resource.ts'
@@ -550,6 +551,37 @@ export class ModelBase {
   static includable(name: string): ResourceModel | undefined {
     const related = includableModel(this, name)
     return isResourceModel(related) ? related : undefined
+  }
+
+  /**
+   * One page of the rows a to-many relation links to `parent`, as the related model's own list
+   * would serve them (RFC-0046 §5.3, `GET /customers/7/orders`): `query`, `constraints` and
+   * `access` are the related model's, and the relation query (the parent's key, the pivot and its
+   * tenant scope) is what they narrow.
+   *
+   * @example
+   * await Customer.paginateRelated(customer, 'orders', new URLSearchParams('sort=-created_at'), [])
+   */
+  static async paginateRelated(
+    parent: object,
+    relation: string,
+    query: URLSearchParams,
+    constraints: readonly Constraint[],
+    access?: ResourceReadAccess,
+  ): Promise<ResourcePage<ModelBase>> {
+    if (!(parent instanceof this))
+      throw new OrmUsageError('not_a_model', `paginateRelated() needs a ${this.name} instance.`)
+    const related = relatedListModel(this, relation)
+    // Model.relation() has checked the method (own, sync, returns a relation); run the same
+    // method on the real parent to get the query constrained to it.
+    this.relation(relation)
+    const method = findOwnMethod(this.prototype, relation)
+    const base: unknown = method === undefined ? undefined : Reflect.apply(method, parent, [])
+    if (!(base instanceof Builder))
+      throw new OrmUsageError('not_a_relation', `${this.name}.${relation}() is not a relation.`)
+    return listForRequest(related, query, constraints, access, {
+      base: base as Builder<AnyModelClass, ModelBase>,
+    })
   }
 
   /**

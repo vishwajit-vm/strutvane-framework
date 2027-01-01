@@ -51,6 +51,7 @@ import {
 import { camelCase } from '../../core/inflection.ts'
 import { resourceTypeOf } from '../../core/resource-type.ts'
 import { HooksToken } from '../../core/tokens.ts'
+import { ormConfig } from '../../database/orm/config.ts'
 import { ReferenceViolationError } from '../../database/orm/constraint-errors.ts'
 import { tableState } from '../../database/schema/registry.ts'
 import { BootError } from '../../foundation/boot-error.ts'
@@ -66,6 +67,7 @@ import type { HttpContext } from './context.ts'
 import { generatedResourcesAccess } from './generated-resources.ts'
 import type {
   Constraint,
+  CountAccess,
   IncludeAccess,
   ResourceMetadata,
   ResourceModel,
@@ -147,6 +149,15 @@ export function generatedPolicy(model: ResourceModel<ResourceRecord>): Policy<un
   return policy
 }
 
+/** The explicit `?include=` names a request may give (the model refuses more, 422). */
+const MAX_EXPLICIT_INCLUDES = 5
+
+/** `a, b,a` → `['a', 'b']`: a comma-separated query parameter, trimmed and without repeats. */
+function listParameter(raw: string | null): string[] {
+  if (raw === null || raw === '') return []
+  return [...new Set(raw.split(',').map((part) => part.trim()))]
+}
+
 /** One admins-only policy per table, with its once-per-app log hint (#126). */
 const adminOnlyPolicies = new Map<string, Policy<unknown>>()
 
@@ -165,6 +176,23 @@ async function relatedPolicy(model: ResourceModel<ResourceRecord>): Promise<Poli
     : undefined
   if (served !== undefined) return served ?? ADMIN_ONLY
   return (await container.make(PolicyRegistryToken).discover(model)) ?? ADMIN_ONLY
+}
+
+/**
+ * The policy the related query forms of RFC-0046 §5 (related list routes, nested and `*`
+ * includes, counts) use for a related model: its {@link relatedPolicy} when the model's own API
+ * lists it under that policy alone, else admins only. A model no route lists (`except: ['index']`,
+ * no route, `static readonly api = false`), or whose controller narrows its lists
+ * (`indexConstraints()`) or turns `relatedQueries` off, can't be listed through another resource
+ * more widely than through its own API (security review of RFC-0046 part 2). Plain one-level
+ * includes keep {@link relatedPolicy}.
+ */
+async function relatedListPolicy(model: ResourceModel<ResourceRecord>): Promise<Policy<unknown>> {
+  const container = currentApplication('ResourceController').container
+  const listed = container.has(ServedPoliciesToken)
+    ? await container.make(ServedPoliciesToken).listedAlike?.(model.metadata().table)
+    : undefined
+  return listed === true ? relatedPolicy(model) : ADMIN_ONLY
 }
 
 /**
@@ -226,6 +254,12 @@ export abstract class ResourceController<
   protected readonly storeRequest: FormRequest<object> | undefined = undefined
   /** Validation for `update`; derived from the metadata when not set. */
   protected readonly updateRequest: FormRequest<object> | undefined = undefined
+  /**
+   * RFC-0046 §5.1, §5.2, §5.4: `?include=*`, nested `?include=orders.items` and `?withCount=`.
+   * On by default (each is still governed by the related policies and caps); `false` answers
+   * them 422 as not allowed, leaving plain one-level includes as they are.
+   */
+  protected readonly relatedQueries: boolean = true
 
   /**
    * `GET /posts`: one page of the records this user may see.
@@ -262,6 +296,57 @@ export abstract class ResourceController<
     const record = await this.visible(ctx)
     await this.present(ctx, record)
     return ctx.json({ data: record }, 200, this.truncatedHeader(ctx))
+  }
+
+  /**
+   * `GET /customers/{customer}/orders` (RFC-0046 §5.3): one page of the rows a `hasMany` or
+   * `belongsToMany` relation links to the bound record, registered with
+   * `Route.apiResource(..., { relations: ['orders'] })`. The parent must be one this user may
+   * `view` (404 otherwise, as `show`); the rows follow the related model's own policy (`viewAny`
+   * or 403, its list scope, its `view` per row, its readable fields, its includes and counts), and
+   * the related index's query parameters apply.
+   *
+   * @example
+   * // GET /api/customers/7/orders?sort=-created_at&page[size]=20
+   */
+  async related(ctx: HttpContext): Promise<Response> {
+    const parent = await this.visible(ctx)
+    const relation = ctx.route?.relation
+    const related = relation === undefined ? undefined : this.toManyRelation(relation)
+    if (relation === undefined || related === undefined || this.model.paginateRelated === undefined)
+      throw new NotFoundError(this.label())
+    const policy = await relatedListPolicy(related)
+    await authorize(policy, 'viewAny', ctx.user)
+    const access = await this.accessFor(ctx, related, policy)
+    const constraints = await this.scopeConstraints(policy, ctx.user)
+    const page = await this.model.paginateRelated(parent, relation, ctx.query, constraints, access)
+    const data: ResourceRecord[] = []
+    for (const record of page.data)
+      if (await allows(policy, 'view', ctx.user, record)) data.push(record)
+    const meta = data.length === page.data.length ? page.meta : withoutTotals(page.meta)
+    return ctx.json({ data, meta })
+  }
+
+  /**
+   * Whether this controller lists its model under the policy alone (RFC-0046 §5): it doesn't
+   * narrow lists with `indexConstraints()` and keeps `relatedQueries` on. Related queries from
+   * other resources reach this model with its policy only when every controller serving it says
+   * yes; otherwise admins only, since they can't replay this controller's own narrowing.
+   *
+   * @example
+   * controller.listsUnderPolicyAlone() // false when indexConstraints() is overridden
+   */
+  listsUnderPolicyAlone(): boolean {
+    return (
+      this.relatedQueries && this.indexConstraints === ResourceController.prototype.indexConstraints
+    )
+  }
+
+  /** The related model of an allow-listed `hasMany` / `belongsToMany` relation, else `undefined`. */
+  private toManyRelation(relation: string): ResourceModel<ResourceRecord> | undefined {
+    const kind = this.model.metadata().relations?.find((entry) => entry.name === relation)?.kind
+    if (kind !== 'hasMany' && kind !== 'belongsToMany') return undefined
+    return this.model.includable?.(relation)
   }
 
   /**
@@ -375,24 +460,102 @@ export abstract class ResourceController<
     ctx: HttpContext,
     policy: Policy<RecordOf<TModel>>,
   ): Promise<ResourceReadAccess> {
+    return this.accessFor(ctx, this.model, policy as Policy<unknown>)
+  }
+
+  /**
+   * {@link readAccess} for any model: this controller's own, or the related model a related list
+   * route serves (RFC-0046 §5.3), whose includes and counts are decided by their own policies.
+   *
+   * Every hop of an include path needs `viewAny` on its model's policy (403 otherwise) and is
+   * limited by that policy's list scope, `view` and readable fields (RFC-0046 §5.2). `*` stands
+   * for the allow-listed relations whose policy allows `viewAny`; the others are left out without
+   * a word, so the answer doesn't tell a refused relation from a missing one (§5.1). A count needs
+   * `viewAny` and counts only what the list scope keeps (§5.4). Requests past a cap are left to the
+   * model, which refuses them before any policy runs here, so a huge `?include=` can't make this
+   * call every policy.
+   *
+   * @example
+   * const access = await this.accessFor(ctx, Order, await relatedPolicyOf(Order))
+   */
+  protected async accessFor(
+    ctx: HttpContext,
+    model: ResourceModel<ResourceRecord>,
+    policy: Policy<unknown>,
+  ): Promise<ResourceReadAccess> {
     const includes = new Map<string, IncludeAccess>()
-    const raw = ctx.query.get('include')
-    if (raw !== null && raw !== '' && this.model.includable !== undefined) {
-      for (const name of new Set(raw.split(',').map((part) => part.trim()))) {
-        const related = this.model.includable(name)
+    const decide = async (
+      path: string,
+      related: ResourceModel<ResourceRecord>,
+      listing: boolean,
+    ): Promise<void> => {
+      if (includes.has(path)) return
+      // The policy the related resource's own API is served under, so an include never shows
+      // more than listing that resource would; the new forms (nested, `*`) only reach a model
+      // its own API lists under that policy alone.
+      const included = listing ? await relatedListPolicy(related) : await relatedPolicy(related)
+      await authorize(included, 'viewAny', ctx.user)
+      includes.set(path, {
+        constraints: await this.scopeConstraints(included, ctx.user),
+        readable: await readableFieldsFor(included, ctx.user),
+        visible: (record) => allows(included, 'view', ctx.user, record),
+      })
+    }
+    const config = ormConfig()
+    const parts = listParameter(ctx.query.get('include'))
+    const explicit = parts.filter((part) => part !== '*')
+    if (model.includable !== undefined && explicit.length <= MAX_EXPLICIT_INCLUDES)
+      for (const path of explicit) {
+        const hops = path.split('.')
+        if (hops.length > config.maxIncludeDepth || (hops.length > 1 && !this.relatedQueries))
+          continue
+        let current: ResourceModel<ResourceRecord> | undefined = model
+        let walked = ''
+        for (const hop of hops) {
+          const related: ResourceModel<ResourceRecord> | undefined = current?.includable?.(hop)
+          if (related === undefined) break
+          walked = walked === '' ? hop : `${walked}.${hop}`
+          await decide(walked, related, hops.length > 1)
+          current = related
+        }
+      }
+    let wildcard: string[] | undefined
+    const relations = model.metadata().relations ?? []
+    if (
+      parts.includes('*') &&
+      this.relatedQueries &&
+      relations.length <= config.maxWildcardIncludes
+    ) {
+      wildcard = []
+      for (const { name } of relations) {
+        const related = model.includable?.(name)
         if (related === undefined) continue
-        // The policy the related resource's own API is served under, so an include never shows
-        // more than listing that resource would.
-        const included = await relatedPolicy(related)
-        await authorize(included, 'viewAny', ctx.user)
-        includes.set(name, {
-          constraints: await this.scopeConstraints(included, ctx.user),
-          readable: await readableFieldsFor(included, ctx.user),
-          visible: (record) => allows(included, 'view', ctx.user, record),
-        })
+        if (!includes.has(name)) {
+          const included = await relatedListPolicy(related)
+          // Refused relations are simply absent: `*` never answers 403.
+          if (!(await allows(included, 'viewAny', ctx.user))) continue
+          await decide(name, related, true)
+        }
+        wildcard.push(name)
       }
     }
-    return { readable: await readableFieldsFor(policy, ctx.user), includes }
+    const counts = new Map<string, CountAccess>()
+    const countNames = listParameter(ctx.query.get('withCount'))
+    if (this.relatedQueries && countNames.length <= config.maxRelationCounts)
+      for (const name of countNames) {
+        const kind = relations.find((entry) => entry.name === name)?.kind
+        const related = model.includable?.(name)
+        if (related === undefined || (kind !== 'hasMany' && kind !== 'belongsToMany')) continue
+        const counted = await relatedListPolicy(related)
+        await authorize(counted, 'viewAny', ctx.user)
+        counts.set(name, { constraints: await this.scopeConstraints(counted, ctx.user) })
+      }
+    return {
+      readable: await readableFieldsFor(policy, ctx.user),
+      includes,
+      ...(wildcard === undefined ? {} : { wildcard }),
+      counts,
+    }
   }
 
   /**
