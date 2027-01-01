@@ -34,7 +34,7 @@ import {
   mergeCommands,
   type PluginCommands,
 } from '../project/plugin-commands.ts'
-import { findProjectRoot, isAppRoot, loadProject } from '../project/project.ts'
+import { findProjectRoot, isApplicationRoot, isAppRoot, loadProject } from '../project/project.ts'
 import { CLI_PACKAGE, CLI_VERSION } from '../version.ts'
 import type { AnyCommand, CommandContext, Project } from './command.ts'
 import { guardDryRun } from './dry-run.ts'
@@ -52,6 +52,7 @@ import {
   type Prompter,
 } from './prompter.ts'
 import { createCommandTable, resolveCommand } from './router.ts'
+import { isPlannedCommand, listable, plannedCommandError } from './scope.ts'
 import { type CliServices, createNodeServices } from './services.ts'
 
 /** Version of the `--json` envelope. Bumped only on breaking changes to its shape. */
@@ -165,6 +166,7 @@ async function execute(
   }
   const root = findProjectRoot(cwd)
   const project = root === undefined ? undefined : loadProject(root)
+  const isApplication = project !== undefined && isApplicationRoot(project.root)
 
   let plugins: PluginCommands | undefined
   let ownCommands: readonly ContributedCommand[] | undefined
@@ -226,23 +228,30 @@ async function execute(
   // the command and `help` its alias, as in Laravel (CONSISTENCY #13).
   if (words.length === 0 || words[0] === 'list' || words[0] === 'help') {
     const target = words.slice(1)
-    const { commands, sources } = await allCommands()
+    const merged = await allCommands()
+    const { sources } = merged
+    // An application does not list the `strutvane.config.ts`-only commands (#133); `help <name>`
+    // still resolves them, so it can say what they are for.
+    const commands = listable(merged.commands, isApplication)
     if (target.length === 0) {
       out.raw(renderGlobalHelp(commands, version, out.style))
       return finish(state, streams, { version, commands: summarize(commands, sources) }, EXIT.OK)
     }
-    const resolution = resolveCommand(createCommandTable(commands), target)
+    const resolution = resolveCommand(createCommandTable(merged.commands), target)
     if (resolution.kind === 'found') {
+      // A planned placeholder has no help to give: it answers as running it would (#133).
+      if (isPlannedCommand(resolution.command)) throw plannedCommandError(resolution.command.name)
       const source = sources.get(resolution.command.name)
       out.raw(renderCommandHelp(resolution.command, out.style, source))
       return finish(state, streams, describe(resolution.command, source), EXIT.OK)
     }
     if (resolution.kind === 'group') {
-      out.raw(renderGroupHelp(resolution.group, resolution.commands, out.style))
+      const listed = listable(resolution.commands, isApplication)
+      out.raw(renderGroupHelp(resolution.group, listed, out.style))
       return finish(
         state,
         streams,
-        { group: resolution.group, commands: summarize(resolution.commands, sources) },
+        { group: resolution.group, commands: summarize(listed, sources) },
         EXIT.OK,
       )
     }
@@ -264,11 +273,12 @@ async function execute(
     resolution = resolveCommand(createCommandTable(merged.commands), words)
   }
   if (resolution.kind === 'group') {
-    out.raw(renderGroupHelp(resolution.group, resolution.commands, out.style))
+    const listed = listable(resolution.commands, isApplication)
+    out.raw(renderGroupHelp(resolution.group, listed, out.style))
     return finish(
       state,
       streams,
-      { group: resolution.group, commands: summarize(resolution.commands, sources) },
+      { group: resolution.group, commands: summarize(listed, sources) },
       EXIT.OK,
     )
   }
@@ -280,6 +290,7 @@ async function execute(
   const rest = options.argv.filter((_, i) => !consumed.has(i))
 
   if (scan.help) {
+    if (isPlannedCommand(command)) throw plannedCommandError(command.name)
     const source = sources.get(command.name)
     out.raw(renderCommandHelp(command, out.style, source))
     return finish(state, streams, describe(command, source), EXIT.OK)

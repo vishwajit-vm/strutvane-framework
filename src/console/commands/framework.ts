@@ -15,6 +15,7 @@
 import { type AnyCommand, defineCommand } from '../framework/command.ts'
 import { CliError } from '../framework/errors.ts'
 import { EXIT } from '../framework/exit-codes.ts'
+import { markPlanned, plannedCommandError } from '../framework/scope.ts'
 import { readInstalledPackage } from '../project/project.ts'
 
 /** The framework package that provides these commands. */
@@ -84,28 +85,28 @@ Destructive: type the full name; unless APP_ENV is local, test, testing or devel
 
 /**
  * The placeholder for a planned command no framework release provides yet: hidden from listings,
- * and running it explains that it is planned (never "upgrade", which can't help).
+ * and running it or asking for its help explains that it is planned (never "upgrade", which can't
+ * help). Marked with `markPlanned`, so `help` knows (#133).
  */
 export function plannedPlaceholder(
   name: string,
   description: string,
   destructive: boolean,
 ): AnyCommand {
-  return defineCommand({
-    name,
-    description: `${description} (planned)`,
-    placeholder: true,
-    hidden: true,
-    destructive,
-    allowUnknownFlags: true,
-    details: `Planned for a later ${FRAMEWORK_PACKAGE} release; not available yet.`,
-    run() {
-      throw new CliError('framework_command_planned', {
-        exitCode: EXIT.FAILURE,
-        params: { command: name },
-      })
-    },
-  })
+  return markPlanned(
+    defineCommand({
+      name,
+      description: `${description} (planned)`,
+      placeholder: true,
+      hidden: true,
+      destructive,
+      allowUnknownFlags: true,
+      details: `Planned for a later ${FRAMEWORK_PACKAGE} release; not available yet.`,
+      run() {
+        throw plannedCommandError(name)
+      },
+    }),
+  )
 }
 
 /** Every framework placeholder: the shipped commands, then the planned (hidden) ones. */
