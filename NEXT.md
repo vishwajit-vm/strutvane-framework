@@ -25,5 +25,9 @@ RFC: hub `rfc/storage-parity` (hub#137, draft), `docs/rfcs/0048-storage-parity.m
   scoped cursors, local modes before rename, link containment for destructive local operations,
   build() root confinement, driver error redaction).
 
+- PR #206 opened (Closes #204). RFC-0048 accepted (decision #178, hub#137): Q1 local permissions on by
+  default (Laravel's 0644/0600, 0755/0700; `DEFAULT_LOCAL_PERMISSIONS`), Q2 deleteMany, Q3 501, Q4
+  read-through deletes both. origin/main (#202 add-on rename, #205) merged in.
+
 ## Next
-- Full gate on the fixed head, then the framework PR (Closes #204), linking hub#137.
+- PR CI green, then the coordinator merges (not this branch's agent).
