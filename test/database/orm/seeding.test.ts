@@ -13,6 +13,7 @@ import {
   OrmUsageError,
   runSeeders,
   runWithTenant,
+  SeederError,
   seederNameForFile,
 } from '../../../src/entries/database.ts'
 import { Post } from './fixtures/app/models/post.ts'
@@ -141,6 +142,64 @@ describe.each(engines)('factories and seeders on $name', (engine) => {
             env: 'local',
           }),
         ).rejects.toThrow(/call\(\) takes seeders/)
+      },
+    )
+
+    test.skipIf(engine.skipped !== undefined)(
+      'a sequence carries on across create() calls, nested factories and a new process (#135)',
+      async () => {
+        const before = await User.query().count()
+        const SeqUsers = defineFactory(User, ({ sequence }) => ({
+          name: `Seq ${sequence}`,
+          email: `seq-${engine.name}-${sequence}@example.test`,
+        }))
+        await SeqUsers.count(2).create()
+        // A second seeder using the same factory: its sequence used to start at 1 again.
+        await SeqUsers.create()
+        // A nested factory (each post creates its author) carries on from the same sequence.
+        const SeqPosts = defineFactory(Post, ({ faker }) => ({
+          title: faker.sentence(),
+          status: 'draft' as const,
+          author_id: SeqUsers,
+        }))
+        await SeqPosts.count(2).create()
+        // raw() previews the next values without using them up.
+        expect(SeqUsers.raw()).toEqual(SeqUsers.raw())
+        // A new process (here: a fresh definition) starts above the rows already in the table.
+        const Again = defineFactory(User, ({ sequence }) => ({
+          name: `Seq ${sequence}`,
+          email: `seq-${engine.name}-${sequence}@example.test`,
+        }))
+        await Again.create()
+        expect(await User.query().count()).toBe(before + 6)
+      },
+    )
+
+    test.skipIf(engine.skipped !== undefined)(
+      'a seeder failure names the factory chain that was running (#135)',
+      async () => {
+        const email = `taken-${engine.name}@example.test`
+        await User.forceCreate({ name: 'Taken', email })
+        const Fixed = defineFactory(User, () => ({ name: 'Fixed', email }))
+        const Posts = defineFactory(Post, ({ faker }) => ({
+          title: faker.sentence(),
+          status: 'draft' as const,
+          author_id: Fixed,
+        }))
+        const PostSeeder = defineSeeder({
+          async run() {
+            await Posts.create()
+          },
+        })
+        const error = await runSeeders(PostSeeder, {
+          connection: connection(),
+          env: 'local',
+          names: new Map([[PostSeeder, 'PostSeeder']]),
+        }).catch((caught: unknown) => caught)
+        expect(error).toBeInstanceOf(SeederError)
+        expect((error as SeederError).message).toMatch(
+          /^PostSeeder → PostFactory → UserFactory stopped: /,
+        )
       },
     )
 

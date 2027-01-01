@@ -11,14 +11,16 @@
  *
  * **What it fills:** each column a row needs: NOT NULL without a default, plus nullable text
  * (`string`, `text`) so fake rows look real. Never a key, the tenant column, a managed timestamp
- * or a secret (`password`, `*_token`: the comment says to set it in code). Values are chosen by
- * kind and name (`email` → `user1@example.test`, `name` → a fake name, enum → one of its values),
- * with the row's `sequence` in every unique column. A required foreign key uses the parent's
- * factory (`post_id: PostFactory`, which creates a parent per row unless the seeder recycles
- * some). When the parent has no factory yet, one is created for it from its own migration
- * (acceptance J-01: `PostSeeder failed … NOT NULL constraint failed: posts.category_id`), if the
- * parent's model exists and the new factory can make a valid row; otherwise (a table that points
- * to itself, an internal table, a column without a fake value) a comment says what to do.
+ * or a secret (`password`, `*_token`: the comment says to set it in code), nor a slug made
+ * `.from()` another column (the ORM fills that one, unique). Values are chosen by kind and name
+ * (`email` → `user1@example.test`, `name` → a person's name on `users`-like tables and two words
+ * elsewhere, enum → one of its values), with the row's `sequence` in every unique column. A
+ * required foreign key uses the parent's factory (`post_id: PostFactory`, which creates a parent
+ * per row unless the seeder recycles some). When the parent has no factory yet, one is created
+ * for it from its own migration (acceptance J-01: `PostSeeder failed … NOT NULL constraint
+ * failed: posts.category_id`), if the parent's model exists and the new factory can make a valid
+ * row; otherwise (a table that points to itself, an internal table, a column without a fake
+ * value) a comment says what to do.
  *
  * **Refilled while untouched:** a factory still exactly as migrate generated it (this version's
  * text or 0.4's, for the same columns) is generated again when that changes anything, e.g. once
@@ -359,6 +361,9 @@ function definitionLine(
   // The framework fills keys, the tenant column and timestamps; the database fills defaults.
   if (isManagedColumn(column) || column.name === 'deleted_at' || 'default' in column)
     return undefined
+  // `t.slug('slug').from('name')`: the ORM makes it from that column, unique (`smart-home-2`).
+  // A value from the factory would only collide (#135).
+  if (column.kind === 'slug' && column.slugFrom !== undefined) return undefined
   if (isHiddenColumn(column))
     return column.nullable
       ? undefined
@@ -450,6 +455,27 @@ function valueFor(table: TableState, column: ColumnDef, unique: boolean): string
   }
 }
 
+/**
+ * Tables whose `name` is a person's name. Elsewhere (categories, products, teams) a person's name
+ * reads oddly in seeded data, so `name` gets two words instead (#135).
+ */
+const PERSON_TABLES: ReadonlySet<string> = new Set([
+  'users',
+  'people',
+  'persons',
+  'customers',
+  'members',
+  'contacts',
+  'employees',
+  'authors',
+  'students',
+  'teachers',
+  'clients',
+  'guests',
+  'patients',
+  'admins',
+])
+
 function textValue(table: TableState, column: ColumnDef, unique: boolean): string {
   const name = column.name
   const length = column.length ?? 255
@@ -462,7 +488,13 @@ function textValue(table: TableState, column: ColumnDef, unique: boolean): strin
   let base: string
   if (name === 'first_name') base = 'faker.firstName()'
   else if (name === 'last_name') base = 'faker.lastName()'
-  else if (name === 'name' || name.endsWith('_name')) base = 'faker.name()'
+  else if (name === 'name')
+    base = PERSON_TABLES.has(table.name)
+      ? 'faker.name()'
+      : length >= 40
+        ? 'faker.words(2)'
+        : 'faker.word()'
+  else if (name.endsWith('_name')) base = 'faker.name()'
   // A sentence is at most ten words (well under 100 characters); shorter columns get one word.
   else base = length >= 100 ? 'faker.sentence()' : 'faker.word()'
   return unique ? `\`\${${base}} \${sequence}\`` : base
