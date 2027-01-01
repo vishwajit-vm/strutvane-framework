@@ -49,6 +49,7 @@ test('runtime exports', () => {
       'planUpgrade',
       'providerLocalName',
       'readBase',
+      'installTenancy',
       'readAppTenancy',
       'readLock',
       'recordEjection',
