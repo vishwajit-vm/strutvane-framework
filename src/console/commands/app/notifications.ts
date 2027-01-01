@@ -97,7 +97,7 @@ export function notificationCommands(deps: AppCommandDeps): readonly AnyCommand[
       name: 'notifications:prune',
       description: 'Delete old notifications',
       details:
-        'Deletes notifications created more than --days ago (config/notifications.ts prune.days, default 90); --read keeps unread ones. With tenancy on it prunes every tenant (an audited bypass); on PostgreSQL run it with the owner role, because row-level security limits the app role.',
+        'Deletes notifications created more than --days ago (config/notifications.ts prune.days, default 90); --read keeps unread ones. With tenancy on it prunes every tenant (an audited bypass). On PostgreSQL, row-level security binds the app role (the tables FORCE it, so the owner too), and the command is refused with tenant_bypass_blocked_by_rls instead of deleting nothing; there, call store.prune() inside runWithTenant once per tenant.',
       requiresProject: false,
       flags: {
         ...BOOT_FLAGS,

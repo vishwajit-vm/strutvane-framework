@@ -38,7 +38,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { abortErrorFor, QueryAbortedError } from '../orm/abort.ts'
 import { TenantMismatchError, TransactionRolledBackError } from '../orm/errors.ts'
-import type { SqlFragment } from '../sql/fragment.ts'
+import { type SqlFragment, sql } from '../sql/fragment.ts'
 import { type Grammar, grammarFor, type RenderedSql } from '../sql/grammar.ts'
 import { StatementCancelledError, StatementTimeLimitError } from './cancel.ts'
 import type { Driver, DriverSession, QueryResult, StatementOptions } from './driver.ts'
@@ -295,12 +295,23 @@ export class Connection {
    */
   async run(fragment: SqlFragment, options: RunOptions = {}): Promise<QueryResult> {
     // Every statement passes the guard first (the ORM's tenant check lives there).
-    guardStatement(fragment)
+    const rowSecurity = guardStatement(fragment)
     const rendered = this.grammar.render(fragment)
     const { signal } = options
     // Rule 1: a fired signal is refused before any connection is borrowed.
     if (signal?.aborted === true) throw abortErrorFor(signal, undefined)
     const state = this.#transactions.getStore()
+    // framework#188: a deliberate cross-tenant statement with no tenant set. Where row-level
+    // security binds this role, it would see no rows at all and "succeed": refuse it instead.
+    if (
+      rowSecurity !== undefined &&
+      this.grammar.dialect === 'postgres' &&
+      options.tenantId === undefined &&
+      state?.shared.tenantId === undefined
+    ) {
+      const limited = await this.#rowSecurityLimits(rowSecurity.tables, signal)
+      if (limited.length > 0) throw rowSecurity.blocked(limited)
+    }
     if (state !== undefined) {
       await this.#applyTenant(state, options.tenantId)
       return this.#executeIn(state, rendered, statementOf(options))
@@ -593,6 +604,28 @@ export class Connection {
         },
       )
     })
+  }
+
+  /**
+   * The tables among `tables` whose row-level security binds the current PostgreSQL role: RLS is
+   * on, and the role is neither a superuser nor `BYPASSRLS`, nor the owner of a table that does
+   * not `FORCE` it. Asked of the database each time (one catalog read, only for audited
+   * cross-tenant statements with no tenant), on the connection the statement will use, so a
+   * `SET ROLE` in a pinned session or transaction is seen. Tables that don't resolve are skipped:
+   * the statement itself then fails with the engine's own error.
+   */
+  async #rowSecurityLimits(
+    tables: readonly string[],
+    signal: AbortSignal | undefined,
+  ): Promise<string[]> {
+    if (tables.length === 0) return []
+    const oids = sql.join(
+      tables.map((table) => sql`pg_catalog.to_regclass(pg_catalog.quote_ident(${table}::text))`),
+      ', ',
+    )
+    const probe = sql`SELECT c.relname AS name FROM pg_catalog.pg_class c WHERE c.oid IN (${oids}) AND c.relrowsecurity AND (c.relforcerowsecurity OR NOT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE')) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = current_user AND (r.rolsuper OR r.rolbypassrls))`
+    const { rows } = await this.run(probe, signal === undefined ? {} : { signal })
+    return rows.map((row) => String(row['name']))
   }
 
   /** Set the tenant once per transaction; refuse a second, different tenant. */

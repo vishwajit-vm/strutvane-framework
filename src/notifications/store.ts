@@ -299,7 +299,9 @@ export class DatabaseNotificationStore implements NotificationStore {
       conditions.push(sql`${sql.id(column)} = ${tenant}`)
     const statement = sql`DELETE FROM ${this.#table()} WHERE ${sql.join(conditions, ' AND ')}`
     // Inside a tenant: that tenant's rows. Outside one, with tenancy on: every tenant's, an
-    // audited bypass (on PostgreSQL, RLS still limits the runtime role: prune as the owner there).
+    // audited bypass. On PostgreSQL, RLS binds the runtime role (ADR-0007), so there the bypass is
+    // refused with tenant_bypass_blocked_by_rls instead of silently deleting nothing (#188):
+    // prune inside runWithTenant, once per tenant.
     const fragment =
       column !== undefined && tenant === undefined
         ? unsafeRaw('notifications:prune (old notifications of every tenant)', statement)

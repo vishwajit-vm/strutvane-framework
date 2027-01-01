@@ -100,6 +100,8 @@ function massAssignmentMessage(
  */
 export class TenantRequiredError extends OrmError {
   override readonly name = 'TenantRequiredError'
+  /** The tenant-scoped table that needed a tenant. */
+  readonly table: string
 
   constructor(table: string, source: 'query' | 'raw' = 'query', tenantFree?: string) {
     super(
@@ -108,8 +110,9 @@ export class TenantRequiredError extends OrmError {
         '(the HTTP layer does this for you per request). ' +
         (source === 'raw'
           ? 'Hand-written SQL that must see every tenant (a report, a maintenance job) uses unsafeRaw(reason, sql`…`) or runs inside runWithoutTenant(reason, () => …); both are audited. Console commands, migrations and seeders without --tenant already run inside runWithoutTenant, which covers hand-written SQL only: model queries on a tenant table still need runWithTenant.'
-          : `Deliberate cross-tenant jobs use .unsafeWithoutTenancy(reason), which is audited.${tenantFreeHint(tenantFree)}`),
+          : `Deliberate cross-tenant jobs use .unsafeWithoutTenancy(reason), which is audited (on PostgreSQL, where row-level security binds the app role, run them once per tenant instead).${tenantFreeHint(tenantFree)}`),
     )
+    this.table = table
   }
 }
 
@@ -121,6 +124,62 @@ function tenantFreeHint(reason: string | undefined): string {
       ? 'Seed one tenant with node strut db:seed --class <SeederName> --tenant <tenant id>, or wrap the factory calls in runWithTenant(tenantId, () => …) inside the seeder.'
       : 'Run the model work inside runWithTenant(tenantId, () => …), once per tenant it is for.'
   return ` This code runs without a tenant on purpose (${reason}): that lets hand-written SQL name tenant tables, but model queries on a tenant table still need one. ${how}`
+}
+
+/**
+ * A deliberate cross-tenant statement (`unsafeWithoutTenancy`, `unsafeRaw`) that PostgreSQL's
+ * row-level security would silently narrow to nothing (framework#188). The runtime role is never
+ * a superuser, the table owner or `BYPASSRLS` (ADR-0007 rule 4), so with no tenant set the
+ * RESTRICTIVE tenant policy hides every row: the count would be 0 and the report would look true.
+ * Strutvane refuses the statement instead. Tenancy is not weakened: nothing is read or written.
+ *
+ * The supported way to work over every tenant on PostgreSQL is one pass per tenant with
+ * `runWithTenant(tenantId, …)`, summed in the app.
+ *
+ * @example
+ * throw new TenantBypassBlockedError(['encounters'])
+ */
+export class TenantBypassBlockedError extends OrmError {
+  override readonly name = 'TenantBypassBlockedError'
+  /** The tables whose row-level security binds the current database role. */
+  readonly tables: readonly string[]
+
+  constructor(tables: readonly string[]) {
+    const names = tables.map((table) => `"${table}"`).join(', ')
+    super(
+      'tenant_bypass_blocked_by_rls',
+      `Refusing a cross-tenant query on ${names}: PostgreSQL row-level security limits this database role to the tenant in app.tenant_id, and no tenant is set, so it would return no rows at all instead of every tenant's. ` +
+        'The runtime role may not bypass row-level security (ADR-0007). To read or change every tenant, run the work once per tenant: ' +
+        'for (const id of tenantIds) total += await runWithTenant(id, () => Model.query().count()).',
+    )
+    this.tables = tables
+  }
+}
+
+/**
+ * `unsafeWithoutTenancy` lifts the tenant filter of the query's own table only. A relation filter,
+ * count or eager load on a tenant table inside it (`whereHas`, `withCount`, `with`) is a query of
+ * its own and still needs a tenant. Named here instead of a bare `tenant_required`, which would
+ * suggest the bypass that is already there (framework#188).
+ *
+ * @example
+ * throw new TenantBypassRelationError('encounters', "whereHas('labOrders')", 'lab_orders')
+ */
+export class TenantBypassRelationError extends OrmError {
+  override readonly name = 'TenantBypassRelationError'
+
+  /**
+   * @param table - the bypassed query's own table
+   * @param via - the call that reached the related table, e.g. `whereHas('labOrders')`
+   * @param relatedTable - the tenant-scoped table that still needs a tenant
+   */
+  constructor(table: string, via: string, relatedTable: string) {
+    super(
+      'tenant_bypass_relation',
+      `unsafeWithoutTenancy() on "${table}" covers "${table}" only: ${via} reads "${relatedTable}", which is tenant-scoped and still needs a tenant. ` +
+        'Run the query once per tenant with runWithTenant(tenantId, …), or write the cross-tenant join as hand-written SQL in unsafeRaw(reason, sql`…`) (MySQL, MariaDB and SQLite; PostgreSQL refuses it, see tenant_bypass_blocked_by_rls).',
+    )
+  }
 }
 
 /**
