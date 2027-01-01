@@ -176,7 +176,7 @@ export const CLI_MESSAGES_EN: MessageCatalog = defineMessages('en', {
     'A previous run was interrupted. Run the command again; devkit recovers it first.',
   'cli.error.port_in_use': 'Port {port} on {host} is already in use.',
   'cli.hint.port_in_use':
-    'Stop the other process, or choose another port: set APP_PORT in .env, or pass --port <number>.',
+    'Stop the other process, or choose another port: set APP_PORT in .env, or pass --port <number>. If you change APP_PORT, set APP_URL to the same port: sign-in is accepted only from APP_URL.',
   'cli.error.port_access_denied': 'Not allowed to listen on {host}:{port}.',
   'cli.hint.port_access_denied':
     'Ports below 1024 usually need extra privileges: set a higher APP_PORT in .env, or pass --port <number>.',

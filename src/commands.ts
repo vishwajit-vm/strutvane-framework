@@ -47,6 +47,7 @@ import {
   configuredHost,
   exitCodeForStop,
   isApplicationProject,
+  portFlagAppUrl,
   startedEnv,
   startedUrl,
   startProject,
@@ -401,7 +402,8 @@ const devCommand: ContributedCommand = {
     const target = await devTarget(ctx, root)
     const flagPort = str(ctx.flags['port'])
     const port = flagPort ? Number(flagPort) : target.port
-    await assertCanListen(port, str(ctx.flags['host']) ?? target.host ?? '127.0.0.1')
+    const host = str(ctx.flags['host']) ?? target.host ?? '127.0.0.1'
+    await assertCanListen(port, host)
     const main = fileURLToPath(new URL('./serve-main.mjs', import.meta.url))
     const entries = isApplicationProject(root) ? APPLICATION_WATCH : PROJECT_WATCH
     const serverArgs = [
@@ -413,7 +415,23 @@ const devCommand: ContributedCommand = {
     ]
     // The child re-reads nothing on its own: it gets the CLI's APP_ENV explicitly.
     const appEnv = commandAppEnv(ctx)
-    const env = appEnv !== undefined ? { ...process.env, APP_ENV: appEnv } : process.env
+    // `--port` in a local app moves a loopback APP_URL with it for this run, so sign-in (which
+    // accepts only APP_URL's origin) works on the new port (framework#128). The child's
+    // environment wins over .env, and .env itself is never written.
+    const moved = flagPort
+      ? portFlagAppUrl({
+          environment: appEnv ?? target.environment,
+          host,
+          appUrl: target.appUrl,
+          port,
+        })
+      : undefined
+    if (moved !== undefined) ctx.out.info(moved.notice)
+    const env = {
+      ...process.env,
+      ...(appEnv !== undefined ? { APP_ENV: appEnv } : {}),
+      ...(moved !== undefined ? { APP_URL: moved.appUrl } : {}),
+    }
     // In a container the environment was copied from .env when it was created, and it wins over
     // the file (as in Laravel), so a later .env edit does nothing until it is recreated (D-06).
     if (process.env['STRUTVANE_IN_CONTAINER'] === '1') {
@@ -556,20 +574,31 @@ async function bootApplication(root: string): Promise<Application> {
 }
 
 /**
+ * What `node strut dev` needs from the app before it starts the watched child. `environment` and
+ * `appUrl` are known for an application only (a `strutvane.config.ts` project keeps today's
+ * behaviour: `--port` never moves its `APP_URL`).
+ */
+interface DevTarget {
+  readonly port: number
+  readonly host: string | undefined
+  readonly environment: string | undefined
+  readonly appUrl: string | undefined
+}
+
+/**
  * The port and interface `node strut dev` will use when no flag says otherwise, read the same way
  * the server reads them, after one load of the project in this process (so a broken project fails
  * here, before the watched child starts).
  */
-async function devTarget(
-  ctx: CommandContextLike,
-  root: string,
-): Promise<{ readonly port: number; readonly host: string | undefined }> {
+async function devTarget(ctx: CommandContextLike, root: string): Promise<DevTarget> {
   if (!isApplicationProject(root)) {
     const project = await loadFor(ctx)
     const appConfig = project.config['app'] as { port?: unknown } | undefined
     return {
       port: typeof appConfig?.port === 'number' ? appConfig.port : 3000,
       host: undefined,
+      environment: undefined,
+      appUrl: undefined,
     }
   }
   const app = await bootApplication(root)
@@ -580,6 +609,8 @@ async function devTarget(
     return {
       port: Number.isInteger(configured) ? configured : 3000,
       host: configuredHost(app),
+      environment: app.environment,
+      appUrl: app.env('APP_URL'),
     }
   } finally {
     await app.shutdown()
