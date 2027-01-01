@@ -1414,7 +1414,7 @@ export class Application implements CoreApplication<object> {
 
   /**
    * The storage disks from `config/filesystems.ts` (a default private `local` disk without it),
-   * unless a provider bound its own manager (`@strutvane/files`), the public disks to serve, and
+   * unless a provider bound its own manager (`@strutvane/storage`), the public disks to serve, and
    * the private disks whose signed links to serve. A provider's own manager serves its own signed
    * links, so none are mounted then. A bad disk config stops the boot, naming the setting.
    */
@@ -1446,7 +1446,7 @@ export class Application implements CoreApplication<object> {
         throw new BootError(
           'invalid_filesystems_config',
           error instanceof Error ? error.message : String(error),
-          'Fix the disk in config/filesystems.ts: drivers are local and memory (cloud disks come from @strutvane/files), and default must name a disk.',
+          'Fix the disk in config/filesystems.ts: drivers are local and memory (cloud disks come from @strutvane/storage), and default must name a disk.',
         )
       }
       container.value(StorageManagerToken, createStorageManager(storage))
