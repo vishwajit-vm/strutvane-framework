@@ -1,6 +1,6 @@
 /**
  * The StorageManager: named disks with a default (`config/filesystems.ts`, RFC-0002 §5).
- * `@strutvane/files` registers cloud drivers (s3, azure-blob, gcs) through {@link StorageManager.extend}.
+ * `@strutvane/storage` registers cloud drivers (s3 and azure-blob; gcs planned) through {@link StorageManager.extend}.
  *
  * @module
  */
@@ -18,7 +18,7 @@ export interface StorageManager {
    * `tenants/<tenantId>/` and listing cannot leave that prefix. Use it for tenant data.
    */
   forTenant(tenantId: string, name?: string): StorageDisk
-  /** Add a disk (e.g. from `@strutvane/files`). Names are unique. */
+  /** Add a disk (e.g. from `@strutvane/storage`). Names are unique. */
   extend(disk: StorageDisk): void
   /** Configured disk names. */
   names(): readonly string[]

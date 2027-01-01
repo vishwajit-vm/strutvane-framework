@@ -155,7 +155,7 @@ export function resourceMetadataOf(model: ResourceSource): OrmResourceMetadata {
  * How {@link listForRequest} reads, besides the request.
  *
  * @example
- * const options: ListOptions = { base: customer.orders() as never }
+ * const options: ListOptions = { onlyTrashed: true }
  */
 export interface ListOptions {
   /**
@@ -163,6 +163,8 @@ export interface ListOptions {
    * a to-many relation links to one parent), which every filter and constraint then narrows.
    */
   readonly base?: Builder<AnyModelClass, ModelBase>
+  /** Only soft-deleted rows (`GET /posts/trashed`, RFC-0046 §4.5); none on other tables. */
+  readonly onlyTrashed?: boolean
 }
 
 /**
@@ -182,6 +184,11 @@ export async function listForRequest(
   const meta = readableMeta(resourceMetadataOf(model), access?.readable)
   const issues: IssueInput[] = []
   const builder = options.base ?? new Builder<AnyModelClass, ModelBase>(model)
+  // RFC-0046 §4.5: the trash lists soft-deleted rows only; a table without `deleted_at` has none.
+  if (options.onlyTrashed === true) {
+    if (meta.softDeletes !== true) builder.filter(meta.primaryKey, 'null', true)
+    else builder.onlyTrashed()
+  }
   const keys = [...new Set(query.keys())]
   if (keys.length > MAX_PARAMETERS)
     throw new ValidationError([

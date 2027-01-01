@@ -30,16 +30,21 @@
  */
 import { BootError } from '../foundation/boot-error.ts'
 import { singular } from '../support/str.ts'
+import { BULK_MIDDLEWARE, checkedExtras, EXTRA_ROUTES, isBulkAction } from './resource-extras.ts'
 import type {
   ApiResourceAction,
   CollectionPath,
   ControllerClass,
   ControllerWith,
+  ExtraActionsOf,
+  ExtraSignature,
   HasSignatures,
   MemberPath,
   PrefixSignatures,
   RelatedSignature,
   ResourceAction,
+  ResourceExtra,
+  ResourceExtraAction,
   ResourceParam,
   ResourceSignature,
   RouteAction,
@@ -353,6 +358,7 @@ export interface ResourceOptions<
   TExcept extends ResourceAction,
   TParam extends string,
   TShallow extends boolean,
+  TExtra extends ResourceExtra = never,
   TRelation extends string = never,
 > {
   /** Register only these actions. */
@@ -368,6 +374,17 @@ export interface ResourceOptions<
    * (`/comments/{comment}` instead of `/posts/{post}/comments/{comment}`), Laravel's `shallow()`.
    */
   readonly shallow?: TShallow
+  /**
+   * Extra routes (RFC-0046): `options`, `count`, `export`, `bulk` (create, update and delete many)
+   * and `trash` (list soft-deleted rows, restore many, delete one permanently). Each is registered
+   * only when the action it extends is (`bulk` delete follows `destroy`, `count` follows `index`…),
+   * and gets that action's `middlewareFor` middleware too. Collection extras are registered before
+   * the member routes, so `/posts/count` is never read as the post "count".
+   *
+   * @example
+   * Route.apiResource('orders', OrderController, { extras: ['options', 'count', 'bulk'] })
+   */
+  readonly extras?: readonly TExtra[]
   /**
    * RFC-0046 §5.3: a related list route per named to-many relation, `GET /customers/{customer}/orders`
    * (route name `customers.related.orders`, controller action `related`). It follows `show`: it
@@ -385,21 +402,26 @@ export interface ResourceOptions<
  * const row: ResourceActionRoute = { action: 'show', methods: ['GET'], path: '/posts/{post}' }
  */
 export interface ResourceActionRoute {
-  readonly action: ResourceAction | 'related'
+  readonly action: ResourceAction | ResourceExtraAction | 'related'
   readonly methods: readonly HttpMethod[]
   readonly path: string
+  /** Route model binding also finds soft-deleted rows (the `force` extra). */
+  readonly withTrashed?: true
   /** The route name's suffix when it isn't the action (`related.orders`). */
   readonly name?: string
   /** The relation a related list route serves (RFC-0046 §5.3). */
   readonly relation?: string
 }
 
+/** A resource action or an extra action: the keys `middlewareFor()` accepts. */
+type AnyResourceAction = ResourceAction | ResourceExtraAction
+
 interface ResourceInit {
   readonly resourceName: string
   readonly controller: ControllerClass
   readonly routes: readonly ResourceActionRoute[]
   readonly middleware: readonly string[]
-  readonly middlewareByAction: Readonly<Partial<Record<ResourceAction, readonly string[]>>>
+  readonly middlewareByAction: Readonly<Partial<Record<AnyResourceAction, readonly string[]>>>
   readonly excluded: readonly string[]
 }
 
@@ -417,7 +439,7 @@ abstract class ActionRoutes {
   /** Middleware for every action. */
   readonly middlewareList: readonly string[]
   /** Middleware for some actions only. */
-  readonly middlewareByAction: Readonly<Partial<Record<ResourceAction, readonly string[]>>>
+  readonly middlewareByAction: Readonly<Partial<Record<AnyResourceAction, readonly string[]>>>
   /** Aliases every action opts out of. */
   readonly excludedMiddleware: readonly string[]
 
@@ -446,10 +468,10 @@ abstract class ActionRoutes {
   }
 
   protected withActionMiddleware(
-    actions: readonly ResourceAction[],
+    actions: readonly AnyResourceAction[],
     references: readonly string[],
   ): ResourceInit {
-    const byAction: Partial<Record<ResourceAction, readonly string[]>> = {
+    const byAction: Partial<Record<AnyResourceAction, readonly string[]>> = {
       ...this.middlewareByAction,
     }
     for (const action of actions) byAction[action] = [...(byAction[action] ?? []), ...references]
@@ -492,7 +514,7 @@ export class ResourceRoutes<TSignatures>
    * Route.apiResource('posts', PostController).middlewareFor(['store', 'update', 'destroy'], 'auth')
    */
   middlewareFor(
-    actions: readonly ResourceAction[],
+    actions: readonly AnyResourceAction[],
     ...references: string[]
   ): ResourceRoutes<TSignatures> {
     return replace(
@@ -733,7 +755,7 @@ function buildResource<TSignatures>(
   name: string,
   controller: ControllerClass,
   allowed: readonly ResourceAction[],
-  options: ResourceOptions<ResourceAction, ResourceAction, string, boolean, string>,
+  options: ResourceOptions<ResourceAction, ResourceAction, string, boolean, ResourceExtra, string>,
 ): ResourceRoutes<TSignatures> {
   if (typeof name !== 'string' || !RESOURCE_NAME.test(name))
     throw invalidName(String(name), 'resource')
@@ -745,31 +767,63 @@ function buildResource<TSignatures>(
   const except = new Set(options.except ?? [])
   const parameter = options.parameter ?? singular(last)
   const placeholder = options.bindBy === undefined ? parameter : `${parameter}:${options.bindBy}`
-  const routes: ResourceActionRoute[] = RESOURCE_TABLE.filter(
-    (row) => allowed.includes(row.action) && only.includes(row.action) && !except.has(row.action),
+  const registered = (action: ResourceAction): boolean =>
+    allowed.includes(action) && only.includes(action) && !except.has(action)
+  const base: ResourceActionRoute[] = RESOURCE_TABLE.filter((row) => registered(row.action)).map(
+    (row) => ({
+      action: row.action,
+      methods: row.methods,
+      path: row.member ? `${member}/{${placeholder}}${row.suffix}` : `${collection}${row.suffix}`,
+    }),
+  )
+  // RFC-0046: an extra only when the action it extends is registered (except/only carry over).
+  const extras = checkedExtras(
+    options.extras,
+    name,
+    (message, fix) => new BootError('invalid_resource_extras', message, fix),
+  )
+  const extraRoutes: ResourceActionRoute[] = EXTRA_ROUTES.filter(
+    (row) => extras.has(row.extra) && registered(row.base),
   ).map((row) => ({
     action: row.action,
     methods: row.methods,
     path: row.member ? `${member}/{${placeholder}}${row.suffix}` : `${collection}${row.suffix}`,
+    ...(row.withTrashed === true ? { withTrashed: true as const } : {}),
   }))
-  // Related list routes follow `show` (RFC-0046 §5.3): two segments under the member, so no
-  // member route (`/{customer}`) can capture them, nor they a member route.
-  if (routes.some((route) => route.action === 'show'))
-    for (const relation of checkedRelations(options.relations, name))
-      routes.push({
-        action: 'related',
-        methods: ['GET'],
-        path: `${member}/{${placeholder}}/${relationSegment(relation)}`,
-        name: `related.${relation}`,
-        relation,
-      })
+  // Match order: collection routes (the resource's, then the extras), then member routes, so no
+  // collection extra (`/posts/count`) is ever captured by `/posts/{post}`.
+  const isMember = (route: ResourceActionRoute): boolean =>
+    route.path.startsWith(`${member}/{${placeholder}}`)
+  const routes = [
+    ...base.filter((route) => !isMember(route)),
+    ...extraRoutes.filter((route) => !isMember(route)),
+    ...base.filter(isMember),
+    ...extraRoutes.filter(isMember),
+    // Related list routes follow `show` (RFC-0046 §5.3): two segments under the member, so no
+    // member route (`/{customer}`) can capture them, nor they a member route (their segments
+    // can't be `restore`, `force` or `edit`).
+    ...(registered('show')
+      ? checkedRelations(options.relations, name).map(
+          (relation): ResourceActionRoute => ({
+            action: 'related',
+            methods: ['GET'],
+            path: `${member}/{${placeholder}}/${relationSegment(relation)}`,
+            name: `related.${relation}`,
+            relation,
+          }),
+        )
+      : []),
+  ]
+  const middlewareByAction: Partial<Record<AnyResourceAction, readonly string[]>> = {}
+  for (const { action } of extraRoutes)
+    if (action !== 'related' && isBulkAction(action)) middlewareByAction[action] = BULK_MIDDLEWARE
   return register(
     new ResourceRoutes<TSignatures>({
       resourceName: name,
       controller,
       routes,
       middleware: [],
-      middlewareByAction: {},
+      middlewareByAction,
       excluded: [],
     }),
   )
@@ -1056,13 +1110,18 @@ export interface Router {
     const TExcept extends ResourceAction = never,
     const TParam extends string = ResourceParam<TName>,
     const TShallow extends boolean = false,
+    const TExtra extends ResourceExtra = never,
     const TRelation extends string = never,
   >(
     name: TName,
     controller: ControllerWith<
-      NoInfer<Exclude<TOnly, TExcept> | ([TRelation] extends [never] ? never : 'related')>
+      NoInfer<
+        | Exclude<TOnly, TExcept>
+        | ExtraActionsOf<TExtra>
+        | ([TRelation] extends [never] ? never : 'related')
+      >
     >,
-    options?: ResourceOptions<TOnly, TExcept, TParam, TShallow, TRelation>,
+    options?: ResourceOptions<TOnly, TExcept, TParam, TShallow, TExtra, TRelation>,
   ): ResourceRoutes<
     | ResourceSignature<
         TName,
@@ -1070,6 +1129,13 @@ export interface Router {
         MemberPath<TName, TShallow>,
         TParam,
         Exclude<TOnly, TExcept>
+      >
+    | ExtraSignature<
+        TName,
+        CollectionPath<TName>,
+        MemberPath<TName, TShallow>,
+        TParam,
+        ExtraActionsOf<TExtra>
       >
     | ('show' extends Exclude<TOnly, TExcept>
         ? RelatedSignature<TName, MemberPath<TName, TShallow>, TParam, TRelation>
@@ -1082,13 +1148,18 @@ export interface Router {
     const TExcept extends ApiResourceAction = never,
     const TParam extends string = ResourceParam<TName>,
     const TShallow extends boolean = false,
+    const TExtra extends ResourceExtra = never,
     const TRelation extends string = never,
   >(
     name: TName,
     controller: ControllerWith<
-      NoInfer<Exclude<TOnly, TExcept> | ([TRelation] extends [never] ? never : 'related')>
+      NoInfer<
+        | Exclude<TOnly, TExcept>
+        | ExtraActionsOf<TExtra>
+        | ([TRelation] extends [never] ? never : 'related')
+      >
     >,
-    options?: ResourceOptions<TOnly, TExcept, TParam, TShallow, TRelation>,
+    options?: ResourceOptions<TOnly, TExcept, TParam, TShallow, TExtra, TRelation>,
   ): ResourceRoutes<
     | ResourceSignature<
         TName,
@@ -1096,6 +1167,13 @@ export interface Router {
         MemberPath<TName, TShallow>,
         TParam,
         Exclude<TOnly, TExcept>
+      >
+    | ExtraSignature<
+        TName,
+        CollectionPath<TName>,
+        MemberPath<TName, TShallow>,
+        TParam,
+        ExtraActionsOf<TExtra>
       >
     | ('show' extends Exclude<TOnly, TExcept>
         ? RelatedSignature<TName, MemberPath<TName, TShallow>, TParam, TRelation>

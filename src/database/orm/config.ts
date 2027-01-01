@@ -49,6 +49,25 @@ export interface OrmConfig {
   /** RFC-0046 §5.4: the most relations one `?withCount=` may name (default 5). */
   readonly maxRelationCounts: number
   /**
+   * The most items one bulk request (`POST/PATCH /posts/bulk`, `POST /posts/bulk/delete`,
+   * `POST /posts/bulk/restore`) may carry (RFC-0046 §4.4); more is refused with `batch_too_large`
+   * before any item is read. Default 100; range 1–1,000.
+   */
+  readonly maxBatchSize: number
+  /**
+   * The most rows one export (`GET /posts/export`) may hold (RFC-0046 §4.3); more is refused
+   * with `export_too_large` before the first byte. Default and maximum 10,000 (the list API's
+   * page depth).
+   */
+  readonly maxExportRows: number
+  /** The largest `page[size]` of a picker list (`GET /posts/options`). Default 50; range 1–100. */
+  readonly maxOptionsPerPage: number
+  /**
+   * The total time one export stream may take, in seconds (RFC-0046 §4.3); a client that stops
+   * reading for 30 seconds is cut off sooner. Default 120; range 1–3,600.
+   */
+  readonly exportTimeoutSeconds: number
+  /**
    * Multi-tenancy: the one canonical tenant column for the whole app (`tenant_id`, or `team_id`
    * for "teams"), or `false` for a single-tenant app (the default; `config/tenancy.ts`'s
    * `enabled` turns it on, CONSISTENCY #90). With tenancy on, every table either has that column
@@ -104,6 +123,17 @@ const RELATED_QUERY_LIMITS: readonly (readonly [
   ['maxRelationCounts', 20],
 ]
 
+/** The RFC-0046 limits and their upper bounds. */
+const RESOURCE_LIMITS: readonly (readonly [
+  'maxBatchSize' | 'maxExportRows' | 'maxOptionsPerPage' | 'exportTimeoutSeconds',
+  number,
+])[] = [
+  ['maxBatchSize', 1_000],
+  ['maxExportRows', 10_000],
+  ['maxOptionsPerPage', 100],
+  ['exportTimeoutSeconds', 3_600],
+]
+
 let config: OrmConfig = {
   preventLazyLoading: process.env['NODE_ENV'] !== 'production',
   maxPerPage: 100,
@@ -114,6 +144,10 @@ let config: OrmConfig = {
   maxIncludeDepth: 2,
   maxIncludedRows: 5_000,
   maxRelationCounts: 5,
+  maxBatchSize: 100,
+  maxExportRows: 10_000,
+  maxOptionsPerPage: 50,
+  exportTimeoutSeconds: 120,
   tenancy: false,
   onUnsafeTenancy: () => undefined,
   clock: systemClock,
@@ -155,6 +189,14 @@ export function configureOrm(changes: Partial<OrmConfig>): void {
     throw new RangeError(
       `configureOrm: maxAggregateGroups must be a whole number from 1 to 1,000,000; got ${String(groups)}.`,
     )
+  // RFC-0046 limits: whole numbers in range, so a typo fails at boot instead of opening a route.
+  for (const [name, max] of RESOURCE_LIMITS) {
+    const value = changes[name]
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1 || value > max))
+      throw new RangeError(
+        `configureOrm: ${name} must be a whole number from 1 to ${max.toLocaleString('en')}; got ${String(value)}.`,
+      )
+  }
   const clock: unknown = changes.clock
   if (
     clock !== undefined &&

@@ -41,10 +41,12 @@ import {
   MANIFEST_VERSION,
   type ResourceCapabilities,
   type ResourceDescriptor,
+  type ResourceLimits,
   type ResourceManifest,
   type ResourceRelationDescriptor,
 } from '../../contracts/index.ts'
 import type { HookRegistry } from '../../core/hooks.ts'
+import { ormConfig } from '../../database/orm/config.ts'
 import type { AuthUser } from '../../foundation/registry.ts'
 import type {
   AppMetadata,
@@ -103,6 +105,12 @@ export interface AppManifestOptions {
    * relation pass runs after the last one. Omitted: no handlers run (unit tests, tools).
    */
   readonly hooks?: HookRegistry<Record<string, unknown>>
+  /**
+   * RFC-0046 §5: whether a table's own API lists it under its policy alone (`ServedPolicies`).
+   * A relation route to any other table answers admins only, so it is left out of
+   * `relationRoutes` (the hint never offers a tab that answers 403). Omitted: none is listed.
+   */
+  readonly listedAlike?: (table: string) => Promise<boolean>
 }
 
 /** `resources.json` filter operators → the manifest's (contracts) operators. */
@@ -146,20 +154,22 @@ const FIELD_NAME = /^[A-Za-z][A-Za-z0-9_]*$/
  * list (RFC-0046 §8): the related table is in this actor's manifest with `list`. Deny by default:
  * a relation `resources.json` doesn't describe, or whose target isn't served, is left out.
  */
-function listableRelationRoutes(
+async function listableRelationRoutes(
   resource: ManifestResource,
   full: GeneratedResource | undefined,
   context: RelationContext,
-): string[] {
+  listedAlike: ((table: string) => Promise<boolean>) | undefined,
+): Promise<string[]> {
   const routed = resource.relationRoutes
-  if (routed === undefined || routed.size === 0 || full === undefined) return []
+  if (routed === undefined || routed.size === 0 || full === undefined || listedAlike === undefined)
+    return []
   const declared = Array.isArray(full.relations) ? full.relations : []
   const shown: string[] = []
   for (const relation of declared) {
     if (!routed.has(relation.name)) continue
     if (relation.kind !== 'hasMany' && relation.kind !== 'belongsToMany') continue
-    if (context.described.get(relation.resource)?.capabilities.list === true)
-      shown.push(relation.name)
+    if (context.described.get(relation.resource)?.capabilities.list !== true) continue
+    if (await listedAlike(relation.resource)) shown.push(relation.name)
   }
   return shown
 }
@@ -223,7 +233,12 @@ export async function buildAppManifest(options: AppManifestOptions): Promise<Res
       const descriptor = await manyToManyOf(relation, entry.resource, context)
       if (descriptor !== undefined) relations.push(descriptor)
     }
-    const relationRoutes = listableRelationRoutes(entry.resource, full, context)
+    const relationRoutes = await listableRelationRoutes(
+      entry.resource,
+      full,
+      context,
+      options.listedAlike,
+    )
     // Only when there is one: an older UI never sees the member, and a newer one treats a
     // missing member as none.
     resources.push({
@@ -308,8 +323,49 @@ async function capabilitiesFor(
     // for soft-deleting tables), on a table that soft-deletes, when the policy may allow it on
     // some row (A-16). Without the route the button's request would 404.
     restore: has('restore') && resource.metadata.softDeletes === true && onSomeRows('restore'),
-    // Export has no route yet; never offer a button whose request would 404.
-    export: false,
+    // RFC-0046: only with the route (never a button whose request would 404), and only when the
+    // policy may allow it. `export` is a collection ability, decided here like `create`.
+    export: has('export') && list && (await allows(policy, 'export', user)),
+    ...extraCapabilities(resource, has, list, onSomeRows, await allows(policy, 'create', user)),
+  }
+}
+
+/**
+ * The optional RFC-0046 capabilities, sent only for the extra routes the resource has, so an app
+ * without extras serves exactly the manifest it served before.
+ */
+function extraCapabilities(
+  resource: ManifestResource,
+  has: (action: string) => boolean,
+  list: boolean,
+  onSomeRows: (ability: string) => boolean,
+  create: boolean,
+): Partial<ResourceCapabilities> {
+  const trash = resource.metadata.softDeletes === true
+  const decided: [keyof ResourceCapabilities, string, () => boolean][] = [
+    ['options', 'options', () => list],
+    ['count', 'count', () => list],
+    ['bulkCreate', 'bulkStore', () => create],
+    ['bulkUpdate', 'bulkUpdate', () => onSomeRows('update')],
+    ['bulkDelete', 'bulkDestroy', () => onSomeRows('delete')],
+    ['trash', 'trashed', () => trash && (onSomeRows('restore') || onSomeRows('forceDelete'))],
+    ['bulkRestore', 'bulkRestore', () => trash && onSomeRows('restore')],
+    ['forceDelete', 'forceDestroy', () => trash && onSomeRows('forceDelete')],
+  ]
+  const capabilities: Partial<Record<keyof ResourceCapabilities, boolean>> = {}
+  for (const [name, action, allowed] of decided) if (has(action)) capabilities[name] = allowed()
+  return capabilities
+}
+
+/** The caps of the extra routes, when the resource has any (RFC-0046 §8). */
+function limitsOf(resource: ManifestResource): ResourceLimits | undefined {
+  const extras = ['options', 'export', 'bulkStore', 'bulkUpdate', 'bulkDestroy', 'bulkRestore']
+  if (!extras.some((action) => resource.actions.has(action))) return undefined
+  const config = ormConfig()
+  return {
+    maxBatch: config.maxBatchSize,
+    maxExportRows: config.maxExportRows,
+    maxOptionsPerPage: Math.min(config.maxOptionsPerPage, config.maxPerPage),
   }
 }
 
@@ -335,6 +391,7 @@ function describe(
   const names = new Set(fields.map((field) => field.name))
   const title = full?.titleField ?? meta.primaryKey
   const listed = full?.fields.filter((field) => field.listed && names.has(field.name)) ?? []
+  const limits = limitsOf(resource)
   return {
     name: meta.model,
     path: resource.path,
@@ -348,6 +405,7 @@ function describe(
     softDeletes: full?.softDeletes ?? false,
     tenantScoped: full?.tenant !== undefined,
     audited: false,
+    ...(limits === undefined ? {} : { limits }),
     ...(listed.length > 0 ? { ui: { listColumns: listed.map((field) => field.name) } } : {}),
   }
 }

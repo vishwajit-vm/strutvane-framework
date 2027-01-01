@@ -10,14 +10,15 @@
  *
  * @module
  */
+
 import { BootError } from '../foundation/boot-error.ts'
 import { closestMatch } from '../support/str.ts'
+import { extraBase } from './resource-extras.ts'
 import { type FallbackRoute, type HttpMethod, type RouteEntry, RouteGroup } from './route.ts'
 import {
   type ActionHandler,
   type ControllerClass,
   INVOKE_METHOD,
-  type ResourceAction,
   type StoredAction,
 } from './types.ts'
 
@@ -260,9 +261,15 @@ function flatten(
       fallbacks.push(entry)
     } else {
       for (const route of entry.routes) {
-        // A related list route is a view of `show`: it gets `show`'s middlewareFor() (RFC-0046 §5.3).
-        const base: ResourceAction = route.action === 'related' ? 'show' : route.action
-        const own = [...entry.middlewareList, ...(entry.middlewareByAction[base] ?? [])]
+        // RFC-0046: an extra also gets the per-action middleware of the action it extends
+        // (`middlewareFor(['destroy'], …)` guards bulk and force delete too), before its own. A
+        // related list route is a view of `show`: it gets `show`'s middlewareFor() (§5.3).
+        const base = route.action === 'related' ? 'show' : extraBase(route.action)
+        const own = [
+          ...entry.middlewareList,
+          ...(base === undefined ? [] : (entry.middlewareByAction[base] ?? [])),
+          ...(route.action === 'related' ? [] : (entry.middlewareByAction[route.action] ?? [])),
+        ]
         table.push(
           compileOne({
             methods: route.methods,
@@ -277,6 +284,7 @@ function flatten(
             ],
             resourceAction: route.action,
             ...(route.relation === undefined ? {} : { relation: route.relation }),
+            ...(route.withTrashed === true ? { withTrashed: true } : {}),
           }),
         )
       }

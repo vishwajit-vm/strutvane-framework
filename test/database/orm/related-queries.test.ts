@@ -128,6 +128,8 @@ const issue = (code: string, params: Record<string, unknown>): unknown =>
 
 type Json = Record<string, unknown>
 const json = (row: { toJSON(): unknown }): Json => row.toJSON() as Json
+/** A row that is not there: `json(page.data[0] ?? blank)` reads as `{}`. */
+const blank = { toJSON: (): unknown => ({}) }
 const list = (value: unknown): Json[] => (Array.isArray(value) ? (value as Json[]) : [])
 const names = (rows: unknown, key = 'name'): unknown[] => list(rows).map((row) => row[key])
 
@@ -155,14 +157,16 @@ function access(
 
 /** Access that allows every path, `*` and count: the forms need access decided, as a controller does. */
 class Everything<TValue> extends Map<string, TValue> {
-  constructor(private readonly value: TValue) {
+  readonly #value: TValue
+  constructor(value: TValue) {
     super()
+    this.#value = value
   }
   override has(): boolean {
     return true
   }
   override get(): TValue {
-    return this.value
+    return this.#value
   }
 }
 const everything: ResourceReadAccess = {
@@ -266,7 +270,7 @@ function suite(engine: Engine): void {
       )
     configureOrm({ maxIncludeDepth: 3 })
     const page = await User.paginate(query('include=posts.tags.posts&sort=name'), [], everything)
-    const one = list(json(page.data[0] as User)['posts']).find((post) => post['title'] === 'One')
+    const one = list(json(page.data[0] ?? blank)['posts']).find((post) => post['title'] === 'One')
     const news = list(one?.['tags']).find((tag) => tag['name'] === 'news')
     expect(names(news?.['posts'], 'title').sort()).toEqual(['One', 'Two'])
     expect(() => configureOrm({ maxIncludeDepth: 4 })).toThrow(/from 1 to 3/)
@@ -289,7 +293,7 @@ function suite(engine: Engine): void {
   test('`*` expands to the allow-listed relations, one level, combinable with paths', async () => {
     await seedProjects()
     const page = await runWithTenant(A, () => Project.paginate(query('include=*'), [], everything))
-    const apollo = json(page.data[0] as Project)
+    const apollo = json(page.data[0] ?? blank)
     expect(names(apollo['tasks'], 'title').sort()).toEqual(['a-1', 'a-2'])
     expect(names(apollo['labels'])).toEqual(['urgent'])
     // One level: the tasks' project is not loaded.
@@ -297,14 +301,14 @@ function suite(engine: Engine): void {
     const combined = await runWithTenant(A, () =>
       Project.paginate(query('include=*,tasks.project'), [], everything),
     )
-    const tasks = list(json(combined.data[0] as Project)['tasks'])
+    const tasks = list(json(combined.data[0] ?? blank)['tasks'])
     expect(tasks.map((task) => (task['project'] as Json)['name'])).toEqual(['Apollo', 'Apollo'])
     // With access decided, `*` stands for the relations the controller cleared.
     const cleared = await runWithTenant(A, () =>
       Project.paginate(query('include=*'), [], access(['labels'], { wildcard: ['labels'] })),
     )
-    expect(json(cleared.data[0] as Project)['tasks']).toBeUndefined()
-    expect(names(json(cleared.data[0] as Project)['labels'])).toEqual(['urgent'])
+    expect(json(cleared.data[0] ?? blank)['tasks']).toBeUndefined()
+    expect(names(json(cleared.data[0] ?? blank)['labels'])).toEqual(['urgent'])
     // `*` turned off by the controller (no `wildcard`): 422, like an unknown name.
     expect(
       await outcome(runWithTenant(A, () => Project.paginate(query('include=*'), [], access([])))),
@@ -359,7 +363,7 @@ function suite(engine: Engine): void {
         return row.name !== 'news'
       }),
     )
-    const ada = json(page.data[0] as User)
+    const ada = json(page.data[0] ?? blank)
     expect(names(ada['posts'], 'title').sort()).toEqual(['One', 'Two'])
     for (const post of list(ada['posts'])) expect(names(post['tags'])).not.toContain('news')
     // The draft had no tags, but its subtree was never even asked for: only kept posts' tags.
@@ -376,7 +380,7 @@ function suite(engine: Engine): void {
       ]),
     }
     const page = await User.paginate(query('include=posts.tags&sort=name'), [], decided)
-    const post = list(json(page.data[0] as User)['posts'])[0] ?? {}
+    const post = list(json(page.data[0] ?? blank)['posts'])[0] ?? {}
     expect(Object.keys(post).sort()).toEqual(['id', 'tags', 'title'])
     for (const tag of list(post['tags'])) expect(Object.keys(tag)).toEqual(['id'])
   })
@@ -389,7 +393,7 @@ function suite(engine: Engine): void {
     registerRelationAllowList(ALLOW_LIST)
     configureOrm({ maxIncludedPerParent: 2 })
     const plain = await User.paginate(query('include=posts&sort=name'), [], everything)
-    expect(names(json(plain.data[0] as User)['posts'], 'title')).toHaveLength(5)
+    expect(names(json(plain.data[0] ?? blank)['posts'], 'title')).toHaveLength(5)
     expect(plain.meta['truncated']).toBeUndefined()
     for (const include of ['posts.tags', '*']) {
       const page = await User.paginate(query(`include=${include}&sort=name`), [], everything)
@@ -469,7 +473,7 @@ function suite(engine: Engine): void {
       [],
       everything,
     )
-    expect(Object.keys(json(narrow.data[0] as User)).sort()).toEqual(['id', 'name', 'posts_count'])
+    expect(Object.keys(json(narrow.data[0] ?? blank)).sort()).toEqual(['id', 'name', 'posts_count'])
     // A belongsTo, an unknown name and a name access didn't clear are refused alike.
     for (const name of ['author', 'nope', 'constructor'])
       expect(await outcome(Post.paginate(query(`withCount=${name}`), [], everything))).toEqual(
@@ -535,7 +539,7 @@ function suite(engine: Engine): void {
       ['One', 2],
       ['Two', 1],
     ])
-    expect(names(json(filtered.data[0] as Post)['tags']).sort()).toEqual(['news', 'tech'])
+    expect(names(json(filtered.data[0] ?? blank)['tags']).sort()).toEqual(['news', 'tech'])
     // The related policy's list scope narrows it further.
     const scoped = await User.paginateRelated(ada, 'posts', query(''), [
       { column: 'status', equals: 'draft' },
@@ -594,7 +598,7 @@ function suite(engine: Engine): void {
       ),
     )
     expect(seen.data).toHaveLength(1)
-    const row = json(seen.data[0] as Project)
+    const row = json(seen.data[0] ?? blank)
     expect(names(row['tasks'], 'title')).toEqual(['a-task'])
     expect(((list(row['tasks'])[0]?.['project'] ?? {}) as Json)['name']).toBe('Apollo')
     expect(names(row['labels'])).toEqual(['urgent'])

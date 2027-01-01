@@ -270,3 +270,79 @@ describe('config, the user and requests are typed', () => {
     })
   })
 })
+
+/** A controller with the API actions and the count and trash extras (RFC-0046). */
+class CountingController {
+  index(ctx: HttpContext): Response {
+    return ctx.json([])
+  }
+  store(ctx: HttpContext): Response {
+    return ctx.json({})
+  }
+  show(ctx: HttpContext): Response {
+    return ctx.json({})
+  }
+  update(ctx: HttpContext): Response {
+    return ctx.json({})
+  }
+  destroy(ctx: HttpContext): Response {
+    return ctx.json({})
+  }
+  count(ctx: HttpContext): Response {
+    return ctx.json({})
+  }
+  trashed(ctx: HttpContext): Response {
+    return ctx.json([])
+  }
+  bulkRestore(ctx: HttpContext): Response {
+    return ctx.json([])
+  }
+  forceDestroy(ctx: HttpContext): Response {
+    return ctx.json({})
+  }
+}
+
+const withExtras = defineRoutes([
+  Route.apiResource('orders', CountingController, {
+    only: ['index', 'show', 'destroy'],
+    extras: ['count', 'trash'],
+  }),
+])
+
+describe('resource extras are typed (RFC-0046)', () => {
+  it('adds the extra route names, with their parameters', () => {
+    type Routes = RoutesOf<[typeof withExtras]>
+    expectTypeOf<keyof Routes>().toEqualTypeOf<
+      | 'orders.index'
+      | 'orders.show'
+      | 'orders.destroy'
+      | 'orders.count'
+      | 'orders.trashed'
+      | 'orders.bulkRestore'
+      | 'orders.forceDestroy'
+    >()
+    expectTypeOf<Routes['orders.forceDestroy']>().toEqualTypeOf<ParamsOf<'/orders/{order}/force'>>()
+    expectTypeOf<Routes['orders.count']>().toEqualTypeOf<ParamsOf<'/orders/count'>>()
+  })
+
+  it('requires the extra actions on the controller and refuses unknown extras', () => {
+    typeOnly(() => {
+      Route.apiResource('orders', CountingController, { extras: ['count'] })
+      // @ts-expect-error: CountingController has no options() action
+      Route.apiResource('orders', CountingController, { extras: ['options'] })
+      // @ts-expect-error: bulk needs bulkStore, bulkUpdate and bulkDestroy
+      Route.apiResource('orders', CountingController, { extras: ['bulk'] })
+      // @ts-expect-error: `exports` is not an extra
+      Route.apiResource('orders', CountingController, { extras: ['exports'] })
+      Route.apiResource('orders', CountingController, { extras: ['count'] }).middlewareFor(
+        // @ts-expect-error: middlewareFor takes action names, extras included, nothing else
+        ['nope'],
+        'auth',
+      )
+      Route.apiResource('orders', CountingController, { extras: ['count'] }).middlewareFor(
+        ['count', 'destroy'],
+        'auth',
+      )
+    })
+  })
+})

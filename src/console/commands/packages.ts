@@ -184,7 +184,7 @@ export const addCommand: AnyCommand = defineCommand({
   args: {
     package: {
       description:
-        'auth, ui, @strutvane/files, strutvane-plugin-x…; leave it out to list the catalogue',
+        'auth, ui, @strutvane/storage, strutvane-plugin-x…; leave it out to list the catalogue',
     },
   },
   allowUnknownFlags: true,

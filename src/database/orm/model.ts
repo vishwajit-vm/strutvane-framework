@@ -503,6 +503,22 @@ export class ModelBase {
   }
 
   /**
+   * One page of soft-deleted rows for a list request (`GET /posts/trashed`, RFC-0046 §4.5), with
+   * the same allow-lists, constraints and read access as {@link paginate}. A table without
+   * `deleted_at` has no trash: the page is empty.
+   *
+   * @example
+   * await Customer.paginateTrashed(new URLSearchParams('sort=-deleted_at'), [])
+   */
+  static paginateTrashed(
+    query: URLSearchParams,
+    constraints: readonly Constraint[],
+    access?: ResourceReadAccess,
+  ): Promise<ResourcePage<ModelBase>> {
+    return listForRequest(this, query, constraints, access, { onlyTrashed: true })
+  }
+
+  /**
    * Insert values a controller already validated and narrowed to `fillable` (plus what its own
    * code set in `prepareForStore`, such as an owner id). Never pass raw request data here.
    *
@@ -1403,6 +1419,14 @@ export interface ModelClass<TTable extends TableName, TOptions> {
     query: URLSearchParams,
     access?: ResourceReadAccess,
   ): Promise<ResourcePresentation>
+  /** RFC-0046 §5.3: one page of the rows a to-many relation links to `parent` (the related list route). */
+  paginateRelated(
+    parent: object,
+    relation: string,
+    query: URLSearchParams,
+    constraints: readonly Constraint[],
+    access?: ResourceReadAccess,
+  ): Promise<ResourcePage<ModelBase>>
   transaction<TResult>(work: () => Promise<TResult>): Promise<TResult>
   reference(column: string): ResourceReference | undefined
   /** This model on the connection `name` (declared in `config/database.ts`): Laravel's `on()`. */

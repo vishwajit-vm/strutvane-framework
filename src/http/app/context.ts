@@ -138,6 +138,27 @@ export class HttpContext {
   }
 
   /**
+   * The same request with another JSON body: what a bulk route (RFC-0046 §4.4) hands each item,
+   * so the item goes through the app's own form request (`authorize()`, `prepareForValidation()`,
+   * `rules()`) exactly as a single `store` or `update` would. Shares the user, tenant, applied
+   * protections, bound models and deferred work with this context; only the body differs.
+   *
+   * @example
+   * const item = ctx.forBody({ title: 'Hello' })
+   * await new StorePostRequest().validate(item)
+   */
+  forBody(body: unknown): HttpContext {
+    const item = new HttpContext({
+      request: this.request,
+      ...(this.route === undefined ? {} : { route: this.route }),
+      params: this.params,
+      state: this.state,
+    })
+    item.#scope = { ...this.#scope, body: Promise.resolve(body) }
+    return item
+  }
+
+  /**
    * The signed-in user (the actor the auth hook resolved), or `null` for guests.
    *
    * @example

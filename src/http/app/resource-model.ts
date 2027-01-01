@@ -80,6 +80,8 @@ export interface ResourceField {
   readonly unique: boolean
   /** Never serialised, never writable. */
   readonly hidden: boolean
+  /** The list API may sort by it (`GET /posts/options` sorts by the title field only then). */
+  readonly sortable?: boolean
   readonly maxLength?: number
   /** A decimal's total digits (`decimal(12, 2)` → 12); `t.decimal`'s default 8 when absent. */
   readonly precision?: number
@@ -103,6 +105,11 @@ export interface ResourceMetadata {
   readonly model: string
   readonly label: { readonly singular: string; readonly plural: string }
   readonly primaryKey: string
+  /**
+   * The field that names a row (`name`, `title`…), as `resources.json` says; `GET /posts/options`
+   * shows it when the caller may read it (RFC-0046 §4.1). Optional: a custom model may not know.
+   */
+  readonly titleField?: string
   readonly fields: readonly ResourceField[]
   /** Set by the schema's `{ internal: true }`: never served by an auto resource controller. */
   readonly internal?: boolean
@@ -240,6 +247,8 @@ export interface ResourceRecord extends UrlRoutable {
   delete(): Promise<void>
   /** Bring a soft-deleted record back (only on tables with `deleted_at`). */
   restore?(): Promise<unknown>
+  /** Delete for good, even on a soft-deleting table (`DELETE /posts/{post}/force`, RFC-0046). */
+  forceDelete?(): Promise<void>
 }
 
 /**
@@ -259,6 +268,15 @@ export interface ResourceModel<TRecord extends ResourceRecord = ResourceRecord> 
    * fields that may be read, filtered, sorted, searched or selected, and what each include shows.
    */
   paginate(
+    query: URLSearchParams,
+    constraints: readonly Constraint[],
+    access?: ResourceReadAccess,
+  ): Promise<ResourcePage<TRecord>>
+  /**
+   * Like {@link paginate}, over soft-deleted rows only (`GET /posts/trashed`, RFC-0046 §4.5).
+   * Optional: without it the trash route answers 404, never the live rows.
+   */
+  paginateTrashed?(
     query: URLSearchParams,
     constraints: readonly Constraint[],
     access?: ResourceReadAccess,

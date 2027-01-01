@@ -20,7 +20,7 @@
  *   work out of the box.
  *
  * Failure scenarios (each throws at boot, naming the setting):
- * - an unknown `driver` (cloud drivers come from `@strutvane/files` via `StorageManager.extend`);
+ * - an unknown `driver` (cloud drivers come from `@strutvane/storage` via `StorageManager.extend`);
  * - a `default` that names no configured disk;
  * - a signing secret shorter than 32 bytes (a weak key would make links forgeable);
  * - two local disks whose roots are the same folder or nested.
@@ -135,7 +135,7 @@ export function storageFromConfig(
       disks.push(createMemoryDisk({ ...common, exposure: diskExposure(disk, { name, served }) }))
     } else {
       throw new Error(
-        `config/filesystems.ts: disk "${name}" has unknown driver ${JSON.stringify((disk as { driver: unknown }).driver)} (built in: local, memory; cloud drivers come from @strutvane/files)`,
+        `config/filesystems.ts: disk "${name}" has unknown driver ${JSON.stringify((disk as { driver: unknown }).driver)} (built in: local, memory; cloud drivers come from @strutvane/storage)`,
       )
     }
     if (secret !== undefined) signedFiles.push({ disk: disks.at(-1) as StorageDisk, secret })

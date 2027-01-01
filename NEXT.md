@@ -13,12 +13,11 @@ RFC-0048 (storage parity). Spec: hub `docs/rfcs/0046-resource-api-extras.md` §5
   policies, every engine), `test/runtime/resource-generation.test.ts` (generator), `test/routing/types.test-d.ts`.
 - Docs: `docs/crud-api.md` § "Related data", README pointer. Changeset: minor.
 
-## Merging with PR #205
-Both PRs touch `src/routing/route.ts`, `src/routing/router.ts`, `src/database/orm/config.ts`,
-`src/database/orm/resource.ts` (`ListOptions`: #205 adds `onlyTrashed`, this branch adds `base`; keep both),
-`src/http/app/resource-controller.ts`, `src/http/app/manifest.ts`, `src/contracts/manifest.ts`, `src/messages.ts`,
-`src/runtime/resource-generation.ts` (both read `static api = {…}`; keep one reader), `docs/crud-api.md`, README,
-NEXT.md. Resolve by keeping both blocks.
+## Merged with PR #205
+PR #205 (part 1, the extras) was merged into `main` first; `origin/main` is merged into this branch. Conflicts were
+resolved by keeping both: `ListOptions` has `base` and `onlyTrashed`; `ResourceOptions` has `extras` then `relations`;
+related routes come after the extras' member routes; both `static api` keys go through one reader
+(`readApiValue` in `src/runtime/resource-generation.ts`).
 
 ## Verify
 `npm ci && npm run ci`; Docker engines for the server suites (`STRUTVANE_TEST_DOCKER=off` runs SQLite/PGlite only).

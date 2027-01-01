@@ -578,6 +578,23 @@ describe.each(ENGINES)('related queries over HTTP on $name (RFC-0046 §5)', (eng
     expect(forMember['products']).toEqual(['tags'])
   })
 
+  run(
+    'the manifest leaves out a related route whose target is admins only for the related forms',
+    async (t) => {
+      const manifest = (await t.admin.getJson(MANIFEST_PATH)).json as {
+        resources: { path: string; relationRoutes?: string[] }[]
+      }
+      const orders = manifest.resources.find((resource) => resource.path === 'orders')
+      // Order lines' own controller narrows its lists: no tab that would answer 403 to members.
+      expect(orders?.relationRoutes).toBeUndefined()
+    },
+    ROUTES.map((entry) =>
+      entry === ROUTES[4]
+        ? Route.apiResource('order-items', NarrowItemController, { parameter: 'order_item' })
+        : entry,
+    ),
+  )
+
   test.skipIf(engine.skipped !== undefined)(
     'boot: an app’s own route for the same path is a duplicate',
     async () => {
@@ -608,6 +625,19 @@ describe('related list routes at definition', () => {
         ['related', '/customers/{customer}/line-items', 'related.lineItems'],
       ]),
     )
+  })
+
+  test('with the extras: collection routes first, then member routes, related routes last', () => {
+    const entry = Route.apiResource('customers', CustomerController as never, {
+      extras: ['count', 'trash'],
+      relations: ['orders'],
+    })
+    const paths = entry.routes.map((route) => `${route.methods.join(',')} ${route.path}`)
+    expect(paths.indexOf('GET /customers/count')).toBeLessThan(
+      paths.indexOf('GET /customers/{customer}'),
+    )
+    expect(paths.at(-1)).toBe('GET /customers/{customer}/orders')
+    expect(paths).toContain('DELETE /customers/{customer}/force')
   })
 
   test('related routes follow show', () => {

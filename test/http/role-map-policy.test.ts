@@ -351,6 +351,21 @@ describe('roleMapPolicy', () => {
     expect(asked).toEqual([])
   })
 
+  test('export and forceDelete (RFC-0046) ask the provider too; admins keep them', async () => {
+    asked.length = 0
+    const open = roleMapPolicy('order_items', () => provider(true))
+    expect(await allows(open, 'export', member)).toBe(true)
+    expect(await allows(open, 'forceDelete', member, { id: 3 })).toBe(true)
+    expect(asked).toEqual(['orderItem.export', 'orderItem.forceDelete'])
+    const closed = roleMapPolicy('order_items', () => provider(false))
+    expect(await allows(closed, 'export', member)).toBe(false)
+    expect(await allows(closed, 'forceDelete', member, { id: 3 })).toBe(false)
+    const none = roleMapPolicy('order_items', () => undefined)
+    expect(await allows(none, 'export', member)).toBe(false)
+    expect(await allows(none, 'export', admin)).toBe(true)
+    expect(await allows(none, 'forceDelete', admin, { id: 3 })).toBe(true)
+  })
+
   test('a table the catalog does not describe is never put to the provider: admins only', async () => {
     // Not in the schema, internal (users, sessions…), or a resource name two tables share.
     for (const table of ['nope', 'users', 'sessions', 'people', 'persons']) {

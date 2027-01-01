@@ -46,13 +46,15 @@ import {
   ConflictError,
   ForbiddenError,
   NotFoundError,
+  StrutvaneError,
   ValidationError,
 } from '../../core/errors/errors.ts'
 import { camelCase } from '../../core/inflection.ts'
 import { resourceTypeOf } from '../../core/resource-type.ts'
-import { HooksToken } from '../../core/tokens.ts'
+import { HooksToken, LoggerToken } from '../../core/tokens.ts'
 import { ormConfig } from '../../database/orm/config.ts'
 import { ReferenceViolationError } from '../../database/orm/constraint-errors.ts'
+import { MAX_PAGE_DEPTH, maxListPageSize } from '../../database/orm/resource.ts'
 import { tableState } from '../../database/schema/registry.ts'
 import { BootError } from '../../foundation/boot-error.ts'
 import { currentApplication } from '../../foundation/current.ts'
@@ -65,9 +67,21 @@ import { actorOwnedColumns, ownerValue } from './actor-owner.ts'
 import { adminOnlyWithHint } from './admin-only-hint.ts'
 import type { HttpContext } from './context.ts'
 import { generatedResourcesAccess } from './generated-resources.ts'
+import { mayOnSomeRows } from './manifest-relations.ts'
+import {
+  bulkForbidden,
+  type ExportBatch,
+  exportStream,
+  isKeyValue,
+  isRefusal,
+  itemIssues,
+  narrowQuery,
+  readBatch,
+} from './resource-extras-support.ts'
 import type {
   Constraint,
   CountAccess,
+  FieldCast,
   IncludeAccess,
   ResourceMetadata,
   ResourceModel,
@@ -99,6 +113,60 @@ export type RecordOf<TModel> = TModel extends ResourceModel<infer TRecord> ? TRe
 
 /** A policy that denies everything: what a resource without any policy gets. */
 const DENY_ALL: Policy<unknown> = DENY_ALL_POLICY
+
+/** What `GET /posts/options` accepts besides `filter[…]` (RFC-0046 §4.1). */
+const OPTIONS_PARAMETERS: ReadonlySet<string> = new Set([
+  'search',
+  'sort',
+  'page[number]',
+  'page[size]',
+])
+/** What `GET /posts/count` accepts besides `filter[…]` (RFC-0046 §4.2). */
+const COUNT_PARAMETERS: ReadonlySet<string> = new Set(['search'])
+/** What `GET /posts/export` accepts besides `filter[…]` (RFC-0046 §4.3). */
+const EXPORT_PARAMETERS: ReadonlySet<string> = new Set(['format', 'search', 'sort', 'fields'])
+/** Rows per export batch: one page of the list API. */
+const EXPORT_BATCH = 100
+/** A client that doesn't read the export for this long is cut off (RFC-0046 §4.3). */
+const EXPORT_IDLE_MS = 30_000
+/** Casts whose plain-number values are written to CSV as numbers, not neutralised. */
+const NUMERIC_CASTS: ReadonlySet<FieldCast> = new Set(['integer', 'number', 'decimal'])
+
+/**
+ * Unique values seen so far in one batch, so two items that would collide with each other are
+ * reported (`unique` on the later item) before anything is written: each item's own check only
+ * sees what the table already holds.
+ */
+class BatchUniques {
+  readonly #unique: readonly string[]
+  readonly #seen = new Map<string, Set<string>>()
+
+  constructor(meta: ResourceMetadata) {
+    this.#unique = meta.fields.filter((field) => field.unique).map((field) => field.name)
+  }
+
+  check(
+    values: Readonly<Record<string, unknown>>,
+    prefix: readonly (string | number)[],
+  ): IssueInput[] {
+    const issues: IssueInput[] = []
+    for (const name of this.#unique) {
+      const value = values[name]
+      if (typeof value !== 'string' && typeof value !== 'number') continue
+      const seen = this.#seen.get(name) ?? new Set<string>()
+      this.#seen.set(name, seen)
+      const key = String(value)
+      if (seen.has(key)) issues.push({ path: [...prefix, name], code: 'unique' })
+      seen.add(key)
+    }
+    return issues
+  }
+}
+
+/** A table name made safe for a `Content-Disposition` file name. */
+function safeFileName(name: string): string {
+  return name.replace(/[^A-Za-z0-9_-]/g, '_') || 'export'
+}
 
 /** "Any of nothing": a constraint no row meets (a list scope of `'none'`). */
 const NO_ROWS: Constraint = Object.freeze({ anyOf: Object.freeze([]) })
@@ -443,6 +511,541 @@ export abstract class ResourceController<
     })
     await this.present(ctx, record)
     return ctx.json({ data: record }, 200, this.truncatedHeader(ctx))
+  }
+
+  // RFC-0046: the resource extras. Each is registered only when the app asks (`extras` on the
+  // resource route, written by `migrate` with `resourceExtras: true` in config/api.ts), and each
+  // reuses the single-row steps above, so a subclass's protected overrides apply to them too.
+
+  /**
+   * `GET /posts/options`: `{ id, title }` pages for a picker (RFC-0046 §4.1). The same rules as
+   * `index` (`viewAny`, list scope, `indexConstraints`, `view` per row); `title` is the title
+   * field only when the caller may read it, else the id, so a picker never shows an unreadable
+   * field.
+   *
+   * @example
+   * // GET /api/customers/options?search=acme
+   */
+  async options(ctx: HttpContext): Promise<Response> {
+    const policy = await this.resolvedPolicy()
+    await authorize(policy, 'viewAny', ctx.user)
+    const query = narrowQuery(ctx.query, OPTIONS_PARAMETERS, true)
+    const max = Math.min(ormConfig().maxOptionsPerPage, maxListPageSize())
+    const size = query.get('page[size]')
+    if (size !== null && !(/^\d{1,4}$/.test(size) && Number(size) >= 1 && Number(size) <= max))
+      throw new ValidationError([
+        { path: ['query', 'page', 'size'], code: 'invalid_page_size', params: { max } },
+      ])
+    if (size === null) query.set('page[size]', String(max))
+    const meta = this.model.metadata()
+    const title = this.optionsTitle(await readableFieldsFor(policy, ctx.user))
+    if (!query.has('sort')) {
+      const sortable = meta.fields.find((field) => field.name === title)?.sortable === true
+      query.set('sort', title !== undefined && sortable ? title : meta.primaryKey)
+    }
+    const access: ResourceReadAccess = {
+      readable: [meta.primaryKey, ...(title === undefined ? [] : [title])],
+      includes: new Map(),
+    }
+    const page = await this.model.paginate(
+      query,
+      [...(await this.scopeConstraints(policy, ctx.user)), ...(await this.indexConstraints(ctx))],
+      access,
+    )
+    const data: { id: unknown; title: string }[] = []
+    for (const record of page.data as readonly RecordOf<TModel>[]) {
+      if (!(await allows(policy, 'view', ctx.user, record))) continue
+      const id = record.routeKey(meta.primaryKey)
+      const shown = title === undefined ? undefined : record.routeKey(title)
+      data.push({ id, title: shown === null || shown === undefined ? String(id) : String(shown) })
+    }
+    return ctx.json({ data, meta: withoutTotals(page.meta) })
+  }
+
+  /**
+   * `GET /posts/count`: how many rows `index` would list for these filters and this search
+   * (RFC-0046 §4.2). Like `page[total]`, it trusts the policy's `viewScope` to say what `view`
+   * says (boot refuses a `view` without one).
+   *
+   * @example
+   * // GET /api/orders/count?filter[status]=open → { "data": { "count": 12 } }
+   */
+  async count(ctx: HttpContext): Promise<Response> {
+    const policy = await this.resolvedPolicy()
+    await authorize(policy, 'viewAny', ctx.user)
+    return ctx.json({ data: { count: await this.countRows(ctx, policy, ctx.query) } })
+  }
+
+  /**
+   * `GET /posts/export?format=csv|json`: every row `index` would list, streamed (RFC-0046 §4.3).
+   * Needs `viewAny` and the policy's `export`; only readable fields; CSV cells are neutralised
+   * against formula injection; more than {@link exportLimit} rows is a 422 before the first byte.
+   *
+   * @example
+   * // GET /api/orders/export?format=csv&filter[status]=open
+   */
+  async export(ctx: HttpContext): Promise<Response> {
+    const policy = await this.resolvedPolicy()
+    await authorize(policy, 'viewAny', ctx.user)
+    await authorize(policy, 'export', ctx.user)
+    const query = narrowQuery(ctx.query, EXPORT_PARAMETERS, true)
+    const format = query.get('format') ?? 'csv'
+    if (format !== 'csv' && format !== 'json')
+      throw new ValidationError([{ path: ['query', 'format'], code: 'invalid_export_format' }])
+    query.delete('format')
+    const max = this.exportLimit()
+    const counted = new URLSearchParams(query)
+    counted.delete('sort')
+    counted.delete('fields')
+    const rows = await this.countRows(ctx, policy, counted)
+    if (rows > max) throw new StrutvaneError('export_too_large', { status: 422, params: { max } })
+    const meta = this.model.metadata()
+    const readable = await readableFieldsFor(policy, ctx.user)
+    const access: ResourceReadAccess = { readable, includes: new Map() }
+    const requested = query.get('fields')
+    const columns =
+      requested !== null && requested.trim() !== ''
+        ? requested.split(',').map((name) => name.trim())
+        : meta.fields
+            .filter(
+              (field) => !field.hidden && (readable === undefined || readable.includes(field.name)),
+            )
+            .map((field) => field.name)
+    const numeric = columns.map((name) =>
+      NUMERIC_CASTS.has(meta.fields.find((field) => field.name === name)?.cast ?? 'string'),
+    )
+    const constraints = [
+      ...(await this.scopeConstraints(policy, ctx.user)),
+      ...(await this.indexConstraints(ctx)),
+    ]
+    const size = Math.min(EXPORT_BATCH, maxListPageSize())
+    const user = ctx.user
+    // Checked here, before the first byte: the same page call every batch makes, so a bad
+    // `fields` or `sort` is a clean 422 instead of an aborted download.
+    const first = await this.exportPage(query, constraints, access, size, 1, policy, user)
+    const container = currentApplication('ResourceController.export()').container
+    const config = ormConfig()
+    const body = exportStream({
+      format,
+      columns,
+      numeric,
+      page: (number) =>
+        number === 1
+          ? Promise.resolve(first)
+          : this.exportPage(query, constraints, access, size, number, policy, user),
+      maxRows: max,
+      totalTimeoutMs: config.exportTimeoutSeconds * 1000,
+      idleTimeoutMs: EXPORT_IDLE_MS,
+      logger: container.make(LoggerToken),
+      resource: meta.table,
+    })
+    const day = new Date().toISOString().slice(0, 10)
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json',
+        'content-disposition': `attachment; filename="${safeFileName(meta.table)}-${day}.${format}"`,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      },
+    })
+  }
+
+  /**
+   * `POST /posts/bulk` `{ "data": [ … ] }`: create every item or none (RFC-0046 §4.4). Each item
+   * goes through what `store` does; issues name the item (`["data", 2, "email"]`); a refused item
+   * is a 403 `bulk_forbidden` naming it.
+   *
+   * @example
+   * // POST /api/orders/bulk {"data": [{"number": "A-1"}, {"number": "A-2"}]}
+   */
+  async bulkStore(ctx: HttpContext): Promise<Response> {
+    await authorize(await this.resolvedPolicy(), 'create', ctx.user)
+    const items = readBatch(await ctx.body(), 'data', this.bulkLimit())
+    const request = this.storeRequest ?? this.defaultRequest('create')
+    const issues: IssueInput[] = []
+    const seen = new BatchUniques(this.model.metadata())
+    const prepared: Record<string, unknown>[] = []
+    for (const [index, item] of items.entries()) {
+      try {
+        const itemCtx = ctx.forBody(item)
+        const input = this.massAssignable(await request.validate(itemCtx))
+        await runBeforeWrite(this.model, 'create', input, itemCtx)
+        await this.assertReferencesVisible(input, ctx)
+        const values = await this.prepareForStore({ ...input }, ctx)
+        await this.assertPivotParentsUpdatable(ctx, [values])
+        await this.assertLinkIsNew(values, undefined)
+        await this.assertUnique(values, undefined)
+        issues.push(...seen.check(values, ['data', index]))
+        prepared.push(values)
+      } catch (error) {
+        if (isRefusal(error)) throw bulkForbidden(index, error)
+        if (!(error instanceof ValidationError)) throw error
+        issues.push(...itemIssues(error, ['data', index]))
+      }
+    }
+    if (issues.length > 0) throw new ValidationError(issues)
+    const records = await this.inBatch(async (at) => {
+      const created: RecordOf<TModel>[] = []
+      for (const [index, values] of prepared.entries()) {
+        at(index)
+        const record = (await this.withConflictHandling(() =>
+          this.model.createFromValidated(values),
+        )) as RecordOf<TModel>
+        await this.assertStillReachable(ctx, record, ['view'])
+        created.push(record)
+      }
+      return created
+    })
+    for (const record of records) await this.present(ctx, record, false)
+    return ctx.json({ data: records }, 201)
+  }
+
+  /**
+   * `PATCH /posts/bulk` `{ "data": [ { "id": 12, … }, … ] }`: update every item or none
+   * (RFC-0046 §4.4). `id` is the primary key value; the other keys are validated like a single
+   * `PATCH`. A missing or hidden row is `not_found` on its `id`, the same id twice `duplicate_item`.
+   *
+   * @example
+   * // PATCH /api/orders/bulk {"data": [{"id": 12, "status": "shipped"}]}
+   */
+  async bulkUpdate(ctx: HttpContext): Promise<Response> {
+    const policy = await this.resolvedPolicy()
+    const items = readBatch(await ctx.body(), 'data', this.bulkLimit())
+    const request = this.updateRequest ?? this.defaultRequest('update')
+    const issues: IssueInput[] = []
+    const ids = new Set<string>()
+    const seen = new BatchUniques(this.model.metadata())
+    const prepared: {
+      readonly record: RecordOf<TModel>
+      readonly values: Record<string, unknown>
+    }[] = []
+    for (const [index, item] of items.entries()) {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+        issues.push({ path: ['data', index], code: 'invalid_body' })
+        continue
+      }
+      const { id, ...fields } = item as Readonly<Record<string, unknown>>
+      const found = await this.batchRecord(ctx, policy, id, ids, ['data', index, 'id'], false)
+      if ('issue' in found) {
+        issues.push(found.issue)
+        continue
+      }
+      try {
+        await authorize(policy, 'update', ctx.user, found.record)
+        const itemCtx = ctx.forBody(fields)
+        const input = this.massAssignable(await request.validate(itemCtx))
+        await runBeforeWrite(this.model, 'update', input, itemCtx)
+        await this.assertReferencesVisible(input, ctx)
+        const values = await this.prepareForUpdate({ ...input }, found.record, ctx)
+        await this.assertPivotParentsUpdatable(ctx, [this.pivotKeysOf(found.record), values])
+        await this.assertLinkIsNew(values, found.record)
+        await this.assertUnique(values, found.record)
+        issues.push(...seen.check(values, ['data', index]))
+        prepared.push({ record: found.record, values })
+      } catch (error) {
+        if (isRefusal(error)) throw bulkForbidden(index, error)
+        if (!(error instanceof ValidationError)) throw error
+        issues.push(...itemIssues(error, ['data', index]))
+      }
+    }
+    if (issues.length > 0) throw new ValidationError(issues)
+    await this.inBatch(async (at) => {
+      for (const [index, { record, values }] of prepared.entries()) {
+        at(index)
+        await this.withConflictHandling(() => record.updateFromValidated(values))
+        await this.assertStillReachable(ctx, record, ['view', 'update'])
+      }
+    })
+    const records = prepared.map((entry) => entry.record)
+    for (const record of records) await this.present(ctx, record, false)
+    return ctx.json({ data: records })
+  }
+
+  /**
+   * `POST /posts/bulk/delete` `{ "ids": [12, 13] }`: delete every row or none (RFC-0046 §4.4),
+   * each through what `destroy` checks. A `POST`, because a `DELETE` body has no defined meaning.
+   *
+   * @example
+   * // POST /api/orders/bulk/delete {"ids": [12, 13]}
+   */
+  async bulkDestroy(ctx: HttpContext): Promise<Response> {
+    const policy = await this.resolvedPolicy()
+    const records = await this.batchRecords(ctx, policy, 'delete', false)
+    for (const [index, record] of records.entries()) {
+      try {
+        await this.assertPivotParentsUpdatable(ctx, [this.pivotKeysOf(record)])
+      } catch (error) {
+        if (isRefusal(error)) throw bulkForbidden(index, error)
+        throw error
+      }
+    }
+    await this.inBatch(async (at) => {
+      for (const [index, record] of records.entries()) {
+        at(index)
+        await this.asInUse(() => record.delete())
+      }
+    })
+    return ctx.noContent()
+  }
+
+  /**
+   * `GET /posts/trashed`: the index over soft-deleted rows (RFC-0046 §4.5), for a caller whose
+   * policy may restore or force-delete some of them. Each row needs `view` and `restore` or
+   * `forceDelete`. 404 on a table that doesn't soft-delete, or a model that can't list its trash.
+   *
+   * @example
+   * // GET /api/customers/trashed?sort=-deleted_at
+   */
+  async trashed(ctx: HttpContext): Promise<Response> {
+    const paginateTrashed = this.model.paginateTrashed
+    if (this.model.metadata().softDeletes !== true || paginateTrashed === undefined)
+      throw new NotFoundError(this.label())
+    const policy = await this.resolvedPolicy()
+    await authorize(policy, 'viewAny', ctx.user)
+    if (
+      !mayOnSomeRows(policy as Policy<unknown>, 'restore', ctx.user) &&
+      !mayOnSomeRows(policy as Policy<unknown>, 'forceDelete', ctx.user)
+    )
+      throw new ForbiddenError({
+        cause: new PolicyDenial(
+          `The ${this.label()} trash lists rows the user may restore or delete for good, and the policy allows neither (add restore() or forceDelete()).`,
+        ),
+      })
+    const access = await this.readAccess(ctx, policy)
+    const constraints = [
+      ...(await this.scopeConstraints(policy, ctx.user)),
+      ...(await this.indexConstraints(ctx)),
+    ]
+    const page = await paginateTrashed.call(this.model, ctx.query, constraints, access)
+    const data: RecordOf<TModel>[] = []
+    for (const record of page.data as readonly RecordOf<TModel>[])
+      if (
+        (await allows(policy, 'view', ctx.user, record)) &&
+        ((await allows(policy, 'restore', ctx.user, record)) ||
+          (await allows(policy, 'forceDelete', ctx.user, record)))
+      )
+        data.push(record)
+    // Never a total: it would count every trashed row in the view scope, including the ones this
+    // user may neither restore nor delete for good (a count of rows the page itself hides).
+    return ctx.json({ data, meta: withoutTotals(page.meta) })
+  }
+
+  /**
+   * `DELETE /posts/{post}/force`: delete a row for good, soft-deleted or not (RFC-0046 §4.5).
+   * Binds trashed rows; `view` (else 404) and `forceDelete` (else 403); 409 while referenced.
+   *
+   * @example
+   * // DELETE /api/customers/7/force
+   */
+  async forceDestroy(ctx: HttpContext): Promise<Response> {
+    if (this.model.metadata().softDeletes !== true) throw new NotFoundError(this.label())
+    const record = await this.visible(ctx)
+    await authorize(await this.resolvedPolicy(), 'forceDelete', ctx.user, record)
+    const forceDelete = record.forceDelete
+    if (typeof forceDelete !== 'function') throw new NotFoundError(this.label())
+    await this.assertPivotParentsUpdatable(ctx, [this.pivotKeysOf(record)])
+    await this.asInUse(() => forceDelete.call(record))
+    return ctx.noContent()
+  }
+
+  /**
+   * `POST /posts/bulk/restore` `{ "ids": [7, 8] }`: restore every row or none (RFC-0046 §4.5).
+   * Each id is bound with trashed rows; `view` (else `not_found`) and `restore` (else 403). A row
+   * that isn't deleted comes back unchanged.
+   *
+   * @example
+   * // POST /api/customers/bulk/restore {"ids": [7, 8]}
+   */
+  async bulkRestore(ctx: HttpContext): Promise<Response> {
+    if (this.model.metadata().softDeletes !== true) throw new NotFoundError(this.label())
+    const policy = await this.resolvedPolicy()
+    const records = await this.batchRecords(ctx, policy, 'restore', true)
+    // The same answer as the single restore route for a model that can't restore: a 404, never a
+    // 200 that restored nothing.
+    const restores = records.map((record) => record.restore)
+    if (restores.some((restore) => typeof restore !== 'function'))
+      throw new NotFoundError(this.label())
+    await this.inBatch(async (at) => {
+      for (const [index, record] of records.entries()) {
+        at(index)
+        await this.withConflictHandling(async () => {
+          await restores[index]?.call(record)
+        })
+      }
+    })
+    for (const record of records) await this.present(ctx, record, false)
+    return ctx.json({ data: records })
+  }
+
+  /**
+   * The most items one bulk request may carry: the ORM's `maxBatchSize` (default 100). Override to
+   * lower it for this resource; a larger value is capped at the ORM's.
+   *
+   * @example
+   * protected override bulkLimit() { return 20 }
+   */
+  protected bulkLimit(): number {
+    return ormConfig().maxBatchSize
+  }
+
+  /**
+   * The most rows one export may hold: the ORM's `maxExportRows` (default 10,000). Override to
+   * lower it for this resource.
+   *
+   * @example
+   * protected override exportLimit() { return 1_000 }
+   */
+  protected exportLimit(): number {
+    return ormConfig().maxExportRows
+  }
+
+  /**
+   * The field a picker shows as `title`: the metadata's title field when this user may read it and
+   * it isn't hidden, else `undefined` (the picker shows the id). Override to pick another field;
+   * return one the user may read.
+   *
+   * @example
+   * protected override optionsTitle(readable) { return readable === undefined || readable.includes('code') ? 'code' : undefined }
+   */
+  protected optionsTitle(readable: readonly string[] | undefined): string | undefined {
+    const meta = this.model.metadata()
+    const title = meta.titleField
+    if (title === undefined || title === meta.primaryKey) return undefined
+    const field = meta.fields.find((candidate) => candidate.name === title)
+    if (field === undefined || field.hidden) return undefined
+    return readable === undefined || readable.includes(title) ? title : undefined
+  }
+
+  /** How many rows the index would list for `query` (its filters and search only). */
+  private async countRows(
+    ctx: HttpContext,
+    policy: Policy<RecordOf<TModel>>,
+    source: URLSearchParams,
+  ): Promise<number> {
+    const query = narrowQuery(source, COUNT_PARAMETERS, true)
+    query.set('page[size]', '1')
+    query.set('page[total]', 'true')
+    const readable = await readableFieldsFor(policy, ctx.user)
+    const page = await this.model.paginate(
+      query,
+      [...(await this.scopeConstraints(policy, ctx.user)), ...(await this.indexConstraints(ctx))],
+      { readable, includes: new Map() },
+    )
+    const total = (page.meta['page'] as { readonly total?: unknown } | undefined)?.total
+    if (typeof total !== 'number')
+      throw new TypeError(
+        `${this.model.name}.paginate() did not report a total for page[total]=true.`,
+      )
+    return total
+  }
+
+  /** One export batch as JSON objects, each row checked with `view`; `last` after the final page. */
+  private async exportPage(
+    query: URLSearchParams,
+    constraints: readonly Constraint[],
+    access: ResourceReadAccess,
+    size: number,
+    number: number,
+    policy: Policy<RecordOf<TModel>>,
+    user: AuthUser | null,
+  ): Promise<ExportBatch> {
+    // Never past the list API's page depth (the row cap is at most that deep anyway).
+    if (number * size > MAX_PAGE_DEPTH) return { rows: [], last: true }
+    const paged = new URLSearchParams(query)
+    paged.set('page[size]', String(size))
+    paged.set('page[number]', String(number))
+    const page = await this.model.paginate(paged, constraints, access)
+    const rows: Readonly<Record<string, unknown>>[] = []
+    for (const record of page.data as readonly RecordOf<TModel>[])
+      if (await allows(policy, 'view', user, record))
+        rows.push(record.toJSON() as Readonly<Record<string, unknown>>)
+    const more = (page.meta['page'] as { readonly hasMore?: unknown } | undefined)?.hasMore
+    return { rows, last: more !== true }
+  }
+
+  /**
+   * Bind the rows a `{ "ids": [...] }` batch names and check each like the single route does:
+   * `view` (else `not_found` on `["ids", i]`) and `ability` (else 403 `bulk_forbidden`).
+   */
+  private async batchRecords(
+    ctx: HttpContext,
+    policy: Policy<RecordOf<TModel>>,
+    ability: 'delete' | 'restore',
+    withTrashed: boolean,
+  ): Promise<RecordOf<TModel>[]> {
+    const ids = readBatch(await ctx.body(), 'ids', this.bulkLimit())
+    const issues: IssueInput[] = []
+    const seen = new Set<string>()
+    const records: RecordOf<TModel>[] = []
+    for (const [index, id] of ids.entries()) {
+      const found = await this.batchRecord(ctx, policy, id, seen, ['ids', index], withTrashed)
+      if ('issue' in found) {
+        issues.push(found.issue)
+        continue
+      }
+      if (!(await allows(policy, ability, ctx.user, found.record)))
+        throw bulkForbidden(index, new PolicyDenial(`${ability}() refused item ${index}.`))
+      records.push(found.record)
+    }
+    if (issues.length > 0) throw new ValidationError(issues)
+    return records
+  }
+
+  /**
+   * One row a batch names by id, if the user may `view` it. A missing, hidden or other-tenant row
+   * is the same `not_found` issue, so a batch is no oracle for ids (RFC-0046 §3).
+   */
+  private async batchRecord(
+    ctx: HttpContext,
+    policy: Policy<RecordOf<TModel>>,
+    id: unknown,
+    seen: Set<string>,
+    path: readonly (string | number)[],
+    withTrashed: boolean,
+  ): Promise<{ readonly record: RecordOf<TModel> } | { readonly issue: IssueInput }> {
+    if (id === undefined || id === null) return { issue: { path, code: 'required' } }
+    if (!isKeyValue(id)) return { issue: { path, code: 'invalid_type' } }
+    const key = String(id)
+    if (seen.has(key)) return { issue: { path, code: 'duplicate_item' } }
+    seen.add(key)
+    const record = (await this.model.resolveRouteBinding(key, undefined, {
+      withTrashed,
+    })) as RecordOf<TModel> | null
+    if (record === null || !(await allows(policy, 'view', ctx.user, record)))
+      return { issue: { path, code: 'not_found' } }
+    return { record }
+  }
+
+  /**
+   * Run a batch's writes in one transaction: any error rolls every row back. A refusal raised
+   * while writing (a row the write moved out of reach) becomes `bulk_forbidden` naming the item.
+   */
+  private async inBatch<TResult>(
+    work: (at: (index: number) => void) => Promise<TResult>,
+  ): Promise<TResult> {
+    let current = 0
+    try {
+      return await this.model.transaction(() =>
+        work((index) => {
+          current = index
+        }),
+      )
+    } catch (error) {
+      if (isRefusal(error)) throw bulkForbidden(current, error)
+      throw error
+    }
+  }
+
+  /** A delete that fails because the row is still referenced: 409 `record_in_use`. */
+  private async asInUse(write: () => Promise<void>): Promise<void> {
+    try {
+      await write()
+    } catch (error) {
+      if (error instanceof ReferenceViolationError && error.kind === 'in_use')
+        throw new ConflictError('record_in_use', { resource: this.label() }, { cause: error })
+      throw error
+    }
   }
 
   /**

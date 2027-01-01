@@ -168,7 +168,7 @@ describe('signed links of private disks in an Application (#131)', () => {
     expect(post.headers.get('content-disposition')).toBeNull()
   })
 
-  it('mounts nothing when a provider binds its own storage manager (@strutvane/files serves its own links)', async () => {
+  it('mounts nothing when a provider binds its own storage manager (@strutvane/storage serves its own links)', async () => {
     const cloud = createStorageManager({
       default: 'local',
       disks: [createMemoryDisk({ name: 'local', signingSecret: 'x'.repeat(32) })],
