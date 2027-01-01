@@ -151,6 +151,7 @@ import {
 } from '../notifications/channels.ts'
 import { bindQueue, QueueManagerToken } from '../queue/config.ts'
 import { warnJobTimeouts } from '../queue/manager.ts'
+import { extraBase } from '../routing/resource-extras.ts'
 import {
   defineRoutes,
   Route,
@@ -1597,6 +1598,7 @@ export class Application implements CoreApplication<object> {
         )
       return
     }
+    assertExtraKeepsOverride(controllerClass, route.resourceAction, where)
     const resource = controller.resourceMetadata()
     if (isInternalResource(resource))
       throw new BootError(
@@ -2079,14 +2081,17 @@ export class Application implements CoreApplication<object> {
     const implicit = this.#implicitBinding(route)
     const options = route.withTrashed === true ? { withTrashed: true } : undefined
     for (const parameter of route.parameters) {
+      const last = parameter === route.parameters.at(-1)
       const model =
         (Object.hasOwn(bindings, parameter.name) ? bindings[parameter.name] : undefined) ??
-        (parameter === route.parameters.at(-1) ? implicit : undefined)
+        (last ? implicit : undefined)
       if (model === undefined) continue
+      // A resource route that binds trashed rows (RFC-0046's force delete) binds them for its own
+      // record only: a trashed parent stays a 404, as on the resource's other nested routes.
       const found = await model.resolveRouteBinding(
         ctx.param(parameter.name),
         parameter.field,
-        options,
+        last || route.resourceAction === undefined ? options : undefined,
       )
       if (found === null || found === undefined) throw new NotFoundError(parameter.name)
       ctx.bindModel(parameter.name, found)
@@ -2275,4 +2280,35 @@ function describeError(error: unknown): Record<string, string> {
   return error instanceof Error
     ? { name: error.name, message: error.message }
     : { name: typeof error, message: String(error) }
+}
+
+/**
+ * RFC-0046 §3.10, enforced at boot: an extra route (bulk delete, export…) calls the controller's
+ * protected steps, not its public `destroy()` or `index()`. A controller that overrides the base
+ * action to add a rule (`if (invoice.locked) throw …`) would have that rule skipped by the extra,
+ * so boot refuses unless the controller overrides the extra too. The fix is to move the rule where
+ * both run: the policy, `indexConstraints()` or `prepareForStore()` / `prepareForUpdate()`.
+ */
+function assertExtraKeepsOverride(
+  controllerClass: ControllerClass,
+  action: string | undefined,
+  where: string,
+): void {
+  const base = action === undefined ? undefined : extraBase(action)
+  if (action === undefined || base === undefined) return
+  const definedBelow = (name: string): boolean => {
+    for (
+      let prototype: unknown = controllerClass.prototype;
+      prototype !== null && prototype !== ResourceController.prototype;
+      prototype = Object.getPrototypeOf(prototype)
+    )
+      if (Object.hasOwn(prototype as object, name)) return true
+    return false
+  }
+  if (definedBelow(base) && !definedBelow(action))
+    throw new BootError(
+      'extra_skips_override',
+      `${controllerClass.name} overrides ${base}() but not ${action}(), which the "${action}" extra route calls instead (${where}).`,
+      `Move the rule from ${base}() into the policy, indexConstraints() or prepareForStore()/prepareForUpdate(), where the extra routes apply it too; or override ${action}() as well; or leave this extra out.`,
+    )
 }
