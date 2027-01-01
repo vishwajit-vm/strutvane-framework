@@ -416,8 +416,10 @@ describe('query listeners never break a transaction', () => {
         }),
       )
       expect(String(failed)).toMatch(/undo/)
+      // Reported once for the listener, and without its message (it may quote bound values).
+      expect(warn).toHaveBeenCalledTimes(1)
       expect(warn).toHaveBeenCalledWith(
-        expect.stringContaining('tracer bug'),
+        expect.not.stringContaining('tracer bug'),
         expect.objectContaining({ code: QUERY_LISTENER_WARNING }),
       )
     } finally {

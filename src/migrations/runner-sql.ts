@@ -80,15 +80,22 @@ export async function migrationLock<T>(
       if (options.isolated) return { locked: true }
       throw lockedError(options.timeoutMs)
     }
+    let failed = false
     try {
       return { locked: false, value: await unscoped() }
+    } catch (error) {
+      failed = true
+      throw error
     } finally {
-      if (dialect === 'postgres')
-        await connection.run(
-          sql`SELECT pg_advisory_unlock(hashtext(CAST(${LOCK_PREFIX} AS text) || current_database()))`,
-        )
-      else
-        await connection.run(sql`SELECT RELEASE_LOCK(LEFT(CONCAT(${LOCK_PREFIX}, DATABASE()), 64))`)
+      const unlock =
+        dialect === 'postgres'
+          ? sql`SELECT pg_advisory_unlock(hashtext(CAST(${LOCK_PREFIX} AS text) || current_database()))`
+          : sql`SELECT RELEASE_LOCK(LEFT(CONCAT(${LOCK_PREFIX}, DATABASE()), 64))`
+      // After a failed run the session may refuse the unlock (its connection is then destroyed,
+      // which frees the lock on the server): the run's own error is the one to report.
+      await connection.run(unlock).catch((error: unknown) => {
+        if (!failed) throw error
+      })
     }
   })
 }

@@ -34,8 +34,9 @@ const teamsApp = (files: Readonly<Record<string, string>> = {}, tenancy: string 
     ...files,
   })
 
-const MIGRATION = (table: string) =>
-  `database/migrations/2026_11_14_093000_create_${table}_table.ts`
+/** The create migration of `table`; `second` is its place among migrations made at the test clock. */
+const MIGRATION = (table: string, second = 0) =>
+  `database/migrations/2026_11_14_09300${second}_create_${table}_table.ts`
 
 describe("appTenancy: devkit's reader over the app folder (RFC-0029 §2)", () => {
   test('enabled: true turns teams on, with the column it names or tenant_id', () => {
@@ -217,7 +218,8 @@ describe('make:policy and make:model in a teams app (B-03)', () => {
 
     const shared = await cli(['make:model', 'Country', '--no-tenant', '--no-test'], { cwd: root })
     expect(shared.code, shared.stdout + shared.stderr).toBe(0)
-    expect(read(root, MIGRATION('countries'))).toContain('{ global: true },')
+    // Made in the same (test clock) second as projects: the next free second (framework#200).
+    expect(read(root, MIGRATION('countries', 1))).toContain('{ global: true },')
     expect(read(root, 'database/seeders/country.seeder.ts')).not.toContain('tenantId')
     expect(read(root, 'app/policies/country.policy.ts')).toContain('hasAdminRole')
   })

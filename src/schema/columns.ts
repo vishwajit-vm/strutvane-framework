@@ -357,22 +357,53 @@ export function isSensitiveColumn(name: string): boolean {
 
 /**
  * Column names that usually grant privileges or skip a workflow when a client can set them
- * (security review F-10): `is_*`, `*_at`, `*_by`, `role`, `plan`, `owner_id`… A model lists one in
- * `fillable` only with a second, explicit `allowSensitive`, and resource metadata never makes one
- * fillable on its own.
+ * (security review F-10): `is_*`, `*_by`, `role`, `plan`, `owner_id`, and the timestamps that
+ * record a state change (`email_verified_at`, `approved_at`, `banned_at`, …; see
+ * {@link PRIVILEGED_TIMESTAMP}). A model lists one in `fillable` only with a second, explicit
+ * `allowSensitive`, and resource metadata never makes one fillable on its own.
+ *
+ * **Not every `*_at` (framework#198):** until 0.7.0 every name ending in `_at` counted, which kept
+ * the dates a business app most needs people to edit (`due_at`, `placed_at`, `starts_at`,
+ * `published_at`) out of every form and factory. Now only the framework's own timestamps, the
+ * state-change stamps above and sanction `*_until` stamps (`banned_until`) do; the rest are
+ * ordinary columns.
  *
  * @example
  * isPrivilegeColumn('email_verified_at') // true
  * isPrivilegeColumn('is_admin')          // true
+ * isPrivilegeColumn('due_at')            // false
  * isPrivilegeColumn('title')             // false
  */
 export function isPrivilegeColumn(name: string): boolean {
+  const lower = name.toLowerCase()
   return (
-    /^is_/.test(name) ||
-    /_(at|by)$/.test(name) ||
-    ['role', 'roles', 'plan', 'permissions', 'owner_id', 'user_id'].includes(name)
+    /^is_/.test(lower) ||
+    /_by$/.test(lower) ||
+    MANAGED_TIMESTAMPS.has(lower) ||
+    PRIVILEGED_TIMESTAMP.test(lower) ||
+    PRIVILEGED_UNTIL.test(lower) ||
+    ['role', 'roles', 'plan', 'permissions', 'owner_id', 'user_id'].includes(lower)
   )
 }
+
+/**
+ * Timestamps that record a state change a client must not make by itself: verification,
+ * approval and moderation (`*_verified_at`, `approved_at`, `reviewed_at`, `banned_at`,
+ * `locked_at`, …), payment (`paid_at`, `refunded_at`, `captured_at`, `settled_at`), signatures
+ * and invitations (`signed_at`, `accepted_at`), expiry (`expires_at`, `subscription_ends_at`,
+ * `plan_expires_at`: a member must not extend their own access) and sign-in or billing
+ * bookkeeping (`last_login_at`, `password_changed_at`, `trial_ends_at`). Matched on the whole name or its last
+ * parts (`email_verified_at`, `manager_approved_at`).
+ *
+ * @example
+ * PRIVILEGED_TIMESTAMP.test('email_verified_at') // true
+ * PRIVILEGED_TIMESTAMP.test('scheduled_at')      // false
+ */
+const PRIVILEGED_TIMESTAMP: RegExp =
+  /(^|_)(verified|approved|rejected|reviewed|confirmed|activated|deactivated|suspended|banned|blocked|locked|unlocked|revoked|disabled|enabled|paid|refunded|captured|settled|charged|signed|accepted|expires|expired|last_login|last_seen|password_changed|trial_ends|email_changed|(subscription|plan|access|membership|licen[cs]e)_(ends|expires))_at$/
+
+/** "Until" stamps of a sanction: `banned_until`, `locked_until`, … */
+const PRIVILEGED_UNTIL: RegExp = /(^|_)(banned|suspended|locked|blocked|muted)_until$/
 
 /** Whole column names that are secrets. */
 const SENSITIVE_NAMES: ReadonlySet<string> = new Set([

@@ -11,7 +11,7 @@
  *
  * **What goes into `fillable`** (fail closed, security review F-10): a column a request may set
  * on its own: never a key, the tenant column, a managed timestamp, a secret or `.hidden()` column
- * (`password`, `*_token`, …), nor a privilege-like name (`is_*`, `*_at`, `*_by`, `role`, `plan`,
+ * (`password`, `*_token`, …), nor a privilege-like name (`is_*`, `approved_at`, `*_by`, `role`, `plan`,
  * `owner_id`, `user_id`: the ORM refuses those in `fillable` without `allowSensitive`). Those are
  * listed in a comment instead, so the developer sees what was left out and why. A required
  * `user_id`/`owner_id` → `users` is the owner: the generated API sets it from the signed-in user

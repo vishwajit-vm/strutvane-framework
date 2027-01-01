@@ -88,6 +88,9 @@ describe('metadata-derived validation', () => {
       field('kind', { options: ['a', 'b'] }),
       field('secret', { hidden: true }),
       field('created_at', { cast: 'datetime' }),
+      // framework#198: a business date is writable, a state-change stamp is not.
+      field('due_at', { cast: 'datetime' }),
+      field('approved_at', { cast: 'datetime' }),
       field('is_admin', { cast: 'boolean' }),
       field('owner_id', { cast: 'integer', references: 'users' }),
       field('team_id', { cast: 'integer', references: 'teams' }),
@@ -110,6 +113,7 @@ describe('metadata-derived validation', () => {
       'extra',
       'name',
       'kind',
+      'due_at',
       'team_id',
       'note',
     ])

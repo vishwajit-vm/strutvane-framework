@@ -27,6 +27,8 @@ export default migration({
 })
 ```
 
+Migrations run in file-name order, so `make:migration` never reuses a second: when another migration already starts with the same `YYYY_MM_DD_HHMMSS`, the new file takes the next free second (0.7.1, framework#200). Two tables created in quick succession then run in the order they were made, whatever their names.
+
 ### Column types and modifiers
 
 - **Column types** (`t.<type>('name', …)`): `id`, `integer`, `bigInteger`, `string` (length 255 unless given), `text`, `mediumText`, `longText`, `slug` (`.from('title')`), `uuid` (`.primary()` for a UUIDv7 key), `tenant`, `decimal` (precision, scale), `double`, `boolean`, `enum` (values), `date`, `timestamp`, `json`, `foreignId` / `foreignUuid` (`.constrained(table?)`, `.cascadeOnDelete()`, `.nullOnDelete()`, `.restrictOnDelete()`), plus `timestamps()` and `softDeletes()`.
@@ -90,7 +92,15 @@ export default migration({
 
 Tests and tools that build `QueryEvent` objects by hand must set `startedAt` and `connection` from 0.7.0.
 
-A listener that throws no longer fails the statement it listened to (0.7.0): the statement already ran, and a `BEGIN` or `COMMIT` reported as failed would leave the transaction's real state unknown. The error is reported as a process warning with the code `STRUTVANE_QUERY_LISTENER_FAILED` (`QUERY_LISTENER_WARNING`); fix the listener.
+A listener that throws no longer fails the statement it listened to (0.7.0): the statement already ran, and a `BEGIN` or `COMMIT` reported as failed would leave the transaction's real state unknown. The error is reported as a process warning with the code `STRUTVANE_QUERY_LISTENER_FAILED` (`QUERY_LISTENER_WARNING`); fix the listener. From 0.7.1 an `async` listener that rejects is handled the same way (it no longer becomes an unhandled rejection), and each failing listener is reported **once**, naming only the error's class (`TypeError`), never its message: a listener's message may quote the bound values it saw, and process warnings go to stderr outside the logger's redaction.
+
+## Connections a transaction could not close
+
+A transaction whose `ROLLBACK` fails (a dropped link, a server error) may leave its connection inside the transaction. That connection is never handed to the next user as it is:
+
+- Pooled engines (PostgreSQL, MySQL, MariaDB) destroy it; the server rolls the transaction back.
+- The single-connection drivers (SQLite through `node:sqlite`, PGlite) can't replace their one connection, so they roll it back before the next session gets it. If even that fails, every later statement fails with a message to open a new connection, rather than running inside the old transaction.
+- Inside `db.session(…)` (the migrator's pinned connection), later statements and transactions in the same block fail with `session_unusable` (0.7.1), and the connection is released as broken when the block ends.
 
 ## Connection safety
 

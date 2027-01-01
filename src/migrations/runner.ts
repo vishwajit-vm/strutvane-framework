@@ -508,6 +508,7 @@ async function ddlTransaction(
     return connection.transaction(work)
   await connection.session(async () => {
     await exec(connection, 'PRAGMA foreign_keys = OFF')
+    let failed = false
     try {
       await connection.transaction(async () => {
         await work()
@@ -519,8 +520,15 @@ async function ddlTransaction(
           )
         }
       })
+    } catch (error) {
+      failed = true
+      throw error
     } finally {
-      await exec(connection, 'PRAGMA foreign_keys = ON')
+      // After a failed migration the session may refuse this (its connection is released broken,
+      // and the driver switches foreign keys back on): never let that hide the migration's error.
+      await exec(connection, 'PRAGMA foreign_keys = ON').catch((error: unknown) => {
+        if (!failed) throw error
+      })
     }
   })
 }

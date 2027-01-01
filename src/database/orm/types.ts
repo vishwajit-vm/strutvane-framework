@@ -44,7 +44,8 @@ export interface ModelOptions<TTable extends TableName> {
   /** Columns that `create()` / `fill()` accept from untrusted input. Everything else is refused. */
   readonly fillable?: readonly FillableColumn<TTable>[]
   /**
-   * Sensitive-looking columns (`is_*`, `*_at`, `*_by`, `role`, `plan`, `user_id`…) that you
+   * Sensitive-looking columns (`is_*`, `*_by`, state-change stamps such as `approved_at` or
+   * `email_verified_at`, `role`, `plan`, `user_id`…) that you
    * deliberately let users set. Listing them in `fillable` alone is refused at boot.
    */
   readonly allowSensitive?: readonly FillableColumn<TTable>[]
