@@ -66,6 +66,26 @@ export interface MysqlPoolOptions {
   readonly [option: string]: unknown
 }
 
+/**
+ * mysql2's `flags` option with `FOUND_ROWS` forced on (RFC-0042 W1): any `-FOUND_ROWS` the caller
+ * passed is dropped and `FOUND_ROWS` added, so `UPDATE` reports matched rows on MySQL and MariaDB
+ * like on PostgreSQL and SQLite. Other flags are kept as given.
+ *
+ * @example
+ * withFoundRows('-FOUND_ROWS, COMPRESS') // ['COMPRESS', 'FOUND_ROWS']
+ */
+export function withFoundRows(flags: unknown): string[] {
+  const given = Array.isArray(flags)
+    ? flags.map((flag) => String(flag))
+    : typeof flags === 'string'
+      ? flags.split(',')
+      : []
+  const kept = given
+    .map((flag) => flag.trim().toUpperCase())
+    .filter((flag) => flag !== '' && flag !== '-FOUND_ROWS' && flag !== 'FOUND_ROWS')
+  return [...kept, 'FOUND_ROWS']
+}
+
 /** mysql2/promise, loaded once on first use (an optional peer dependency). */
 function loadMysql2(): Promise<typeof import('mysql2/promise')> {
   return import('mysql2/promise').then((module) => module.default ?? module)
@@ -521,6 +541,11 @@ export function mysqlDriver(
         // (max_prepared_stmt_count, 16 382). The least recently used ones are closed past this.
         maxPreparedStatements: MAX_PREPARED_STATEMENTS,
         ...options,
+        // RFC-0042 W1: affected rows must count rows *matched*, not rows changed, or a
+        // compare-and-set update that writes the value a row already has would report 0 on MySQL
+        // and MariaDB but 1 everywhere else. mysql2 sets CLIENT_FOUND_ROWS by default; it is
+        // pinned here so an app's `flags: '-FOUND_ROWS'` can't silently turn it off.
+        flags: withFoundRows(options['flags']),
         timezone: 'Z',
         dateStrings: ['DATE'],
         supportBigNumbers: true,

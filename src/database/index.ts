@@ -11,7 +11,9 @@ export {
   type AfterCommitOptions,
   Connection,
   type ConnectionOptions,
+  QUERY_LISTENER_WARNING,
   type QueryEvent,
+  SQLITE_LOCK_BUSY_TIMEOUT_MS,
   UNNAMED_CONNECTION,
 } from './db/connection.ts'
 export type {

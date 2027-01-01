@@ -92,6 +92,9 @@ export function compileSelect(ast: SelectAst, grammar: Grammar): SqlFragment {
   } else if (ast.orderBy.length > 0)
     parts.push(text(' ORDER BY '), sql.join(ast.orderBy.map(orderSql), ', '))
   parts.push(...pagingSql(ast, grammar))
+  // The locking clause goes last (after LIMIT) on every engine that has one. SQLite has none: a
+  // locking SQLite transaction holds the database's write lock instead (connection.ts).
+  if (ast.lock === 'update' && grammar.dialect !== 'sqlite') parts.push(text(' FOR UPDATE'))
   return concat(...parts)
 }
 

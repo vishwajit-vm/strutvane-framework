@@ -21,6 +21,11 @@
  *
  * The builder is mutable, like Laravel's: each method changes it and returns it. Use `clone()`
  * to branch a query.
+ *
+ * **Safe writes (RFC-0042 W1).** `update(values)` and `lockForUpdate()` are the builder's own
+ * statements, compiled from the same AST as `get()`, so the tenant scope, soft deletes, global
+ * scopes, policy filters, identifier checks, `withSignal()` / `timeout()` and the four-engine
+ * tests apply unchanged; the rules for refused shapes are in `safe-writes.ts`.
  */
 import type { Actor, QueryFilter } from '../../contracts/index.ts'
 import { bindFilter } from '../../query/bind.ts'
@@ -44,7 +49,7 @@ import type {
   SelectItem,
   WhereNode,
 } from '../sql/ast.ts'
-import { columnSql, compileSelect } from '../sql/compile.ts'
+import { columnSql, compileSelect, compileUpdate } from '../sql/compile.ts'
 import { concat, SqlFragment, text, value } from '../sql/fragment.ts'
 import { foldedText, type RenderedSql } from '../sql/grammar.ts'
 import {
@@ -82,7 +87,8 @@ import {
   safeCount,
 } from './aggregates.ts'
 import { applyCast, fromDatabase, toDatabase } from './casts.ts'
-import { MAX_AGGREGATE_GROUPS, ormConfig } from './config.ts'
+import { MAX_AGGREGATE_GROUPS, ormConfig, ormNow } from './config.ts'
+import { translateConstraintError } from './constraint-errors.ts'
 import { CastError, ModelNotFoundError, OrmUsageError } from './errors.ts'
 import type { ModelBase } from './model.ts'
 import {
@@ -93,12 +99,22 @@ import {
   type Page,
 } from './pagination.ts'
 import { type ModelRuntime, type StoredCallback, setLoaded } from './runtime.ts'
+import {
+  assertUpdatableColumn,
+  hasCondition,
+  lockUnsupportedQuery,
+  readsTable,
+  updateUnsupported,
+  updateWithoutCondition,
+  updateWithoutValues,
+} from './safe-writes.ts'
 import { closest } from './suggest.ts'
 import { currentTenant } from './tenancy.ts'
 import {
   assertReason,
   assertSelectScoped,
   markScoped,
+  tenantColumn,
   tenantCondition,
   touchesScopedTable,
 } from './tenant-scope.ts'
@@ -187,6 +203,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   #withoutScopes = new Set<string>()
   #trashed: 'without' | 'with' | 'only' = 'without'
   #tenancy: 'scoped' | 'bypassed' = 'scoped'
+  /** `lockForUpdate()`: reads lock their rows until the transaction ends (RFC-0042 W1). */
+  #lock = false
 
   /**
    * Create a builder for a model. App code calls `Post.query()` instead.
@@ -771,6 +789,94 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   }
 
   /**
+   * Lock the rows this query reads until the transaction ends (`SELECT … FOR UPDATE`; RFC-0042
+   * W1), so another transaction that locks or writes them waits for this one. Use it to read a
+   * row you are about to change based on what you read, and for "count, then insert" caps: lock
+   * the **parent** row (`Form.query().where('id', id).lockForUpdate().first()`), then count and
+   * insert. Locking the existing child rows would not stop a concurrent insert; keep a unique
+   * index as the backstop where one exists.
+   *
+   * - **Only inside `transaction(…)`:** outside one the read throws `lock_outside_transaction` (a
+   *   lock that ends with its own statement protects nothing).
+   * - Reads with `get()`, `first()`, `find()`, `exists()` and `selectRows()`; `count()`, the
+   *   other aggregates, `paginate()`, `cursorPaginate()`, joined (`belongsToMany`) queries and a
+   *   lock inside a `whereHas()` callback throw `lock_unsupported_query`. Relations loaded with
+   *   `with()` are separate queries and are **not** locked.
+   * - The tenant scope applies as on every read: only the tenant's own rows can be returned.
+   * - **Lock by key on MySQL and MariaDB:** InnoDB locks every index record the read scans (and
+   *   the gaps between them). Lock by primary key, or by an index that starts with the tenant
+   *   column (`(tenant_id, …)`); a condition no such index covers can lock other tenants' rows
+   *   until commit (contention only: no data crosses tenants).
+   * - **SQLite** has no row locks: the transaction holds the whole database's write lock from its
+   *   start (`BEGIN IMMEDIATE`, waiting up to 5 s, or the query's `timeout()`, for another
+   *   process, without blocking the event loop), so the locking query must be the transaction's
+   *   first and must not start together with other queries; otherwise it throws
+   *   `lock_unsupported`. PGlite has a single connection, so the lock is trivially held.
+   *
+   * @example
+   * await db.transaction(async () => {
+   *   const form = await Form.query().where('id', formId).lockForUpdate().firstOrFail()
+   *   const versions = await FormVersion.query().where('form_id', form.id).count()
+   *   if (versions >= 50) throw new Error('version cap reached')
+   *   await FormVersion.create({ form_id: form.id, version: versions + 1 })
+   * })
+   */
+  lockForUpdate(): this {
+    this.#lock = true
+    return this
+  }
+
+  /**
+   * `UPDATE` the rows this query selects, scoped exactly like `get()` (tenant, soft deletes,
+   * global scopes, `wherePolicy()` filters), and return how many rows **matched** (RFC-0042 W1).
+   * Because it counts matches, not changes, it is a compare-and-set: on
+   * `where('state', 'pending')`, `update({ state: 'sent' })` returns 0 when another worker won,
+   * and setting a column to the value it already has still returns 1.
+   *
+   * - Values are written through the model's casts and column serialisation, exactly like
+   *   `save()` (an encrypting cast encrypts, JSON columns serialise). `fillable` does not apply:
+   *   this is server-side code choosing its own columns, never request input.
+   * - `updated_at` is set from the app clock when the table has timestamps.
+   * - It fires **no** model events: a query-level write, like Laravel's query-builder update.
+   * - Refused (`OrmUsageError`): no `where` of its own (`update_without_condition`; the tenant
+   *   scope doesn't count); the tenant column, the primary key or a time column in `values`
+   *   (`update_forbidden_column`); `orderBy`, `limit`, `offset`, `with()`, `withCount()`,
+   *   `selectRows()`, `lockForUpdate()`, a join, a `whereHas` that reads the same table, or empty
+   *   `values` (`update_unsupported`); an unknown column (`unknown_column`). Without a tenant in a
+   *   tenancy app it throws `TenantRequiredError`, like a read.
+   * - A 0 is an answer, not an error: re-read and decide, so retries stay idempotent.
+   *
+   * @example
+   * const won = await Delivery.query()
+   *   .where('id', id)
+   *   .where('state', 'pending')
+   *   .update({ state: 'sending' })
+   * if (won === 0) return // another worker claimed it
+   */
+  async update(values: Readonly<Partial<RowOf<TableOf<TClass>>>>): Promise<number> {
+    const table = this.#model.table
+    const shape = this.#unsupportedUpdateShape()
+    if (shape !== undefined) throw updateUnsupported(table, shape)
+    if (!hasCondition(this.#where) && !hasCondition(this.#fixed))
+      throw updateWithoutCondition(table)
+    const record = this.#updateRecord(values)
+    const ast = this.#ast([])
+    // MySQL refuses an UPDATE whose condition reads the same table (error 1093): one rule for all.
+    if (readsTable(ast.where, table))
+      throw updateUnsupported(table, 'a whereHas() that reads the same table')
+    // The same scope check as a read: the tenant pinned as a top-level AND (unless bypassed with
+    // a reason), every subquery scoped, and raw conditions on tenant tables refused.
+    assertSelectScoped(ast, this.#tenancy === 'bypassed' ? new Set([this.#alias]) : new Set())
+    const connection = this.#model.connection()
+    const fragment = markScoped(compileUpdate(table, record, ast.where, connection.grammar, false))
+    try {
+      return (await this.#send(fragment, touchesScopedTable(ast))).rowsAffected
+    } catch (error) {
+      throw translateConstraintError(error, table, 'write') ?? error
+    }
+  }
+
+  /**
    * Read only these columns, as plain, frozen rows instead of models (RFC-0014 §1): no instances,
    * no relations, the same casts as a model's attributes. For lists and charts that need a few
    * columns of many rows. Hidden columns are refused (a plain object would serialise them), and so
@@ -880,6 +986,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * const drafts = await Post.query().where('status', 'draft').count()
    */
   async count(column?: ColumnOf<TableOf<TClass>>): Promise<number> {
+    this.#refuseLock('count()')
     // count('col') counts non-NULL values of one column (RFC-0014), through the scalar path.
     if (column !== undefined)
       return safeCount(await this.#scalar('count', column), this.#model.table, column)
@@ -1008,6 +1115,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     perPage: number = this.#model.settings().perPage,
     page = 1,
   ): Promise<Page<TResult>> {
+    this.#refuseLock('paginate()')
     assertPageSize(perPage)
     if (!Number.isSafeInteger(page) || page < 1)
       throw new OrmUsageError('invalid_page', `Page numbers start at 1; got ${String(page)}.`)
@@ -1037,6 +1145,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     perPage: number = this.#model.settings().perPage,
     cursor?: string,
   ): Promise<CursorPage<TResult>> {
+    this.#refuseLock('cursorPaginate()')
     assertPageSize(perPage)
     if (this.#rowColumns !== undefined)
       throw new OrmUsageError(
@@ -1098,6 +1207,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     copy.#withoutScopes = new Set(this.#withoutScopes)
     copy.#trashed = this.#trashed
     copy.#tenancy = this.#tenancy
+    copy.#lock = this.#lock
     return copy
   }
 
@@ -1151,14 +1261,19 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     if (constrain !== undefined) Reflect.apply(constrain, undefined, [this])
   }
 
-  /** @internal This query as a correlated subquery (scopes applied, no paging or ordering). */
+  /**
+   * @internal This query as a correlated subquery (scopes applied, no paging or ordering). A
+   * subquery (whereHas() and its kin) never locks on its own, so `lockForUpdate()` inside the
+   * callback is refused rather than silently ignored.
+   */
   subqueryAst(select: readonly SelectItem[]): SelectAst {
+    this.#refuseLock('a relation subquery (inside a whereHas() callback)')
     return withoutPaging({ ...this.#ast(select), orderBy: [] })
   }
 
   /** @internal Run the query and keep each raw row next to its model (for pivot keys). */
   async fetchWithRows(): Promise<{ readonly model: ModelBase; readonly row: Row }[]> {
-    const { rows } = await this.#run(this.#ast())
+    const { rows } = await this.#run(this.#readAst(), this.#lock)
     // Models that arrive together are remembered as "from a list", for lazy-loading detection.
     const fromList = rows.length > 1
     const fetched = rows.map((row) => ({ model: this.#hydrate(row, fromList), row }))
@@ -1177,6 +1292,73 @@ export class Builder<TClass extends AnyModelClass, TResult> {
   // Private helpers
   // -------------------------------------------------------------------------------------------
 
+  /**
+   * The AST of a row read (`get()` and friends): {@link #ast}, plus `FOR UPDATE` when
+   * `lockForUpdate()` was called. Checks the lock's rules first (RFC-0042 W1): no joins, and only
+   * inside a transaction.
+   */
+  #readAst(): SelectAst {
+    const ast = this.#ast()
+    if (!this.#lock) return ast
+    if (this.#joins.length > 0) throw lockUnsupportedQuery(this.#model.table, 'a join')
+    if (!this.#model.connection().inTransaction())
+      throw new OrmUsageError(
+        'lock_outside_transaction',
+        `lockForUpdate() on "${this.#model.table}" only works inside transaction(…): a lock that ends with its own statement protects nothing. Wrap the read and the writes that depend on it in db.transaction(async () => { … }).`,
+      )
+    return { ...ast, lock: 'update' }
+  }
+
+  /** Throw `lock_unsupported_query` when `lockForUpdate()` meets a query that can't lock. */
+  #refuseLock(what: string): void {
+    if (this.#lock) throw lockUnsupportedQuery(this.#model.table, what)
+  }
+
+  /** The first builder shape an UPDATE can't take, named for the error; `undefined` when fine. */
+  #unsupportedUpdateShape(): string | undefined {
+    if (this.#alias !== this.#model.table) return 'a table alias (a relation subquery)'
+    if (this.#orderBy.length > 0) return 'orderBy() / latest()'
+    if (this.#limit !== undefined) return 'limit()'
+    if (this.#offset !== undefined) return 'offset()'
+    if (this.#eager.size > 0) return 'with()'
+    if (this.#counts.length > 0) return 'withCount()'
+    if (this.#joins.length > 0 || this.#extraSelect.length > 0) return 'a join'
+    if (this.#rowColumns !== undefined) return 'selectRows()'
+    if (this.#lock) return 'lockForUpdate() (an UPDATE locks the rows it changes by itself)'
+    return undefined
+  }
+
+  /**
+   * `update()` values → database values, exactly as `save()` writes them (model cast, then the
+   * column's serialisation), plus `updated_at` from the app clock. Refuses empty values, unknown
+   * columns and the columns the ORM owns.
+   */
+  #updateRecord(values: unknown): Record<string, unknown> {
+    const table = this.#model.table
+    if (typeof values !== 'object' || values === null || Array.isArray(values))
+      throw updateWithoutValues(table)
+    const info = this.#model.info()
+    const dialect = this.#model.connection().grammar.dialect
+    const casts = this.#model.settings().casts
+    const owned = { primaryKey: info.primaryKey.name, tenantColumn: tenantColumn() }
+    const record: Record<string, unknown> = {}
+    for (const [name, value] of Object.entries(values)) {
+      // `undefined` means "not given", as in save(); null is a value (and NOT NULL is checked).
+      if (value === undefined) continue
+      const column = this.#definition(name)
+      assertUpdatableColumn(table, name, owned)
+      const cast = casts.get(name)
+      const modelValue =
+        cast === undefined || value === null ? value : applyCast(table, name, cast, value)
+      record[name] = toDatabase(table, column, modelValue, dialect)
+    }
+    if (Object.keys(record).length === 0) throw updateWithoutValues(table)
+    const updatedAt = info.columns.get('updated_at')
+    if (info.timestamps && updatedAt !== undefined)
+      record['updated_at'] = toDatabase(table, updatedAt, ormNow(), dialect)
+    return record
+  }
+
   #hydrate(row: Row, fromList: boolean): ModelBase {
     const model = this.#model.hydrate(row, fromList)
     for (const { name } of this.#counts) {
@@ -1191,6 +1373,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * exactly like `get()`. Hidden columns answer like missing ones (no oracle, RFC-0014 §3).
    */
   async #scalar(fn: AggregateFunction, name: string): Promise<unknown> {
+    this.#refuseLock(`${fn}()`)
     const ref = this.#requestColumn(name)
     const column = this.#definition(name)
     const connection = this.#model.connection()
@@ -1257,6 +1440,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     },
     options: AggregateOptions,
   ): Promise<readonly Readonly<Record<string, unknown>>[]> {
+    this.#refuseLock('aggregate()')
     const table = this.#model.table
     if (this.#limit !== undefined || this.#offset !== undefined)
       throw invalidAggregate(
@@ -1443,7 +1627,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
 
   /** `selectRows()`: run the query and return frozen plain rows, read with the model's casts. */
   async #plainRows(columns: readonly string[]): Promise<Readonly<Record<string, unknown>>[]> {
-    const { rows } = await this.#run(this.#ast())
+    const { rows } = await this.#run(this.#readAst(), this.#lock)
     const definitions = columns.map((name) => [name, this.#definition(name)] as const)
     return rows.map((row) =>
       Object.freeze(
@@ -1537,6 +1721,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
     if (typeof first === 'function') {
       const group = new Builder<TClass, TResult>(this.#model, this.#alias)
       Reflect.apply(first, undefined, [group])
+      // A group keeps only its conditions: a lock set inside it would be silently dropped.
+      group.#refuseLock('a where() group callback (call lockForUpdate() on the query itself)')
       return { kind: 'group', conjunction, nodes: group.#where }
     }
     if (typeof first !== 'string')
@@ -1687,6 +1873,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
       if (this.#withoutScopes.has(name)) continue
       const group = new Builder<TClass, TResult>(this.#model, this.#alias)
       Reflect.apply(scope, undefined, [group])
+      group.#refuseLock(`the global scope "${name}" (a scope adds conditions only)`)
       conditions.push({ kind: 'group', conjunction: 'and', nodes: group.#where })
     }
     return conditions
@@ -1733,7 +1920,11 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * cancellation state becomes the statement's signal (RFC-0014 §4), checked here first (rule 1),
    * and an abort reported by the connection is re-thrown naming this query's table.
    */
-  async #send(fragment: SqlFragment, touchesTenantTable: boolean): Promise<QueryResult> {
+  async #send(
+    fragment: SqlFragment,
+    touchesTenantTable: boolean,
+    lock = false,
+  ): Promise<QueryResult> {
     const table = this.#model.table
     const { signal, timeoutMs } = statementSignal(effectiveAbort(this.#abort), table)
     const tenant = currentTenant()
@@ -1741,6 +1932,7 @@ export class Builder<TClass extends AnyModelClass, TResult> {
       ...(touchesTenantTable && tenant !== undefined ? { tenantId: tenant } : {}),
       ...(signal === undefined ? {} : { signal }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(lock ? { lock: true } : {}),
     }
     try {
       return await this.#model.connection().run(fragment, options)
@@ -1756,8 +1948,8 @@ export class Builder<TClass extends AnyModelClass, TResult> {
    * tenant-scoped, not only this builder's own: a global model's query that joins a tenant pivot
    * or counts tenant rows needs it for PostgreSQL's RLS (framework#130, `touchesScopedTable`).
    */
-  #run(ast: SelectAst): Promise<QueryResult> {
-    return this.#send(this.#compile(ast), touchesScopedTable(ast))
+  #run(ast: SelectAst, lock = false): Promise<QueryResult> {
+    return this.#send(this.#compile(ast), touchesScopedTable(ast), lock)
   }
 
   /** The single exit to SQL: check every tenant reference in the tree, then compile. */
