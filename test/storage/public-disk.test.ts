@@ -105,7 +105,7 @@ describe('config/filesystems.ts in an Application', () => {
     expect((await get(app, '/storage/anything.txt')).status).toBe(404)
   })
 
-  it("a provider's own storage manager wins (cloud disks from @strutvane/files)", async () => {
+  it("a provider's own storage manager wins (cloud disks from @strutvane/storage)", async () => {
     const cloud = createStorageManager({ default: 'memory', disks: [createMemoryDisk()] })
     class FilesProvider extends Provider {
       override register(app: Application): void {

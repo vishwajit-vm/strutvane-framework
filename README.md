@@ -229,7 +229,7 @@ await Cache.lock('reports:monthly', 120).get(() => buildReport())
 
 ### Storage
 
-Disks from `config/filesystems.ts` (`local` and `memory` built in; cloud drivers from `@strutvane/files`), path-safe keys, signed temporary links, public disks served by the app with a sandboxing CSP, and streaming uploads whose limits apply while the bytes arrive.
+Disks from `config/filesystems.ts` (`local` and `memory` built in; cloud drivers from `@strutvane/storage`), path-safe keys, signed temporary links, public disks served by the app with a sandboxing CSP, and streaming uploads whose limits apply while the bytes arrive.
 
 ```ts
 import { Storage } from '@strutvane/framework/facades'
