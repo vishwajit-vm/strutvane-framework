@@ -442,7 +442,12 @@ describe.each(engines)('on %s, a row can never point at another tenant', (_name,
       )
     const compiled = () => compileOperations(state, recordOperations(add, state), dialect)
     if (dialect === 'sqlite') expect(rebuildsSqliteTable(compiled())).toBe(true)
-    else expect(compiled()).toHaveLength(2)
+    // ADD COLUMN, the composite constraint, and its index (PostgreSQL never makes one, framework#192).
+    else
+      expect(compiled().at(-1)).toBe(
+        'CREATE INDEX "labels_project_id_foreign" ON "labels" ("tenant_id", "project_id")',
+      )
+    if (dialect !== 'sqlite') expect(compiled()).toHaveLength(3)
   })
 
   test('adding a composite key later and rolling it back works (SQLite rebuilds the table)', async () => {

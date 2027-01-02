@@ -14,6 +14,7 @@ import { sql } from '../database/sql/fragment.ts'
 import type { ColumnDef, ReferentialAction, SchemaState } from '../schema/columns.ts'
 import { columnType } from '../schema/ddl/ddl.ts'
 import type { Dialect } from '../schema/ddl/dialect.ts'
+import { isForeignKeyIndex } from '../schema/ddl/foreign-key-indexes.ts'
 import { MIGRATIONS_TABLE, SEEDERS_TABLE } from './runner.ts'
 
 /**
@@ -165,6 +166,9 @@ export function schemaDrift(
         problems.push(`Index "${index.name}" on "${table.name}" doesn't match the migrations.`)
     }
     for (const index of actual.indexes) {
+      // The index the compiler adds behind a foreign key on PostgreSQL and SQLite (framework#192)
+      // is not in the migrations' state; databases migrated before it don't have one at all.
+      if (isForeignKeyIndex(table, index, dialect)) continue
       if (!table.indexes.some((candidate) => candidate.name === index.name))
         problems.push(
           `Index "${index.name}" on "${table.name}" is in the database but not in the migrations.`,

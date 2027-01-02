@@ -32,6 +32,7 @@ CREATE TABLE "posts" (
   "deleted_at" TIMESTAMP(3) WITH TIME ZONE NULL
 );
 CREATE UNIQUE INDEX "posts_slug_unique" ON "posts" ("slug");
+CREATE INDEX "posts_author_id_foreign" ON "posts" ("author_id");
 
 -- 2026_01_02_000000_create_posts_table: down
 DROP TABLE IF EXISTS "posts";
@@ -63,6 +64,7 @@ DROP TABLE IF EXISTS "categories";
 
 -- 2026_01_05_000000_add_category_to_posts_table: up
 ALTER TABLE "posts" ADD COLUMN "category_id" BIGINT NULL REFERENCES "categories" ("id") ON DELETE SET NULL;
+CREATE INDEX "posts_category_id_foreign" ON "posts" ("category_id");
 
 -- 2026_01_05_000000_add_category_to_posts_table: down
 ALTER TABLE "posts" DROP COLUMN "category_id";

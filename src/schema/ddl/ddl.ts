@@ -9,7 +9,9 @@
  * - composite tenant keys (`(tenant_id, x)` → parent `(tenant_id, id)`, security review F-05) are
  *   table-level constraints: inside `CREATE TABLE` on SQLite (it can't add constraints later), and
  *   `ALTER TABLE … ADD CONSTRAINT` after the indexes elsewhere, so the parent's `(tenant_id, id)`
- *   key exists first even when a table references itself.
+ *   key exists first even when a table references itself;
+ * - InnoDB indexes every foreign key by itself, PostgreSQL and SQLite never do, so on those two the
+ *   compiler adds the index (framework#192, `foreign-key-indexes.ts`).
  *
  * @module
  */
@@ -29,6 +31,7 @@ import {
 import { SchemaError } from '../errors.ts'
 import type { ReplayedStep, SchemaOperation, TableAction } from '../operations.ts'
 import { type Dialect, isMysqlFamily, quoteIdentifier, sqlLiteral } from './dialect.ts'
+import { coversColumns, foreignKeyIndexes, foreignKeyIndexName } from './foreign-key-indexes.ts'
 
 /**
  * Compile one migration's operations, starting from the schema as it was before the migration.
@@ -104,6 +107,17 @@ function compileOperation(
   }
 }
 
+/**
+ * What the foreign key indexes of one `schema.table(…)` need to know across its actions
+ * (framework#192): the indexes its later actions add, so a key one of them covers gets no index of
+ * its own first (`t.foreignId('x').constrained().index()` would otherwise build two), and the
+ * names left out for that reason, so the later action doesn't drop an index that was never made.
+ */
+interface KeyIndexPlan {
+  readonly later: readonly IndexDef[]
+  readonly skipped: Set<string>
+}
+
 function compileAlter(
   stateBefore: SchemaState,
   tableName: string,
@@ -112,7 +126,9 @@ function compileAlter(
 ): string[] {
   const statements: string[] = []
   let state = stateBefore
-  for (const action of actions) {
+  const skipped = new Set<string>()
+  for (const [position, action] of actions.entries()) {
+    const plan: KeyIndexPlan = { later: laterIndexes(actions, position), skipped }
     const table = requireTable(state, tableName)
     const next = applyOperation(state, { type: 'alterTable', table: tableName, actions: [action] })
     const after = requireTable(next, tableName)
@@ -122,11 +138,79 @@ function compileAlter(
       action.type === 'dropColumn' && findColumn(table, action.name)?.tenant === true
     const addsTenant = action.type === 'addColumn' && action.column.tenant === true
     if (dropsTenant) statements.push(...tenantRls(table, dialect, 'disable'))
-    statements.push(...compileTableAction(table, after, action, dialect))
+    const compiled = compileTableAction(table, after, action, dialect, plan)
+    statements.push(...compiled)
+    // A SQLite rebuild recreates the table with every index it needs; otherwise index what this
+    // action left uncovered and drop what it made redundant.
+    if (!rebuildsSqliteTable(compiled))
+      statements.push(...foreignKeyIndexChanges(table, after, dialect, plan))
     if (addsTenant) statements.push(...tenantRls(after, dialect, 'enable'))
     state = next
   }
   return statements
+}
+
+/** The indexes the actions after `position` add. */
+function laterIndexes(actions: readonly TableAction[], position: number): IndexDef[] {
+  return actions
+    .slice(position + 1)
+    .flatMap((action) => (action.type === 'addIndex' ? [action.index] : []))
+}
+
+/**
+ * The foreign key index statements one action needs (framework#192). The indexes a table should
+ * have are a function of its state alone ({@link foreignKeyIndexes}), so comparing the state
+ * before and after the action says exactly what to create and what to drop, and stays right
+ * through renames (the names are fixed when the key is added).
+ *
+ * The drop is `IF EXISTS` on purpose: a database migrated before framework#192 never got these
+ * indexes, and must still accept the migration that makes one redundant. A create only happens when
+ * a key becomes uncovered, which an older database never had an index for either, so old and new
+ * databases end up the same.
+ */
+function foreignKeyIndexChanges(
+  before: TableState,
+  after: TableState,
+  dialect: Dialect,
+  plan: KeyIndexPlan,
+): string[] {
+  const had = new Set(foreignKeyIndexes(before, dialect).map((index) => index.name))
+  const wanted = foreignKeyIndexes(after, dialect)
+  const statements = createKeyIndexes(
+    after,
+    wanted.filter((index) => !had.has(index.name)),
+    dialect,
+    plan,
+  )
+  const wantedNames = new Set(wanted.map((index) => index.name))
+  const keys = new Set(
+    after.columns.flatMap((column) =>
+      column.references === undefined ? [] : [foreignKeyIndexName(after.name, column)],
+    ),
+  )
+  for (const name of had) {
+    // Still needed, or the key went with its column (the engine dropped the index with it).
+    if (wantedNames.has(name) || !keys.has(name)) continue
+    if (plan.skipped.delete(name)) continue
+    statements.push(`DROP INDEX IF EXISTS ${quoteIdentifier(name, dialect)}`)
+  }
+  return statements
+}
+
+/** `CREATE INDEX` for each foreign key index, except those a later action's index covers. */
+function createKeyIndexes(
+  table: TableState,
+  indexes: readonly IndexDef[],
+  dialect: Dialect,
+  plan: KeyIndexPlan,
+): string[] {
+  return indexes.flatMap((index) => {
+    if (coversColumns(plan.later, index.columns)) {
+      plan.skipped.add(index.name)
+      return []
+    }
+    return [createIndexSql(table.name, index, dialect)]
+  })
 }
 
 function compileTableAction(
@@ -134,6 +218,7 @@ function compileTableAction(
   after: TableState,
   action: TableAction,
   dialect: Dialect,
+  plan: KeyIndexPlan,
 ): string[] {
   const q = (name: string): string => quoteIdentifier(name, dialect)
   const table = q(before.name)
@@ -141,7 +226,7 @@ function compileTableAction(
     case 'addColumn': {
       const composite = action.column.references?.tenant !== undefined
       // SQLite can't add a table constraint to an existing table: rebuild it with the new key.
-      if (composite && dialect === 'sqlite') return rebuildSqliteTable(before, after)
+      if (composite && dialect === 'sqlite') return rebuildSqliteTable(before, after, plan)
       const statements = [`ALTER TABLE ${table} ADD COLUMN ${columnSql(action.column, dialect)}`]
       const named = findColumn(after, action.column.name)
       if (composite && named?.references !== undefined) {
@@ -166,7 +251,7 @@ function compileTableAction(
       return [`ALTER TABLE ${table} RENAME COLUMN ${q(action.from)} TO ${q(action.to)}`]
     }
     case 'dropColumn':
-      return dropColumnSql(before, after, action.name, dialect)
+      return dropColumnSql(before, after, action.name, dialect, plan)
     case 'addIndex':
       assertIndexFits(after, action.index, dialect)
       return [createIndexSql(before.name, action.index, dialect)]
@@ -180,6 +265,7 @@ function dropColumnSql(
   after: TableState,
   name: string,
   dialect: Dialect,
+  plan: KeyIndexPlan,
 ): string[] {
   const q = (identifier: string): string => quoteIdentifier(identifier, dialect)
   const column = findColumn(before, name)
@@ -195,7 +281,7 @@ function dropColumnSql(
   }
   if (dialect === 'postgres') return [`ALTER TABLE ${q(before.name)} DROP COLUMN ${q(name)}`]
   // SQLite's DROP COLUMN refuses columns used by a foreign key: rebuild the table instead.
-  if (column?.references !== undefined) return rebuildSqliteTable(before, after)
+  if (column?.references !== undefined) return rebuildSqliteTable(before, after, plan)
   // It also refuses indexed columns, so drop those indexes first (PostgreSQL does this implicitly).
   const coveringIndexes = before.indexes.filter((index) => index.columns.includes(name))
   return [
@@ -227,7 +313,8 @@ export function rebuildsSqliteTable(statements: readonly string[]): boolean {
 
 /**
  * SQLite's documented way to make changes ALTER TABLE can't: build the new table under a
- * temporary name, copy the rows, drop the old table, rename the new one, recreate the indexes.
+ * temporary name, copy the rows, drop the old table, rename the new one, recreate the indexes
+ * (the foreign key indexes too: they went with the old table).
  *
  * Tables that point *at* this one (and its own self references) keep their rows: the migrator
  * runs a rebuild with foreign keys off, so `DROP TABLE` runs no `ON DELETE` rule, and checks every
@@ -236,7 +323,7 @@ export function rebuildsSqliteTable(statements: readonly string[]): boolean {
  * Refusing these rebuilds instead (as before acceptance F-05, 2026-12-01) made a Laravel-standard
  * `dropConstrainedForeignId` in `down()` break `migrate` on SQLite for good.
  */
-function rebuildSqliteTable(before: TableState, after: TableState): string[] {
+function rebuildSqliteTable(before: TableState, after: TableState, plan: KeyIndexPlan): string[] {
   const q = (name: string): string => quoteIdentifier(name, 'sqlite')
   const temporary = `${SQLITE_REBUILD_PREFIX}${after.name}`
   const kept = after.columns
@@ -244,15 +331,22 @@ function rebuildSqliteTable(before: TableState, after: TableState): string[] {
     .map((column) => q(column.name))
     .join(', ')
   return [
-    ...createTableSql({ ...after, name: temporary, indexes: [] }, 'sqlite'),
+    // No indexes on the temporary table: the old table still holds their names.
+    ...createTableSql({ ...after, name: temporary }, 'sqlite', false),
     `INSERT INTO ${q(temporary)} (${kept}) SELECT ${kept} FROM ${q(before.name)}`,
     `DROP TABLE ${q(before.name)}`,
     `ALTER TABLE ${q(temporary)} RENAME TO ${q(after.name)}`,
     ...after.indexes.map((index) => createIndexSql(after.name, index, 'sqlite')),
+    ...createKeyIndexes(after, foreignKeyIndexes(after, 'sqlite'), 'sqlite', plan),
   ]
 }
 
-function createTableSql(table: TableState, dialect: Dialect): string[] {
+/**
+ * `CREATE TABLE` and what goes with it: its indexes (the foreign key indexes PostgreSQL and SQLite
+ * need included, framework#192), tenant keys, comments and row-level security. `withIndexes` is
+ * `false` for a SQLite rebuild's temporary table, which gets its indexes after the rename.
+ */
+function createTableSql(table: TableState, dialect: Dialect, withIndexes = true): string[] {
   const q = (name: string): string => quoteIdentifier(name, dialect)
   const definitions = table.columns.map((column) => columnSql(column, dialect))
   const later: string[] = []
@@ -264,11 +358,12 @@ function createTableSql(table: TableState, dialect: Dialect): string[] {
       later.push(`ALTER TABLE ${q(table.name)} ADD ${constraint}`)
     else if (reference.tenant !== undefined || isMysqlFamily(dialect)) definitions.push(constraint)
   }
-  for (const index of table.indexes) assertIndexFits(table, index, dialect)
+  const indexes = withIndexes ? [...table.indexes, ...foreignKeyIndexes(table, dialect)] : []
+  for (const index of indexes) assertIndexFits(table, index, dialect)
   const create = `CREATE TABLE ${q(table.name)} (\n  ${definitions.join(',\n  ')}\n)`
   return [
     create,
-    ...table.indexes.map((index) => createIndexSql(table.name, index, dialect)),
+    ...indexes.map((index) => createIndexSql(table.name, index, dialect)),
     ...later,
     ...table.columns.flatMap((column) => columnCommentSql(table.name, column, dialect)),
     ...tenantRls(table, dialect, 'enable'),
