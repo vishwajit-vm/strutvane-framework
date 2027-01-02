@@ -24,6 +24,10 @@ export type ScheduleErrorCode =
   | 'schedule_locks_unavailable'
   | 'schedule_output_outside_app'
   | 'schedule_no_cli'
+  // eachTenant() (RFC-0049 §3.4); their texts are in ./catalog.ts.
+  | 'schedule_tenant_directory_missing'
+  | 'schedule_tenant_directory_failed'
+  | 'schedule_tenant_runs_failed'
   // Raised by the schedule:* commands (as CLI errors with the same codes).
   | 'schedule_task_not_found'
   | 'schedule_task_ambiguous'

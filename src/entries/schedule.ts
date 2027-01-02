@@ -67,6 +67,8 @@ export {
   type TaskHooks,
   type TaskKind,
   type TaskOutcome,
+  type TenantRunFailure,
+  type TenantSweepSummary,
 } from '../schedule/task.ts'
 export {
   ScheduleWorker,

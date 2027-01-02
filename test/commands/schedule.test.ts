@@ -19,7 +19,8 @@ import { BUILTIN_COMMANDS } from '../../src/console/commands/builtins.ts'
 import type { AnyCommand } from '../../src/console/framework/command.ts'
 import type { Prompter } from '../../src/console/framework/prompter.ts'
 import { createTestClock } from '../../src/core/clock.ts'
-import { ClockToken } from '../../src/core/tokens.ts'
+import { ClockToken, TenantDirectoryToken } from '../../src/core/tokens.ts'
+import { configureOrm, resetTenancyForTests } from '../../src/database/orm/config.ts'
 import { Application } from '../../src/foundation/application.ts'
 import { DatabaseConnectionToken } from '../../src/foundation/database.ts'
 import {
@@ -148,6 +149,40 @@ describe('schedule:run', () => {
     expect(result.code).toBe(1)
     expect(result.stderr).toContain('Failed node strut fail: The process exited with code 3.')
     expect(result.stderr).toContain('[schedule_task_failed]')
+  })
+
+  it('RFC-0049: exits 1 when one tenant of an eachTenant() sweep failed, with the summary', async () => {
+    const A = '0193a0b2-0000-7000-8000-0000000000a1'
+    const B = '0193a0b2-0000-7000-8000-0000000000b2'
+    const ran: string[] = []
+    const s = setup([
+      (schedule, app) => {
+        // The definition runs after boot: turn tenancy on and bind a directory, as auth would.
+        configureOrm({ tenancy: { column: 'tenant_id' } })
+        app.container.value(TenantDirectoryToken, { list: async () => ({ ids: [A, B] }) })
+        schedule
+          .call('prune', ({ tenant }) => {
+            if (tenant === A) throw new Error('boom')
+            ran.push(tenant ?? '')
+          })
+          .eachTenant()
+      },
+    ])
+    try {
+      const result = await run(['schedule:run', '--json'], s)
+      expect(result.code).toBe(1)
+      expect(ran).toEqual([B])
+      const [entry] = (result.json().data as { results: Record<string, unknown>[] }).results
+      expect(entry).toMatchObject({
+        status: 'failed',
+        code: 'schedule_tenant_runs_failed',
+        tenants: { visited: 2, succeeded: 1, failed: [{ tenant: A, message: 'boom' }] },
+      })
+      const listed = await run(['schedule:list'], s)
+      expect(listed.stdout).toContain('each tenant')
+    } finally {
+      resetTenancyForTests()
+    }
   })
 
   it('says when nothing is due, and prints skips', async () => {

@@ -8,6 +8,8 @@ import {
   type ScheduledTask,
   type TaskContext,
   type TaskOutcome,
+  type TenantRunFailure,
+  type TenantSweepSummary,
 } from '../../src/entries/schedule.ts'
 import type { Application } from '../../src/foundation/application.ts'
 
@@ -65,5 +67,27 @@ describe('defineSchedule', () => {
     }
     expectTypeOf(call).toExtend<DispatchableJob>()
     expectTypeOf<TaskContext['signal']>().toEqualTypeOf<AbortSignal>()
+  })
+
+  test('eachTenant() chains, and a run sees its tenant and the sweep summary (RFC-0049)', () => {
+    defineSchedule((schedule) => {
+      const task = schedule.command('activity:prune').daily().eachTenant().withoutOverlapping()
+      expectTypeOf(task).toEqualTypeOf<ScheduledTask>()
+      expectTypeOf(task.runsEachTenant).toEqualTypeOf<boolean>()
+      schedule
+        .call('prune', ({ tenant }) => {
+          expectTypeOf(tenant).toEqualTypeOf<string | undefined>()
+        })
+        .eachTenant()
+        .after(({ outcome }) => {
+          expectTypeOf(outcome?.tenants).toEqualTypeOf<TenantSweepSummary | undefined>()
+        })
+      // @ts-expect-error eachTenant() takes no options in this version
+      schedule.command('x').eachTenant({ concurrency: 2 })
+    })
+    expectTypeOf<TenantSweepSummary['failed'][number]>().toEqualTypeOf<TenantRunFailure>()
+    const summary = {} as TenantSweepSummary
+    // @ts-expect-error the summary is read-only
+    summary.visited = 1
   })
 })
