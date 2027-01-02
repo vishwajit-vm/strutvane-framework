@@ -65,26 +65,43 @@ describe('which keys get an index', () => {
     },
   )
 
-  test('none where the table already has an index leading with the key (any order), or the key is the primary key', () => {
-    const covered = state(
-      (schema) => {
-        schema.create('tags', (t) => t.id())
-        schema.create('post_tag', (t) => {
-          t.foreignId('post_id').constrained('posts')
-          t.foreignId('tag_id').constrained('tags')
-          t.unique(['tag_id', 'post_id'])
-        })
-        schema.create('profiles', (t) => {
-          t.foreignUuid('id').primary().constrained('accounts')
-        })
-      },
-      state((schema) => schema.create('accounts', (t) => t.uuid('id').primary()), withPosts),
-    )
+  test('none where the table already has an index leading with the key (any order)', () => {
+    const covered = state((schema) => {
+      schema.create('tags', (t) => t.id())
+      schema.create('post_tag', (t) => {
+        t.foreignId('post_id').constrained('posts')
+        t.foreignId('tag_id').constrained('tags')
+        t.unique(['tag_id', 'post_id'])
+      })
+    }, withPosts)
     // tag_id leads the unique index, and post_id is its second column: post_id still needs one.
     expect(foreignKeyIndexes(table(covered, 'post_tag'), 'postgres').map((i) => i.name)).toEqual([
       'post_tag_post_id_foreign',
     ])
-    expect(foreignKeyIndexes(table(covered, 'profiles'), 'postgres')).toEqual([])
+  })
+
+  test('none when the key is the primary key itself (a one-to-one sharing the parent key)', () => {
+    // The builders don't offer this shape (foreignUuid has no .primary()); a hand-written state can.
+    const profiles: TableState = {
+      name: 'profiles',
+      columns: [
+        {
+          name: 'id',
+          kind: 'uuid',
+          nullable: false,
+          primary: true,
+          references: {
+            table: 'accounts',
+            column: 'id',
+            onDelete: 'cascade',
+            name: 'profiles_id_foreign',
+          },
+        },
+      ],
+      indexes: [],
+    }
+    expect(foreignKeyIndexes(profiles, 'postgres')).toEqual([])
+    expect(foreignKeyIndexes(profiles, 'sqlite')).toEqual([])
   })
 
   test('coversColumns: leading columns only, in any order', () => {
