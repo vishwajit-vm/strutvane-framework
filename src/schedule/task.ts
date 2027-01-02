@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { LogFields, Logger } from '../contracts/logger.ts'
 import type { Container } from '../core/container.ts'
+import { scheduleText } from './catalog.ts'
 import { type CronExpression, parseCron } from './cron.ts'
 import { ScheduleError } from './errors.ts'
 import { assertTimeZone, daysInMonth, type WallTime } from './zoned.ts'
@@ -47,8 +48,13 @@ export interface TaskContext {
   readonly app: ScheduleApp
   /** Aborted when the task's `.timeout()` passes: stop work and return. */
   readonly signal: AbortSignal
-  /** The scheduler's logger, with the task's name bound. */
+  /** The scheduler's logger, with the task's name (and, per tenant, the tenant id) bound. */
   readonly log: Logger
+  /**
+   * The tenant this run works in: set for {@link ScheduledTask.eachTenant} tasks in a tenancy
+   * app (the run is already inside `runWithTenant(tenant, …)`), absent otherwise.
+   */
+  readonly tenant?: string
 }
 
 /** The body of a `call()` task. Its return value is ignored. */
@@ -91,6 +97,39 @@ export interface TaskOutcome {
   readonly message?: string
   /** Child processes: the last few KB of stdout and stderr together. */
   readonly output?: string
+  /** {@link ScheduledTask.eachTenant} tasks in a tenancy app: what happened per tenant. */
+  readonly tenants?: TenantSweepSummary
+}
+
+/**
+ * One failed tenant run of an `eachTenant()` sweep.
+ *
+ * @example
+ * const failure: TenantRunFailure = { tenant: '0193…', code: 'schedule_task_failed', message: 'The process exited with code 1.' }
+ */
+export interface TenantRunFailure {
+  readonly tenant: string
+  readonly code: string
+  readonly message: string
+}
+
+/**
+ * What one `eachTenant()` sweep did (RFC-0049 §2.1). Operators read it in `schedule:run --json`,
+ * in hooks (`outcome.tenants`) and in the "Scheduled task finished/failed" log record.
+ *
+ * @example
+ * if (outcome.tenants && outcome.tenants.failed.length > 0) alert(outcome.tenants.failed.map((f) => f.tenant))
+ */
+export interface TenantSweepSummary {
+  /** Tenants the sweep started a run for. */
+  readonly visited: number
+  readonly succeeded: number
+  /** Every failed tenant, with its error code and message. */
+  readonly failed: readonly TenantRunFailure[]
+  /** Tenants skipped because their previous run still holds its tenant lock (RFC-0049 §3.3). */
+  readonly skipped: readonly string[]
+  /** `false` when the directory failed part-way, so some tenants were never visited. */
+  readonly complete: boolean
 }
 
 /** What a hook receives. */
@@ -216,6 +255,7 @@ export class ScheduledTask {
   #lastDayOfMonth = false
   #output: OutputTarget | undefined
   #logOutput = false
+  #eachTenant = false
   readonly #hooks = {
     before: [] as TaskHook[],
     after: [] as TaskHook[],
@@ -620,6 +660,47 @@ export class ScheduledTask {
     return this
   }
 
+  /**
+   * Run the task once per tenant, each run inside that tenant, so PostgreSQL row-level security
+   * applies to every statement (RFC-0049). The tenants come from the app's `TenantDirectory`
+   * (`TenantDirectoryToken`, bound by `@strutvane/auth` over its teams).
+   *
+   * Why: under RLS a task that runs outside any tenant sees no tenant's rows, so a prune would
+   * silently do nothing. Per kind: a `command()` gets `--tenant=<id>` (the command must accept it);
+   * a `call()` runs inside `runWithTenant` with `context.tenant` set; a `job()` is dispatched inside
+   * the tenant, so the queue runs it there. `exec()` is refused.
+   *
+   * - A single-tenant app runs the task once, exactly as without this option, so a package may
+   *   declare it unconditionally.
+   * - A tenancy app with no directory fails the task (`schedule_tenant_directory_missing`), never a
+   *   silent no-op.
+   * - One tenant failing doesn't stop the others; the sweep then fails
+   *   (`schedule_tenant_runs_failed`) and names them. `.timeout()` applies per tenant;
+   *   `withoutOverlapping()` locks the sweep and each tenant.
+   *
+   * @example
+   * schedule.command('activity:prune').daily().eachTenant().withoutOverlapping()
+   * schedule.call('close-stale-carts', async ({ tenant, signal }) => { … }).hourly().eachTenant()
+   */
+  eachTenant(): this {
+    this.#mutable()
+    const where = this.#where()
+    if (this.kind === 'exec')
+      throw new ScheduleError(
+        'invalid_schedule_option',
+        scheduleText('schedule.error.each_tenant_exec', { where }),
+        scheduleText('schedule.hint.each_tenant_exec'),
+      )
+    if (this.args.some((arg) => arg === '--tenant' || arg.startsWith('--tenant=')))
+      throw new ScheduleError(
+        'invalid_schedule_option',
+        scheduleText('schedule.error.each_tenant_flag', { where }),
+        scheduleText('schedule.hint.each_tenant_flag'),
+      )
+    this.#eachTenant = true
+    return this
+  }
+
   /** Run `hook` before each run. */
   before(hook: TaskHook): this {
     return this.#hook('before', hook)
@@ -767,6 +848,10 @@ export class ScheduledTask {
   get logsOutput(): boolean {
     return this.#logOutput
   }
+  /** Whether {@link eachTenant} is on. */
+  get runsEachTenant(): boolean {
+    return this.#eachTenant
+  }
   /** The hooks. */
   get hooks(): TaskHooks {
     return this.#hooks
@@ -798,7 +883,11 @@ export class ScheduledTask {
 
   /** Log fields that identify the task. */
   logFields(): LogFields {
-    return { task: this.label, id: this.#frozen?.id }
+    return {
+      task: this.label,
+      id: this.#frozen?.id,
+      ...(this.#eachTenant ? { eachTenant: true } : {}),
+    }
   }
 
   /**
@@ -813,7 +902,17 @@ export class ScheduledTask {
       this.#name !== undefined
         ? `schedule:${this.#name}`
         : `schedule:${createHash('sha256')
-            .update(JSON.stringify([this.kind, this.target, this.args, cron.expression, timezone]))
+            .update(
+              JSON.stringify([
+                this.kind,
+                this.target,
+                this.args,
+                cron.expression,
+                timezone,
+                // Only when on, so every existing task keeps its identity (and its locks).
+                ...(this.#eachTenant ? ['each-tenant'] : []),
+              ]),
+            )
             .digest('hex')
             .slice(0, 40)}`
     this.#frozen = Object.freeze({ cron, timezone, id })

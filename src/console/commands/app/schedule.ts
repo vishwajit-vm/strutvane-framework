@@ -163,6 +163,7 @@ function summary(report: ScheduleRunReport): Record<string, unknown> {
             ...(result.outcome.exitCode === undefined ? {} : { exitCode: result.outcome.exitCode }),
             ...(result.outcome.code === undefined ? {} : { code: result.outcome.code }),
             ...(result.outcome.message === undefined ? {} : { message: result.outcome.message }),
+            ...(result.outcome.tenants === undefined ? {} : { tenants: result.outcome.tenants }),
           }),
     })),
   }
@@ -187,6 +188,7 @@ export function fromNow(ms: number): string {
 
 function options(task: ScheduledTask): string {
   const parts: string[] = []
+  if (task.runsEachTenant) parts.push('each tenant')
   if (task.onLastDayOfMonth) parts.push('last day of month')
   if (task.overlapMinutes !== undefined) parts.push('without overlapping')
   if (task.oneServer) parts.push('one server')

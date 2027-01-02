@@ -17,6 +17,18 @@ const tenantFree = new AsyncLocalStorage<string | undefined>()
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
+ * Whether `value` is an id {@link runWithTenant} accepts (a UUID, ADR-0007 rule 5). Internal: the
+ * scheduler checks ids from a `TenantDirectory` with it before they become a run or a
+ * `--tenant=<id>` argument, so both places share one rule.
+ *
+ * @example
+ * isTenantId('0193a0b2-0000-7000-8000-00000000000a') // true
+ */
+export function isTenantId(value: unknown): value is string {
+  return typeof value === 'string' && UUID.test(value)
+}
+
+/**
  * Run `fn` as tenant `tenantId`. The id must be a UUID (ADR-0007 rule 5): it ends up in
  * `set_config`, and a malformed id should fail here, loudly, not deep inside Postgres.
  *
@@ -24,7 +36,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
  * await runWithTenant(acme.id, () => Project.query().get())
  */
 export function runWithTenant<T>(tenantId: string, fn: () => T): T {
-  if (!UUID.test(tenantId)) {
+  if (!isTenantId(tenantId)) {
     throw new OrmUsageError(
       'invalid_tenant_id',
       `"${tenantId}" is not a valid tenant id. Tenant ids are UUIDs, such as the id of a row in your tenants table.`,

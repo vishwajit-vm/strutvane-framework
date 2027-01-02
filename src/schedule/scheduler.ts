@@ -16,9 +16,15 @@
  */
 import { performance } from 'node:perf_hooks'
 import type { LogFields, Logger } from '../contracts/logger.ts'
+import type { TenantDirectory } from '../contracts/tenant-directory.ts'
 import { type Clock, systemClock } from '../core/clock.ts'
+import { TenantDirectoryToken } from '../core/tokens.ts'
+import { runWithTenant } from '../database/orm/tenancy.ts'
+import { tenantColumn } from '../database/orm/tenancy-reads.ts'
 import { readMaintenance } from '../maintenance/state.ts'
+import { scheduleText } from './catalog.ts'
 import { isDue, nextRun } from './due.ts'
+import { sweepTenants, type TenantRunResult } from './each-tenant.ts'
 import { ScheduleError } from './errors.ts'
 import { lockOwner, type ScheduleLockStore } from './locks.ts'
 import {
@@ -35,6 +41,7 @@ import {
   type ScheduledTask,
   type TaskHook,
   type TaskOutcome,
+  type TenantSweepSummary,
 } from './task.ts'
 import { floorMinute, wallTime } from './zoned.ts'
 
@@ -111,6 +118,12 @@ const LOGGED_OUTPUT_BYTES = 4096
 
 /** The longest error message kept in an outcome. */
 const MAX_MESSAGE = 2000
+
+/** Failed tenant ids named in an outcome message (the summary has them all). */
+const MESSAGE_TENANTS = 20
+
+/** Failed tenant ids carried by the "Scheduled task failed" log record. */
+const LOGGED_TENANTS = 50
 
 /**
  * Runs a built schedule.
@@ -362,14 +375,142 @@ export class Scheduler {
     return { id: task.id, task: task.label, status: outcome.status, outcome }
   }
 
-  async #perform(
-    task: ScheduledTask,
-  ): Promise<{ readonly outcome: TaskOutcome; readonly settled?: Promise<void> }> {
+  async #perform(task: ScheduledTask): Promise<Performed> {
+    return task.runsEachTenant ? this.#performEachTenant(task) : this.#performOnce(task, undefined)
+  }
+
+  /**
+   * An `eachTenant()` task (RFC-0049): once in a single-tenant app; otherwise one run per tenant
+   * of the directory, each inside that tenant. Never throws.
+   */
+  async #performEachTenant(task: ScheduledTask): Promise<Performed> {
+    const started = performance.now()
+    const elapsed = (): number => Math.round(performance.now() - started)
+    let tenancy: boolean
+    try {
+      tenancy = tenantColumn() !== undefined
+    } catch (error) {
+      // `tenancy_unknown`: never guess "single-tenant" and run unscoped (fail closed).
+      return {
+        outcome: failedOutcome(errorCodeOf(error) ?? 'schedule_task_failed', message(error)),
+      }
+    }
+    if (!tenancy) {
+      this.#log.debug('Single-tenant app: an eachTenant() task runs once', task.logFields())
+      return this.#performOnce(task, undefined)
+    }
+    const container = this.#app.container
+    const name = task.label
+    if (!container.has(TenantDirectoryToken))
+      return {
+        outcome: failedOutcome(
+          'schedule_tenant_directory_missing',
+          withHint(
+            scheduleText('schedule.error.schedule_tenant_directory_missing', { task: name }),
+            scheduleText('schedule.hint.schedule_tenant_directory_missing'),
+          ),
+        ),
+      }
+    let directory: TenantDirectory
+    try {
+      directory = container.make(TenantDirectoryToken)
+    } catch (error) {
+      const unavailable = scheduleText('schedule.detail.directory_unavailable', {
+        message: message(error),
+      })
+      const none = { visited: 0, succeeded: 0, failed: [], skipped: [], complete: false }
+      return { outcome: sweepOutcome(task, none, unavailable, elapsed()) }
+    }
+    // sweepTenants never throws: tenant failures and directory failures come back in the result.
+    const sweep = await sweepTenants(directory, (tenant) => this.#runTenant(task, tenant))
+    return { outcome: sweepOutcome(task, sweep.summary, sweep.directoryError, elapsed()) }
+  }
+
+  /**
+   * One tenant's run of an `eachTenant()` task: its tenant lock (with `withoutOverlapping()`),
+   * the run inside the tenant, and its log line. Never throws.
+   */
+  async #runTenant(task: ScheduledTask, tenant: string): Promise<TenantRunResult> {
+    const fields = { ...task.logFields(), tenant }
+    const overlap = task.overlapMinutes
+    const key = `${task.id}:tenant:${tenant}`
+    const owner = lockOwner()
+    if (overlap !== undefined) {
+      try {
+        if (!(await this.#store().acquire(key, owner, overlap * 60))) {
+          // Its previous run (a timed-out callback that ignored its signal) still holds the lock.
+          this.#log.warn('Scheduled tenant run skipped', { ...fields, reason: 'overlapping' })
+          return { status: 'skipped' }
+        }
+      } catch (error) {
+        const text = `The tenant's lock couldn't be taken: ${message(error)}`
+        this.#log.error('Scheduled tenant run failed', {
+          ...fields,
+          code: 'schedule_locks_unavailable',
+          message: text,
+        })
+        return { status: 'failed', code: 'schedule_locks_unavailable', message: text }
+      }
+    }
+    const release = async (): Promise<void> => {
+      if (overlap === undefined) return
+      try {
+        await this.#store().release(key, owner)
+      } catch (error) {
+        this.#log.warn('A scheduled tenant lock could not be released; it expires on its own', {
+          ...fields,
+          error: message(error),
+        })
+      }
+    }
+    const performed = await this.#performOnce(task, tenant)
+    const { outcome, settled } = performed
+    if (
+      outcome.code === 'schedule_task_timeout' &&
+      settled !== undefined &&
+      overlap !== undefined
+    ) {
+      // Keep only this tenant's lock until the stuck callback stops (or the lock expires), so the
+      // next sweep skips this tenant and runs every other one.
+      let released = false
+      const once = async (): Promise<void> => {
+        if (released) return
+        released = true
+        await release()
+      }
+      const pending: Promise<void> = settled.then(once)
+      this.#lingering.set(pending, { task, release: once })
+      void pending.finally(() => this.#lingering.delete(pending))
+    } else await release()
+    const output = outcome.output ?? ''
+    if (outcome.status === 'success') {
+      this.#log.debug('Scheduled tenant run finished', {
+        ...fields,
+        durationMs: outcome.durationMs,
+        ...(task.logsOutput && output !== '' ? { output } : {}),
+      })
+      return { status: 'success' }
+    }
+    const code = outcome.code ?? 'schedule_task_failed'
+    const text = outcome.message ?? 'The run failed.'
+    this.#log.error('Scheduled tenant run failed', {
+      ...fields,
+      durationMs: outcome.durationMs,
+      code,
+      message: text,
+      ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }),
+      ...(task.logsOutput && output !== '' ? { output } : {}),
+    })
+    return { status: 'failed', code, message: text }
+  }
+
+  /** One run of the task's work, inside `tenant` when one is given. Never throws. */
+  async #performOnce(task: ScheduledTask, tenant: string | undefined): Promise<Performed> {
     const started = performance.now()
     const elapsed = (): number => Math.round(performance.now() - started)
     const timeoutMs = task.timeoutSeconds === undefined ? undefined : task.timeoutSeconds * 1000
     if (task.kind === 'command' || task.kind === 'exec') {
-      const spec = this.#processSpec(task)
+      const spec = this.#processSpec(task, tenant)
       if (spec instanceof ScheduleError)
         return {
           outcome: { status: 'failed', durationMs: 0, code: spec.code, message: spec.message },
@@ -388,16 +529,31 @@ export class Scheduler {
         })
       return { outcome: processOutcome(result, elapsed(), task) }
     }
-    const log = this.#log.child({ task: task.label })
+    const log = this.#log.child(
+      tenant === undefined ? { task: task.label } : { task: task.label, tenant },
+    )
+    // Inside the tenant when there is one: every statement of the run is scoped (and RLS-bound),
+    // and a dispatched job records the tenant, so the worker runs it there too.
+    const inTenant = <TResult>(work: () => TResult): TResult =>
+      tenant === undefined ? work() : runWithTenant(tenant, work)
     const result = await runInProcess((signal) => {
       if (task.kind === 'job') {
         const job = task.dispatchable
-        return job === undefined ? undefined : this.#app.run(() => job.dispatch())
+        return job === undefined ? undefined : this.#app.run(() => inTenant(() => job.dispatch()))
       }
       const callback = task.callback
       return callback === undefined
         ? undefined
-        : this.#app.run(() => callback({ app: this.#app, signal, log }))
+        : this.#app.run(() =>
+            inTenant(() =>
+              callback({
+                app: this.#app,
+                signal,
+                log,
+                ...(tenant === undefined ? {} : { tenant }),
+              }),
+            ),
+          )
     }, timeoutMs)
     if (result.ok) return { outcome: { status: 'success', durationMs: elapsed() } }
     if (result.timedOut)
@@ -420,7 +576,7 @@ export class Scheduler {
     }
   }
 
-  #processSpec(task: ScheduledTask): ProcessSpec | ScheduleError {
+  #processSpec(task: ScheduledTask, tenant: string | undefined): ProcessSpec | ScheduleError {
     const cwd = this.#app.basePath
     if (task.kind === 'exec') return { file: task.target, args: task.args, cwd }
     const launcher = this.#launcher
@@ -432,7 +588,14 @@ export class Scheduler {
       )
     return {
       file: launcher.file,
-      args: [...launcher.args, task.target, ...task.args],
+      // eachTenant(): the tenant as one argument (validated as a UUID by the sweep), never through
+      // a shell, so it can't add flags of its own.
+      args: [
+        ...launcher.args,
+        task.target,
+        ...task.args,
+        ...(tenant === undefined ? [] : [`--tenant=${tenant}`]),
+      ],
       cwd,
       ...(launcher.env === undefined ? {} : { env: launcher.env }),
     }
@@ -490,6 +653,7 @@ export class Scheduler {
       durationMs: outcome.durationMs,
       ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }),
       ...(output === '' ? {} : { outputBytes: Buffer.byteLength(output) }),
+      ...(outcome.tenants === undefined ? {} : { tenants: sweepCounts(outcome.tenants) }),
     }
     if (outcome.status === 'success') {
       this.#log.info('Scheduled task finished', fields)
@@ -501,6 +665,13 @@ export class Scheduler {
       ...fields,
       code: outcome.code,
       message: outcome.message,
+      ...(outcome.tenants === undefined || outcome.tenants.failed.length === 0
+        ? {}
+        : {
+            failedTenants: outcome.tenants.failed
+              .slice(0, LOGGED_TENANTS)
+              .map((failure) => failure.tenant),
+          }),
       ...(task.logsOutput && output !== '' ? { output } : {}),
     })
   }
@@ -515,6 +686,75 @@ export class Scheduler {
     this.#report(task, outcome)
     await this.#hooks(task, task.hooks.onFailure, outcome)
     return { id: task.id, task: task.label, status: 'failed', outcome }
+  }
+}
+
+/** What one run of a task's work produced; `settled` after a callback's timeout. */
+interface Performed {
+  readonly outcome: TaskOutcome
+  readonly settled?: Promise<void>
+}
+
+function failedOutcome(code: string, text: string): TaskOutcome {
+  return { status: 'failed', durationMs: 0, code, message: text }
+}
+
+function withHint(text: string, hint: string): string {
+  return `${text}\n  → ${hint}`
+}
+
+/** The counts of a sweep, for log records (ids stay in the summary and `failedTenants`). */
+function sweepCounts(summary: TenantSweepSummary): Record<string, number | boolean> {
+  return {
+    visited: summary.visited,
+    succeeded: summary.succeeded,
+    failed: summary.failed.length,
+    skipped: summary.skipped.length,
+    complete: summary.complete,
+  }
+}
+
+/**
+ * The outcome of a whole sweep: success only when the directory was read to the end and no
+ * tenant failed (skipped tenants don't fail it: their previous run is still going).
+ */
+function sweepOutcome(
+  task: ScheduledTask,
+  summary: TenantSweepSummary,
+  directoryError: string | undefined,
+  durationMs: number,
+): TaskOutcome {
+  const base = { durationMs, tenants: summary }
+  if (directoryError !== undefined)
+    return {
+      ...base,
+      status: 'failed',
+      code: 'schedule_tenant_directory_failed',
+      message: withHint(
+        scheduleText('schedule.error.schedule_tenant_directory_failed', {
+          task: task.label,
+          visited: summary.visited,
+          detail: directoryError,
+        }),
+        scheduleText('schedule.hint.schedule_tenant_directory_failed'),
+      ),
+    }
+  if (summary.failed.length === 0) return { ...base, status: 'success' }
+  const named = summary.failed.slice(0, MESSAGE_TENANTS).map((failure) => failure.tenant)
+  const more = summary.failed.length - named.length
+  return {
+    ...base,
+    status: 'failed',
+    code: 'schedule_tenant_runs_failed',
+    message: withHint(
+      scheduleText('schedule.error.schedule_tenant_runs_failed', {
+        failed: summary.failed.length,
+        visited: summary.visited,
+        task: task.label,
+        tenants: more > 0 ? `${named.join(', ')} and ${more} more` : named.join(', '),
+      }),
+      scheduleText('schedule.hint.schedule_tenant_runs_failed'),
+    ),
   }
 }
 

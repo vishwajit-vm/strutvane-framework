@@ -1,0 +1,5 @@
+---
+"@strutvane/framework": minor
+---
+
+Scheduled tasks can run once per tenant (RFC-0049, framework#210). `schedule.command('activity:prune').daily().eachTenant()` runs the task once per tenant that the app's `TenantDirectory` lists, each run inside that tenant, so PostgreSQL row-level security applies: a `command()` gets `--tenant=<id>`, a `call()` runs inside `runWithTenant` with `context.tenant`, a `job()` is dispatched inside the tenant; `exec()` is refused. A single-tenant app runs the task once, as before. In a tenancy app with no directory the task fails with `schedule_tenant_directory_missing` instead of silently doing nothing. One tenant failing doesn't stop the others; the sweep then fails with `schedule_tenant_runs_failed`, `schedule:run` exits 1, and the log names the failed tenants. A broken directory stops the sweep with `schedule_tenant_directory_failed`. `.timeout()` applies per tenant, `withoutOverlapping()` also locks each tenant, and hooks get the per-tenant summary in `outcome.tenants` (new types `TenantSweepSummary` and `TenantRunFailure`). `schedule:list` marks such tasks "each tenant".
