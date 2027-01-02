@@ -32,6 +32,7 @@ CREATE TABLE "posts" (
   "deleted_at" DATETIME NULL
 );
 CREATE UNIQUE INDEX "posts_slug_unique" ON "posts" ("slug");
+CREATE INDEX "posts_author_id_foreign" ON "posts" ("author_id");
 
 -- 2026_01_02_000000_create_posts_table: down
 DROP TABLE IF EXISTS "posts";
@@ -63,6 +64,7 @@ DROP TABLE IF EXISTS "categories";
 
 -- 2026_01_05_000000_add_category_to_posts_table: up
 ALTER TABLE "posts" ADD COLUMN "category_id" INTEGER NULL REFERENCES "categories" ("id") ON DELETE SET NULL;
+CREATE INDEX "posts_category_id_foreign" ON "posts" ("category_id");
 
 -- 2026_01_05_000000_add_category_to_posts_table: down
 CREATE TABLE "__strutvane_rebuild_posts" (
@@ -86,6 +88,7 @@ DROP TABLE "posts";
 ALTER TABLE "__strutvane_rebuild_posts" RENAME TO "posts";
 CREATE UNIQUE INDEX "posts_slug_unique" ON "posts" ("slug");
 CREATE INDEX "posts_status_index" ON "posts" ("status");
+CREATE INDEX "posts_author_id_foreign" ON "posts" ("author_id");
 
 -- 2026_01_06_000000_create_labels_table: up
 CREATE TABLE "labels" (

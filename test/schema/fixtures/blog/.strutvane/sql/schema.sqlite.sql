@@ -43,6 +43,10 @@ CREATE UNIQUE INDEX "posts_slug_unique" ON "posts" ("slug");
 
 CREATE INDEX "posts_status_index" ON "posts" ("status");
 
+CREATE INDEX "posts_author_id_foreign" ON "posts" ("author_id");
+
+CREATE INDEX "posts_category_id_foreign" ON "posts" ("category_id");
+
 CREATE TABLE "tags" (
   "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
   "name" VARCHAR(50) NOT NULL,
